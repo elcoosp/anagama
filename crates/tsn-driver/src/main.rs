@@ -3,7 +3,7 @@ use tsn_driver::{compile_clif, compile_source, run_t0};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tsn run <file.ts> [--tier t0|lir|clif|both]\n  tsn build <file.ts> [--out dir] [--native|--wasm]\n  tsn explain <file.ts>"
+        "usage:\n  tsn run <file.ts> [--tier t0|lir|clif|d0|d1|patch|both]\n  tsn build <file.ts> [--out dir] [--native|--wasm]\n  tsn explain <file.ts>"
     );
     std::process::exit(2)
 }
@@ -59,6 +59,37 @@ fn main() -> ExitCode {
                 for e in &es {
                     eprintln!("tsn: {e}");
                 }
+                ExitCode::from(1)
+            }
+        };
+    }
+    if cmd == "run" && flag("--tier").as_deref() == Some("d1") {
+        use tsn_cg::Backend as _;
+        let outcome = tsn_syntax::parse_source(&source);
+        let hard: Vec<&String> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        if !hard.is_empty() {
+            for e in &hard {
+                eprintln!("tsn: {e}");
+            }
+            return ExitCode::from(1);
+        }
+        // D1 boxed AOT (numeric + string/bool-print slice) via Cranelift:
+        // DynModule bytecode -> LIR -> ClifBackend, entry "main".
+        let run = (|| -> Result<(), String> {
+            let dynm = tsn_lower_dyn::lower_dyn(&outcome.module).map_err(|e| e.join("; "))?;
+            let lir = tsn_lower_dyn::d1::lower_dyn_to_lir(&dynm)?;
+            let mut c = tsn_cg_clif::ClifBackend.compile(&lir)?;
+            c.call("main", &[])?;
+            Ok(())
+        })();
+        return match run {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("tsn run (d1): {e}");
                 ExitCode::from(1)
             }
         };
@@ -146,6 +177,14 @@ fn main() -> ExitCode {
                         tsn_cg_patch::register_host(
                             "tsn_rem_f",
                             tsn_cg_clif::host::tsn_rem_f as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_str_concat",
+                            tsn_cg_clif::host::tsn_str_concat as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_str_eq",
+                            tsn_cg_clif::host::tsn_str_eq as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
                             "tsn_math_abs",

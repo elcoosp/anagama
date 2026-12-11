@@ -154,6 +154,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STORE_ARR | op::LOAD_ARR => 7,
         op::LOAD_SLOT | op::STORE_SLOT => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
+        op::STR_CONCAT | op::STR_EQ => 7,
         op::HOST_CALL => {
             let kind =
                 tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
@@ -269,6 +270,8 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_alloc_arr",
         "tsn_alloc_obj",
         "tsn_rem_f",
+        "tsn_str_concat",
+        "tsn_str_eq",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -309,6 +312,12 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::REM_F => {
                 needed.insert("tsn_rem_f");
+            }
+            op::STR_CONCAT => {
+                needed.insert("tsn_str_concat");
+            }
+            op::STR_EQ => {
+                needed.insert("tsn_str_eq");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
@@ -641,6 +650,22 @@ fn emit_inst(
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
+        }
+        op::STR_CONCAT | op::STR_EQ => {
+            let host = if inst.op == op::STR_CONCAT {
+                "tsn_str_concat"
+            } else {
+                "tsn_str_eq"
+            };
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            let addr = base + host_pool_off + host_offsets[host];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::REM_F => {
             load_val(words, cur, LTy::F64, 0, inst.a);
@@ -998,6 +1023,22 @@ mod tests {
             c.call("s", &[Scalar::F64(10.0)]).unwrap(),
             Scalar::F64(90.0)
         );
+    }
+    #[test]
+    fn string_ops_stencil() {
+        crate::register_host(
+            "tsn_str_concat",
+            tsn_cg_clif::host::tsn_str_concat as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_str_eq",
+            tsn_cg_clif::host::tsn_str_eq as *const () as usize,
+        );
+        let m = lir(
+            "export function f(): number { const s: string = \"ab\" + \"cd\"; if (s === \"abcd\") { return 42; } return 0; }\n",
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(42.0));
     }
     #[test]
     fn hello_stencil() {

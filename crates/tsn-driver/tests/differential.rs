@@ -400,3 +400,33 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "hi\ntrue\n42\n");
 }
+
+#[test]
+fn d1_tier_matches_d0() {
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-d1-tier-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.js");
+    std::fs::write(
+        &file,
+        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(20));\nconsole.log(\"hi\");\nconsole.log(true);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let d1 = run_tier("d1");
+    let d0 = run_tier("d0");
+    assert_eq!(d1, "6765\nhi\ntrue\n");
+    assert_eq!(d1, d0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

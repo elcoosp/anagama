@@ -518,6 +518,24 @@
       "value": "NO-GO: no LIR char-index op; STR_CONCAT/STR_EQ only on RefVm+Clif (stencil/wasm none); D1 string indexing is explicit Err",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_rejects_string_indexing; STATUS Batch N"
+    },
+    {
+      "name": "str_ops_stencil_wasm",
+      "value": "STR_CONCAT/STR_EQ execute on aarch64 stencil (value test) and wasm/wasmtime (42 + abcd print); x86_64 stencil mirrors and cross-checks (windows-gnu cargo check)",
+      "unit": "bool",
+      "source": "tests:crates/tsn-cg-patch/src/stencil.rs string_ops_stencil; crates/tsn-cg-patch/src/wasm.rs string_ops_under_wasmtime"
+    },
+    {
+      "name": "d1_cli_tier",
+      "value": "tsn run --tier d1 output byte-identical to --tier d0 on fib/string/bool program (6765/hi/true)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs d1_tier_matches_d0"
+    },
+    {
+      "name": "nested_array_limit",
+      "value": "Nested array literals (number[][]/P[][]) rejected explicitly by TIR lowering ('unsupported array element'); nested-param ArrayGet typing unreachable until TIR supports nested literals",
+      "unit": "bool",
+      "source": "probed 2026-12-11 via test262 harness compile error; STATUS Batch O"
     }
   ],
   "perf": {

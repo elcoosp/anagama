@@ -153,6 +153,8 @@ impl<'m> Emitter<'m> {
                             needed.push(kind.host_name().to_string());
                         }
                         op::REM_F => needed.push("tsn_rem_f".into()),
+                        op::STR_CONCAT => needed.push("tsn_str_concat".into()),
+                        op::STR_EQ => needed.push("tsn_str_eq".into()),
                         op::HOST_IO => {
                             let n =
                                 tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
@@ -185,6 +187,9 @@ impl<'m> Emitter<'m> {
                 "tsn_alloc_obj" | "tsn_alloc_arr" => (vec![ValType::I32], vec![ValType::I32]),
                 "tsn_read_file" => (vec![ValType::I32], vec![ValType::I32]),
                 "tsn_rem_f" => (vec![ValType::F64, ValType::F64], vec![ValType::F64]),
+                "tsn_str_concat" | "tsn_str_eq" => {
+                    (vec![ValType::I32, ValType::I32], vec![ValType::I32])
+                }
                 n if n.starts_with("tsn_math_") => {
                     let kind = tsn_std::IntrinsicKind::from_code(
                         [
@@ -748,6 +753,22 @@ impl<'m> Emitter<'m> {
                     Instruction::Call(self.import_map["tsn_print_bool"]),
                 ]);
             }
+            op::STR_CONCAT | op::STR_EQ => {
+                let name = if inst.op == op::STR_CONCAT {
+                    "tsn_str_concat"
+                } else {
+                    "tsn_str_eq"
+                };
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    Instruction::Call(self.import_map[name]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
             op::REM_F => {
                 insts.extend([
                     get!(inst.a),
@@ -1134,6 +1155,40 @@ mod wasm_e2e_tests {
                         )
                         .unwrap();
                 }
+                "tsn_str_concat" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, a: i32, b: i32| -> i32 {
+                                let sa = read_wasm_string(&mut caller, a);
+                                let sb = read_wasm_string(&mut caller, b);
+                                let text = format!("{sa}{sb}");
+                                let out_ptr = caller.data().bump;
+                                caller.data_mut().bump += 8 + text.len() as u32;
+                                let mem =
+                                    caller.get_export("memory").unwrap().into_memory().unwrap();
+                                let mut buf = (text.len() as i64).to_le_bytes().to_vec();
+                                buf.extend_from_slice(text.as_bytes());
+                                mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                                out_ptr as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_str_eq" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, a: i32, b: i32| -> i32 {
+                                let sa = read_wasm_string(&mut caller, a);
+                                let sb = read_wasm_string(&mut caller, b);
+                                (sa == sb) as i32
+                            },
+                        )
+                        .unwrap();
+                }
                 "tsn_read_file" => {
                     linker
                         .func_wrap(
@@ -1224,6 +1279,100 @@ mod wasm_e2e_tests {
             "read_file output missing: {out:?}"
         );
         let _ = harness_linker;
+    }
+
+    #[test]
+    fn string_ops_under_wasmtime() {
+        let src = "export function f(): number { const s: string = \"ab\" + \"cd\"; if (s === \"abcd\") { return 42; } return 0; }\nconsole.log(\"ab\" + \"cd\");\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        for import in module.imports() {
+            let name = import.name().to_string();
+            match name.as_str() {
+                "tsn_print_str" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, ptr: i32| {
+                                let s = read_wasm_string(&mut caller, ptr);
+                                caller.data_mut().out.lock().unwrap().push_str(&s);
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_str_concat" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, a: i32, b: i32| -> i32 {
+                                let sa = read_wasm_string(&mut caller, a);
+                                let sb = read_wasm_string(&mut caller, b);
+                                let text = format!("{sa}{sb}");
+                                let out_ptr = caller.data().bump;
+                                caller.data_mut().bump += 8 + text.len() as u32;
+                                let mem =
+                                    caller.get_export("memory").unwrap().into_memory().unwrap();
+                                let mut buf = (text.len() as i64).to_le_bytes().to_vec();
+                                buf.extend_from_slice(text.as_bytes());
+                                mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                                out_ptr as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_str_eq" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, a: i32, b: i32| -> i32 {
+                                let sa = read_wasm_string(&mut caller, a);
+                                let sb = read_wasm_string(&mut caller, b);
+                                (sa == sb) as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_print_num" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, x: f64| {
+                                let s = tsn_lir::fmt_num(x);
+                                caller.data_mut().out.lock().unwrap().push_str(&s);
+                            },
+                        )
+                        .unwrap();
+                }
+                other => panic!("unexpected import {other}"),
+            }
+        }
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Harness {
+                bump: 8192,
+                out: Arc::new(Mutex::new(String::new())),
+                files: HashMap::new(),
+            },
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 42.0);
+        let main = instance
+            .get_typed_func::<(), ()>(&mut store, "main")
+            .unwrap();
+        main.call(&mut store, ()).unwrap();
+        let out = store.data().out.lock().unwrap().clone();
+        assert!(out.contains("abcd"), "concat print missing: {out:?}");
     }
 }
 

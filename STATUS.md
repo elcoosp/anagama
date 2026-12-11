@@ -1,6 +1,6 @@
 ---
-milestone: field elem typing (24/24) + D1 string-index NO-GO + clean-target gate/native_link fix
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix]
+milestone: STR ops on stencil+wasm + tsn --tier d1 + nested-array limit recorded
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -469,20 +469,39 @@ toolchain here), self-host gate.
     Fixed: root found by upward search for crates/tsn-cg-clif
     (TSN_WORKSPACE_ROOT override), shim target dir pinned.
 
+## Batch O rows landed this session
+
+61. **STR_CONCAT/STR_EQ backend completeness**: both ops now execute on
+    the aarch64 stencil (host fns tsn_str_concat/tsn_str_eq, value test
+    ==42), the wasm emitter (imports declared; wasmtime test asserts
+    42 and "abcd" print), and the x86_64 stencil by mirror (cross-check
+    compiles for x86_64-pc-windows-gnu; execution cfg(x86_64)-only).
+    Driver patch tier registers both hosts. Missing-host handling uses
+    the Batch K needed-host compile error on both stencils.
+62. **Driver `--tier d1`**: `tsn run --tier d1` lowers via D0->D1->LIR->
+    Cranelift (early-return like d0, no tsgo pipeline) and is
+    output-identical to `--tier d0` on the differential test program
+    (fib/string/bool). D1 subset limits surface as exit-1 errors.
+63. **Remaining ArrayGet F64-default audit (recorded limits)**: probed
+    P[][] params — unreachable today because TIR lowering rejects
+    nested array literals with an explicit "unsupported array element"
+    error before LIR. Any/Boxed slot-fed arrays likewise default F64.
+    No code change: seeding depth-2 types is unjustified until TIR
+    admits nested literals; revisit then with the P[][] case.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **STR_CONCAT/STR_EQ backend completeness**: implement the two
-   existing string ops on stencil (host fns) and wasm (host imports),
-   with differential tests — prerequisite evidence for any future
-   string-op breadth (unblocks re-evaluating row 59's NO-GO).
-2. **FieldGet elem typing through Any/Boxed slots**: audit remaining
-   ArrayGet F64-default paths (LOAD_SLOT-fed arrays) and either seed
-   from shape field types at LOAD_SLOT sites or record per-site
-   limits with a case each.
-3. **Driver `--tier d1`**: expose D1 as a run tier in the tsn CLI
-   (parse -> lower_dyn -> d1 -> Cranelift) with differential coverage
-   vs D0/Node for the current D1 subset, so D1 is reachable end-to-end
-   rather than only from tests.
+1. **TIR nested array literals**: extend tsn-lower ArrayNew lowering to
+   accept nested ArrayExpression elements (typed arrays of arrays),
+   enabling the P[][]/number[][] cases; then depth-2 arr_elem seeding
+   in LIR with test262 cases.
+2. **D1 string-index re-evaluation**: with STR ops now on all backends,
+   re-cost a five-backend STR_CHAR_AT op (host fn + wasm import +
+   stencil arms + validate); implement only if every backend gets a
+   test, x86_64 by cross-check parity with aarch64.
+3. **wasm --tier parity for D1 prints**: run the d1 tier program
+   through `tsn build --wasm` + wasmtime in driver tests (concat/eq
+   program), closing the build->execute loop for string programs.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -509,6 +528,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch O landed (continuation "until everything implemented"):
+  STR_CONCAT/STR_EQ now run on stencil (aarch64 executed, x86_64
+  cross-checked) and wasm; `tsn run --tier d1` reaches D1 end-to-end
+  with D0-identical output; nested-array typing recorded as unreachable
+  behind TIR's explicit nested-literal rejection.
 
 - 2026-12-11 Batch N landed (continuation "until everything implemented"):
   field-sourced array elem typing (24/24 typed skeleton); D1 string
