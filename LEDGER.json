@@ -536,6 +536,24 @@
       "value": "Nested array literals (number[][]/P[][]) rejected explicitly by TIR lowering ('unsupported array element'); nested-param ArrayGet typing unreachable until TIR supports nested literals",
       "unit": "bool",
       "source": "probed 2026-12-11 via test262 harness compile error; STATUS Batch O"
+    },
+    {
+      "name": "nested_array_literals",
+      "value": "TIR pipeline accepts nested array literals (number[][] sum=10, P[][] second=42) vs Node/T0/Clif",
+      "unit": "bool",
+      "source": "tests:crates/tsn-driver/tests/test262.rs nested-array-sum + nested-param-array-of-objects (26/26)"
+    },
+    {
+      "name": "str_char_at_backends",
+      "value": "STR_CHAR_AT (op 72): 1-char string or \"undefined\" OOB; executed on RefVm/Cranelift/stencil-aarch64/wasm, x86_64 cross-checked",
+      "unit": "bool",
+      "source": "tests: d1_string_indexing (RefVm+Clif), d1_string_index_on_stencil, driver d1_executes_on_wasm"
+    },
+    {
+      "name": "wasm_build_concat_driver",
+      "value": "tsn build --wasm typed concat program executes under wasmtime from driver tests: calc=42, prints 42/abcd",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs wasm_build_concat_executes_under_wasmtime"
     }
   ],
   "perf": {

@@ -154,7 +154,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STORE_ARR | op::LOAD_ARR => 7,
         op::LOAD_SLOT | op::STORE_SLOT => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
-        op::STR_CONCAT | op::STR_EQ => 7,
+        op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::HOST_CALL => {
             let kind =
                 tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
@@ -272,6 +272,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_rem_f",
         "tsn_str_concat",
         "tsn_str_eq",
+        "tsn_str_char_at",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -318,6 +319,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_EQ => {
                 needed.insert("tsn_str_eq");
+            }
+            op::STR_CHAR_AT => {
+                needed.insert("tsn_str_char_at");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
@@ -651,11 +655,11 @@ fn emit_inst(
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
         }
-        op::STR_CONCAT | op::STR_EQ => {
-            let host = if inst.op == op::STR_CONCAT {
-                "tsn_str_concat"
-            } else {
-                "tsn_str_eq"
+        op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => {
+            let host = match inst.op {
+                op::STR_CONCAT => "tsn_str_concat",
+                op::STR_CHAR_AT => "tsn_str_char_at",
+                _ => "tsn_str_eq",
             };
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);

@@ -164,7 +164,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             }
         }
         op::PRINT_BOOL | op::PRINT_STR => 7 + 10 + 3 + 2,
-        op::STR_CONCAT | op::STR_EQ => 7 + 7 + 10 + 3 + 2 + 7,
+        op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         op::LOAD_ARR => match inst.ty() {
             LTy::F64 => 7 + 7 + 4 + 3 + 4 + 4 + 8,
@@ -254,6 +254,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_rem_f",
         "tsn_str_concat",
         "tsn_str_eq",
+        "tsn_str_char_at",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -301,6 +302,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_EQ => {
                 needed.insert("tsn_str_eq");
+            }
+            op::STR_CHAR_AT => {
+                needed.insert("tsn_str_char_at");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
@@ -566,13 +570,13 @@ fn emit_inst(
             put!(&[0x66, 0x0F, 0x57, 0xC1]); // xorpd xmm0,xmm1
             put!(&store_xmm(0, dst));
         }
-        op::STR_CONCAT | op::STR_EQ => {
+        op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => {
             put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
             put!(&load_reg(6, inst.b)); // rsi = arg1 (SysV)
-            host_call!(if inst.op == op::STR_CONCAT {
-                "tsn_str_concat"
-            } else {
-                "tsn_str_eq"
+            host_call!(match inst.op {
+                op::STR_CONCAT => "tsn_str_concat",
+                op::STR_CHAR_AT => "tsn_str_char_at",
+                _ => "tsn_str_eq",
             });
             put!(&store_reg(0, dst));
         }

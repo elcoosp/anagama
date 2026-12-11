@@ -83,6 +83,22 @@ pub extern "C" fn tsn_str_concat(a: i64, b: i64) -> i64 {
     alloc_str_bytes(&x)
 }
 
+/// JS string indexing semantics for the print slice: in-range yields a
+/// 1-char string; out-of-range (including negative) yields "undefined",
+/// matching JS display of `undefined` under console.log.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_str_char_at(ptr: i64, idx: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    if idx < 0 {
+        return alloc_str_bytes(b"undefined");
+    }
+    match s.chars().nth(idx as usize) {
+        Some(c) => alloc_str_bytes(c.to_string().as_bytes()),
+        None => alloc_str_bytes(b"undefined"),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_str_eq(a: i64, b: i64) -> i64 {
     if unsafe { str_bytes(a) == str_bytes(b) } {

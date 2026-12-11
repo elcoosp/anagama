@@ -111,6 +111,14 @@ const CASES: &[Case] = &[
         ts: "export type P = {x: number, y: number};\nexport type W = {items: P[]};\nexport function calc(): number { const w: W = {items: [{x: 1, y: 42}]}; return w.items[0].y; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "nested-array-sum",
+        ts: "export function calc(): number { const a: number[][] = [[1, 2], [3, 4]]; let s: number = 0; for (let i: number = 0; i < a.length; i++) { for (let j: number = 0; j < a[i].length; j++) { s = s + a[i][j]; } } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "nested-param-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport function second(a: P[][]): number { return a[0][1].y; }\nexport function calc(): number { const a: P[][] = [[{x: 1, y: 2}, {x: 3, y: 42}]]; return second(a); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "post-inc",
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },

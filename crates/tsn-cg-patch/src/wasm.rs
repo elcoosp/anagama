@@ -155,6 +155,7 @@ impl<'m> Emitter<'m> {
                         op::REM_F => needed.push("tsn_rem_f".into()),
                         op::STR_CONCAT => needed.push("tsn_str_concat".into()),
                         op::STR_EQ => needed.push("tsn_str_eq".into()),
+                        op::STR_CHAR_AT => needed.push("tsn_str_char_at".into()),
                         op::HOST_IO => {
                             let n =
                                 tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
@@ -190,6 +191,7 @@ impl<'m> Emitter<'m> {
                 "tsn_str_concat" | "tsn_str_eq" => {
                     (vec![ValType::I32, ValType::I32], vec![ValType::I32])
                 }
+                "tsn_str_char_at" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
                 n if n.starts_with("tsn_math_") => {
                     let kind = tsn_std::IntrinsicKind::from_code(
                         [
@@ -752,6 +754,16 @@ impl<'m> Emitter<'m> {
                     Instruction::I32WrapI64,
                     Instruction::Call(self.import_map["tsn_print_bool"]),
                 ]);
+            }
+            op::STR_CHAR_AT => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::Call(self.import_map["tsn_str_char_at"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
             }
             op::STR_CONCAT | op::STR_EQ => {
                 let name = if inst.op == op::STR_CONCAT {

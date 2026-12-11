@@ -10,10 +10,11 @@
 //! may only flow Dup/Pop/StoreLocal/LoadLocal -> Print (PRINT_STR).
 //! Any other use of a string-kind value (binop, call argument, return,
 //! branch condition) is an explicit Err, never a silent reinterpretation.
-//! String indexing (`s[0]`) is a recorded NO-GO slice (Batch N): LIR has
-//! no char-index op, and even STR_CONCAT/STR_EQ are implemented only on
-//! RefVm+Cranelift today (stencil/wasm have none), so a backend-complete
-//! D1 slice would need a new op across five backends first.
+//! String indexing (`s[0]`, Batch P): STR_CHAR_AT (all backends) yields
+//! a 1-char string, or "undefined" out of range (JS display semantics).
+//! The result kind is IdxStr: it may flow to locals/print like Str, but
+//! indexing it again (`s[0][0]`) is an Err — JS would throw on
+//! `undefined[0]`, and a wrong answer is worse than an explicit Err.
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 
@@ -27,6 +28,8 @@ enum Kind {
     Num,
     Bool,
     Str,
+    /// Result of STR_CHAR_AT: printable like Str, but not indexable.
+    IdxStr,
 }
 
 struct FnLower {
@@ -108,7 +111,7 @@ impl FnLower {
         self.kinds.push(k);
     }
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
-        if k == Kind::Str {
+        if matches!(k, Kind::Str | Kind::IdxStr) {
             Err(format!("D1 v0: string value used as {what} unsupported"))
         } else {
             Ok(())
@@ -223,7 +226,11 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::LoadLocal(i) => {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
-                    let ty = if k == Kind::Str { LTy::Ptr } else { LTy::F64 };
+                    let ty = if matches!(k, Kind::Str | Kind::IdxStr) {
+                        LTy::Ptr
+                    } else {
+                        LTy::F64
+                    };
                     let v = lo.load_local_typed(*i, ty);
                     lo.push_k(v, k);
                 }
@@ -307,6 +314,20 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     let v = lo.fresh(op::CALL, LTy::F64, 0, 0, *argc, start, *func);
                     lo.push(v);
                 }
+                ByteInst::ArrayGet => {
+                    let (idx, kidx) = lo.pop_k()?;
+                    lo.no_str("index operand", kidx)?;
+                    let (base, kbase) = lo.pop_k()?;
+                    if kbase != Kind::Str {
+                        return Err(format!(
+                            "D1 v0: indexing non-string-kind value (kind {kbase:?}) unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
+                    let v = lo.fresh(op::STR_CHAR_AT, LTy::Ptr, base, ii, 0, 0, 0);
+                    lo.push_k(v, Kind::IdxStr);
+                }
                 ByteInst::Print { argc } => {
                     match *argc {
                         0 => {
@@ -325,7 +346,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         1 => {
                             let (v, k) = lo.pop_k()?;
                             match k {
-                                Kind::Str => {
+                                Kind::Str | Kind::IdxStr => {
                                     lo.emit(LInst::new(
                                         op::PRINT_STR,
                                         LTy::Void,
@@ -388,7 +409,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::Return => {
                     let v = match lo.pop_k() {
-                        Ok((_v, Kind::Str)) => {
+                        Ok((_v, Kind::Str | Kind::IdxStr)) => {
                             return Err(format!("D1 v0: string return unsupported in {}", f.name));
                         }
                         Ok((v, _)) => v,
@@ -553,6 +574,7 @@ mod tests {
             ("tsn_alloc_arr", h::tsn_alloc_arr as *const () as usize),
             ("tsn_alloc_obj", h::tsn_alloc_obj as *const () as usize),
             ("tsn_rem_f", h::tsn_rem_f as *const () as usize),
+            ("tsn_str_char_at", h::tsn_str_char_at as *const () as usize),
         ] {
             tsn_cg_patch::register_host(name, addr);
         }
@@ -635,9 +657,51 @@ mod tests {
     }
 
     #[test]
+    fn d1_string_indexing() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const s = \"route\"; console.log(s[0]); console.log(s[4]); console.log(s[9]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        // Cranelift with captured host prints: byte-equal to D0.
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\ne\nundefined\n");
+        drop(_guard);
+        // RefVm agrees line-for-line with D0.
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+    }
+
+    #[test]
+    fn d1_string_index_on_stencil() {
+        use tsn_cg::Backend as _;
+        register_stencil_hosts();
+        let out = tsn_syntax::parse_source(
+            "function f() { const s = \"route\"; console.log(s[0]); console.log(s[9]); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\nundefined\n");
+    }
+
+    #[test]
     fn d1_rejects_string_indexing() {
-        // D0 supports s[0] (DynVm ArrayGet on Str); D1 has no LIR op for
-        // it (see module NO-GO note), so lowering must Err, not miscompile.
+        // s[0] lowers (IdxStr kind), but returning it is a string return,
+        // which D1 v0 rejects explicitly.
         let out = tsn_syntax::parse_source("function f() { const s = \"route\"; return s[0]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());

@@ -70,6 +70,7 @@ pub mod op {
     pub const ARR_LEN: u8 = 63;
     pub const STR_CONCAT: u8 = 70;
     pub const STR_EQ: u8 = 71;
+    pub const STR_CHAR_AT: u8 = 72;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -367,6 +368,18 @@ pub fn map_ty(t: &tsn_tir::Ty) -> LTy {
     }
 }
 
+/// Element-type chain for an array type: [elem, elem-of-elem, ...] as LIR
+/// types. E.g. Arr(Arr(Obj)) -> [Ptr, Ptr]; Arr(Num) -> [F64].
+fn ty_chain(t: &tsn_tir::Ty) -> Vec<LTy> {
+    let mut v = Vec::new();
+    let mut cur = t;
+    while let tsn_tir::Ty::Arr(elem) = cur {
+        v.push(map_ty(elem));
+        cur = elem;
+    }
+    v
+}
+
 fn lower_function(
     m: &tsn_tir::Module,
     f: &tsn_tir::Function,
@@ -388,16 +401,17 @@ fn lower_function(
     em.set_fn_index(fn_index.clone());
     let mut idmap: HashMap<u32, u32> = HashMap::new();
     let mut tymap: HashMap<u32, LTy> = HashMap::new();
-    // Element type per array lid, recorded at ArrayNew from the first
-    // element value's type so ArrayGet can emit a correctly-typed
-    // LOAD_ARR (Ptr for object/string elements, F64 for numeric).
-    // Arrays arriving via params/slots have no entry and default to F64.
-    let mut arr_elem: HashMap<u32, LTy> = HashMap::new();
+    // Element-type chain per array lid ([elem, elem-of-elem, ...]),
+    // recorded at ArrayNew/params/returns/fields so ArrayGet can emit
+    // correctly-typed LOAD_ARR at any nesting depth (Ptr for
+    // object/string elements, F64 for numeric). Arrays arriving via
+    // untyped slots have no entry and default to F64.
+    let mut arr_chains: HashMap<u32, Vec<LTy>> = HashMap::new();
     for (i, (_, t)) in f.params.iter().enumerate() {
         idmap.insert(i as u32, i as u32);
         tymap.insert(i as u32, map_ty(t));
-        if let tsn_tir::Ty::Arr(elem) = t {
-            arr_elem.insert(i as u32, map_ty(elem));
+        if let tsn_tir::Ty::Arr(_) = t {
+            arr_chains.insert(i as u32, ty_chain(t));
         }
     }
     let map_id = |em: &mut LirEmitter, idmap: &mut HashMap<u32, u32>, tir_id: u32| -> u32 {
@@ -426,12 +440,12 @@ fn lower_function(
             };
             idmap.insert(*tid, lid);
             tymap.insert(lid, map_ty(ty));
-            if let tsn_tir::Ty::Arr(elem) = ty {
-                arr_elem.insert(lid, map_ty(elem));
+            if let tsn_tir::Ty::Arr(_) = ty {
+                arr_chains.insert(lid, ty_chain(ty));
             }
         }
         for inst in &b.insts {
-            lower_inst(&mut em, m, inst, &mut idmap, &mut tymap, &mut arr_elem)?;
+            lower_inst(&mut em, m, inst, &mut idmap, &mut tymap, &mut arr_chains)?;
         }
         // terminator
         let term = match &b.term {
@@ -469,7 +483,7 @@ fn lower_inst(
     inst: &tsn_tir::Inst,
     idmap: &mut HashMap<u32, u32>,
     tymap: &mut HashMap<u32, LTy>,
-    arr_elem: &mut HashMap<u32, LTy>,
+    arr_chains: &mut HashMap<u32, Vec<LTy>>,
 ) -> Result<(), String> {
     let dst_lid = |em: &mut LirEmitter,
                    idmap: &mut HashMap<u32, u32>,
@@ -636,8 +650,11 @@ fn lower_inst(
             em.arg_pool.extend(largs.iter().copied());
             let ret_ty = m.function(func).map(|f| map_ty(&f.ret)).unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, ret_ty);
-            if let Some(tsn_tir::Ty::Arr(elem)) = m.function(func).map(|f| &f.ret) {
-                arr_elem.insert(d, map_ty(elem));
+            if let Some(ret) = m.function(func).map(|f| f.ret.clone()) {
+                let ch = ty_chain(&ret);
+                if !ch.is_empty() {
+                    arr_chains.insert(d, ch);
+                }
             }
             em.emit(Inst::new(op::CALL, ret_ty, d, 0, 0, 0, start, fidx));
             // argc encoded in arg_pool slice length: store in c = argc
@@ -653,8 +670,11 @@ fn lower_inst(
                 .map(|(_, t)| t.clone());
             let fty = field_ty.as_ref().map(map_ty).unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, fty);
-            if let Some(tsn_tir::Ty::Arr(elem)) = &field_ty {
-                arr_elem.insert(d, map_ty(elem));
+            if let Some(ft) = &field_ty {
+                let ch = ty_chain(ft);
+                if !ch.is_empty() {
+                    arr_chains.insert(d, ch);
+                }
             }
             em.emit(Inst::new(op::LOAD_SLOT, fty, d, lo, 0, 0, 0, *offset));
         }
@@ -705,7 +725,11 @@ fn lower_inst(
                 && let Some(&lv) = idmap.get(first)
             {
                 let et = tymap.get(&lv).copied().unwrap_or(LTy::F64);
-                arr_elem.insert(d, et);
+                let mut chain = vec![et];
+                if let Some(inner) = arr_chains.get(&lv) {
+                    chain.extend(inner.iter().copied());
+                }
+                arr_chains.insert(d, chain);
             }
             em.emit(Inst::new(
                 op::ALLOC_ARR,
@@ -734,8 +758,12 @@ fn lower_inst(
         }
         T::ArrayGet { arr, idx } => {
             let (la, li) = (a(idmap, *arr), a(idmap, *idx));
-            let et = arr_elem.get(&la).copied().unwrap_or(LTy::F64);
+            let chain = arr_chains.get(&la).cloned().unwrap_or_default();
+            let et = chain.first().copied().unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, et);
+            if chain.len() > 1 {
+                arr_chains.insert(d, chain[1..].to_vec());
+            }
             em.emit(Inst::new(op::LOAD_ARR, et, d, la, li, 0, 0, 0));
         }
         T::ArraySet { arr, idx, val } => {
@@ -1367,6 +1395,20 @@ impl<'m> RefVm<'m> {
             op::STR_EQ => {
                 let r = self.str_of(get(vals, inst.a)) == self.str_of(get(vals, inst.b));
                 set(vals, inst, if r { 1 } else { 0 });
+            }
+            op::STR_CHAR_AT => {
+                let s = self.str_of(get(vals, inst.a));
+                let idx = get(vals, inst.b);
+                let ch = if idx < 0 {
+                    "undefined".to_string()
+                } else {
+                    s.chars()
+                        .nth(idx as usize)
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "undefined".to_string())
+                };
+                let id = self.alloc(HeapObj::Str(ch));
+                set(vals, inst, id);
             }
             op::CONST_FN => {
                 set(vals, inst, FNPTR_BASE + inst.aux as i64);

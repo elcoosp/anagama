@@ -355,6 +355,44 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_str_char_at",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32, idx: i64| -> i32 {
+                    let text = {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&caller);
+                        let len = i64::from_le_bytes(
+                            data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                        ) as usize;
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned()
+                    };
+                    let out_text = if idx < 0 {
+                        "undefined".to_string()
+                    } else {
+                        text.chars()
+                            .nth(idx as usize)
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "undefined".to_string())
+                    };
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + out_text.len() as u32;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let mut buf = (out_text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(out_text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_alloc_arr",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i32| -> i32 {
                     let need = (n as u32) * 8 + 8;
@@ -399,6 +437,14 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "hi\ntrue\n42\n");
+
+    // String indexing slice on wasm (STR_CHAR_AT import).
+    let (bytes, printed) =
+        d1_wasm("function f() { const s = \"route\"; console.log(s[0]); console.log(s[9]); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "r\nundefined\n");
 }
 
 #[test]
@@ -429,4 +475,136 @@ fn d1_tier_matches_d0() {
     assert_eq!(d1, "6765\nhi\ntrue\n");
     assert_eq!(d1, d0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "wasm-e2e")]
+#[test]
+fn wasm_build_concat_executes_under_wasmtime() {
+    use std::sync::{Arc, Mutex};
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-wasm-concat-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "export function calc(): number { const s: string = \"ab\" + \"cd\"; if (s === \"abcd\") { return 42; } return 0; }\nconsole.log(calc());\nconsole.log(\"ab\" + \"cd\");\n",
+    )
+    .unwrap();
+    let outdir = dir.join("out");
+    let out = Command::new(bin)
+        .args([
+            "build",
+            file.to_str().unwrap(),
+            "--out",
+            outdir.to_str().unwrap(),
+            "--wasm",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --wasm: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(outdir.join("prog.wasm")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    fn read_str(caller: &mut wasmtime::Caller<'_, WasmHarness>, ptr: i32) -> String {
+        let mem = caller
+            .get_export("memory")
+            .and_then(|e| e.into_memory())
+            .expect("exported memory");
+        let data = mem.data(&*caller);
+        let len =
+            i64::from_le_bytes(data[ptr as usize..ptr as usize + 8].try_into().unwrap()) as usize;
+        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len]).into_owned()
+    }
+    fn write_str(caller: &mut wasmtime::Caller<'_, WasmHarness>, text: &str) -> i32 {
+        let ptr = caller.data().bump;
+        caller.data_mut().bump += 8 + text.len() as u32;
+        let mem = caller
+            .get_export("memory")
+            .and_then(|e| e.into_memory())
+            .expect("exported memory");
+        let mut buf = (text.len() as i64).to_le_bytes().to_vec();
+        buf.extend_from_slice(text.as_bytes());
+        mem.write(&mut *caller, ptr as usize, &buf).unwrap();
+        ptr as i32
+    }
+
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+    let mut linker = wasmtime::Linker::new(&engine);
+    for import in module.imports() {
+        let name = import.name().to_string();
+        match name.as_str() {
+            "tsn_print_num" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, x: f64| {
+                            let s = tsn_lir::fmt_num(x);
+                            caller.data_mut().out.lock().unwrap().push_str(&s);
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_print_str" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
+                            let s = read_str(&mut caller, ptr);
+                            caller.data_mut().out.lock().unwrap().push_str(&s);
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_str_concat" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, a: i32, b: i32| -> i32 {
+                            let text =
+                                format!("{}{}", read_str(&mut caller, a), read_str(&mut caller, b));
+                            write_str(&mut caller, &text)
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_str_eq" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, a: i32, b: i32| -> i32 {
+                            (read_str(&mut caller, a) == read_str(&mut caller, b)) as i32
+                        },
+                    )
+                    .unwrap();
+            }
+            other => panic!("unexpected import {other}"),
+        }
+    }
+    let printed = Arc::new(Mutex::new(String::new()));
+    let mut store = wasmtime::Store::new(
+        &engine,
+        WasmHarness {
+            bump: 8192,
+            out: printed.clone(),
+        },
+    );
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let calc = instance
+        .get_typed_func::<(), f64>(&mut store, "calc")
+        .unwrap();
+    assert_eq!(calc.call(&mut store, ()).unwrap(), 42.0);
+    let main = instance
+        .get_typed_func::<(), ()>(&mut store, "main")
+        .unwrap();
+    main.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\nabcd\n");
 }

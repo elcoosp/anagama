@@ -1047,6 +1047,13 @@ pub(crate) fn convert_array_element(
             Some(Expr::Call(Box::new(callee), args))
         }
         ArrayExpressionElement::ObjectExpression(o) => convert_object(ctx, o),
+        ArrayExpressionElement::ArrayExpression(inner) => {
+            let mut elems = Vec::new();
+            for el in &inner.elements {
+                elems.push(convert_array_element(ctx, el)?);
+            }
+            Some(Expr::ArrayLit(elems))
+        }
         ArrayExpressionElement::UpdateExpression(u) => {
             let name = match &u.argument {
                 oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
