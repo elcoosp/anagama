@@ -289,3 +289,114 @@ fn wasm_artifact_executes_under_wasmtime() {
     main.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "hello, kiln\n42\n");
 }
+
+#[cfg(feature = "wasm-e2e")]
+struct WasmHarness {
+    bump: u32,
+    out: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+#[cfg(feature = "wasm-e2e")]
+#[test]
+fn d1_executes_on_wasm() {
+    use std::sync::{Arc, Mutex};
+    fn d1_wasm(src: &str) -> (Vec<u8>, Arc<Mutex<String>>) {
+        let out = tsn_syntax::parse_source(src);
+        let dynm = tsn_lower_dyn::lower_dyn(&out.module).unwrap();
+        let lir = tsn_lower_dyn::d1::lower_dyn_to_lir(&dynm).unwrap();
+        let bytes = tsn_cg_patch::compile_wasm(&lir).unwrap();
+        (bytes, Arc::new(Mutex::new(String::new())))
+    }
+    fn instantiate(
+        bytes: &[u8],
+        printed: Arc<Mutex<String>>,
+    ) -> (wasmtime::Store<WasmHarness>, wasmtime::Instance) {
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        {
+            let p = printed.clone();
+            linker
+                .func_wrap("tsn", "tsn_print_num", move |x: f64| {
+                    p.lock().unwrap().push_str(&tsn_lir::fmt_num(x));
+                })
+                .unwrap();
+        }
+        {
+            let p = printed.clone();
+            linker
+                .func_wrap("tsn", "tsn_print_bool", move |x: i32| {
+                    p.lock()
+                        .unwrap()
+                        .push_str(if x != 0 { "true" } else { "false" });
+                })
+                .unwrap();
+        }
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_print_str",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let data = mem.data(&caller);
+                    let len = i64::from_le_bytes(
+                        data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                    ) as usize;
+                    let s =
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned();
+                    caller.data().out.lock().unwrap().push_str(&s);
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_arr",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i32| -> i32 {
+                    let need = (n as u32) * 8 + 8;
+                    let ptr = caller.data().bump;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    while ptr + need > mem.data_size(&caller) as u32 {
+                        mem.grow(&mut caller, 1).expect("grow memory");
+                    }
+                    caller.data_mut().bump += need;
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(
+            &engine,
+            WasmHarness {
+                bump: 8192,
+                out: printed,
+            },
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        (store, instance)
+    }
+
+    // Numeric kernel: D1 fib on wasm.
+    let (bytes, printed) =
+        d1_wasm("function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed);
+    let fib = instance
+        .get_typed_func::<f64, f64>(&mut store, "fib")
+        .unwrap();
+    assert_eq!(fib.call(&mut store, 20.0).unwrap(), 6765.0);
+
+    // String/bool print slice on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { let s = \"hi\"; console.log(s); console.log(true); console.log(6 * 7); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "hi\ntrue\n42\n");
+}

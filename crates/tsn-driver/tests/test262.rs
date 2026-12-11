@@ -99,6 +99,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { const s: string = \"route\"; return s.length; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "param-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport function firstY(a: P[]): number { return a[0].y; }\nexport function calc(): number { const a: P[] = [{x: 1, y: 42}]; return firstY(a); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "post-inc",
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },

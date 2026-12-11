@@ -396,6 +396,9 @@ fn lower_function(
     for (i, (_, t)) in f.params.iter().enumerate() {
         idmap.insert(i as u32, i as u32);
         tymap.insert(i as u32, map_ty(t));
+        if let tsn_tir::Ty::Arr(elem) = t {
+            arr_elem.insert(i as u32, map_ty(elem));
+        }
     }
     let map_id = |em: &mut LirEmitter, idmap: &mut HashMap<u32, u32>, tir_id: u32| -> u32 {
         if let Some(v) = idmap.get(&tir_id) {
@@ -423,6 +426,9 @@ fn lower_function(
             };
             idmap.insert(*tid, lid);
             tymap.insert(lid, map_ty(ty));
+            if let tsn_tir::Ty::Arr(elem) = ty {
+                arr_elem.insert(lid, map_ty(elem));
+            }
         }
         for inst in &b.insts {
             lower_inst(&mut em, m, inst, &mut idmap, &mut tymap, &mut arr_elem)?;
@@ -936,6 +942,51 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                         defined[inst.dst as usize] = true;
                     }
                 }
+                // Pool/index checks for ops whose operands index module
+                // tables (RefVm and backends assume these hold).
+                match inst.op {
+                    op::CONST_NUM => {
+                        if inst.imm < 0 || inst.imm as usize >= f.consts.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: const_num index {} out of range (consts={})",
+                                f.name,
+                                inst.imm,
+                                f.consts.len()
+                            ));
+                        }
+                    }
+                    op::CONST_STR => {
+                        if inst.aux as usize >= f.strings.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: const_str index {} out of range (strings={})",
+                                f.name,
+                                inst.aux,
+                                f.strings.len()
+                            ));
+                        }
+                    }
+                    op::CALL => {
+                        if inst.aux as usize >= m.functions.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: call target {} out of range (functions={})",
+                                f.name,
+                                inst.aux,
+                                m.functions.len()
+                            ));
+                        }
+                    }
+                    op::JSON_PARSE | op::JSON_DECODE_INTO
+                        if inst.aux as usize >= m.shapes.len() =>
+                    {
+                        errs.push(format!(
+                            "{} bb{bi}: json shape {} out of range (shapes={})",
+                            f.name,
+                            inst.aux,
+                            m.shapes.len()
+                        ));
+                    }
+                    _ => {}
+                }
                 let uses: Vec<u32> = match inst.op {
                     op::CONST_NUM
                     | op::CONST_INT
@@ -1254,6 +1305,14 @@ impl<'m> RefVm<'m> {
                 let o = get(vals, inst.a);
                 let v = get(vals, inst.b);
                 if let Some(HeapObj::Slots(s)) = self.heap.get_mut(&o) {
+                    if inst.aux as usize >= s.len() {
+                        return Err(format!(
+                            "RefVm STORE_SLOT index {} out of range (slots={}) in {}",
+                            inst.aux,
+                            s.len(),
+                            f.name
+                        ));
+                    }
                     s[inst.aux as usize] = v;
                 }
             }
@@ -1388,6 +1447,16 @@ impl<'m> RefVm<'m> {
                 let src = self.str_of(get(vals, inst.a));
                 let obj_ptr = get(vals, inst.b);
                 let shape = self.module.shapes[inst.aux as usize].clone();
+                if let Some(HeapObj::Slots(slots)) = self.heap.get(&obj_ptr)
+                    && slots.len() < shape.fields.len()
+                {
+                    return Err(format!(
+                        "RefVm JSON_DECODE_INTO slot count {} < shape fields {} in {}",
+                        slots.len(),
+                        shape.fields.len(),
+                        f.name
+                    ));
+                }
                 let obj_json = match json::parse_json(&src)? {
                     json::Json::Obj(m) => m,
                     _ => return Err("guard failed: JSON root not object".into()),
@@ -1505,6 +1574,68 @@ mod tests {
     #[test]
     fn inst_is_32_bytes() {
         assert_eq!(std::mem::size_of::<Inst>(), 32);
+    }
+
+    fn hand_fn(name: &str, insts: Vec<Inst>, value_count: u32) -> LirFunction {
+        LirFunction {
+            name: name.into(),
+            params: vec![],
+            ret: LTy::F64,
+            blocks: vec![LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts,
+                term: LTerm::Return(Some(0)),
+            }],
+            consts: vec![1.0],
+            strings: vec!["s".into()],
+            arg_pool: vec![],
+            value_count,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_table_index_oob() {
+        // CONST_NUM imm=5 with one const, CONST_STR aux=9 with one string,
+        // CALL aux=7 with one function: all must be reported in one pass.
+        let f = hand_fn(
+            "main",
+            vec![
+                Inst::new(op::CONST_NUM, LTy::F64, 0, 0, 0, 0, 5, 0),
+                Inst::new(op::CONST_STR, LTy::Ptr, 1, 0, 0, 0, 0, 9),
+                Inst::new(op::CALL, LTy::F64, 2, 0, 0, 0, 0, 7),
+            ],
+            3,
+        );
+        let m = LirModule {
+            shapes: vec![],
+            functions: vec![f],
+        };
+        let errs = validate(&m).unwrap_err();
+        let joined = errs.join("\n");
+        assert!(joined.contains("const_num index 5"), "{joined}");
+        assert!(joined.contains("const_str index 9"), "{joined}");
+        assert!(joined.contains("call target 7"), "{joined}");
+    }
+
+    #[test]
+    fn refvm_store_slot_oob_is_err() {
+        let f = hand_fn(
+            "main",
+            vec![
+                Inst::new(op::ALLOC_OBJ, LTy::Ptr, 0, 0, 0, 0, 0, 1),
+                Inst::new(op::CONST_NUM, LTy::F64, 1, 0, 0, 0, 0, 0),
+                Inst::new(op::STORE_SLOT, LTy::Void, NO_DST, 0, 1, 0, 0, 5),
+            ],
+            2,
+        );
+        let m = LirModule {
+            shapes: vec![],
+            functions: vec![f],
+        };
+        let mut vm = RefVm::new(&m);
+        let err = vm.call("main", &[]).unwrap_err();
+        assert!(err.contains("STORE_SLOT index 5"), "{err}");
     }
 
     #[test]

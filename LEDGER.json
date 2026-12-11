@@ -464,6 +464,24 @@
       "value": "D0 LoadLocal/StoreLocal OOB and excess call args are coded Errs/ignored, never panics (hand-built module tests)",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/lib.rs d0_oob_local_is_err_not_panic"
+    },
+    {
+      "name": "typed_cases_22",
+      "value": "test262 skeleton typed CASES 22/22 vs Node+T0+Clif (added param-array-of-objects)",
+      "unit": "count",
+      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+    },
+    {
+      "name": "d1_on_wasm",
+      "value": "D1 fib(20)=6765 and prints hi/true/42 execute on wasm under wasmtime (driver wasm-e2e test)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs d1_executes_on_wasm"
+    },
+    {
+      "name": "validate_table_indices",
+      "value": "LIR validate reports const_num/const_str/call-target/json-shape OOB in one pass; RefVm STORE_SLOT/JSON_DECODE slot OOB are Errs",
+      "unit": "bool",
+      "source": "tests:crates/tsn-lir/src/lib.rs validate_rejects_table_index_oob + refvm_store_slot_oob_is_err"
     }
   ],
   "perf": {
