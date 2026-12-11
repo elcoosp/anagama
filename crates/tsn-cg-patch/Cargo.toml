@@ -3,11 +3,16 @@ name = "tsn-cg-patch"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+wasm-e2e = ["dep:wasmtime"]
+
 [dependencies]
 tsn-host = { path = "../tsn-host" }
 tsn-std = { path = "../tsn-std" }
 tsn-cg = { path = "../tsn-cg" }
 tsn-lir = { path = "../tsn-lir" }
+wasm-encoder = "=0.264.0"
+wasmtime = { version = "=51.0.1", optional = true }
 
 [target.'cfg(not(target_arch = "aarch64"))'.dependencies]
 # stencil backend is aarch64-only in this prototype; other hosts return an Err path

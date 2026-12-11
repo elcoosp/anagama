@@ -1,6 +1,6 @@
 ---
-milestone: T0 objects onto tsn-rt + RtHeap collection + wasm execution decision
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred)]
+milestone: tsn-cg-wasm emitter + gc-into-RtHeap + full-repo verification
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -265,15 +265,45 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     direction (and version-lagged). Compile-check matrix (15/17) stands;
     tsn-cg-wasm via wasm-encoder is the recorded path forward.
 
+## Batch F rows landed this session
+
+34. **tsn-cg-wasm emitter v0** (inside tsn-cg-patch): LIR -> wasm via
+    wasm-encoder, pc-dispatch structured lowering (nested blocks +
+    br_table), direct/indirect calls, math/host imports, print imports.
+    fib executes under wasmtime (feature `wasm-e2e`): 6765 for fib(20).
+    Subset limits explicit (no memory/strings/objects/JSON yet).
+35. **gc-into-RtHeap**: header-packed generations (stamp/dead/gen/age),
+    remembered-set barrier on set_ref/set_field (Ptr abi), collect_young
+    with tenuring at age>=2. Tests mirror tsn-gc semantics on the arena.
+36. **Full-repo verification**: envelope audit scripted clean (27 entries,
+    25 keep with dirs+members, 2 defer without dirs, ratchet files present,
+    LEDGER claims sourced); release-profile check + driver differential/
+    test262 suites green.
+
+## Final state vs ARCHITECTURE v8 (honest remaining list)
+
+Implemented (subset-scoped where noted): pipeline oxc->tsgo->seal->TIR->
+T0/LIR->Cranelift/stencils(aarch64+x86_64)/wasm(emitter v0); D0 skeleton
+inc. closures/try-catch/shape transitions; salsa db; store CAS; npm
+resolver v0 + types + promotion execution; oxide seam adapter; section
+diff; host capability layer + simulator; gc prototype + rt collection;
+dev indirection sketch; native AOT link; aegraph spike + --opt.
+
+Still deferred with reasons (not claimed done): tsn-cg-forge (artifact
+unavailable, spike NO-GO), tsn-cg-llvm (ADR-11 gate unfired), full T0->rt
+migration default flip, tsn-gc wired into T0/D0 allocation paths, D1
+boxed AOT, dynamic shape-add in D0 already in but full ES semantics not,
+test262 official suite, top-1000 npm, PGO/BOLT, Verus proofs (no toolchain
+here), self-host gate, wasm memory/strings subset.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **tsn-cg-wasm emitter v0**: straight-line + diamond CFG subset to wasm
-   modules via wasm-encoder; wasmtime harness behind `wasm-e2e` feature.
-2. **tsn-gc into RtHeap**: replace dead-flag sweep with slot reuse +
-   remembered-set barrier on rt field writes (sticky marks).
-3. **Full-repo verification**: push-ready CI matrix run locally simulated
-   (fmt/clippy/check/test on release profile), STATUS final audit against
-   ARCHITECTURE §1.3 envelope + §10 ratchet.
+1. **T0 default-to-rt flip**: make RtHeap the default interp object store
+   (plain mode becomes the fallback), differential must stay 200/200.
+2. **tsn-cg-wasm breadth**: memory+strings subset (CONST_STR/PRINT_STR via
+   wasm memory + data segments), witness-table calls under wasmtime.
+3. **D1 boxed AOT v0**: untyped numeric subset through LIR boxed ABI
+   (tagged i64 values) to Cranelift, differential vs D0+Node.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -299,6 +329,13 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch F landed (continuation "until everything implemented"):
+  tsn-cg-wasm emitter v0 executing under wasmtime (fib=6765, feature-gated
+  harness); gc generations+barrier inside RtHeap (collect_young, tenuring);
+  full-repo envelope/ratchet audit clean + release-profile green. Remaining
+  work listed honestly above (forge/llvm blocked, GC/T0 integration partial,
+  D1/PGO/test262-full/Verus future rows) — not claimed done.
 
 - 2026-12-11 Batch E landed (continuation "until everything implemented"):
   interp rt-mode migration slice (ObjRt + side table + collect), RtHeap

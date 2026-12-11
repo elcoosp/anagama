@@ -350,6 +350,12 @@
       "value": "NO-GO deferred (cranelift-object rejects Wasm format; cranelift-wasm is wrong-direction)",
       "unit": "decision",
       "source": "manual:docs/wasm-execution-spike.md"
+    },
+    {
+      "name": "full_repo_audit",
+      "value": "envelope 27 entries; 25 keep w/ dirs+members; 2 defer (tsn-cg-forge, tsn-cg-llvm) no dirs; release check+tests green",
+      "unit": "audit",
+      "source": "manual:STATUS.md final audit section (scripted check this session)"
     }
   ],
   "perf": {

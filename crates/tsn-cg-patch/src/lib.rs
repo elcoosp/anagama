@@ -40,6 +40,10 @@ pub(crate) fn host_addr(name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("no host fn registered: {name}"))
 }
 
+pub mod wasm;
+
+pub use wasm::compile_wasm;
+
 pub struct PatchBackend;
 
 impl Backend for PatchBackend {

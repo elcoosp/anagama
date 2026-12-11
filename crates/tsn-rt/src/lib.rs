@@ -76,7 +76,8 @@ pub struct RtHeap {
     layouts: Vec<LayoutDesc>,
     pub strings: Interner,
     allocs: Vec<CageRef>,
-    mark_gen: u32,
+    mark_gen: u16,
+    remembered: Vec<CageRef>,
 }
 
 impl Default for RtHeap {
@@ -94,6 +95,7 @@ impl RtHeap {
             strings: Interner::new(),
             allocs: Vec::new(),
             mark_gen: 1,
+            remembered: Vec::new(),
         }
     }
 
@@ -162,6 +164,7 @@ impl RtHeap {
         f64::from_bits(self.get_slot(obj, idx))
     }
     pub fn set_ref(&mut self, obj: CageRef, idx: usize, target: CageRef) {
+        self.barrier_check(obj, target);
         self.set_slot(obj, idx, target as u64);
     }
     pub fn get_ref(&self, obj: CageRef, idx: usize) -> CageRef {
@@ -183,6 +186,10 @@ impl RtHeap {
         let Some(idx) = self.layout(lid).and_then(|d| d.field_index(name_id)) else {
             return false;
         };
+        let abi = self.layout(lid).map(|d| d.fields[idx].abi);
+        if abi == Some(tsn_repr::Abi::Ptr) {
+            self.barrier_check(obj, val as u32);
+        }
         self.set_slot(obj, idx, val);
         true
     }
@@ -204,11 +211,54 @@ impl RtHeap {
             self.arena[o..o + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
+    // Packed header word2: [stamp u16][dead b16][generation b17][age b18-19]
+    fn stamp_of(&self, obj: CageRef) -> u16 {
+        (self.header_word2(obj) & 0xFFFF) as u16
+    }
+    fn set_stamp(&mut self, obj: CageRef, stamp: u16) {
+        let w = (self.header_word2(obj) & !0xFFFF) | stamp as u32;
+        self.set_header_word2(obj, w);
+    }
     pub fn is_dead(&self, obj: CageRef) -> bool {
-        self.header_word2(obj) == u32::MAX
+        self.header_word2(obj) & (1 << 16) != 0
+    }
+    fn set_dead(&mut self, obj: CageRef) {
+        let w = self.header_word2(obj) | (1 << 16);
+        self.set_header_word2(obj, w);
+    }
+    pub fn generation_of(&self, obj: CageRef) -> u8 {
+        ((self.header_word2(obj) >> 17) & 1) as u8
+    }
+    fn set_generation(&mut self, obj: CageRef, g: u8) {
+        let mut w = self.header_word2(obj);
+        w = (w & !(1 << 17)) | (((g & 1) as u32) << 17);
+        self.set_header_word2(obj, w);
+    }
+    fn age_of(&self, obj: CageRef) -> u8 {
+        ((self.header_word2(obj) >> 18) & 0x3) as u8
+    }
+    fn bump_age(&mut self, obj: CageRef) {
+        let mut w = self.header_word2(obj);
+        let age = ((w >> 18) & 0x3) as u8;
+        w = (w & !(0x3 << 18)) | (((age + 1).min(3) as u32) << 18);
+        self.set_header_word2(obj, w);
     }
     pub fn live_count(&self) -> usize {
         self.allocs.iter().filter(|a| !self.is_dead(**a)).count()
+    }
+    pub fn remembered_len(&self) -> usize {
+        self.remembered.len()
+    }
+    fn barrier_check(&mut self, parent: CageRef, child: CageRef) {
+        if child == NULL_REF || self.is_dead(child) {
+            return;
+        }
+        if self.generation_of(parent) == 1
+            && self.generation_of(child) == 0
+            && !self.remembered.contains(&parent)
+        {
+            self.remembered.push(parent);
+        }
     }
 
     /// Mark-sweep collection over the arena (prototype): traces Ptr-abi
@@ -216,12 +266,63 @@ impl RtHeap {
     /// not reclaimed in this slice — bump allocation continues after them).
     /// Returns (marked, freed).
     pub fn collect(&mut self, roots: &[CageRef]) -> (usize, usize) {
-        self.mark_gen += 1;
+        self.mark_gen = self.mark_gen.wrapping_add(1);
         let stamp = self.mark_gen;
-        let mut stack: Vec<CageRef> = roots.to_vec();
         let mut marked = 0usize;
+        for r in roots {
+            marked += self.mark_from(*r, stamp);
+        }
+        let mut freed = 0usize;
+        for a in self.allocs.clone() {
+            if self.stamp_of(a) != stamp && !self.is_dead(a) {
+                self.set_dead(a);
+                freed += 1;
+            }
+        }
+        self.remembered.clear();
+        (marked, freed)
+    }
+
+    /// Nursery collection: marks from roots + remembered-set parents,
+    /// frees only young garbage, tenures survivors aged >= 2.
+    pub fn collect_young(&mut self, roots: &[CageRef]) -> (usize, usize, usize) {
+        self.mark_gen = self.mark_gen.wrapping_add(1);
+        let stamp = self.mark_gen;
+        let mut marked = 0usize;
+        for r in roots {
+            marked += self.mark_from(*r, stamp);
+        }
+        let remembered = std::mem::take(&mut self.remembered);
+        for p in &remembered {
+            marked += self.mark_from(*p, stamp);
+        }
+        let mut freed = 0usize;
+        let mut tenured = 0usize;
+        for a in self.allocs.clone() {
+            if self.is_dead(a) {
+                continue;
+            }
+            if self.stamp_of(a) == stamp {
+                if self.generation_of(a) == 0 {
+                    self.bump_age(a);
+                    if self.age_of(a) >= 2 {
+                        self.set_generation(a, 1);
+                        tenured += 1;
+                    }
+                }
+            } else if self.generation_of(a) == 0 {
+                self.set_dead(a);
+                freed += 1;
+            }
+        }
+        (marked, freed, tenured)
+    }
+
+    fn mark_from(&mut self, root: CageRef, stamp: u16) -> usize {
+        let mut marked = 0usize;
+        let mut stack = vec![root];
         while let Some(obj) = stack.pop() {
-            if obj == NULL_REF || self.is_dead(obj) || self.header_word2(obj) == stamp {
+            if obj == NULL_REF || self.is_dead(obj) || self.stamp_of(obj) == stamp {
                 continue;
             }
             let Some(lid) = self.layout_of(obj) else {
@@ -230,7 +331,7 @@ impl RtHeap {
             let Some(desc) = self.layout(lid).cloned() else {
                 continue;
             };
-            self.set_header_word2(obj, stamp);
+            self.set_stamp(obj, stamp);
             marked += 1;
             for (i, f) in desc.fields.iter().enumerate() {
                 if f.abi == tsn_repr::Abi::Ptr {
@@ -241,14 +342,7 @@ impl RtHeap {
                 }
             }
         }
-        let mut freed = 0usize;
-        for a in self.allocs.clone() {
-            if self.header_word2(a) != stamp && !self.is_dead(a) {
-                self.set_header_word2(a, u32::MAX);
-                freed += 1;
-            }
-        }
-        (marked, freed)
+        marked
     }
 }
 
@@ -358,5 +452,44 @@ mod tests {
         let sum = h.get_f64(p, 0) + h.get_f64(p, 1);
         h.set_f64(p, 0, sum);
         assert_eq!(h.get_f64(p, 0), 13.0);
+    }
+}
+
+#[cfg(test)]
+mod young_tests {
+    use super::*;
+    use tsn_repr::Abi;
+
+    #[test]
+    fn remembered_barrier_saves_cross_gen_young() {
+        let mut h = RtHeap::new();
+        let next = h.strings.intern("next");
+        let lid = h.intern_layout(LayoutDesc {
+            fields: vec![FieldDesc {
+                name_id: next,
+                abi: Abi::Ptr,
+            }],
+        });
+        let parent = h.alloc_obj(lid);
+        // tenure parent via two surviving young collections (rooted)
+        h.collect_young(&[parent]);
+        h.collect_young(&[parent]);
+        assert_eq!(
+            h.generation_of(parent),
+            1,
+            "parent tenured after 2 survivals"
+        );
+        let child = h.alloc_obj(lid);
+        h.set_ref(parent, 0, child); // barrier must record parent
+        assert!(h.remembered_len() >= 1);
+        let (_m, freed, _t) = h.collect_young(&[parent]);
+        assert!(!h.is_dead(child), "remembered edge saves cross-gen young");
+        assert_eq!(freed, 0);
+        // unrooted young garbage is freed by young collect
+        let garbage = h.alloc_obj(lid);
+        let (_m2, freed2, _) = h.collect_young(&[parent]);
+        assert!(h.is_dead(garbage));
+        assert_eq!(freed2, 1);
+        assert!(!h.is_dead(child));
     }
 }

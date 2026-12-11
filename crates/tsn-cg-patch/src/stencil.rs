@@ -348,10 +348,6 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     bytes.extend_from_slice(&str_pool);
     bytes.extend_from_slice(&host_pool);
     bytes.resize(buf_len, 0);
-    if std::env::var_os("TSN_STENCIL_DEBUG").is_some() {
-        eprintln!("stencil words: {:x?}", words);
-        eprintln!("base={base:#x} pool={pool_addr:#x}");
-    }
     buf.write(&bytes);
     let sigs: HashMap<String, (Vec<LTy>, LTy)> = module
         .functions
