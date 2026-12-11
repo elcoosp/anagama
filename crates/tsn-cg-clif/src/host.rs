@@ -146,3 +146,233 @@ pub fn str_len_pub(ptr: i64) -> i64 {
 pub extern "C" fn tsn_rem_f(a: f64, b: f64) -> f64 {
     a % b
 }
+
+/// Streaming schema-directed decode INTO an existing object (wedge):
+/// scans members once, writes present fields into `obj` slots, never
+/// materializes a JSON DOM and never allocates the destination.
+/// names_ptr/types_ptr as in tsn_json_parse. Returns obj unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_json_decode_into(
+    src: i64,
+    obj: i64,
+    names_ptr: i64,
+    types_ptr: i64,
+    n: i64,
+) -> i64 {
+    let text_bytes = unsafe { str_bytes(src) };
+    let text = String::from_utf8_lossy(&text_bytes).into_owned();
+    let fail = |msg: &str| -> ! {
+        eprintln!("guard failed: {msg} (cranelift tsn_json_decode_into)");
+        std::process::exit(3);
+    };
+    let names = unsafe { std::slice::from_raw_parts(names_ptr as *const i64, n as usize) };
+    let types = unsafe { std::slice::from_raw_parts(types_ptr as *const i64, n as usize) };
+    let slots = obj as *mut i64;
+    let mut sc = Scanner {
+        b: text.as_bytes(),
+        i: 0,
+    };
+    sc.ws();
+    if sc.next() != Some(b'{') {
+        fail("JSON root is not an object");
+    }
+    loop {
+        sc.ws();
+        match sc.peek() {
+            Some(b'}') => {
+                break;
+            }
+            Some(_) => {}
+            None => fail("unterminated JSON object"),
+        }
+        let key = match sc.string() {
+            Some(s) => s,
+            None => fail("JSON object key must be string"),
+        };
+        sc.ws();
+        if sc.next() != Some(b':') {
+            fail("expected : in JSON object");
+        }
+        sc.ws();
+        let field_idx = names.iter().position(|np| {
+            let nb = unsafe { str_bytes(*np) };
+            nb == key.as_bytes()
+        });
+        match field_idx {
+            Some(fi) => match types[fi] {
+                0 => match sc.number() {
+                    Some(v) => unsafe { *slots.add(fi) = v.to_bits() as i64 },
+                    None => fail("field type mismatch: expected number"),
+                },
+                1 => match sc.string() {
+                    Some(s) => unsafe { *slots.add(fi) = alloc_str_bytes(s.as_bytes()) },
+                    None => fail("field type mismatch: expected string"),
+                },
+                2 => match sc.boolean() {
+                    Some(v) => unsafe { *slots.add(fi) = v as i64 },
+                    None => fail("field type mismatch: expected boolean"),
+                },
+                _ => sc.skip_value(),
+            },
+            None => sc.skip_value(),
+        }
+        sc.ws();
+        match sc.next() {
+            Some(b',') => continue,
+            Some(b'}') => break,
+            _ => fail("expected , or } in JSON object"),
+        }
+    }
+    obj
+}
+
+struct Scanner<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Scanner<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+    fn next(&mut self) -> Option<u8> {
+        let c = self.peek();
+        if c.is_some() {
+            self.i += 1;
+        }
+        c
+    }
+    fn string(&mut self) -> Option<String> {
+        if self.next()? != b'"' {
+            return None;
+        }
+        // memchr fast path for escape-free strings
+        let rest = &self.b[self.i..];
+        if let Some(end) = memchr::memchr2(b'"', b'\\', rest)
+            && rest[end] == b'"'
+        {
+            let s = std::str::from_utf8(&rest[..end]).ok()?.to_string();
+            self.i += end + 1;
+            return Some(s);
+        }
+        let mut out = String::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match e {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'u' => {
+                            let hex = self.b.get(self.i..self.i + 4)?;
+                            let cp =
+                                u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                            self.i += 4;
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    let start = self.i - 1;
+                    let len = if c < 0x80 {
+                        1
+                    } else if c >= 0xF0 {
+                        4
+                    } else if c >= 0xE0 {
+                        3
+                    } else {
+                        2
+                    };
+                    let end = (start + len).min(self.b.len());
+                    out.push_str(std::str::from_utf8(&self.b[start..end]).ok()?);
+                    self.i = end;
+                }
+            }
+        }
+        Some(out)
+    }
+    fn number(&mut self) -> Option<f64> {
+        let start = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        while self.i < self.b.len()
+            && matches!(
+                self.b[self.i],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.i])
+            .ok()?
+            .parse()
+            .ok()
+    }
+    fn boolean(&mut self) -> Option<bool> {
+        if self.b[self.i..].starts_with(b"true") {
+            self.i += 4;
+            Some(true)
+        } else if self.b[self.i..].starts_with(b"false") {
+            self.i += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+    fn skip_value(&mut self) {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.string();
+            }
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0i32;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            let _ = self.string();
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            self.i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+            }
+            Some(_) => {
+                while self.i < self.b.len()
+                    && !matches!(
+                        self.b[self.i],
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
+                    )
+                {
+                    self.i += 1;
+                }
+            }
+            None => {}
+        }
+    }
+}

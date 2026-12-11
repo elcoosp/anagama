@@ -15,6 +15,11 @@ Moving an item off this list requires a dated trade naming what is removed inste
   + GC is Q4 (ADR-8). No fake GC. (2026-12-11, M0/M1)
 - **No dynamic D-tier implementation this session** (no D0/D1/DynModule). Placement
   is classified and recorded; execution of D code waits for its roadmap rows. (2026-12-11, M1)
+  - **Dated trade 2026-12-11 (Q1 row 3):** a D0 *skeleton* (bytecode interp over the
+    numeric/control subset, differential-tested) moves ONto the doing-list as the next
+    row — decision in `docs/test262-d0-decision.md`. In exchange, full official
+    test262 vendoring moves OFF the doing-list (skeleton subset harness only until
+    D0 exists). D1, DynModule breadth, and GC remain not-doing.
 - **No npm resolver this session.** ADR-51 lands later; M1 has no resolver code. (2026-12-11, M1)
 - **No LLVM in the sandbox.** LLVM feature stays OFF; Cranelift default; everything
   links locally V8-free/LLVM-free. (2026-12-11, M0)

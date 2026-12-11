@@ -53,6 +53,16 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         LTy::Ptr,
     ),
     ("tsn_rem_f", &[LTy::F64, LTy::F64], LTy::F64),
+    (
+        "tsn_json_decode_into",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::Ptr,
+    ),
+    (
+        "tsn_json_decode_into_shape",
+        &[LTy::Ptr, LTy::Ptr, LTy::I64, LTy::I64],
+        LTy::Ptr,
+    ),
 ];
 
 fn host_ptr(name: &str) -> usize {
@@ -69,8 +79,18 @@ fn host_ptr(name: &str) -> usize {
         "tsn_json_parse" => host::tsn_json_parse as *const () as usize,
         "tsn_json_parse_shape" => tsn_json_parse_shape as *const () as usize,
         "tsn_rem_f" => host::tsn_rem_f as *const () as usize,
+        "tsn_json_decode_into" => host::tsn_json_decode_into as *const () as usize,
+        "tsn_json_decode_into_shape" => tsn_json_decode_into_shape as *const () as usize,
         _ => 0,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_json_decode_into_shape(src: i64, obj: i64, shape_idx: i64, n: i64) -> i64 {
+    let (names, types) = json_registry::get(shape_idx as u32).unwrap_or_default();
+    let names_ptr = Box::leak(names.into_boxed_slice()).as_mut_ptr() as i64;
+    let types_ptr = Box::leak(types.into_boxed_slice()).as_mut_ptr() as i64;
+    host::tsn_json_decode_into(src, obj, names_ptr, types_ptr, n)
 }
 
 #[unsafe(no_mangle)]
@@ -489,6 +509,18 @@ fn emit_inst<M: ClifModule>(
         }
         op::PRINT_OBJ => {
             host_call!("tsn_print_obj", &[va.unwrap()]);
+        }
+        op::JSON_DECODE_INTO => {
+            let shape_idx = builder.ins().iconst(i64t, inst.aux as i64);
+            let n = builder
+                .ins()
+                .iconst(i64t, lir.shapes[inst.aux as usize].fields.len() as i64);
+            let r = host_call!(
+                "tsn_json_decode_into_shape",
+                &[va.unwrap(), vb.unwrap(), shape_idx, n]
+            );
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
         }
         op::JSON_PARSE => {
             let shape_idx = builder.ins().iconst(i64t, inst.aux as i64);

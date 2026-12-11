@@ -310,6 +310,42 @@ impl<'m> Vm<'m> {
                 let r = vals[*a as usize].to_display() == vals[*b as usize].to_display();
                 set(Value::Bool(r), vals);
             }
+            Op::JsonDecodeInto { shape, src, dst } => {
+                let text = match &vals[*src as usize] {
+                    Value::Str(s) => s.clone(),
+                    _ => return Err("decodeInto source must be string".into()),
+                };
+                let obj = vals[*dst as usize].clone();
+                let Value::Obj { fields, .. } = &obj else {
+                    return Err("decodeInto destination is not an object".into());
+                };
+                let root = parse_json(&text)?;
+                let map = match &root {
+                    Json::Obj(m) => m,
+                    _ => return Err("guard failed: JSON root is not an object".into()),
+                };
+                let sh = self.module.shapes.get(*shape as usize).ok_or("bad shape")?;
+                let mut b = fields.borrow_mut();
+                for (i, (name, ty)) in sh.fields.iter().enumerate() {
+                    // Missing fields are unchanged (decode-into semantics).
+                    if let Some(v) = map.get(name) {
+                        b[i] = match (ty, v) {
+                            (Ty::Num, Json::Num(n)) => Value::Num(*n),
+                            (Ty::Str, Json::Str(s)) => Value::Str(s.clone()),
+                            (Ty::Bool, Json::Bool(bb)) => Value::Bool(*bb),
+                            (Ty::Any, _) => json_to_value(v),
+                            (t, _) => {
+                                return Err(format!(
+                                    "guard failed: field {name} expected {t:?}, got {}",
+                                    v.kind()
+                                ));
+                            }
+                        };
+                    }
+                }
+                drop(b);
+                set(obj, vals);
+            }
             Op::JsonParse { shape, src } => {
                 let text = match &vals[*src as usize] {
                     Value::Str(s) => s.clone(),
@@ -607,6 +643,31 @@ mod tests {
             "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nconsole.log(fib(15));\n",
         );
         assert_eq!(lines, vec!["610"]);
+    }
+    #[test]
+    fn wedge_decode_into_no_alloc_cert() {
+        let src = "export type Rec = {a: number, b: number, c: number};\nexport function handleOne(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b + o.c; }\nlet total: number = 0;\nconst scratch: Rec = {a: 0, b: 0, c: 0};\nfor (let i: number = 0; i < 100; i++) { total = total + handleOne(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"c\\\":3}\", scratch); }\nconsole.log(total);\nconsole.log(scratch.a);\n";
+        let out = tsn_syntax::parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let m = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let certs = tsn_tir::certificates(m.function("handleOne").unwrap());
+        assert!(certs.contains(&"no-alloc".to_string()), "certs={certs:?}");
+        assert!(
+            certs.contains(&"schema-directed-decode".to_string()),
+            "certs={certs:?}"
+        );
+        let (_, lines) = run_entry(&m, "main").unwrap();
+        assert_eq!(lines, vec!["600", "1"]);
+        // Allocating JSON.parse version must NOT earn no-alloc.
+        let src2 = "export function h(s: string): number { const o = JSON.parse(s) as {a: number}; return o.a; }\nconsole.log(h(\"{\\\"a\\\": 7}\"));\n";
+        let out2 = tsn_syntax::parse_source(src2);
+        let m2 =
+            tsn_lower::lower_module(&out2.module, &tsn_types::from_syntax(&out2.module, "test"))
+                .unwrap();
+        assert!(
+            !tsn_tir::certificates(m2.function("h").unwrap()).contains(&"no-alloc".to_string())
+        );
     }
     #[test]
     fn json_guard() {

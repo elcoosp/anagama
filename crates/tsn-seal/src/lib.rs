@@ -45,6 +45,9 @@ fn expr_has_json_parse(e: &Expr, guards: &mut Vec<String>) -> Option<TyExpr> {
             expr_has_json_parse(inner, guards)
         }
         Expr::Call(callee, args) => {
+            if matches!(&**callee, Expr::Ident(n) if n == "decodeInto") {
+                guards.push("json-schema-into: decodeInto".into());
+            }
             expr_has_json_parse(callee, guards);
             let mut found = None;
             for a in args {

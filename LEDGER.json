@@ -151,6 +151,30 @@
       "value": "NO-GO deferred (artifact unavailable; crates.io forge-ir is unrelated OpenAPI IR)",
       "unit": "decision",
       "source": "manual:docs/forge-ir-spike.md"
+    },
+    {
+      "name": "wedge_no_alloc_cert",
+      "value": "discharged for decodeInto handler (no-alloc + schema-directed-decode)",
+      "unit": "certificate",
+      "source": "test:crates/tsn-interp/src/lib.rs wedge_decode_into_no_alloc_cert"
+    },
+    {
+      "name": "wedge_decode_into_20k_clif_ms",
+      "value": 9.0,
+      "unit": "ms median, 20000 decodes into reused object",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs json_decode_into_clif (authored same-session, NOT blind \u2014 deviation from spec wedge text recorded)"
+    },
+    {
+      "name": "tsrs_tsgo_dts_agreement",
+      "value": "10/10 byte-identical declaration outputs on examples/ts corpus",
+      "unit": "programs",
+      "source": "manual:docs/typeoracle-gono-go.md (tsrs 7.1.0-rc.3 via npm vs tsgo 7.0.2)"
+    },
+    {
+      "name": "test262_skeleton_pass",
+      "value": "18/18",
+      "unit": "cases",
+      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
     }
   ],
   "perf": {
@@ -197,6 +221,11 @@
       "forge_ir": "NO-GO/deferred with evidence (docs/forge-ir-spike.md); Cranelift remains release backend",
       "section_diff": "per-function sections still missing (whole-module __text today) \u2014 recorded requirement in docs/peregrine-section-diff.md",
       "oxide_seam": "drift D-1..D-4 recorded in docs/oxide-seam-verification.md; tsn adapter landed (tsn-driver::oxide_seam), oxide-side thin adapter is oxide-repo work"
+    },
+    "q1_wedge_rows": {
+      "wedge": "decodeInto reuses caller object (no destination allocation); CG host streams fields without DOM; RefVm/T0 use DOM parse (oracle). Bench: clif 9.0ms vs t0 11.5ms per 20k decodes. Stencil backend does not support JsonDecodeInto yet (explicit Err).",
+      "bitwise_bug_found_by_skeleton": "LIR bitwise/shift results now materialize TO_NUM_I back to f64; regression-pinned by test262 bitwise case + differential still 200/200",
+      "typeoracle": "GO tsrs as subprocess dev-oracle via TSN_TSGO (10/10 d.ts agreement); NO-GO defer in-process crates (not on crates.io)"
     }
   },
   "compile_time": {

@@ -270,3 +270,30 @@ fn dispatch_existential_clif() -> f64 {
         _ => -1.0,
     }
 }
+
+// --- Public wedge (Q1): schema-directed decode INTO a reused sealed layout ---
+const WEDGE_SRC: &str = "export type Rec = {a: number, b: number, c: number};\nexport function handleOne(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b + o.c; }\nexport function bench(): number { const scratch: Rec = {a: 0, b: 0, c: 0}; let s: number = 0; for (let i: number = 0; i < 20000; i++) { s = s + handleOne(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"c\\\":3}\", scratch); } return s; }\n";
+#[divan::bench]
+fn json_decode_into_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(WEDGE_SRC).unwrap())
+    };
+    match call_cached("wedge_into", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn json_decode_into_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(WEDGE_SRC).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}

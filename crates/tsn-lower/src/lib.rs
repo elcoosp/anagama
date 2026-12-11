@@ -663,6 +663,23 @@ impl<'a> FnLower<'a> {
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }
         if let Expr::Ident(name) = callee {
+            if name == "decodeInto" && !self.sigs.contains_key(name) && args.len() == 2 {
+                let oty = self.infer(env, &args[1]);
+                let Ty::Obj(sid) = oty else {
+                    return Err("decodeInto destination must be an object-typed value".into());
+                };
+                let src = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                let dstv = self.lower_expr(env, &args[1], Some(&Ty::Obj(sid)))?;
+                let _ = sid;
+                return Ok(self.emit(
+                    Op::JsonDecodeInto {
+                        shape: sid,
+                        src,
+                        dst: dstv,
+                    },
+                    true,
+                ));
+            }
             let Some((ptys, _)) = self.sigs.get(name).cloned() else {
                 return Err(format!("call to unknown function {name}"));
             };

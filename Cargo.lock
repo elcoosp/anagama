@@ -1650,6 +1650,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-object",
  "divan",
+ "memchr",
  "target-lexicon",
  "tsn-cg",
  "tsn-interp",

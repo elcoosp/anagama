@@ -76,6 +76,7 @@ pub mod op {
     pub const PRINT_BOOL: u8 = 92;
     pub const PRINT_OBJ: u8 = 93;
     pub const JSON_PARSE: u8 = 100;
+    pub const JSON_DECODE_INTO: u8 = 101;
     pub const NOP: u8 = 110;
 }
 
@@ -553,7 +554,23 @@ fn lower_inst(
             if rty != xt && inst.dst.is_some() {
                 tymap.insert(d, rty);
             }
-            em.emit(Inst::new(opcode, rty, d, lx, ly, 0, 0, 0));
+            if rty == LTy::I64
+                && matches!(
+                    bop,
+                    B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr
+                )
+            {
+                // JS bitwise/shift results are numbers (f64): convert back so
+                // downstream arithmetic/returns see F64 (found by test262 skeleton).
+                let tmp = em.alloc_id();
+                em.emit(Inst::new(opcode, LTy::I64, tmp, lx, ly, 0, 0, 0));
+                em.emit(Inst::new(op::TO_NUM_I, LTy::F64, d, tmp, 0, 0, 0, 0));
+                if inst.dst.is_some() {
+                    tymap.insert(d, LTy::F64);
+                }
+            } else {
+                em.emit(Inst::new(opcode, rty, d, lx, ly, 0, 0, 0));
+            }
         }
         T::Cmp(cop, x, y) => {
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
@@ -736,6 +753,20 @@ fn lower_inst(
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
+        }
+        T::JsonDecodeInto { shape, src, dst } => {
+            let (ls, ld) = (a(idmap, *src), a(idmap, *dst));
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(
+                op::JSON_DECODE_INTO,
+                LTy::Ptr,
+                d,
+                ls,
+                ld,
+                0,
+                0,
+                *shape,
+            ));
         }
         T::JsonParse { shape, src } => {
             let ls = a(idmap, *src);
@@ -1201,6 +1232,40 @@ impl<'m> RefVm<'m> {
                 self.push_out(s);
             }
             op::PRINT_OBJ => self.push_out("[object Object]"),
+            op::JSON_DECODE_INTO => {
+                let src = self.str_of(get(vals, inst.a));
+                let obj_ptr = get(vals, inst.b);
+                let shape = self.module.shapes[inst.aux as usize].clone();
+                let obj_json = match json::parse_json(&src)? {
+                    json::Json::Obj(m) => m,
+                    _ => return Err("guard failed: JSON root not object".into()),
+                };
+                let mut str_fields: Vec<(usize, String)> = Vec::new();
+                for (i, (name, ty)) in shape.fields.iter().enumerate() {
+                    match (ty, obj_json.get(name)) {
+                        (LTy::F64, Some(json::Json::Num(n))) => {
+                            if let Some(HeapObj::Slots(slots)) = self.heap.get_mut(&obj_ptr) {
+                                slots[i] = fbits(*n);
+                            }
+                        }
+                        (LTy::Ptr, Some(json::Json::Str(s))) => str_fields.push((i, s.clone())),
+                        (LTy::I64, Some(json::Json::Bool(b))) => {
+                            if let Some(HeapObj::Slots(slots)) = self.heap.get_mut(&obj_ptr) {
+                                slots[i] = *b as i64;
+                            }
+                        }
+                        (_, None) => {}
+                        _ => return Err(format!("guard failed: JSON field {name}")),
+                    }
+                }
+                for (i, s) in str_fields {
+                    let sid = self.alloc(HeapObj::Str(s));
+                    if let Some(HeapObj::Slots(slots)) = self.heap.get_mut(&obj_ptr) {
+                        slots[i] = sid;
+                    }
+                }
+                set(vals, inst, obj_ptr);
+            }
             op::JSON_PARSE => {
                 let src = self.str_of(get(vals, inst.a));
                 let shape = self.module.shapes[inst.aux as usize].clone();

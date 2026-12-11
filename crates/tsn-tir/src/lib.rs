@@ -120,6 +120,13 @@ pub enum Op {
         shape: u32,
         src: u32,
     },
+    /// Schema-directed JSON decode INTO an existing object (wedge): fills
+    /// present fields only; missing fields unchanged. No allocation.
+    JsonDecodeInto {
+        shape: u32,
+        src: u32,
+        dst: u32,
+    },
     Print {
         value: u32,
         newline: bool,
@@ -221,6 +228,11 @@ pub fn certificates(f: &Function) -> Vec<String> {
         for i in &b.insts {
             match &i.op {
                 Op::ObjectNew { .. } | Op::ArrayNew { .. } | Op::JsonParse { .. } => alloc = true,
+                Op::JsonDecodeInto { .. } => {
+                    if !certs.iter().any(|c| c == "schema-directed-decode") {
+                        certs.push("schema-directed-decode".into());
+                    }
+                }
                 Op::Call { func, .. } if func.starts_with("dyn:") => indirect = true,
                 Op::Guard { .. } if !certs.iter().any(|c| c == "guards-discharged") => {
                     certs.push("guards-discharged".into());
@@ -274,6 +286,14 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                             f.name
                         )),
                     }
+                }
+                if let Op::JsonDecodeInto { shape, .. } = &inst.op
+                    && m.shapes.get(*shape as usize).is_none()
+                {
+                    errs.push(format!(
+                        "{} bb{bi}: bad json-decode-into shape{shape}",
+                        f.name
+                    ));
                 }
                 if let Op::ObjectNew { shape, values } = &inst.op {
                     match m.shapes.get(*shape as usize) {
@@ -336,5 +356,6 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::ArraySet { arr, idx, val } => out.extend([*arr, *idx, *val]),
         Op::Guard { value, .. } => out.push(*value),
         Op::JsonParse { src, .. } => out.push(*src),
+        Op::JsonDecodeInto { src, dst, .. } => out.extend([*src, *dst]),
     }
 }

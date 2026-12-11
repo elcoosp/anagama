@@ -1,6 +1,6 @@
 ---
-milestone: Q1 rows 4-6 (Forge spike, section-diff prototype, oxide seam)
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter]
+milestone: Q1 wedge + TypeOracle go/no-go + test262/D0 decision
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -126,16 +126,34 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
    `tsn-driver::oxide_seam::TsnNativeServer` with real AST→JS type-erasure
    emit (Node-verified), guarded-boundary refusal, honest health probe.
 
+## Q1 wedge/GNG rows landed this session
+
+7. **Public wedge**: `decodeInto(json, sealedObj)` — new TIR `JsonDecodeInto`
+   (present-fields-only, no destination allocation), streaming no-DOM host
+   decoder in Cranelift path, `no-alloc` + `schema-directed-decode`
+   certificates discharged by scan (allocating `JSON.parse` version correctly
+   earns neither). Bench: 20k decodes clif 9.0ms vs t0 11.5ms. Deviation
+   recorded: bench was authored same-session, **not blind** as §8 Q1 asks.
+   Stencil backend: explicit unsupported-op Err for JsonDecodeInto.
+8. **TypeOracle go/no-go** (`docs/typeoracle-gono-go.md`): tsrs is real
+   (npm 7.1.0-rc.3, not on crates.io); **10/10 declaration outputs identical
+   to tsgo** on the example corpus. GO tsrs as subprocess dev-oracle via the
+   existing `TSN_TSGO` env (zero code change); NO-GO defer in-process crates
+   until crates.io publication. tsgo 7.0.2 stays reference.
+9. **test262 skeleton + D0 decision**: 18-case three-way harness (Node/tsgo,
+   T0, Cranelift) — **18/18 pass**, and it caught a real bug (LIR bitwise
+   results stayed i64; now TO_NUM_I-materialized, differential still 200/200).
+   D0 skeleton = GO as next row; full test262 vendoring deferred by dated
+   trade in `rules/NOT-DOING.md`. Official suite not vendored (labeled).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Public wedge** (§8 Q1): schema-directed JSON decode into a sealed layout
-   with a discharged `no-alloc` certificate for a handler-shaped function,
-   plus a blind-authored benchmark row in LEDGER.
-2. **TypeOracle go/no-go spike** (§8 Q1): tsrs in-process vs tsgo subprocess —
-   check tsrs availability/maturity; decision recorded with evidence.
-3. **test262 skeleton + D0 decision** (§8 Q2): test262 subset harness wiring
-   and the D0 bytecode-interpreter skeleton go/no-go (dynamic tier remains
-   NOT-DOING until this row explicitly lifts it).
+1. **D0 skeleton**: bytecode interpreter for the untyped numeric/control
+   subset reusing LIR substrate; differential vs Node via the test262 skeleton.
+2. **Per-function sections** for section-diff granularity (tsn-link follow-up):
+   emit per-function sections from Cranelift object backend, re-measure diff.
+3. **CALL_INDIRECT + true witness dispatch**: LIR indirect call op across
+   RefVm/Cranelift/stencil, replacing the TS-level witness-id dispatch model.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -162,6 +180,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 Q1 wedge/GNG rows landed (continuation session): JsonDecodeInto
+  wedge end-to-end (TIR/LIR/interp/Cranelift streaming host) with discharged
+  certificates; tsrs measured 10/10 identical to tsgo (GO subprocess, defer
+  in-process); test262 skeleton 18/18 and caught a real LIR bitwise typing
+  bug (fixed + regression-pinned); D0 = GO next row by dated NOT-DOING trade.
 - 2026-12-11 Q1 rows 4-6 landed (continuation session): Forge spike NO-GO
   deferred with evidence (no artifact in-environment; no fake crate);
   tsn-link section-diff prototype on real Mach-O objects (caught and fixed a

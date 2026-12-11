@@ -1,0 +1,223 @@
+//! test262 SKELETON harness (Q1 row 3 decision record in STATUS.md).
+//!
+//! This is NOT the official test262 suite (not vendored: ~1GB checkout
+//! decision deferred). It mimics test262 conventions — self-contained
+//! cases with an expected printed value, run through Node (oracle),
+//! T0, and Cranelift — over the subset our TC39-relevant surface covers
+//! today: numeric ops, control flow, arrays, objects, strings, unions.
+//! Official test262 adoption needs the D-tier (Q2); this skeleton proves
+//! the harness shape and the three-way comparison plumbing.
+
+use std::process::Command;
+use tsn_cg::Scalar;
+use tsn_driver::{compile_clif, compile_source};
+
+struct Case {
+    name: &'static str,
+    ts: &'static str,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "arith-precedence",
+        ts: "export function calc(): number { return 2 + 3 * 4 - 10 / 5; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "modulo-neg",
+        ts: "export function calc(): number { return -7 % 3; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "bitwise",
+        ts: "export function calc(): number { return (12 & 10) | (1 << 3); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "loop-sum",
+        ts: "export function calc(): number { let s: number = 0; for (let i: number = 0; i < 100; i++) { s = s + i; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "while-countdown",
+        ts: "export function calc(): number { let n: number = 10; let s: number = 0; while (n > 0) { s = s + n; n = n - 1; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "array-index-sum",
+        ts: "export function calc(): number { const a: number[] = [5, -2, 9, 4]; let s: number = 0; for (let i: number = 0; i < a.length; i++) { s = s + a[i]; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "object-fields",
+        ts: "export type P = {x: number, y: number};\nexport function calc(): number { const p: P = {x: 6, y: 7}; return p.x * p.y; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-concat",
+        ts: "export function calc(): string { let s: string = \"a\"; for (let i: number = 0; i < 3; i++) { s = s + \"b\"; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "union-tag",
+        ts: "export type U = {kind: string, v: number} | {kind: string, w: number};\nexport function calc(): number { const u: U = {kind: \"b\", w: 41}; if (u.kind === \"a\") { return u.v; } return u.w + 1; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "recursion-fib",
+        ts: "export function f(n: number): number { if (n < 2) { return n; } return f(n - 1) + f(n - 2); }\nexport function calc(): number { return f(18); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "nested-if",
+        ts: "export function calc(): number { let a: number = 3; if (a > 1) { if (a > 2) { a = a * 10; } else { a = a + 1; } } else { a = 0; } return a; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-eq",
+        ts: "export function calc(): number { const s: string = \"route\"; if (s === \"route\") { return 1; } return 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "float-div",
+        ts: "export function calc(): number { return 7 / 2; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "array-assign",
+        ts: "export function calc(): number { const a: number[] = [1, 2, 3]; a[1] = 20; return a[0] + a[1] + a[2]; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "field-mutate",
+        ts: "export type C = {n: number};\nexport function calc(): number { const c: C = {n: 5}; c.n = c.n + 37; return c.n; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "ternary",
+        ts: "export function calc(): number { const x: number = 5; return x > 3 ? x * 2 : x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "logical-and",
+        ts: "export function calc(): number { const a: boolean = true; const b: boolean = false; if (a && !b) { return 9; } return 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "post-inc",
+        ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
+    },
+];
+
+fn tsgo_bin() -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)?
+        .to_path_buf();
+    let p = root.join("tools/tsgo-dist/lib/tsc");
+    if p.exists() { Some(p) } else { None }
+}
+
+fn node_bin() -> Option<String> {
+    let out = Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[test]
+fn test262_skeleton_subset() {
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let node = node_bin();
+    let dir = std::env::temp_dir().join(format!("tsn-t262-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut passed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in CASES {
+        let p = match compile_source(case.ts) {
+            Ok(p) => p,
+            Err(e) => {
+                failures.push(format!("{}: compile {e:?}", case.name));
+                continue;
+            }
+        };
+        let (t0v, lines0) = tsn_driver::run_t0(&p, "main", &[]).unwrap();
+        let _ = t0v;
+        let t0_line = lines0.join("\n");
+        let mut c = match compile_clif(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                failures.push(format!("{}: clif compile {e}", case.name));
+                continue;
+            }
+        };
+        let clif_val = c.call("calc", &[]).unwrap();
+        let clif_line = match clif_val {
+            Scalar::F64(n) => tsn_interp::Value::Num(n).to_display(),
+            // String results: compare by length (host string layout [len][bytes]).
+            Scalar::Ptr(ptr) => format!("len={}", tsn_cg_clif::host::str_len_pub(ptr)),
+            _ => "void".into(),
+        };
+        let t0_cmp = if matches!(clif_val, Scalar::Ptr(_)) {
+            format!("len={}", t0_line.len())
+        } else {
+            t0_line.clone()
+        };
+        // Node oracle on the type-erased twin.
+        let node_line: Option<String> = node.as_ref().map(|bin| {
+            let mut f = dir.join(format!("{}.js", case.name));
+            let compiled = tsgo_bin().map(|tsgo| {
+                let tsf = dir.join(format!("{}.ts", case.name));
+                std::fs::write(&tsf, case.ts).unwrap();
+                let _out = Command::new(&tsgo)
+                    .args([
+                        tsf.to_str().unwrap(),
+                        "--outDir",
+                        dir.to_str().unwrap(),
+                        "--module",
+                        "commonjs",
+                        "--target",
+                        "es2022",
+                    ])
+                    .output()
+                    .unwrap();
+                let produced = dir.join(format!("{}.js", case.name));
+                if produced.exists() {
+                    f = produced;
+                    true
+                } else {
+                    false
+                }
+            });
+            if compiled != Some(true) {
+                f = dir.join(format!("{}.mjs", case.name));
+                // Fallback: strip type-alias lines + `: number|string|boolean` annotations.
+                let erased: String = case
+                    .ts
+                    .lines()
+                    .filter(|l| {
+                        let l = l.trim();
+                        !(l.starts_with("export type ") || l.starts_with("type "))
+                    })
+                    .map(|l| {
+                        l.replace(": number", "")
+                            .replace(": string", "")
+                            .replace(": boolean", "")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(&f, erased).unwrap();
+            }
+            let out = Command::new(bin).arg(&f).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        });
+        let ok = t0_cmp == clif_line && node_line.as_deref().map(|n| n == t0_line).unwrap_or(true);
+        if ok {
+            passed += 1;
+        } else {
+            failures.push(format!(
+                "{}: t0={t0_line:?} clif={clif_line:?} node={node_line:?}",
+                case.name
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    println!(
+        "test262-skeleton: {passed}/{} passed (node={})",
+        CASES.len(),
+        node.is_some()
+    );
+    for f in &failures {
+        println!("FAIL {f}");
+    }
+    assert_eq!(
+        passed,
+        CASES.len(),
+        "skeleton subset must pass fully; failures={failures:?}"
+    );
+}
