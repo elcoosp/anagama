@@ -638,6 +638,18 @@
       "value": "fib(22) best-of-5: D0 26.2-26.9ms/call, D1(Cranelift) 10.6ms/call, ratio ~2.5x (macOS arm64, locals-array D1 v0)",
       "unit": "ms/call",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_timing_evidence (prints TIMING, not a gate)"
+    },
+    {
+      "name": "d1_checked_get_strings_loop",
+      "value": "B3 checked get: string-element arrays (ArrStr) and loop-carried gets verified on RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_strings + d1_checked_get_loop (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "wasm_slot_offset_audit",
+      "value": "LOAD_SLOT/STORE_SLOT scale aux*8 via memarg offset (verified by code inspection + field-2 readback regression = 62)",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs object_field2_under_wasmtime; crates/tsn-cg-patch/src/wasm.rs LOAD_SLOT/STORE_SLOT arms"
     }
   ],
   "perf": {

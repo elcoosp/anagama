@@ -1636,6 +1636,47 @@ mod wasm_array_tests {
         let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
         assert_eq!(f.call(&mut store, ()).unwrap(), 60.0);
     }
+
+    // Slot-offset audit regression: LOAD_SLOT/STORE_SLOT scale aux by 8
+    // via the memarg offset; field 2 readback catches scale mistakes.
+    #[test]
+    fn object_field2_under_wasmtime() {
+        let src = "export type P = {x: number, y: number, z: number};\nexport function f(): number { const o: P = {x: 10, y: 20, z: 30}; o.y = o.y + 2; return o.x + o.y + o.z; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_obj",
+                |mut caller: wasmtime::Caller<'_, u32>, n: i32| -> i32 {
+                    let ptr = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8;
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_arr",
+                |mut caller: wasmtime::Caller<'_, u32>, n: i32| -> i32 {
+                    let ptr = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8 + 8;
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, 8192u32);
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 62.0);
+    }
 }
 
 #[cfg(all(test, feature = "wasm-e2e"))]

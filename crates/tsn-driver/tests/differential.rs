@@ -653,6 +653,27 @@ fn d1_executes_on_wasm() {
         printed.lock().unwrap().as_str(),
         "10\nundefined\nundefined\n"
     );
+
+    // String-element checked get on wasm (ArrStr).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [\"hi\", \"yo\"]; console.log(a[1]); console.log(a[2]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "yo\nundefined\n");
+
+    // Loop-carried checked gets on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20, 30]; for (let i = 0; i < 5; i++) { console.log(a[i]); } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(
+        printed.lock().unwrap().as_str(),
+        "10\n20\n30\nundefined\nundefined\n"
+    );
 }
 
 #[test]
