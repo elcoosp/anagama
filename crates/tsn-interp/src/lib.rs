@@ -128,7 +128,9 @@ impl<'m> Vm<'m> {
     /// (arrays, closures, legacy objects) live in a side table keyed by
     /// (cage ref, field index) and are read back transparently.
     pub fn with_rt(mut self) -> Self {
-        let heap = Rc::new(RefCell::new(tsn_rt::RtHeap::new()));
+        let mut h = tsn_rt::RtHeap::new();
+        h.enable_gc();
+        let heap = Rc::new(RefCell::new(h));
         let mut layouts = HashMap::new();
         {
             let mut h = heap.borrow_mut();

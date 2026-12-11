@@ -24,11 +24,27 @@ fn funcref() -> ValType {
     ValType::Ref(RefType::FUNCREF)
 }
 
+fn resolve_alias(aliases: &HashMap<u32, u32>, mut v: u32) -> u32 {
+    let mut guard = 0;
+    while let Some(n) = aliases.get(&v) {
+        v = *n;
+        guard += 1;
+        if guard > 1000 {
+            break;
+        }
+    }
+    v
+}
+
 struct FnCtx {
     locals: HashMap<u32, u32>,
     local_tys: Vec<ValType>,
     next_local: u32,
     pc_local: Option<u32>,
+    /// ALLOC_ARR dst value id -> funcref table base offset (witness tables).
+    table_bases: HashMap<u32, u32>,
+    /// Value-id aliasing through block params: param id -> origin alloc id.
+    aliases: HashMap<u32, u32>,
 }
 
 impl FnCtx {
@@ -47,6 +63,8 @@ impl FnCtx {
 struct Emitter<'m> {
     module: &'m LirModule,
     str_offsets: HashMap<(String, u32), u32>,
+    fn_table_bases: HashMap<(usize, u32), u32>,
+    table_slots_total: u32,
     types: Vec<(Vec<ValType>, Vec<ValType>)>,
     type_map: HashMap<(Vec<ValType>, Vec<ValType>), u32>,
     imports: Vec<(String, String, u32)>, // (module, name, type_idx)
@@ -63,6 +81,8 @@ pub fn compile_wasm(module: &LirModule) -> Result<Vec<u8>, String> {
         import_map: HashMap::new(),
         defined_funcs: Vec::new(),
         str_offsets: HashMap::new(),
+        fn_table_bases: HashMap::new(),
+        table_slots_total: 0,
     };
     e.run()
 }
@@ -199,6 +219,41 @@ impl<'m> Emitter<'m> {
             self.defined_funcs
                 .push(n_imports + self.defined_funcs.len() as u32);
         }
+        // Funcref-table prescan: ALLOC_ARR sites storing CONST_FN values
+        // become regions of the wasm funcref table past the defined funcs.
+        {
+            let mut cursor = self.defined_funcs.len() as u32;
+            for (fi, f) in self.module.functions.iter().enumerate() {
+                let mut const_fn_dsts: std::collections::HashSet<u32> =
+                    std::collections::HashSet::new();
+                let mut alloc_sizes: HashMap<u32, u32> = HashMap::new();
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        if inst.op == op::CONST_FN {
+                            const_fn_dsts.insert(inst.dst);
+                        }
+                        if inst.op == op::ALLOC_ARR {
+                            alloc_sizes.insert(inst.dst, inst.aux);
+                        }
+                    }
+                }
+                let mut seen: Vec<u32> = Vec::new();
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        if inst.op == op::STORE_ARR
+                            && const_fn_dsts.contains(&inst.c)
+                            && !seen.contains(&inst.a)
+                        {
+                            seen.push(inst.a);
+                            let count = alloc_sizes.get(&inst.a).copied().unwrap_or(0);
+                            self.fn_table_bases.insert((fi, inst.a), cursor);
+                            cursor += count;
+                        }
+                    }
+                }
+            }
+            self.table_slots_total = cursor;
+        }
         let mut module = Module::new();
         // types
         let mut types = TypeSection::new();
@@ -223,23 +278,12 @@ impl<'m> Emitter<'m> {
             let mut tables = TableSection::new();
             tables.table(TableType {
                 element_type: RefType::FUNCREF,
-                minimum: self.module.functions.len() as u64,
+                minimum: self.table_slots_total.max(self.defined_funcs.len() as u32) as u64,
                 maximum: None,
                 table64: false,
                 shared: false,
             });
             module.section(&tables);
-            // active segment initializes table with defined funcs; declarative
-            // segment legalizes ref.func references to them.
-            let mut elems = ElementSection::new();
-            let items: Vec<u32> = self.defined_funcs.clone();
-            elems.active(
-                Some(0),
-                &ConstExpr::i32_const(0),
-                Elements::Functions(std::borrow::Cow::Borrowed(&items)),
-            );
-            elems.declared(Elements::Functions(std::borrow::Cow::Borrowed(&items)));
-            module.section(&elems);
         }
         // memory (always present in v0 breadth: strings + allocs live here)
         let mut memories = MemorySection::new();
@@ -258,6 +302,20 @@ impl<'m> Emitter<'m> {
             exports.export(&f.name, ExportKind::Func, self.defined_funcs[i]);
         }
         module.section(&exports);
+        if !call_indirect_sigs.is_empty() {
+            // active segment initializes table with defined funcs; declarative
+            // segment legalizes ref.func references to them.
+            // (Section order: export(7) < element(9) < code(10).)
+            let mut elems = ElementSection::new();
+            let items: Vec<u32> = self.defined_funcs.clone();
+            elems.active(
+                Some(0),
+                &ConstExpr::i32_const(0),
+                Elements::Functions(std::borrow::Cow::Borrowed(&items)),
+            );
+            elems.declared(Elements::Functions(std::borrow::Cow::Borrowed(&items)));
+            module.section(&elems);
+        }
         // code
         let mut codes = CodeSection::new();
         for (fi, f) in self.module.functions.iter().enumerate() {
@@ -291,11 +349,51 @@ impl<'m> Emitter<'m> {
     }
 
     fn emit_function(&mut self, f: &LirFunction, _fi: usize) -> Result<Function, String> {
+        let table_bases: HashMap<u32, u32> = self
+            .fn_table_bases
+            .iter()
+            .filter(|((fi, _), _)| *fi == _fi)
+            .map(|((_, dst), base)| (*dst, *base))
+            .collect();
+        // Alias resolution: block params that receive an alloc dst (possibly
+        // through chains) resolve back to the alloc dst for table lookup.
+        let mut aliases: HashMap<u32, u32> = HashMap::new();
+        for b in &f.blocks {
+            match &b.term {
+                LTerm::Branch { block, args } => {
+                    let tb = &f.blocks[*block];
+                    for (pid, a) in tb.param_ids.iter().zip(args.iter()) {
+                        if pid != a {
+                            aliases.entry(*pid).or_insert(*a);
+                        }
+                    }
+                }
+                LTerm::CondBranch {
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                    ..
+                } => {
+                    for (blk, args) in [(then_block, then_args), (else_block, else_args)] {
+                        let tb = &f.blocks[*blk];
+                        for (pid, a) in tb.param_ids.iter().zip(args.iter()) {
+                            if pid != a {
+                                aliases.entry(*pid).or_insert(*a);
+                            }
+                        }
+                    }
+                }
+                LTerm::Return(_) => {}
+            };
+        }
         let mut ctx = FnCtx {
             locals: HashMap::new(),
             local_tys: Vec::new(),
             next_local: f.params.len() as u32,
             pc_local: None,
+            table_bases,
+            aliases,
         };
         for (i, t) in f.params.iter().enumerate() {
             ctx.locals.insert(i as u32, i as u32);
@@ -311,6 +409,8 @@ impl<'m> Emitter<'m> {
         for b in &f.blocks {
             for inst in &b.insts {
                 if inst.dst != u32::MAX {
+                    // CONST_FN values are funcrefs (for table.set); witness-table
+                    // LOAD_ARR results stay i64 table indices (for call_indirect).
                     let ty = if inst.op == op::CONST_FN {
                         funcref()
                     } else {
@@ -597,28 +697,40 @@ impl<'m> Emitter<'m> {
                 insts.extend([Instruction::RefFunc(gidx)]);
                 set_dst!();
             }
-            op::CALL | op::CALL_INDIRECT => {
+            op::CALL => {
                 let start = inst.imm as usize;
                 for a in &f.arg_pool[start..start + inst.c as usize] {
                     insts.extend([get!(*a)]);
                 }
-                if inst.op == op::CALL {
-                    insts.extend([Instruction::Call(self.defined_funcs[inst.aux as usize])]);
-                } else {
-                    let callee = &self.module.functions[inst.aux as usize];
-                    let (_, _, t) = self.sig_ty(callee);
-                    insts.extend([
-                        get!(inst.a),
-                        Instruction::CallIndirect {
-                            type_index: t,
-                            table_index: 0,
-                        },
-                    ]);
-                    // NOTE: args must precede funcref on stack for call_indirect:
-                    // wasm-encoder emits in sequence; stack order above has args pushed
-                    // before funcref — call_indirect expects funcref last. Reorder handled
-                    // by emitting get(fnptr) BEFORE args would be needed; see fix below.
+                insts.extend([Instruction::Call(self.defined_funcs[inst.aux as usize])]);
+                if inst.dst != u32::MAX {
+                    set_dst!();
                 }
+            }
+            op::CALL_INDIRECT => {
+                // LIR fnptr is an i64 table index (CONST_FN_TABLE slot or
+                // witness LOAD_ARR). wasm call_indirect wants args then an
+                // i32 index on top of the stack.
+                if ctx.local_tys.get(ctx.locals[&inst.a] as usize).copied() == Some(funcref()) {
+                    return Err(
+                        "wasm v0: direct funcref CALL_INDIRECT unsupported (use witness table index)"
+                            .into(),
+                    );
+                }
+                let start = inst.imm as usize;
+                for a in &f.arg_pool[start..start + inst.c as usize] {
+                    insts.extend([get!(*a)]);
+                }
+                let callee = &self.module.functions[inst.aux as usize];
+                let (_, _, t) = self.sig_ty(callee);
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::CallIndirect {
+                        type_index: t,
+                        table_index: 0,
+                    },
+                ]);
                 if inst.dst != u32::MAX {
                     set_dst!();
                 }
@@ -661,6 +773,15 @@ impl<'m> Emitter<'m> {
                     Instruction::Call(self.import_map["tsn_print_str"]),
                 ]);
             }
+            op::ALLOC_ARR if ctx.table_bases.contains_key(&inst.dst) => {
+                // Funcref witness table: value is the static table base index.
+                let base = ctx.table_bases[&inst.dst];
+                insts.extend([
+                    Instruction::I32Const(base as i32),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
             op::ALLOC_OBJ | op::ALLOC_ARR => {
                 let name = if inst.op == op::ALLOC_OBJ {
                     "tsn_alloc_obj"
@@ -689,6 +810,9 @@ impl<'m> Emitter<'m> {
                 set_dst!();
             }
             op::STORE_SLOT => {
+                if ctx.local_tys.get(ctx.locals[&inst.b] as usize).copied() == Some(funcref()) {
+                    return Err("wasm v0: funcref stored in object slot unsupported".into());
+                }
                 insts.extend([get!(inst.a), Instruction::I32WrapI64, get!(inst.b)]);
                 let memarg = MemArg {
                     offset: (inst.aux as u64) * 8,
@@ -701,6 +825,25 @@ impl<'m> Emitter<'m> {
                     Some(ValType::F64) => insts.extend([Instruction::F64Store(memarg)]),
                     _ => insts.extend([Instruction::I64Store(memarg)]),
                 }
+            }
+            op::LOAD_ARR
+                if ctx
+                    .table_bases
+                    .contains_key(&resolve_alias(&ctx.aliases, inst.a)) =>
+            {
+                // Result is the i64 table index (base + idx), matching the
+                // LIR fnptr representation used by RefVm/Cranelift and by
+                // CALL_INDIRECT above. The table itself is populated by the
+                // STORE_ARR table arm (table.set of ref.func values).
+                let base = ctx.table_bases[&resolve_alias(&ctx.aliases, inst.a)];
+                insts.extend([
+                    Instruction::I32Const(base as i32),
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    Instruction::I32Add,
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
             }
             op::LOAD_ARR => {
                 insts.extend([
@@ -722,6 +865,21 @@ impl<'m> Emitter<'m> {
                     _ => insts.extend([Instruction::I64Load(memarg)]),
                 }
                 set_dst!();
+            }
+            op::STORE_ARR
+                if ctx
+                    .table_bases
+                    .contains_key(&resolve_alias(&ctx.aliases, inst.a)) =>
+            {
+                let base = ctx.table_bases[&resolve_alias(&ctx.aliases, inst.a)];
+                insts.extend([
+                    Instruction::I32Const(base as i32),
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    Instruction::I32Add,
+                    get!(inst.c),
+                    Instruction::TableSet(0),
+                ]);
             }
             op::STORE_ARR => {
                 insts.extend([
@@ -1066,5 +1224,133 @@ mod wasm_e2e_tests {
             "read_file output missing: {out:?}"
         );
         let _ = harness_linker;
+    }
+}
+
+#[cfg(all(test, feature = "wasm-e2e"))]
+mod wasm_witness_tests {
+    use super::wasm_e2e_tests::Harness;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn witness_table_under_wasmtime() {
+        let mut m = tsn_lir::witness_demo::witness_module();
+        // bench_existential stores funcrefs in object slots: unsupported in
+        // wasm v0 (explicit Err) — exclude it from this module instance.
+        m.functions.retain(|f| f.name != "bench_existential");
+        let bytes = super::compile_wasm(&m).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        for import in module.imports() {
+            let name = import.name().to_string();
+            match name.as_str() {
+                "tsn_print_num" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |_c: wasmtime::Caller<'_, Harness>, _x: f64| {},
+                        )
+                        .unwrap();
+                }
+                "tsn_print_bool" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |_c: wasmtime::Caller<'_, Harness>, _x: i32| {},
+                        )
+                        .unwrap();
+                }
+                "tsn_print_str" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |_c: wasmtime::Caller<'_, Harness>, _p: i32| {},
+                        )
+                        .unwrap();
+                }
+                "tsn_alloc_obj" | "tsn_alloc_arr" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, n: i32| -> i32 {
+                                let ptr = caller.data().bump;
+                                caller.data_mut().bump += (n as u32) * 8 + 8;
+                                ptr as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_rem_f" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a % b)
+                        .unwrap();
+                }
+                "tsn_now_ms" => {
+                    linker.func_wrap("tsn", name.as_str(), || 42i64).unwrap();
+                }
+                "tsn_random_f64" => {
+                    linker.func_wrap("tsn", name.as_str(), || 0.5f64).unwrap();
+                }
+                "tsn_read_file" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |_c: wasmtime::Caller<'_, Harness>, _p: i32| -> i32 { 0 },
+                        )
+                        .unwrap();
+                }
+                n if n.starts_with("tsn_math_") => {
+                    let kind = tsn_std::IntrinsicKind::from_code(
+                        [
+                            "tsn_math_abs",
+                            "tsn_math_floor",
+                            "tsn_math_ceil",
+                            "tsn_math_sqrt",
+                            "tsn_math_min",
+                            "tsn_math_max",
+                            "tsn_math_imul",
+                        ]
+                        .iter()
+                        .position(|x| *x == n)
+                        .unwrap() as u8,
+                    )
+                    .unwrap();
+                    if kind.arity() == 1 {
+                        linker
+                            .func_wrap("tsn", n, move |a: f64| tsn_std::eval(kind, &[a]))
+                            .unwrap();
+                    } else {
+                        linker
+                            .func_wrap("tsn", n, move |a: f64, b: f64| tsn_std::eval(kind, &[a, b]))
+                            .unwrap();
+                    }
+                }
+                other => panic!("unexpected import {other}"),
+            }
+        }
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Harness {
+                bump: 8192,
+                out: Arc::new(Mutex::new(String::new())),
+                files: HashMap::new(),
+            },
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let witness = instance
+            .get_typed_func::<(), f64>(&mut store, "bench_witness")
+            .unwrap();
+        assert_eq!(witness.call(&mut store, ()).unwrap(), 180000.0);
+        let direct = instance
+            .get_typed_func::<(), f64>(&mut store, "bench_direct")
+            .unwrap();
+        assert_eq!(direct.call(&mut store, ()).unwrap(), 420000.0);
     }
 }

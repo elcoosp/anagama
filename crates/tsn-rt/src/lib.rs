@@ -78,6 +78,8 @@ pub struct RtHeap {
     allocs: Vec<CageRef>,
     mark_gen: u16,
     remembered: Vec<CageRef>,
+    gc: Option<tsn_gc::GcHeap>,
+    gc_of: std::collections::HashMap<CageRef, tsn_gc::Handle>,
 }
 
 impl Default for RtHeap {
@@ -96,6 +98,8 @@ impl RtHeap {
             allocs: Vec::new(),
             mark_gen: 1,
             remembered: Vec::new(),
+            gc: None,
+            gc_of: std::collections::HashMap::new(),
         }
     }
 
@@ -116,6 +120,19 @@ impl RtHeap {
     }
 
     /// Allocate an object with zeroed slots; returns its caged ref.
+    /// Enable tsn-gc-backed liveness: every arena object also gets a gc
+    /// slot; collect/collect_young take liveness from the gc heap after
+    /// mirroring Ptr writes through its barrier.
+    pub fn enable_gc(&mut self) {
+        if self.gc.is_none() {
+            self.gc = Some(tsn_gc::GcHeap::new());
+        }
+    }
+
+    pub fn gc_enabled(&self) -> bool {
+        self.gc.is_some()
+    }
+
     pub fn alloc_obj(&mut self, layout_id: u32) -> CageRef {
         let desc = self
             .layouts
@@ -128,6 +145,14 @@ impl RtHeap {
         self.arena
             .resize(self.arena.len() + desc.fields.len() * 8, 0);
         self.allocs.push(off);
+        if let Some(g) = self.gc.as_mut() {
+            let n = desc.fields.len();
+            let gh = g.alloc(tsn_gc::ObjData::Fields(vec![
+                tsn_gc::SlotVal::Scalar(0.0);
+                n
+            ]));
+            self.gc_of.insert(off, gh);
+        }
         off
     }
 
@@ -165,6 +190,15 @@ impl RtHeap {
     }
     pub fn set_ref(&mut self, obj: CageRef, idx: usize, target: CageRef) {
         self.barrier_check(obj, target);
+        if self.gc.is_some()
+            && let (Some(ph), Some(ch)) = (
+                self.gc_of.get(&obj).copied(),
+                self.gc_of.get(&target).copied(),
+            )
+            && let Some(g) = self.gc.as_mut()
+        {
+            g.set_field(ph, idx, tsn_gc::SlotVal::Ref(ch));
+        }
         self.set_slot(obj, idx, target as u64);
     }
     pub fn get_ref(&self, obj: CageRef, idx: usize) -> CageRef {
@@ -189,6 +223,15 @@ impl RtHeap {
         let abi = self.layout(lid).map(|d| d.fields[idx].abi);
         if abi == Some(tsn_repr::Abi::Ptr) {
             self.barrier_check(obj, val as u32);
+            if self.gc.is_some()
+                && let (Some(ph), Some(ch)) = (
+                    self.gc_of.get(&obj).copied(),
+                    self.gc_of.get(&(val as u32)).copied(),
+                )
+                && let Some(g) = self.gc.as_mut()
+            {
+                g.set_field(ph, idx, tsn_gc::SlotVal::Ref(ch));
+            }
         }
         self.set_slot(obj, idx, val);
         true
@@ -266,6 +309,30 @@ impl RtHeap {
     /// not reclaimed in this slice — bump allocation continues after them).
     /// Returns (marked, freed).
     pub fn collect(&mut self, roots: &[CageRef]) -> (usize, usize) {
+        if self.gc.is_some() {
+            let groot: Vec<tsn_gc::Handle> = roots
+                .iter()
+                .filter_map(|r| self.gc_of.get(r).copied())
+                .collect();
+            let (marked, _fy, _fo) = {
+                let g = self.gc.as_mut().unwrap();
+                let s = g.collect(&groot);
+                (s.marked, s.freed_young, s.freed_old)
+            };
+            let mut freed = 0usize;
+            for a in self.allocs.clone() {
+                let was_dead = self.is_dead(a);
+                if let Some(gh) = self.gc_of.get(&a).copied()
+                    && !self.gc.as_ref().unwrap().is_alive(gh)
+                    && !was_dead
+                {
+                    self.set_dead(a);
+                    freed += 1;
+                }
+            }
+            self.remembered.clear();
+            return (marked, freed);
+        }
         self.mark_gen = self.mark_gen.wrapping_add(1);
         let stamp = self.mark_gen;
         let mut marked = 0usize;
@@ -286,6 +353,27 @@ impl RtHeap {
     /// Nursery collection: marks from roots + remembered-set parents,
     /// frees only young garbage, tenures survivors aged >= 2.
     pub fn collect_young(&mut self, roots: &[CageRef]) -> (usize, usize, usize) {
+        if self.gc.is_some() {
+            let groot: Vec<tsn_gc::Handle> = roots
+                .iter()
+                .filter_map(|r| self.gc_of.get(r).copied())
+                .collect();
+            let (marked, freed_y, tenured) = {
+                let s = self.gc.as_mut().unwrap().collect_young(&groot);
+                (s.marked, s.freed_young, s.tenured)
+            };
+            for a in self.allocs.clone() {
+                if let Some(gh) = self.gc_of.get(&a).copied() {
+                    let g = self.gc.as_ref().unwrap().generation_of(gh);
+                    self.set_generation(a, g);
+                    if !self.gc.as_ref().unwrap().is_alive(gh) {
+                        self.set_dead(a);
+                    }
+                }
+            }
+            self.remembered.clear();
+            return (marked, freed_y, tenured);
+        }
         self.mark_gen = self.mark_gen.wrapping_add(1);
         let stamp = self.mark_gen;
         let mut marked = 0usize;
@@ -489,6 +577,48 @@ mod young_tests {
         let garbage = h.alloc_obj(lid);
         let (_m2, freed2, _) = h.collect_young(&[parent]);
         assert!(h.is_dead(garbage));
+        assert_eq!(freed2, 1);
+        assert!(!h.is_dead(child));
+    }
+}
+
+#[cfg(test)]
+mod gc_backed_tests {
+    use super::*;
+    use tsn_repr::Abi;
+
+    #[test]
+    fn gc_backed_collect_young_keeps_cross_gen_child() {
+        let mut h = RtHeap::new();
+        h.enable_gc();
+        let next = h.strings.intern("next");
+        let lid = h.intern_layout(LayoutDesc {
+            fields: vec![FieldDesc {
+                name_id: next,
+                abi: Abi::Ptr,
+            }],
+        });
+        let parent = h.alloc_obj(lid);
+        h.collect_young(&[parent]);
+        h.collect_young(&[parent]);
+        assert_eq!(
+            h.generation_of(parent),
+            1,
+            "parent tenured in gc generations copied to rt header"
+        );
+        let child = h.alloc_obj(lid);
+        h.set_ref(parent, 0, child);
+        let (_m, freed, _t) = h.collect_young(&[parent]);
+        assert!(
+            !h.is_dead(child),
+            "gc remembered edge keeps cross-gen child alive (freed={freed})"
+        );
+        let garbage = h.alloc_obj(lid);
+        let (_m2, freed2, _) = h.collect_young(&[parent]);
+        assert!(
+            h.is_dead(garbage),
+            "unrooted young garbage collected via gc"
+        );
         assert_eq!(freed2, 1);
         assert!(!h.is_dead(child));
     }

@@ -378,6 +378,12 @@ fn native_link(obj_path: &str, outdir: &str, stem: &str) -> Result<u64, String> 
         &format!("link-arg={obj_path}"),
         "-C",
         &format!("link-arg={}", archive.display()),
+        // Ship like other release artifacts: optimized + symbol-stripped.
+        // (ADR-24 full-runtime tier is measured on the shipped binary.)
+        "-C",
+        "opt-level=3",
+        "-C",
+        "strip=symbols",
         "-o",
         &out_bin,
         "--edition",

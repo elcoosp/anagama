@@ -374,6 +374,24 @@
       "value": "hello+objects+read_file run under wasmtime with harness imports",
       "unit": "bool",
       "source": "test:crates/tsn-cg-patch/src/wasm.rs hello_and_objects_under_wasmtime"
+    },
+    {
+      "name": "wasm_witness_table_wasmtime",
+      "value": "bench_witness=180000 bench_direct=420000 under wasmtime (funcref table + call_indirect)",
+      "unit": "value",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs witness_table_under_wasmtime"
+    },
+    {
+      "name": "gc_backed_rt_collect_young",
+      "value": "gc-backed RtHeap: cross-gen child kept via remembered edge, young garbage freed, tenuring synced to rt headers",
+      "unit": "bool",
+      "source": "test:crates/tsn-rt/src/lib.rs gc_backed_collect_young_keeps_cross_gen_child"
+    },
+    {
+      "name": "release_native_hello_size",
+      "value": "513304 bytes unstripped; 376912 bytes shipped (opt-level=3 strip=symbols via native_link)",
+      "unit": "bytes",
+      "source": "native_link rustc args in crates/tsn-driver/src/main.rs; measured 2026-12-11 macOS arm64 (ADR-24 full-runtime tier <=500KB)"
     }
   ],
   "perf": {

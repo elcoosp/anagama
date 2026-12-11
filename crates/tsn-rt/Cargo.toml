@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+tsn-gc = { path = "../tsn-gc" }
 tsn-repr = { path = "../tsn-repr" }
 
 [dev-dependencies]

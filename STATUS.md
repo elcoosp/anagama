@@ -1,6 +1,6 @@
 ---
-milestone: tsn-cg-wasm emitter + gc-into-RtHeap + full-repo verification
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0]
+milestone: wasm witness tables + GcHeap into interp rt-mode + release smoke/native size tier
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -311,14 +311,42 @@ here), self-host gate, wasm memory/strings subset.
     -> Cranelift/RefVm. fib(20)=6765 both paths; strings/objects/prints/
     try are explicit Errs (documented subset).
 
+## Batch H rows landed this session
+
+40. **wasm witness/table execution**: funcref tables in the wasm emitter
+    (witness ALLOC_ARR regions past the defined funcs, table.set of
+    ref.func values, i64-index LOAD_ARR, CALL_INDIRECT with wrapped index).
+    bench_witness=180000 and bench_direct=420000 execute under wasmtime.
+    bench_existential (funcrefs in object slots) remains an explicit Err
+    in wasm v0 and is excluded from the executed module instance.
+41. **GcHeap into interp rt-mode**: `with_rt()` enables tsn-gc inside
+    RtHeap; allocs mirror gc slots, Ptr writes mirror gc edges via the
+    barrier, collect/collect_young take liveness from the gc heap and sync
+    generations/dead flags back to rt headers. Roots are gathered at the
+    `collect_rt` call boundary over ObjRt/Arr/Obj values. Known slice
+    limit: interp side-table (non-scalar) values are rooted by the walker
+    but not themselves gc-traced slots.
+42. **Release binary smoke**: `cargo build --release --workspace` green;
+    release driver `tsn` is 5,293,168 bytes (4,469,440 stripped).
+    Native hello from the release driver: **513,304 bytes unstripped**
+    (2.6% over the ADR-24 full-runtime <=500 KB tier; byte-identical to
+    the Batch A measurement), **376,912 bytes as now shipped**
+    (`native_link` passes `-C opt-level=3 -C strip=symbols`; output
+    verified: "hello, kiln\n42"). The hello-no-runtime <=50 KB stub tier
+    is not yet separable (host shim always linked) — recorded, not claimed.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **wasm witness/table execution**: funcref tables in the wasm emitter
-   (ALLOC_ARR of funcrefs + CALL_INDIRECT) under wasmtime.
-2. **GcHeap into interp rt-mode**: route rt allocations through tsn-gc
-   slots with root sets at call boundaries (replace dead-flag sweep).
-3. **Release binary smoke**: `cargo build --release` workspace + native
-   hello binary from release driver; record sizes vs ADR-24 tiers.
+1. **wasm existential slots**: typed funcref storage for STORE_SLOT/
+   LOAD_SLOT of CONST_FN-sourced values (bench_existential under
+   wasmtime), or an explicit typed-ref table representation.
+2. **D1 breadth slice**: D1 lowering for strings/objects subset already
+   in D0 (const str, print) via LIR strings + host print, differential
+   vs D0+Node; closure/try remain explicit Errs until designed.
+3. **tsn build wasm artifact**: `tsn build --wasm` emitting a .wasm file
+   via the cg-patch emitter (host imports declared, no wasmtime needed
+   to produce the artifact), smoke-executed under wasmtime in tests.
+
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -344,6 +372,14 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch H landed (continuation "until everything implemented"):
+  wasm funcref witness tables execute under wasmtime (call_indirect on
+  i64 table indices; existential slots still explicit Err); tsn-gc is the
+  liveness authority inside RtHeap for interp rt-mode (roots at collect_rt);
+  release workspace builds clean and native_link now ships stripped/
+  optimized (hello 376,912 B vs ADR-24 <=500 KB full-runtime tier;
+  unstripped 513,304 B recorded).
 
 - 2026-12-11 Batch G landed (continuation "until everything implemented"):
   T0 defaults to RtHeap objects (differential stays 200/200); wasm emitter

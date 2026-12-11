@@ -2467,6 +2467,7 @@ dependencies = [
 name = "tsn-rt"
 version = "0.1.0"
 dependencies = [
+ "tsn-gc",
  "tsn-interp",
  "tsn-lower",
  "tsn-repr",

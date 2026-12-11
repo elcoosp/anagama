@@ -27,6 +27,7 @@ pub enum ObjData {
     Fields(Vec<SlotVal>),
 }
 
+#[derive(Debug)]
 struct Slot {
     mark: u32,
     generation: u8, // 0 young, 1 old
@@ -42,8 +43,10 @@ pub struct CollectStats {
     pub freed_old: usize,
     pub remaining: usize,
     pub remembered_edges: usize,
+    pub tenured: usize,
 }
 
+#[derive(Debug)]
 pub struct GcHeap {
     slots: Vec<Slot>,
     free_list: Vec<u32>,
@@ -102,6 +105,17 @@ impl GcHeap {
 
     pub fn is_alive(&self, h: Handle) -> bool {
         self.get(h).is_some()
+    }
+
+    pub fn generation_of(&self, h: Handle) -> u8 {
+        if h.0 == 0 {
+            return 0;
+        }
+        self.slots
+            .get((h.0 - 1) as usize)
+            .filter(|s| s.alive)
+            .map(|s| s.generation)
+            .unwrap_or(0)
     }
 
     pub fn live_count(&self) -> usize {
@@ -200,6 +214,7 @@ impl GcHeap {
                     slot.age += 1;
                     if slot.age >= 2 {
                         slot.generation = 1;
+                        stats.tenured += 1;
                     }
                 }
             } else if full || slot.generation == 0 {
