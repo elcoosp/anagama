@@ -669,12 +669,72 @@ pub enum PromotionAttempt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum PromotionOutcome {
+    /// Entry compiled through the sealed pipeline (types present, all
+    /// functions sealable after classification).
+    Promoted { types: PathBuf, sealed_fns: usize },
+    /// Logged attempt failed; package stays at its current rung.
+    StayDynamic { reason: String },
+}
+
+/// Execute a logged promotion attempt (Q2 row): parse the resolved entry,
+/// classify with tsn-seal, and lower through the sealed pipeline when
+/// every function is S/G. Never executes untrusted code — compile only.
+pub fn attempt_promotion(r: &Resolved, types: &Path) -> PromotionOutcome {
+    let src = match std::fs::read_to_string(&r.path) {
+        Ok(s) => s,
+        Err(e) => {
+            return PromotionOutcome::StayDynamic {
+                reason: format!("unreadable entry: {e}"),
+            };
+        }
+    };
+    let outcome = tsn_syntax::parse_source(&src);
+    let hard: Vec<&String> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    if !hard.is_empty() {
+        return PromotionOutcome::StayDynamic {
+            reason: format!("parse: {}", hard[0]),
+        };
+    }
+    let placements = tsn_seal::classify(&outcome.module);
+    if placements.iter().any(|p| p.rung == tsn_seal::Rung::Dynamic) {
+        let dyn_fns: Vec<&str> = placements
+            .iter()
+            .filter(|p| p.rung == tsn_seal::Rung::Dynamic)
+            .map(|p| p.function.as_str())
+            .collect();
+        return PromotionOutcome::StayDynamic {
+            reason: format!(
+                "implicit types in entry (dynamic rung): {}",
+                dyn_fns.join(",")
+            ),
+        };
+    }
+    let resolved_types = tsn_types::from_syntax(&outcome.module, "tsn-npm:promotion");
+    match tsn_lower::lower_module(&outcome.module, &resolved_types) {
+        Ok(_) => PromotionOutcome::Promoted {
+            types: types.to_path_buf(),
+            sealed_fns: placements.len(),
+        },
+        Err(es) => PromotionOutcome::StayDynamic {
+            reason: format!("sealed lowering: {}", es.join("; ")),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoverageEntry {
     pub spec: String,
     pub resolved: Option<Resolved>,
     pub error: Option<String>,
     pub types: Option<PathBuf>,
     pub promotion: PromotionAttempt,
+    /// Executed attempt outcome (Some only when promotion was Ready).
+    pub executed: Option<PromotionOutcome>,
 }
 
 fn types_from_exports(exports: &Json, pkg_dir: &Path, pkg_path: &Path) -> Option<PathBuf> {
@@ -776,12 +836,14 @@ pub fn coverage_report(
                         PromotionAttempt::Ready { types } => Some(types.clone()),
                         _ => None,
                     };
+                    let executed = types.as_ref().map(|tp| attempt_promotion(&r, tp));
                     CoverageEntry {
                         spec: (*spec).to_string(),
                         resolved: Some(r),
                         error: None,
                         types,
                         promotion,
+                        executed,
                     }
                 }
                 Err(e) => CoverageEntry {
@@ -790,6 +852,7 @@ pub fn coverage_report(
                     error: Some(e.to_string()),
                     types: None,
                     promotion: PromotionAttempt::NoTypes,
+                    executed: None,
                 },
             },
         )
@@ -810,8 +873,17 @@ pub fn render_coverage(entries: &[CoverageEntry]) -> String {
                         format!("not-promotable({reason})")
                     }
                 };
+                let exec = match &e.executed {
+                    Some(PromotionOutcome::Promoted { sealed_fns, .. }) => {
+                        format!(" executed=Promoted({sealed_fns} fns)")
+                    }
+                    Some(PromotionOutcome::StayDynamic { reason }) => {
+                        format!(" executed=StayDynamic({reason})")
+                    }
+                    None => String::new(),
+                };
                 s.push_str(&format!(
-                    "{} -> {} [{:?}] promotion={promo}\n",
+                    "{} -> {} [{:?}] promotion={promo}{exec}\n",
                     e.spec,
                     r.path.display(),
                     r.format
@@ -887,5 +959,58 @@ mod types_tests {
         let text = render_coverage(&cov);
         assert!(text.contains("promotion=ready"), "{text}");
         assert!(text.contains("ERROR"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::tests::Tree;
+    use super::*;
+
+    #[test]
+    fn promotion_executes_for_typed_entry() {
+        let t = Tree::new("promo");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","main":"index.ts","types":"index.d.ts"}"#,
+        );
+        t.w(
+            "node_modules/pkg/index.ts",
+            "export function dbl(x: number): number { return x * 2; }\n",
+        );
+        t.w(
+            "node_modules/pkg/index.d.ts",
+            "export declare function dbl(x: number): number;",
+        );
+        let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
+        match &cov[0].executed {
+            Some(PromotionOutcome::Promoted { sealed_fns, .. }) => assert!(*sealed_fns >= 1),
+            other => panic!("expected Promoted, got {other:?}"),
+        }
+        assert!(render_coverage(&cov).contains("executed=Promoted"));
+    }
+
+    #[test]
+    fn promotion_stays_dynamic_for_untyped_entry() {
+        let t = Tree::new("promo2");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","main":"index.js","types":"index.d.ts"}"#,
+        );
+        t.w(
+            "node_modules/pkg/index.js",
+            "function dbl(x) { return x * 2; }\nmodule.exports = dbl;\n",
+        );
+        t.w(
+            "node_modules/pkg/index.d.ts",
+            "declare function dbl(x: number): number;",
+        );
+        let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
+        match &cov[0].executed {
+            Some(PromotionOutcome::StayDynamic { reason }) => {
+                assert!(reason.contains("implicit"), "{reason}")
+            }
+            other => panic!("expected StayDynamic, got {other:?}"),
+        }
     }
 }

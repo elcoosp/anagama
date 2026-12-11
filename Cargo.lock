@@ -1782,6 +1782,10 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tsn-lower",
+ "tsn-seal",
+ "tsn-syntax",
+ "tsn-types",
 ]
 
 [[package]]

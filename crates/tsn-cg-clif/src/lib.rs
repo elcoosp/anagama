@@ -105,6 +105,8 @@ struct Ctx {
     func_ids: HashMap<String, FuncId>,
     host_ids: HashMap<String, FuncId>,
     string_data: HashMap<(String, u32), DataId>,
+    /// Original LIR name -> emitted symbol name (object-link entry rename).
+    rename: HashMap<String, String>,
 }
 
 fn define_string_data<M: ClifModule>(
@@ -142,8 +144,13 @@ fn compile_into<M: ClifModule>(
         ctx.host_ids.insert(name.to_string(), id);
     }
     for f in &lir.functions {
+        let emit_name = ctx
+            .rename
+            .get(&f.name)
+            .map(|s| s.as_str())
+            .unwrap_or(&f.name);
         let id = module
-            .declare_function(&f.name, Linkage::Export, &sig(&f.params, f.ret))
+            .declare_function(emit_name, Linkage::Export, &sig(&f.params, f.ret))
             .map_err(|e| e.to_string())?;
         ctx.func_ids.insert(f.name.clone(), id);
     }
@@ -723,6 +730,7 @@ impl Backend for ClifBackend {
             func_ids: HashMap::new(),
             host_ids: HashMap::new(),
             string_data: HashMap::new(),
+            rename: HashMap::new(),
         };
         compile_into(&mut module, lir, &mut ctx)?;
         module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -746,15 +754,34 @@ pub fn emit_object(lir: &LirModule, path: &std::path::Path) -> Result<(), String
 
 /// Emit an object file, optionally with one section per function
 /// (section-diff granularity for incremental relink, ADR-12/tsn-link).
+pub fn emit_object_named(
+    lir: &LirModule,
+    path: &std::path::Path,
+    per_function: bool,
+    rename_entry: Option<(&str, &str)>,
+) -> Result<(), String> {
+    emit_object_inner(lir, path, per_function, rename_entry)
+}
+
 pub fn emit_object_ex(
     lir: &LirModule,
     path: &std::path::Path,
     per_function: bool,
 ) -> Result<(), String> {
+    emit_object_inner(lir, path, per_function, None)
+}
+
+fn emit_object_inner(
+    lir: &LirModule,
+    path: &std::path::Path,
+    per_function: bool,
+    rename_entry: Option<(&str, &str)>,
+) -> Result<(), String> {
     tsn_cg::validate_safety(lir).map_err(|e| format!("{e:?}"))?;
     let mut fb = settings::builder();
     fb.set("enable_nan_canonicalization", "true")
         .map_err(|e| e.to_string())?;
+    fb.set("is_pic", "true").map_err(|e| e.to_string())?;
     let flags = settings::Flags::new(fb);
     let isa = cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
         .map_err(|e| e.to_string())?
@@ -772,6 +799,9 @@ pub fn emit_object_ex(
         func_ids: HashMap::new(),
         host_ids: HashMap::new(),
         string_data: HashMap::new(),
+        rename: rename_entry
+            .map(|(a, b)| HashMap::from([(a.to_string(), b.to_string())]))
+            .unwrap_or_default(),
     };
     compile_into(&mut module, lir, &mut ctx)?;
     let product = module.finish();

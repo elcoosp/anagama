@@ -29,6 +29,9 @@ pub enum ByteInst {
     Call { func: u32, argc: u32 },
     MakeClosure { func: u32, ncaptures: u32 },
     CallValue { argc: u32 },
+    SetupTry { catch_pc: u32 },
+    EndTry,
+    Throw,
     Return,
     Print { argc: u32 },
     ArrayNew { len: u32 },
@@ -71,11 +74,13 @@ struct Lower {
     locals: Vec<String>,
     loops: Vec<LoopCtx>,
     errors: Vec<String>,
+    try_depth: usize,
 }
 
 struct LoopCtx {
     #[allow(dead_code)]
     start: usize,
+    try_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
 }
@@ -266,6 +271,7 @@ impl Lower {
                     locals: sub_locals,
                     loops: Vec::new(),
                     errors: Vec::new(),
+                    try_depth: 0,
                 };
                 sub.stmts(body);
                 sub.emit(ByteInst::ConstVoid);
@@ -368,6 +374,7 @@ impl Lower {
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
+                    try_depth: self.try_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
                 });
@@ -395,6 +402,7 @@ impl Lower {
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
+                    try_depth: self.try_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
                 });
@@ -415,7 +423,42 @@ impl Lower {
                 }
             }
             StmtKind::Block(ss) => self.stmts(ss),
+            StmtKind::Throw(e) => {
+                self.expr(e);
+                self.emit(ByteInst::Throw);
+            }
+            StmtKind::TryCatch {
+                body,
+                param,
+                catch_body,
+            } => {
+                let setup = self.emit(ByteInst::SetupTry { catch_pc: u32::MAX });
+                self.try_depth += 1;
+                self.stmts(body);
+                self.try_depth -= 1;
+                self.emit(ByteInst::EndTry);
+                let jmp = self.emit(ByteInst::Jump(u32::MAX));
+                let catch_start = self.code.len() as u32;
+                self.code[setup] = ByteInst::SetupTry {
+                    catch_pc: catch_start,
+                };
+                if let Some(pname) = param {
+                    let i = self.local(pname);
+                    self.emit(ByteInst::StoreLocal(i));
+                } else {
+                    self.emit(ByteInst::Pop);
+                }
+                self.stmts(catch_body);
+                let end = self.code.len() as u32;
+                self.code[jmp] = ByteInst::Jump(end);
+            }
             StmtKind::Break => {
+                if let Some(ctx) = self.loops.last()
+                    && self.try_depth > ctx.try_depth
+                {
+                    self.errors
+                        .push("D0 skeleton: break across try boundary unsupported".into());
+                }
                 let j = self.emit(ByteInst::Jump(u32::MAX));
                 if let Some(ctx) = self.loops.last_mut() {
                     ctx.breaks.push(j);
@@ -424,6 +467,12 @@ impl Lower {
                 }
             }
             StmtKind::Continue => {
+                if let Some(ctx) = self.loops.last()
+                    && self.try_depth > ctx.try_depth
+                {
+                    self.errors
+                        .push("D0 skeleton: continue across try boundary unsupported".into());
+                }
                 let j = self.emit(ByteInst::Jump(u32::MAX));
                 if let Some(ctx) = self.loops.last_mut() {
                     ctx.continues.push(j);
@@ -465,6 +514,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             locals,
             loops: Vec::new(),
             errors: Vec::new(),
+            try_depth: 0,
         };
         lo.stmts(body);
         all_shapes = lo.shapes.clone();
@@ -708,6 +758,41 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
     })
 }
 
+/// Internal control flow: thrown values unwind to the nearest handler;
+/// plain errors (type errors, fuel) are fatal to the D0 run.
+#[derive(Debug)]
+pub enum DynFlow {
+    Throw(Value),
+    Error(String),
+}
+impl From<String> for DynFlow {
+    fn from(s: String) -> Self {
+        DynFlow::Error(s)
+    }
+}
+impl From<&str> for DynFlow {
+    fn from(s: &str) -> Self {
+        DynFlow::Error(s.to_string())
+    }
+}
+
+fn unwind(
+    handlers: &mut Vec<(usize, usize)>,
+    stack: &mut Vec<Value>,
+    pc: &mut usize,
+    v: Value,
+) -> Result<(), DynFlow> {
+    match handlers.pop() {
+        Some((catch_pc, slen)) => {
+            stack.truncate(slen);
+            stack.push(v);
+            *pc = catch_pc;
+            Ok(())
+        }
+        None => Err(DynFlow::Throw(v)),
+    }
+}
+
 impl<'m> DynVm<'m> {
     pub fn new(module: &'m DynModule) -> Self {
         Self {
@@ -727,6 +812,13 @@ impl<'m> DynVm<'m> {
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        self.call_dyn(name, args).map_err(|f| match f {
+            DynFlow::Throw(v) => format!("uncaught throw: {}", v.to_display()),
+            DynFlow::Error(e) => e,
+        })
+    }
+
+    fn call_dyn(&mut self, name: &str, args: &[Value]) -> Result<Value, DynFlow> {
         if self.depth > 4096 {
             return Err("D0 call depth exceeded".into());
         }
@@ -741,7 +833,7 @@ impl<'m> DynVm<'m> {
         r
     }
 
-    fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, String> {
+    fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
         let mut locals: Vec<Value> = vec![Value::Void; f.locals.len()];
         for (i, a) in args.iter().enumerate() {
             locals[i] = a.clone();
@@ -749,13 +841,14 @@ impl<'m> DynVm<'m> {
         self.exec_prepared(f, locals)
     }
 
-    fn exec_prepared(&mut self, f: &DynFn, mut locals: Vec<Value>) -> Result<Value, String> {
+    fn exec_prepared(&mut self, f: &DynFn, mut locals: Vec<Value>) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Void);
         }
         let mut stack: Vec<Value> = Vec::new();
         let mut pc: usize = 0;
         let mut steps: u64 = 0;
+        let mut handlers: Vec<(usize, usize)> = Vec::new();
         loop {
             steps += 1;
             if steps > 50_000_000 {
@@ -800,6 +893,16 @@ impl<'m> DynVm<'m> {
                         pc = t as usize;
                     }
                 }
+                ByteInst::SetupTry { catch_pc } => {
+                    handlers.push((catch_pc as usize, stack.len()));
+                }
+                ByteInst::EndTry => {
+                    handlers.pop();
+                }
+                ByteInst::Throw => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    unwind(&mut handlers, &mut stack, &mut pc, v)?;
+                }
                 ByteInst::MakeClosure { func, ncaptures } => {
                     let mut caps = Vec::new();
                     for _ in 0..ncaptures {
@@ -830,7 +933,11 @@ impl<'m> DynVm<'m> {
                     self.depth += 1;
                     let r = self.exec_prepared(&tmpl, locals2);
                     self.depth -= 1;
-                    stack.push(r?);
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::Call { func, argc } => {
                     let mut argv = Vec::new();
@@ -839,8 +946,11 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let callee = self.module.functions[func as usize].clone();
-                    let r = self.call(&callee.name.clone(), &argv)?;
-                    stack.push(r);
+                    match self.call_dyn(&callee.name.clone(), &argv) {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::Return => {
                     return Ok(stack.pop().unwrap_or(Value::Void));
@@ -895,7 +1005,7 @@ impl<'m> DynVm<'m> {
                     let i = as_num(&idx)? as usize;
                     let mut b = a.borrow_mut();
                     if i >= b.len() {
-                        return Err(format!("D0 array index {i} out of bounds"));
+                        return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
                     }
                     b[i] = val;
                 }
@@ -921,7 +1031,7 @@ impl<'m> DynVm<'m> {
                     }
                     vals.reverse();
                     stack.push(Value::Obj {
-                        shape,
+                        shape: Rc::new(Cell::new(shape)),
                         fields: Rc::new(RefCell::new(vals)),
                     });
                 }
@@ -930,7 +1040,7 @@ impl<'m> DynVm<'m> {
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field access on non-object".into());
                     };
-                    let names = self.shape_names(*shape);
+                    let names = self.shape_names(shape.get());
                     match names.iter().position(|n| n == &name) {
                         Some(idx) => {
                             stack.push(fields.borrow().get(idx).cloned().unwrap_or(Value::Void))
@@ -944,16 +1054,28 @@ impl<'m> DynVm<'m> {
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field set on non-object".into());
                     };
-                    let mut shapes = self.shapes.borrow_mut();
-                    let names = shapes.get_mut(*shape as usize).ok_or("D0 bad shape")?;
-                    let idx = match names.iter().position(|n| n == &name) {
-                        Some(i) => i,
-                        None => {
-                            // Shape transition (skeleton model): append the field
-                            // to the shared shape definition; pad this object's
-                            // fields with Void up to the new slot.
-                            names.push(name.clone());
-                            names.len() - 1
+                    // True transition: find-or-create the extended shape and
+                    // retarget THIS object's shape cell (aliases share the cell
+                    // via Rc, so they observe the transition).
+                    let idx = {
+                        let mut shapes = self.shapes.borrow_mut();
+                        let cur = shape.get() as usize;
+                        let cur_names = shapes.get(cur).cloned().unwrap_or_default();
+                        match cur_names.iter().position(|n| n == &name) {
+                            Some(i) => i,
+                            None => {
+                                let mut names = cur_names.clone();
+                                names.push(name.clone());
+                                let id = match shapes.iter().position(|s| *s == names) {
+                                    Some(i) => i as u32,
+                                    None => {
+                                        shapes.push(names);
+                                        (shapes.len() - 1) as u32
+                                    }
+                                };
+                                shape.set(id);
+                                shapes[id as usize].len() - 1
+                            }
                         }
                     };
                     let mut b = fields.borrow_mut();

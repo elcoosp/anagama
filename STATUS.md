@@ -1,6 +1,6 @@
 ---
-milestone: D0 closures + tsn-npm types discovery + x86_64 stencils
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils]
+milestone: D0 true shape transitions + try/catch, promotion execution, native AOT link
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native)]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -197,17 +197,35 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     assembler output; structural byte tests run on any host, execution tests
     cfg(x86_64) for CI hosts. Windows ABI explicitly unsupported.
 
+## Rows landed this session (Batch A)
+
+19. **D0 true shape transitions + try/catch**: `Value::Obj.shape` is now
+    `Rc<Cell<u32>>` shared by aliases; FieldSet transitions find-or-create
+    the extended shape per object (divergent adds get distinct shapes).
+    `try/catch/throw` in syntax + D0 (handler-stack unwinding across
+    frames; break/continue across try boundaries are explicit errors).
+    D0-vs-Node now 21/21 cases.
+20. **Promotion execution v0** (tsn-npm): Ready attempts are executed —
+    entry is parsed, seal-classified, and lowered through the sealed
+    pipeline; outcomes recorded in coverage (`executed=Promoted(n fns)` /
+    `StayDynamic(reason)`). Typed TS fixture promotes; untyped JS + types
+    stays dynamic (implicit types), as designed.
+21. **Native AOT link**: `tsn build --native` emits a PIC per-function
+    object with entry renamed to `tsn_main`, builds the host runtime as a
+    native staticlib via a shim crate, and links a runnable binary with
+    rustc-as-driver. hello binary: **513,304 bytes** (ADR-24 ≤500KB target:
+    recorded slight overage, includes Rust std via shim main).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D0 broaden II**: dynamic shape-add via *new* shapes per object (true
-   transitions replacing the shared-mutation skeleton model) + exceptions
-   subset (`throw`/`try`) decision.
-2. **Promotion pipeline v0** (§8 Q8 early): execute the logged Ready
-   attempts — compile a `.d.ts`-typed package through the sealed pipeline
-   and record S-fraction movement in coverage output.
-3. **Native AOT via stencil/object link** (ADR-11 T2 seed): link a
-   per-function-section object from `tsn build` with the system linker on
-   this host and run it (hello), recording binary size vs ADR-24 tiers.
+1. **tsn-repr formalization** (§8 Q5 seed): extract the stratum-M ABI
+   authority from tsn-lower into its own evidenced module (repr lattice +
+   int-demand intervals), with the differential M-only vs M+W gate stub.
+2. **tsn-store v0**: function-granular chained-id CAS on disk + early-cutoff
+   keys (ADR-12), wired into `tsn build` no-op path measurement.
+3. **tsn-std core**: hot builtins as TIR intrinsics (string len/concat
+   already host-level; add Math.* + array length/push semantics parity
+   suite vs Node).
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -234,6 +252,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 Batch A landed (continuation "until everything implemented"):
+  D0 true shape transitions (Rc<Cell> shapes) + try/catch unwinding;
+  promotion execution in tsn-npm coverage; `tsn build --native` links a
+  runnable hello (513,304 bytes; PIC objects via is_pic flag, entry rename,
+  staticlib host shim — Apple clang rejects rustc bitcode so rustc drives
+  the link). Gate green across all suites.
 - 2026-12-11 closures/types/x86-stencil rows landed (continuation session):
   D0 closures (by-value captures; 17/17 D0-vs-Node); tsn-npm types discovery
   + promotion logging; x86_64 stencil backend (encodings assembler-verified,

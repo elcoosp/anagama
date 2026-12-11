@@ -180,14 +180,29 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            match tsn_cg_clif::emit_object(
-                &pipeline.lir,
-                std::path::Path::new(&format!("{outdir}/{stem}.o")),
-            ) {
-                Ok(()) => {}
-                Err(e) => {
-                    eprintln!("tsn build: object emit failed: {e}");
-                    return ExitCode::from(1);
+            let native = args.iter().any(|a| a == "--native");
+            let obj_path = format!("{outdir}/{stem}.o");
+            let emit_res = if native {
+                tsn_cg_clif::emit_object_named(
+                    &pipeline.lir,
+                    std::path::Path::new(&obj_path),
+                    true,
+                    Some(("main", "tsn_main")),
+                )
+            } else {
+                tsn_cg_clif::emit_object_ex(&pipeline.lir, std::path::Path::new(&obj_path), true)
+            };
+            if let Err(e) = emit_res {
+                eprintln!("tsn build: object emit failed: {e}");
+                return ExitCode::from(1);
+            }
+            if native {
+                match native_link(&obj_path, &outdir, &stem) {
+                    Ok(size) => println!("native binary: {outdir}/{stem} ({size} bytes)"),
+                    Err(e) => {
+                        eprintln!("tsn build --native: {e}");
+                        return ExitCode::from(1);
+                    }
                 }
             }
             println!(
@@ -225,4 +240,64 @@ fn main() -> ExitCode {
             usage()
         }
     }
+}
+
+/// Link a runnable native binary: object (entry renamed to tsn_main) +
+/// C shim + the tsn-cg-clif host rlib built by cargo.
+fn native_link(obj_path: &str, outdir: &str, stem: &str) -> Result<u64, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let root = exe
+        .ancestors()
+        .nth(3)
+        .ok_or("cannot locate workspace root from exe path")?
+        .to_path_buf();
+    // Host runtime as a staticlib via a tiny shim crate in the outdir:
+    // native objects only (rlib carries rustc bitcode Apple ld rejects).
+    let shim = std::path::Path::new(outdir).join("host-shim");
+    std::fs::create_dir_all(shim.join("src")).map_err(|e| e.to_string())?;
+    let clif_path = root.join("crates/tsn-cg-clif");
+    std::fs::write(
+        shim.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"tsn-host-shim\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"staticlib\"]\n[dependencies]\ntsn-cg-clif = {{ path = \"{}\" }}\n[profile.release]\nlto = false\n",
+            clif_path.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(shim.join("src/lib.rs"), "pub use tsn_cg_clif::host::*;\n")
+        .map_err(|e| e.to_string())?;
+    let st = std::process::Command::new("cargo")
+        .args(["build", "--release"])
+        .current_dir(&shim)
+        .status()
+        .map_err(|e| format!("cargo build host shim: {e}"))?;
+    if !st.success() {
+        return Err("cargo build host shim failed".into());
+    }
+    let archive = shim.join("target/release/libtsn_host_shim.a");
+    // Link via rustc (drives the system linker with correct flags).
+    let c_path = format!("{outdir}/tsn_main.rs");
+    std::fs::write(
+        &c_path,
+        "unsafe extern \"C\" { fn tsn_main(); }\nfn main() { unsafe { tsn_main() } }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let out_bin = format!("{outdir}/{stem}");
+    let mut cmd = std::process::Command::new("rustc");
+    cmd.args([
+        &c_path,
+        "-C",
+        &format!("link-arg={obj_path}"),
+        "-C",
+        &format!("link-arg={}", archive.display()),
+        "-o",
+        &out_bin,
+        "--edition",
+        "2024",
+    ]);
+    let st = cmd.status().map_err(|e| format!("rustc link: {e}"))?;
+    if !st.success() {
+        return Err("rustc link failed".into());
+    }
+    Ok(std::fs::metadata(&out_bin).map(|m| m.len()).unwrap_or(0))
 }

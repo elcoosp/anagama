@@ -136,6 +136,12 @@ pub enum StmtKind {
     Block(Vec<Stmt>),
     Break,
     Continue,
+    Throw(Expr),
+    TryCatch {
+        body: Vec<Stmt>,
+        param: Option<String>,
+        catch_body: Vec<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -610,6 +616,33 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 },
                 update: Box::new(update_s),
                 body: stmt_as_block(ctx, &forst.body),
+            }
+        }
+        Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
+        Statement::TryStatement(tr) => {
+            if tr.finalizer.is_some() {
+                ctx.err("try/finally unsupported in M1 subset");
+                return None;
+            }
+            let param = match &tr.handler {
+                Some(h) => match h.param.as_ref().map(|cp| &cp.pattern) {
+                    Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.to_string()),
+                    Some(_) => {
+                        ctx.err("unsupported catch binding pattern");
+                        return None;
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            let catch_body = match &tr.handler {
+                Some(h) => convert_block(ctx, &h.body),
+                None => Vec::new(),
+            };
+            StmtKind::TryCatch {
+                body: convert_block(ctx, &tr.block),
+                param,
+                catch_body,
             }
         }
         Statement::BreakStatement(_) => StmtKind::Break,

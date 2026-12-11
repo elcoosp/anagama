@@ -170,3 +170,34 @@ fn hello_binary_both_tiers() {
     assert_eq!(run("t0"), run("clif"));
     assert_eq!(run("t0"), "hello, kiln\n42\n");
 }
+
+#[test]
+fn native_link_hello() {
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));
+    let outdir = std::env::temp_dir().join(format!("tsn-native-test-{}", std::process::id()));
+    let out = Command::new(bin)
+        .args([
+            "build",
+            &file,
+            "--out",
+            outdir.to_str().unwrap(),
+            "--native",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --native: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe = outdir.join("hello");
+    let run = Command::new(&exe).output().unwrap();
+    assert!(
+        run.status.success(),
+        "binary: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello, kiln\n42\n");
+    let _ = std::fs::remove_dir_all(&outdir);
+}

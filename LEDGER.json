@@ -243,8 +243,32 @@
       "source": "test:crates/tsn-cg-patch/src/stencil_x86.rs prologue_bytes_are_stable"
     },
     {
+      "name": "native_hello_binary_bytes",
+      "value": 513304,
+      "unit": "bytes (incl. Rust std via shim main)",
+      "source": "manual:tsn build --native hello.ts on macos-arm64 (ADR-24 full-runtime target <=500KB: 513KB recorded as slight overage)"
+    },
+    {
+      "name": "native_link_hello_test",
+      "value": true,
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs native_link_hello"
+    },
+    {
+      "name": "d0_try_catch_cases",
+      "value": "4/4 (basic, across-call, nested, no-throw)",
+      "unit": "cases",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node (21 D0 cases total)"
+    },
+    {
+      "name": "promotion_executed_typed",
+      "value": "Promoted for typed TS entry fixture",
+      "unit": "outcome",
+      "source": "test:crates/tsn-npm/src/lib.rs promotion_tests::promotion_executes_for_typed_entry"
+    },
+    {
       "name": "d0_broadened_cases",
-      "value": "17/17 D0-vs-Node cases (shape transitions + closures + string index)",
+      "value": "21/21 D0-vs-Node cases (shape transitions + closures + try/catch + string index)",
       "unit": "cases",
       "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
     }

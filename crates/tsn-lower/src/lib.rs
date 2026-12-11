@@ -804,6 +804,9 @@ impl<'a> FnLower<'a> {
                 self.lower_stmt(env, init)?;
                 self.lower_while(env, cond, body, Some((**update).clone()))
             }
+            StmtKind::Throw(_) | StmtKind::TryCatch { .. } => {
+                Err("try/catch and throw unsupported in sealed tier (D0 dynamic tier only)".into())
+            }
             StmtKind::Break => {
                 let Some(ctx) = self.loops.last().cloned() else {
                     return Err("break outside loop".into());

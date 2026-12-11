@@ -1,6 +1,6 @@
 //! `tsn-interp`: T0 executor over TIR — the semantic oracle (ADR-2/11).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tsn_tir::{BinOp, CmpOp, Inst, Module, Op, Terminator, Ty};
@@ -21,7 +21,7 @@ pub enum Value {
     Str(String),
     Fn(Rc<ClosureVal>),
     Obj {
-        shape: u32,
+        shape: Rc<Cell<u32>>,
         fields: Rc<RefCell<Vec<Value>>>,
     },
     Arr(Rc<RefCell<Vec<Value>>>),
@@ -274,7 +274,7 @@ impl<'m> Vm<'m> {
                 let fs: Vec<Value> = values.iter().map(|id| vals[*id as usize].clone()).collect();
                 set(
                     Value::Obj {
-                        shape: *shape,
+                        shape: Rc::new(Cell::new(*shape)),
                         fields: Rc::new(RefCell::new(fs)),
                     },
                     vals,
@@ -410,7 +410,7 @@ pub fn decode_json(text: &str, shape: u32, module: &Module) -> Result<Value, Str
         fields.push(val);
     }
     Ok(Value::Obj {
-        shape,
+        shape: Rc::new(Cell::new(shape)),
         fields: Rc::new(RefCell::new(fields)),
     })
 }
@@ -422,7 +422,7 @@ fn json_to_value(j: &Json) -> Value {
         Json::Str(s) => Value::Str(s.clone()),
         Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(a.iter().map(json_to_value).collect()))),
         Json::Obj(m) => Value::Obj {
-            shape: 0,
+            shape: Rc::new(Cell::new(0)),
             fields: Rc::new(RefCell::new(m.values().map(json_to_value).collect())),
         },
         Json::Void => Value::Void,
