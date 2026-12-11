@@ -108,7 +108,7 @@
       "name": "tsn-rt",
       "category": "runtime-core",
       "decision": "keep",
-      "milestone": "Q2 core slice: caged u32 refs over byte arena, interned layouts/strings (no 4GiB reservation/EPT yet \u2014 Q4 with tsn-gc); differential-vs-interp proof, T0 migration pending"
+      "milestone": "Q2 core + migration slice: arena/caged refs/interning landed; interp rt-mode (ObjectNew/FieldGet/FieldSet/JSON decode via RtHeap, side table for non-scalars) differential-tested; collect over arena via RtHeap::collect"
     },
     {
       "name": "tsn-gc",

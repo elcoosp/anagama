@@ -1886,6 +1886,8 @@ version = "0.1.0"
 dependencies = [
  "tsn-host",
  "tsn-lower",
+ "tsn-repr",
+ "tsn-rt",
  "tsn-std",
  "tsn-syntax",
  "tsn-tir",

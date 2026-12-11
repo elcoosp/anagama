@@ -1,6 +1,6 @@
 ---
-milestone: tsn-rt core slice + tsn-dyn rquickjs spike + aegraph production evidence
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence]
+milestone: T0 objects onto tsn-rt + RtHeap collection + wasm execution decision
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred)]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -249,14 +249,31 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     corpus recorded — opt pass 9.7us median on fib module; optimized fib
     median 270us vs 496us unoptimized same-run (noisy host, ranges kept).
 
+## Batch E rows landed this session
+
+31. **T0 objects onto tsn-rt (migration slice)**: interp `Vm::with_rt()`
+    allocates ObjectNew/JsonParse objects in the RtHeap arena
+    (`Value::ObjRt`), encodes fields by TIR shape typing (side table for
+    arrays/closures/legacy objects), and produces byte-identical program
+    output vs plain mode. RtHeap::collect (mark-sweep over Ptr fields,
+    dead-flagged in header word) wired as `Vm::collect_rt`.
+32. **GC-over-rt slice** (replaces the earlier D0-routing plan, recorded):
+    collection runs over the rt arena from interp root sets; full
+    tsn-gc heap integration into T0/D0 remains future work.
+33. **wasm execution spike: NO-GO deferred** (`docs/wasm-execution-spike.md`):
+    cranelift-object rejects Wasm format; cranelift-wasm is the wrong
+    direction (and version-lagged). Compile-check matrix (15/17) stands;
+    tsn-cg-wasm via wasm-encoder is the recorded path forward.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **T0 objects onto tsn-rt**: migrate interp Object storage to RtHeap
-   arenas (Value::Obj to cage refs), differential suite must stay 200/200.
-2. **tsn-gc integration slice**: route D0 object allocation through
-   tsn-gc heap with root sets at call boundaries; GC stress test.
-3. **Release hardening**: wasm32-wasip1 execution test via a pinned
-   runtime (wasmtime dev-dep, feature-gated) for the sealed subset.
+1. **tsn-cg-wasm emitter v0**: straight-line + diamond CFG subset to wasm
+   modules via wasm-encoder; wasmtime harness behind `wasm-e2e` feature.
+2. **tsn-gc into RtHeap**: replace dead-flag sweep with slot reuse +
+   remembered-set barrier on rt field writes (sticky marks).
+3. **Full-repo verification**: push-ready CI matrix run locally simulated
+   (fmt/clippy/check/test on release profile), STATUS final audit against
+   ARCHITECTURE §1.3 envelope + §10 ratchet.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -282,6 +299,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch E landed (continuation "until everything implemented"):
+  interp rt-mode migration slice (ObjRt + side table + collect), RtHeap
+  mark-sweep collection, wasm execution NO-GO recorded with evidence
+  (cranelift-object rejects Wasm; cranelift-wasm is wrong-direction).
 
 - 2026-12-11 Batch D landed (continuation "until everything implemented"):
   tsn-rt core slice (arena + caged refs + interning, differential proof;

@@ -70,10 +70,13 @@ impl Interner {
 }
 
 /// Byte-arena heap with caged u32 refs and interned layouts/strings.
+#[derive(Debug)]
 pub struct RtHeap {
     arena: Vec<u8>,
     layouts: Vec<LayoutDesc>,
     pub strings: Interner,
+    allocs: Vec<CageRef>,
+    mark_gen: u32,
 }
 
 impl Default for RtHeap {
@@ -89,6 +92,8 @@ impl RtHeap {
             arena: vec![0u8; 8],
             layouts: Vec::new(),
             strings: Interner::new(),
+            allocs: Vec::new(),
+            mark_gen: 1,
         }
     }
 
@@ -120,6 +125,7 @@ impl RtHeap {
         self.arena.extend_from_slice(&0u32.to_le_bytes());
         self.arena
             .resize(self.arena.len() + desc.fields.len() * 8, 0);
+        self.allocs.push(off);
         off
     }
 
@@ -184,6 +190,66 @@ impl RtHeap {
     pub fn arena_len(&self) -> usize {
         self.arena.len()
     }
+
+    fn header_word2(&self, obj: CageRef) -> u32 {
+        let o = obj as usize + 4;
+        match self.arena.get(o..o + 4) {
+            Some(b) => u32::from_le_bytes(b.try_into().unwrap()),
+            None => 0,
+        }
+    }
+    fn set_header_word2(&mut self, obj: CageRef, v: u32) {
+        let o = obj as usize + 4;
+        if o + 4 <= self.arena.len() {
+            self.arena[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    pub fn is_dead(&self, obj: CageRef) -> bool {
+        self.header_word2(obj) == u32::MAX
+    }
+    pub fn live_count(&self) -> usize {
+        self.allocs.iter().filter(|a| !self.is_dead(**a)).count()
+    }
+
+    /// Mark-sweep collection over the arena (prototype): traces Ptr-abi
+    /// fields from roots; unmarked objects are flagged dead (bytes are
+    /// not reclaimed in this slice — bump allocation continues after them).
+    /// Returns (marked, freed).
+    pub fn collect(&mut self, roots: &[CageRef]) -> (usize, usize) {
+        self.mark_gen += 1;
+        let stamp = self.mark_gen;
+        let mut stack: Vec<CageRef> = roots.to_vec();
+        let mut marked = 0usize;
+        while let Some(obj) = stack.pop() {
+            if obj == NULL_REF || self.is_dead(obj) || self.header_word2(obj) == stamp {
+                continue;
+            }
+            let Some(lid) = self.layout_of(obj) else {
+                continue;
+            };
+            let Some(desc) = self.layout(lid).cloned() else {
+                continue;
+            };
+            self.set_header_word2(obj, stamp);
+            marked += 1;
+            for (i, f) in desc.fields.iter().enumerate() {
+                if f.abi == tsn_repr::Abi::Ptr {
+                    let child = self.get_slot(obj, i) as u32;
+                    if child != NULL_REF {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        let mut freed = 0usize;
+        for a in self.allocs.clone() {
+            if self.header_word2(a) != stamp && !self.is_dead(a) {
+                self.set_header_word2(a, u32::MAX);
+                freed += 1;
+            }
+        }
+        (marked, freed)
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +292,37 @@ mod tests {
         assert_eq!(h.get_f64(a, 0), 42.0);
         assert!(!h.set_field(a, 999, 0), "unknown field refuses");
         assert_eq!(h.layout_of(a), Some(lid));
+    }
+
+    #[test]
+    fn collect_marks_reachable_and_frees_garbage() {
+        let mut h = RtHeap::new();
+        let x = h.strings.intern("x");
+        let next = h.strings.intern("next");
+        let lid = h.intern_layout(LayoutDesc {
+            fields: vec![
+                FieldDesc {
+                    name_id: x,
+                    abi: Abi::F64,
+                },
+                FieldDesc {
+                    name_id: next,
+                    abi: Abi::Ptr,
+                },
+            ],
+        });
+        let a = h.alloc_obj(lid);
+        let b = h.alloc_obj(lid);
+        let garbage = h.alloc_obj(lid);
+        h.set_ref(a, 1, b);
+        h.set_f64(b, 0, 9.0);
+        let (marked, freed) = h.collect(&[a]);
+        assert_eq!((marked, freed), (2, 1));
+        assert!(h.is_dead(garbage));
+        assert!(!h.is_dead(a) && !h.is_dead(b));
+        // second collect with no roots frees the reachable chain too
+        let (m2, f2) = h.collect(&[]);
+        assert_eq!((m2, f2), (0, 2));
     }
 
     /// Differential slice: the same object program executed through

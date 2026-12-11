@@ -24,6 +24,12 @@ pub enum Value {
         shape: Rc<Cell<u32>>,
         fields: Rc<RefCell<Vec<Value>>>,
     },
+    /// RtHeap-backed object (migration slice; see Vm::with_rt).
+    ObjRt {
+        heap: Rc<RefCell<tsn_rt::RtHeap>>,
+        rref: tsn_rt::CageRef,
+        shape: Rc<Cell<u32>>,
+    },
     Arr(Rc<RefCell<Vec<Value>>>),
     Void,
 }
@@ -41,7 +47,7 @@ impl Value {
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => s.clone(),
             Value::Fn(_) => "function".into(),
-            Value::Obj { .. } => "[object Object]".into(),
+            Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".into(),
             Value::Arr(a) => a
                 .borrow()
                 .iter()
@@ -57,7 +63,7 @@ impl Value {
             Value::Bool(_) => "boolean",
             Value::Str(_) => "string",
             Value::Fn(_) => "function",
-            Value::Obj { .. } | Value::Arr(_) => "object",
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) => "object",
             Value::Void => "undefined",
         }
     }
@@ -84,6 +90,9 @@ pub struct Vm<'m> {
     pub output: Vec<String>,
     depth: usize,
     host: Option<Box<dyn tsn_host::Host>>,
+    rt: Option<Rc<RefCell<tsn_rt::RtHeap>>>,
+    rt_layouts: HashMap<u32, u32>,
+    rt_side: HashMap<(u32, u32), Value>,
 }
 
 impl<'m> Vm<'m> {
@@ -93,12 +102,134 @@ impl<'m> Vm<'m> {
             output: Vec::new(),
             depth: 0,
             host: None,
+            rt: None,
+            rt_layouts: HashMap::new(),
+            rt_side: HashMap::new(),
         }
     }
 
     pub fn with_host(mut self, host: Box<dyn tsn_host::Host>) -> Self {
         self.host = Some(host);
         self
+    }
+
+    /// Enable RtHeap-backed objects (migration slice): ObjectNew/FieldGet/
+    /// FieldSet/JsonParse decode into the arena; non-scalar field values
+    /// (arrays, closures, legacy objects) live in a side table keyed by
+    /// (cage ref, field index) and are read back transparently.
+    pub fn with_rt(mut self) -> Self {
+        let heap = Rc::new(RefCell::new(tsn_rt::RtHeap::new()));
+        let mut layouts = HashMap::new();
+        {
+            let mut h = heap.borrow_mut();
+            for (i, sh) in self.module.shapes.iter().enumerate() {
+                let fields = sh
+                    .fields
+                    .iter()
+                    .map(|(n, ty)| {
+                        let name_id = h.strings.intern(n);
+                        tsn_rt::FieldDesc {
+                            name_id,
+                            abi: tsn_repr::abi_of(ty),
+                        }
+                    })
+                    .collect();
+                let lid = h.intern_layout(tsn_rt::LayoutDesc { fields });
+                layouts.insert(i as u32, lid);
+            }
+        }
+        self.rt = Some(heap);
+        self.rt_layouts = layouts;
+        self
+    }
+
+    pub fn collect_rt(&self, roots: &[Value]) -> (usize, usize) {
+        let Some(heap) = &self.rt else { return (0, 0) };
+        let mut refs = Vec::new();
+        fn gather(v: &Value, refs: &mut Vec<u32>, seen: &mut Vec<u32>) {
+            match v {
+                Value::ObjRt { rref, .. } => {
+                    if !seen.contains(rref) {
+                        seen.push(*rref);
+                        refs.push(*rref);
+                    }
+                }
+                Value::Arr(a) => {
+                    for x in a.borrow().iter() {
+                        gather(x, refs, seen);
+                    }
+                }
+                Value::Obj { fields, .. } => {
+                    for x in fields.borrow().iter() {
+                        gather(x, refs, seen);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = Vec::new();
+        for r in roots {
+            gather(r, &mut refs, &mut seen);
+        }
+        heap.borrow_mut().collect(&refs)
+    }
+
+    pub fn rt_live_count(&self) -> usize {
+        self.rt
+            .as_ref()
+            .map(|h| h.borrow().live_count())
+            .unwrap_or(0)
+    }
+
+    fn rt_encode(&mut self, rref: tsn_rt::CageRef, idx: u32, v: &Value) {
+        let heap = self.rt.clone().unwrap();
+        let mut h = heap.borrow_mut();
+        match v {
+            Value::Num(n) => {
+                self.rt_side.remove(&(rref, idx));
+                h.set_slot(rref, idx as usize, n.to_bits());
+            }
+            Value::Bool(b) => {
+                self.rt_side.remove(&(rref, idx));
+                h.set_slot(rref, idx as usize, if *b { 1 } else { 0 });
+            }
+            Value::Str(s) => {
+                self.rt_side.remove(&(rref, idx));
+                let id = h.strings.intern(s);
+                h.set_slot(rref, idx as usize, id as u64);
+            }
+            Value::ObjRt { rref: nested, .. } => {
+                self.rt_side.remove(&(rref, idx));
+                h.set_slot(rref, idx as usize, *nested as u64);
+            }
+            other => {
+                self.rt_side.insert((rref, idx), other.clone());
+                h.set_slot(rref, idx as usize, 0);
+            }
+        }
+    }
+
+    fn rt_decode(&self, rref: tsn_rt::CageRef, idx: u32, ty: &Ty) -> Value {
+        if let Some(v) = self.rt_side.get(&(rref, idx)) {
+            return v.clone();
+        }
+        let heap = self.rt.clone().unwrap();
+        let h = heap.borrow();
+        let slot = h.get_slot(rref, idx as usize);
+        match ty {
+            Ty::Num => Value::Num(f64::from_bits(slot)),
+            Ty::Bool => Value::Bool(slot != 0),
+            Ty::Str => match h.strings.resolve(slot as u32) {
+                Some(s) => Value::Str(s.to_string()),
+                None => Value::Void,
+            },
+            Ty::Obj(tid) => Value::ObjRt {
+                heap: heap.clone(),
+                rref: slot as u32,
+                shape: Rc::new(Cell::new(*tid)),
+            },
+            _ => Value::Void,
+        }
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
@@ -258,34 +389,78 @@ impl<'m> Vm<'m> {
                 let r = self.call(func, &argv)?;
                 set(r, vals);
             }
-            Op::FieldGet { obj, offset, .. } => {
-                let Value::Obj { fields, .. } = &vals[*obj as usize] else {
-                    return Err("field get on non-object".into());
+            Op::FieldGet { obj, shape, offset } => {
+                let ov = vals[*obj as usize].clone();
+                let v = match &ov {
+                    Value::ObjRt { rref, .. } => {
+                        let fty = self
+                            .module
+                            .shapes
+                            .get(*shape as usize)
+                            .and_then(|s| s.fields.get(*offset as usize))
+                            .map(|(_, ty)| ty.clone())
+                            .unwrap_or(Ty::Any);
+                        self.rt_decode(*rref, *offset, &fty)
+                    }
+                    Value::Obj { fields, .. } => fields
+                        .borrow()
+                        .get(*offset as usize)
+                        .cloned()
+                        .unwrap_or(Value::Void),
+                    _ => return Err("field get on non-object".into()),
                 };
-                let v = fields
-                    .borrow()
-                    .get(*offset as usize)
-                    .cloned()
-                    .unwrap_or(Value::Void);
                 set(v, vals);
             }
             Op::FieldSet {
                 obj, offset, val, ..
             } => {
-                let Value::Obj { fields, .. } = &vals[*obj as usize] else {
-                    return Err("field set on non-object".into());
-                };
-                fields.borrow_mut()[*offset as usize] = vals[*val as usize].clone();
+                let ov = vals[*obj as usize].clone();
+                match &ov {
+                    Value::ObjRt { rref, .. } => {
+                        let v = vals[*val as usize].clone();
+                        self.rt_encode(*rref, *offset, &v);
+                    }
+                    Value::Obj { fields, .. } => {
+                        fields.borrow_mut()[*offset as usize] = vals[*val as usize].clone();
+                    }
+                    _ => return Err("field set on non-object".into()),
+                }
             }
             Op::ObjectNew { shape, values } => {
-                let fs: Vec<Value> = values.iter().map(|id| vals[*id as usize].clone()).collect();
-                set(
-                    Value::Obj {
-                        shape: Rc::new(Cell::new(*shape)),
-                        fields: Rc::new(RefCell::new(fs)),
-                    },
-                    vals,
-                );
+                if self.rt.is_some() && self.rt_layouts.contains_key(shape) {
+                    let heap = self.rt.clone().unwrap();
+                    let lid = self.rt_layouts[shape];
+                    let rref = heap.borrow_mut().alloc_obj(lid);
+                    let field_tys: Vec<Ty> = self.module.shapes[*shape as usize]
+                        .fields
+                        .iter()
+                        .map(|(_, ty)| ty.clone())
+                        .collect();
+                    let vals_in: Vec<Value> =
+                        values.iter().map(|id| vals[*id as usize].clone()).collect();
+                    for (i, v) in vals_in.iter().enumerate() {
+                        let _ = &field_tys;
+                        self.rt_encode(rref, i as u32, v);
+                    }
+                    set(
+                        Value::ObjRt {
+                            heap: heap.clone(),
+                            rref,
+                            shape: Rc::new(Cell::new(*shape)),
+                        },
+                        vals,
+                    );
+                } else {
+                    let fs: Vec<Value> =
+                        values.iter().map(|id| vals[*id as usize].clone()).collect();
+                    set(
+                        Value::Obj {
+                            shape: Rc::new(Cell::new(*shape)),
+                            fields: Rc::new(RefCell::new(fs)),
+                        },
+                        vals,
+                    );
+                }
             }
             Op::ArrayNew { values } => {
                 let fs: Vec<Value> = values.iter().map(|id| vals[*id as usize].clone()).collect();
@@ -335,6 +510,34 @@ impl<'m> Vm<'m> {
                     _ => return Err("decodeInto source must be string".into()),
                 };
                 let obj = vals[*dst as usize].clone();
+                if let Value::ObjRt { rref, .. } = &obj {
+                    let rref = *rref;
+                    let root = parse_json(&text)?;
+                    let map = match &root {
+                        Json::Obj(m) => m,
+                        _ => return Err("guard failed: JSON root is not an object".into()),
+                    };
+                    let sh = self.module.shapes.get(*shape as usize).ok_or("bad shape")?;
+                    for (i, (name, ty)) in sh.fields.iter().enumerate() {
+                        if let Some(v) = map.get(name) {
+                            let val = match (ty, v) {
+                                (Ty::Num, Json::Num(n)) => Value::Num(*n),
+                                (Ty::Str, Json::Str(s)) => Value::Str(s.clone()),
+                                (Ty::Bool, Json::Bool(bb)) => Value::Bool(*bb),
+                                (Ty::Any, _) => json_to_value(v),
+                                (t2, _) => {
+                                    return Err(format!(
+                                        "guard failed: field {name} expected {t2:?}, got {}",
+                                        v.kind()
+                                    ));
+                                }
+                            };
+                            self.rt_encode(rref, i as u32, &val);
+                        }
+                    }
+                    set(obj.clone(), vals);
+                    return Ok(());
+                }
                 let Value::Obj { fields, .. } = &obj else {
                     return Err("decodeInto destination is not an object".into());
                 };
@@ -397,6 +600,27 @@ impl<'m> Vm<'m> {
                     _ => return Err("JSON.parse source must be string".into()),
                 };
                 let v = decode_json(&text, *shape, self.module)?;
+                let v = if self.rt.is_some() {
+                    match &v {
+                        Value::Obj { fields, .. } => {
+                            let heap = self.rt.clone().unwrap();
+                            let lid = self.rt_layouts[shape];
+                            let rref = heap.borrow_mut().alloc_obj(lid);
+                            let fv: Vec<Value> = fields.borrow().clone();
+                            for (i, fv2) in fv.iter().enumerate() {
+                                self.rt_encode(rref, i as u32, fv2);
+                            }
+                            Value::ObjRt {
+                                heap: heap.clone(),
+                                rref,
+                                shape: Rc::new(Cell::new(*shape)),
+                            }
+                        }
+                        other => other.clone(),
+                    }
+                } else {
+                    v
+                };
                 set(v, vals);
             }
             Op::Print { value, newline } => {
@@ -718,6 +942,24 @@ mod tests {
         assert!(
             !tsn_tir::certificates(m2.function("h").unwrap()).contains(&"no-alloc".to_string())
         );
+    }
+    #[test]
+    fn rt_mode_matches_and_collects() {
+        let src = "export type P = {x: number, y: number, s: string};\nexport function calc(): number { const p: P = {x: 6, y: 7, s: \"hi\"}; p.x = p.x + p.y; return p.x; }\nconsole.log(calc());\nconst o = JSON.parse(\"{\\\"x\\\":1,\\\"y\\\":2,\\\"s\\\":\\\"z\\\"}\") as P;\nconsole.log(o.x + o.y);\nconsole.log(o.s);\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let m = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let (_, lines_plain) = run_entry(&m, "main").unwrap();
+        let mut vm = Vm::new(&m).with_rt();
+        let _ = vm.call("main", &[]).unwrap();
+        let lines_rt = vm.output.clone();
+        assert_eq!(lines_plain, lines_rt);
+        assert_eq!(lines_rt, vec!["13", "3", "z"]);
+        assert!(vm.rt_live_count() >= 2, "objects allocated in rt arena");
+        let (marked, freed) = vm.collect_rt(&[]);
+        assert_eq!(marked, 0);
+        assert!(freed >= 2, "unrooted rt objects collected: freed={freed}");
+        assert_eq!(vm.rt_live_count(), 0);
     }
     #[test]
     fn json_guard() {

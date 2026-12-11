@@ -332,6 +332,24 @@
       "value": "interp object program == rt arena object program (13)",
       "unit": "value",
       "source": "test:crates/tsn-rt/src/lib.rs differential_vs_interp_objects"
+    },
+    {
+      "name": "interp_rt_mode_parity",
+      "value": "rt-mode output == plain mode on object+JSON program; collect frees all unrooted",
+      "unit": "bool",
+      "source": "test:crates/tsn-interp/src/lib.rs rt_mode_matches_and_collects"
+    },
+    {
+      "name": "rt_collect",
+      "value": "mark-sweep over arena traces Ptr fields; garbage flagged dead",
+      "unit": "bool",
+      "source": "test:crates/tsn-rt/src/lib.rs collect_marks_reachable_and_frees_garbage"
+    },
+    {
+      "name": "wasm_execution_spike",
+      "value": "NO-GO deferred (cranelift-object rejects Wasm format; cranelift-wasm is wrong-direction)",
+      "unit": "decision",
+      "source": "manual:docs/wasm-execution-spike.md"
     }
   ],
   "perf": {
