@@ -1,6 +1,6 @@
 ---
 milestone: nested array literals (26/26) + STR_CHAR_AT all backends + driver --wasm concat
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design]
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -578,18 +578,50 @@ toolchain here), self-host gate.
     tagged-undefined representation (B1). No code change; D1 array
     indexing stays explicit Err.
 
+## Batch T rows landed this session
+
+76. **B3 print-only checked array get (D1)**: ArrayGet on ArrNum/ArrBool
+    lowers to a bounds compare (ARR_LEN + CMP_I + AND_I) splitting into
+    in-range (LOAD_ARR into a temp slot, flag=1) and OOB (flag=0)
+    blocks joining at an ArrIdx result usable only at Print (in-range
+    element via PRINT_NUM/PRINT_BOOL by element kind, else "undefined"
+    via PRINT_STR). Verified on RefVm/Cranelift/stencil/wasm; x86_64
+    stencil by cross-check parity. Arithmetic/store/return of the
+    result, multi-arg prints, and nested indexing stay explicit Errs.
+    docs/checked-array-get.md updated (B3 implemented; B1 tagged
+    undefined remains ADR-level future work).
+77. **Pre-existing wasm LOAD/STORE_ARR index-scale bug FIXED**: the
+    generic wasm arms computed `base + idx + 8` instead of
+    `base + idx*8 + 8` (latent since Batch G; no prior wasm test read
+    back element idx>0, and single-local D1 programs were unaffected).
+    Found via the B3 wasm case (in-range read returned 0; element
+    stores landed at shifted addresses). Regression test
+    (array_elements_under_wasmtime: TIR [10,20,30] sum = 60) plus
+    Node/wasmtime cross-checks (f0/f1/f2 = 10/20/30).
+78. **D0 string-method breadth**: charAt/substring/replace added to
+    StrCall (JS substring clamp/swap semantics distinct from slice;
+    replace interprets only $$ and $& — other $-patterns are Errs).
+    D0-vs-Node cases now 22.
+79. **D1 vs D0 timing evidence**: fib(22) best-of-5 on macOS arm64 —
+    D0 DynVm 26.2–26.9 ms/call, D1-on-Cranelift 10.6 ms/call (~2.5x;
+    locals-array representation dominates; typed pipeline remains the
+    fast path). Printed by d1_timing_evidence test (not a gate);
+    numbers recorded in LEDGER.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D1 ArrCall/ArrayGet via B3 print-only checked get**: implement the
-   design note's B3 slice (bounds compare + PRINT_UNDEFINED path) for
-   print-only array indexing, with per-backend tests; any other use of
-   the result stays Err.
-2. **D0 string-method breadth**: charAt/substring/replace probes via
-   harness cases; implement only methods fitting StrCall's direct-call
-   surface (no detached-method semantics).
-3. **BENCH-style D1 vs D0 timing evidence**: measure D1 (Cranelift)
-   vs D0 (DynVm) on fib/loop kernels in the driver bench harness and
-   record in LEDGER (ADR-50 exit trajectory data, not a gate).
+1. **D1 checked-get for string-kind element arrays**: extend B3 to
+   Str-element arrays (ArrStr from ConstStr elements) so
+   `console.log(a[i])` on string arrays prints the element string or
+   "undefined"; element-kind tracking gains ArrStr.
+2. **Loop-carried checked gets**: B3 temps are per-get slots from a
+   256-slot reserve; verify checked gets inside D0 loops (temps
+   rewritten per iteration) with a differential case (sum/print in a
+   loop over an array with an OOB index) on all backends.
+3. **Wasm locals-array audit**: sweep other wasm emitter ops for
+   similar scale/offset mistakes (LOAD_SLOT/STORE_SLOT use memarg
+   offsets — verify aux*8; table arms use raw indices by design) with
+   a targeted readback test per op family.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -616,6 +648,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch T landed (continuation "until everything implemented"):
+  B3 print-only checked array get in D1 across backends; pre-existing
+  wasm LOAD/STORE_ARR index-scale bug found+fixed (base+idx+8 ->
+  base+idx*8+8) with regression tests; D0 charAt/substring/replace;
+  D1-vs-D0 fib(22) timing evidence (~2.5x, locals-array bound).
 
 - 2026-12-11 Batch S landed (continuation "until everything implemented"):
   D0 array methods (push/pop/join/indexOf + string indexOf, 21 cases);

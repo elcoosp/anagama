@@ -234,7 +234,14 @@ impl Lower {
                     }
                     if matches!(
                         m.as_str(),
-                        "toUpperCase" | "toLowerCase" | "trim" | "includes" | "slice"
+                        "toUpperCase"
+                            | "toLowerCase"
+                            | "trim"
+                            | "includes"
+                            | "slice"
+                            | "charAt"
+                            | "substring"
+                            | "replace"
                     ) {
                         self.expr(obj);
                         for a in args {
@@ -918,6 +925,71 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 Value::Str(String::new())
             } else {
                 Value::Str(chars[start..end].iter().collect())
+            }
+        }
+        "charAt" => {
+            arity(1..=1)?;
+            let i = arg_num(0)?.trunc();
+            let ch = if i < 0.0 {
+                String::new()
+            } else {
+                s.chars()
+                    .nth(i as usize)
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            };
+            Value::Str(ch)
+        }
+        "substring" => {
+            arity(1..=2)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let norm = |v: f64| -> usize {
+                if v.is_nan() {
+                    0
+                } else {
+                    (v.trunc() as i64).clamp(0, len) as usize
+                }
+            };
+            let mut a = norm(arg_num(0)?);
+            let mut b = if args.len() > 1 {
+                norm(arg_num(1)?)
+            } else {
+                len as usize
+            };
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            Value::Str(chars[a..b].iter().collect())
+        }
+        "replace" => {
+            arity(2..=2)?;
+            let needle = arg_str(0)?;
+            let repl_raw = arg_str(1)?;
+            // Replacement $-patterns: only $$ and $& are interpreted;
+            // capture-group patterns are an explicit Err in this slice.
+            let mut repl = String::new();
+            let mut it = repl_raw.chars().peekable();
+            while let Some(c) = it.next() {
+                if c != '$' {
+                    repl.push(c);
+                    continue;
+                }
+                match it.next() {
+                    Some('$') => repl.push('$'),
+                    Some('&') => repl.push_str(&needle),
+                    _ => return Err("D0 string replace: unsupported $-pattern".into()),
+                }
+            }
+            match s.find(&needle) {
+                None => Value::Str(s.to_string()),
+                Some(byte) => {
+                    let mut out = String::with_capacity(s.len());
+                    out.push_str(&s[..byte]);
+                    out.push_str(&repl);
+                    out.push_str(&s[byte + needle.len()..]);
+                    Value::Str(out)
+                }
             }
         }
         other => return Err(format!("D0 unsupported string method {other}")),

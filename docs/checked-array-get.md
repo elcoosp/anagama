@@ -1,8 +1,8 @@
 # Bounds-checked array get for D1 — design evaluation (Batch S)
 
-Status: **evaluated, not implemented.** D1 array indexing remains an
-explicit Err (Batch Q). This note records why, and the cheapest sound
-path when it is worth building.
+Status: **B3 implemented (Batch T)** as a print-only checked get in D1;
+full tagged-undefined evaluation (B1) remains future ADR-level work.
+This note records the evaluation history.
 
 ## Problem
 
@@ -50,7 +50,7 @@ to `NaN` in arithmetic and `false` in comparisons; `0` coerces to
 itself, producing silent wrong answers. Rejected on principle
 (explicit Err beats wrong value).
 
-### B3. Print-only checked get (cheapest sound slice)
+### B3. Print-only checked get (cheapest sound slice) — IMPLEMENTED Batch T
 
 Restrict checked indexing to values consumed only by `console.log`:
 D1 lowers `a[i]` (kind `ArrIdx`) via an explicit bounds compare
@@ -76,8 +76,9 @@ needs print-only dynamic indexing.
 
 ## Recommendation
 
-Keep D1 array indexing as explicit Err (current state). Revisit B3
-when a workload needs it; treat B1 as part of the ADR-50 boxed-ABI
-migration rather than a standalone slice. Any future implementation
-must land with per-backend execution tests (x86_64 by cross-check,
-as with STR_CHAR_AT) before the Err is lifted.
+B3 landed in Batch T: `console.log(a[i])` is bounds-checked with JS
+`undefined` display on RefVm/Cranelift/stencil/wasm (x86_64 stencil by
+cross-check parity); all other uses of the result remain explicit
+Errs. Treat B1 (tagged undefined) as part of the ADR-50 boxed-ABI
+migration rather than a standalone slice; lifting the remaining Errs
+requires B1, not more B3.

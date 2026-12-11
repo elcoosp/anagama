@@ -17,10 +17,12 @@
 //! `undefined[0]`, and a wrong answer is worse than an explicit Err.
 //!
 //! Array slice: ArrayNew of uniform Num/Bool-kind elements + ArrayLen
-//! (kind Arr). ArrayGet on user arrays remains an explicit Err: the LIR
-//! array ops have no bounds discipline (out-of-range reads are
-//! unspecified across backends), so D1 does not guess at JS semantics
-//! there yet (recorded NO-GO, Batch Q). Printing an array is Err too.
+//! (kinds ArrNum/ArrBool). ArrayGet uses the B3 print-only checked get
+//! (Batch T, docs/checked-array-get.md): a bounds compare splits the
+//! block — in-range loads the element, out-of-range sets a flag — and
+//! the ArrIdx result may only flow to Print (in-range value or
+//! "undefined "). Any other use (arithmetic, store, call, return) is
+//! an explicit Err. Printing an array itself is Err too.
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 
@@ -36,10 +38,17 @@ enum Kind {
     Str,
     /// Result of STR_CHAR_AT: printable like Str, but not indexable.
     IdxStr,
-    /// User array from ArrayNew (uniform Num/Bool elements); only
-    /// ArrayLen is supported on it in v0.
-    Arr,
+    /// User array from ArrayNew with Num elements.
+    ArrNum,
+    /// User array from ArrayNew with Bool elements.
+    ArrBool,
+    /// Print-only result of a bounds-checked array get (Batch T / B3):
+    /// holds (flag_slot, elem_slot, elem_kind) in FnLower::idx_results,
+    /// not an SSA value. May only flow to Print.
+    ArrIdx,
 }
+
+const TEMP_RESERVE: u32 = 256;
 
 struct FnLower {
     consts: Vec<f64>,
@@ -52,6 +61,16 @@ struct FnLower {
     stack: Vec<u32>,
     kinds: Vec<Kind>,
     local_kinds: HashMap<u32, Kind>,
+    /// First reserved temp local (checked-get flag/elem slots live above
+    /// the real locals, inside the same allocated array).
+    tmp_base: u32,
+    tmp_used: u32,
+    /// Block the current range falls through to (set per leader range;
+    /// splits append blocks past the leader blocks, so fallthrough is
+    /// tracked explicitly rather than cur+1).
+    resume: Option<usize>,
+    /// ArrIdx dummy value id -> (flag_slot, elem_slot, elem_kind).
+    idx_results: HashMap<u32, (u32, u32, Kind)>,
 }
 
 impl FnLower {
@@ -119,8 +138,31 @@ impl FnLower {
         self.stack.push(v);
         self.kinds.push(k);
     }
+    fn new_blocks3(&mut self) -> (usize, usize, usize) {
+        let base = self.blocks.len();
+        for _ in 0..3 {
+            self.blocks.push(LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts: Vec::new(),
+                term: LTerm::Return(None),
+            });
+        }
+        (base, base + 1, base + 2)
+    }
+    fn alloc_tmp_pair(&mut self) -> Result<(u32, u32), String> {
+        if self.tmp_used + 2 > TEMP_RESERVE {
+            return Err("D1 v0: checked-get temp slots exhausted".into());
+        }
+        let flag = self.tmp_base + self.tmp_used;
+        self.tmp_used += 2;
+        Ok((flag, flag + 1))
+    }
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
-        if matches!(k, Kind::Str | Kind::IdxStr | Kind::Arr) {
+        if matches!(
+            k,
+            Kind::Str | Kind::IdxStr | Kind::ArrNum | Kind::ArrBool | Kind::ArrIdx
+        ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
             ))
@@ -176,6 +218,10 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         stack: Vec::new(),
         kinds: Vec::new(),
         local_kinds: HashMap::new(),
+        tmp_base: f.locals.len().max(f.params.len()) as u32,
+        tmp_used: 0,
+        resume: None,
+        idx_results: HashMap::new(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -185,7 +231,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         term: LTerm::Return(None),
     });
     let nlocals = f.locals.len().max(f.params.len()) as u32;
-    lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals);
+    lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals + TEMP_RESERVE);
     for (i, _) in f.params.iter().enumerate() {
         lo.store_local(i as u32, i as u32);
     }
@@ -211,6 +257,11 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
     }
     for (leader_pc, bi, end_pc) in &ranges {
         lo.cur_block = bi + 1;
+        lo.resume = if bi + 1 < ranges.len() {
+            Some(bi + 2)
+        } else {
+            None
+        };
         lo.stack.clear();
         lo.kinds.clear();
         let mut pc = *leader_pc;
@@ -237,7 +288,8 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::LoadLocal(i) => {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
-                    let ty = if matches!(k, Kind::Str | Kind::IdxStr | Kind::Arr) {
+                    let ty = if matches!(k, Kind::Str | Kind::IdxStr | Kind::ArrNum | Kind::ArrBool)
+                    {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -247,6 +299,12 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::StoreLocal(i) => {
                     let (v, k) = lo.pop_k()?;
+                    if k == Kind::ArrIdx {
+                        return Err(format!(
+                            "D1 v0: checked-get result (ArrIdx) may only be printed, not stored, in {}",
+                            f.name
+                        ));
+                    }
                     lo.local_kinds.insert(*i, k);
                     lo.store_local(*i, v);
                 }
@@ -446,11 +504,18 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             0,
                         ));
                     }
-                    lo.push_k(arr, Kind::Arr);
+                    lo.push_k(
+                        arr,
+                        if elem_kind == Kind::Bool {
+                            Kind::ArrBool
+                        } else {
+                            Kind::ArrNum
+                        },
+                    );
                 }
                 ByteInst::ArrayLen => {
                     let (v, k) = lo.pop_k()?;
-                    if k != Kind::Arr {
+                    if !matches!(k, Kind::ArrNum | Kind::ArrBool) {
                         return Err(format!(
                             "D1 v0: length of non-array kind {k:?} unsupported in {}",
                             f.name
@@ -464,17 +529,73 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     let (idx, kidx) = lo.pop_k()?;
                     lo.no_str("index operand", kidx)?;
                     let (base, kbase) = lo.pop_k()?;
-                    if kbase != Kind::Str {
+                    if kbase == Kind::Str {
+                        // String indexing: STR_CHAR_AT yields a 1-char
+                        // string or "undefined" (all backends).
+                        let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
+                        let v = lo.fresh(op::STR_CHAR_AT, LTy::Ptr, base, ii, 0, 0, 0);
+                        lo.push_k(v, Kind::IdxStr);
+                    } else if matches!(kbase, Kind::ArrNum | Kind::ArrBool) {
+                        // B3 print-only checked get (docs/checked-array-get.md):
+                        // bounds-compare splits the block; in-range loads
+                        // the element into a temp slot with flag=1, OOB
+                        // sets flag=0. The join block continues with an
+                        // ArrIdx result usable only at Print.
+                        let elem_kind = if kbase == Kind::ArrBool {
+                            Kind::Bool
+                        } else {
+                            Kind::Num
+                        };
+                        let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
+                        let len_i = lo.fresh(op::ARR_LEN, LTy::I64, base, 0, 0, 0, 0);
+                        let idx_i = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
+                        let zero = lo.const_i(0);
+                        let ge = lo.fresh(op::CMP_I, LTy::I64, idx_i, zero, 0, 0, 5);
+                        let lt = lo.fresh(op::CMP_I, LTy::I64, idx_i, len_i, 0, 0, 2);
+                        let cond = lo.fresh(op::AND_I, LTy::I64, ge, lt, 0, 0, 0);
+                        let (in_b, oob_b, join_b) = lo.new_blocks3();
+                        let cur = lo.cur_block;
+                        lo.blocks[cur].term = LTerm::CondBranch {
+                            cond,
+                            then_block: in_b,
+                            then_args: vec![],
+                            else_block: oob_b,
+                            else_args: vec![],
+                        };
+                        lo.cur_block = in_b;
+                        let elem = lo.fresh(op::LOAD_ARR, LTy::F64, base, idx_i, 0, 0, 0);
+                        lo.store_local(elem_slot, elem);
+                        let one = lo.const_i(1);
+                        lo.store_local(flag_slot, one);
+                        lo.blocks[in_b].term = LTerm::Branch {
+                            block: join_b,
+                            args: vec![],
+                        };
+                        lo.cur_block = oob_b;
+                        let z = lo.const_i(0);
+                        lo.store_local(flag_slot, z);
+                        let zf = lo.const_f(0.0);
+                        lo.store_local(elem_slot, zf);
+                        lo.blocks[oob_b].term = LTerm::Branch {
+                            block: join_b,
+                            args: vec![],
+                        };
+                        lo.cur_block = join_b;
+                        let dummy = lo.alloc();
+                        lo.idx_results
+                            .insert(dummy, (flag_slot, elem_slot, elem_kind));
+                        lo.push_k(dummy, Kind::ArrIdx);
+                    } else {
                         return Err(format!(
-                            "D1 v0: indexing non-string value (kind {kbase:?}) unsupported in {} (array indexing has no bounds discipline in v0)",
+                            "D1 v0: indexing unsupported kind {kbase:?} in {}",
                             f.name
                         ));
                     }
-                    let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
-                    let v = lo.fresh(op::STR_CHAR_AT, LTy::Ptr, base, ii, 0, 0, 0);
-                    lo.push_k(v, Kind::IdxStr);
                 }
                 ByteInst::Print { argc } => {
+                    // ArrIdx prints split into in-range/OOB blocks that each
+                    // emit their own newline; skip the shared terminator.
+                    let mut skip_nl = false;
                     match *argc {
                         0 => {
                             let v = lo.const_str("");
@@ -516,11 +637,94 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                         0,
                                     ));
                                 }
-                                Kind::Arr => {
+                                Kind::ArrNum | Kind::ArrBool => {
                                     return Err(format!(
                                         "D1 v0: printing an array unsupported in {}",
                                         f.name
                                     ));
+                                }
+                                Kind::ArrIdx => {
+                                    // B3 print: branch on the checked-get
+                                    // flag slot (see ArrayGet arm).
+                                    let (flag_slot, elem_slot, ek) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: ArrIdx without slots")?;
+                                    let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                                    let zero = lo.const_i(0);
+                                    let cond = lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 1);
+                                    let (in_b, oob_b, join_b) = lo.new_blocks3();
+                                    let cur = lo.cur_block;
+                                    lo.blocks[cur].term = LTerm::CondBranch {
+                                        cond,
+                                        then_block: in_b,
+                                        then_args: vec![],
+                                        else_block: oob_b,
+                                        else_args: vec![],
+                                    };
+                                    let emit_nl = |lo: &mut FnLower| {
+                                        let nl = lo.const_str("\n");
+                                        lo.emit(LInst::new(
+                                            op::PRINT_STR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            nl,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                    };
+                                    lo.cur_block = in_b;
+                                    let elem = lo.load_local_typed(elem_slot, LTy::F64);
+                                    if ek == Kind::Bool {
+                                        let iv = lo.fresh(op::TO_INT_F, LTy::I64, elem, 0, 0, 0, 0);
+                                        lo.emit(LInst::new(
+                                            op::PRINT_BOOL,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            iv,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                    } else {
+                                        lo.emit(LInst::new(
+                                            op::PRINT_NUM,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            elem,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                    }
+                                    emit_nl(&mut lo);
+                                    lo.blocks[in_b].term = LTerm::Branch {
+                                        block: join_b,
+                                        args: vec![],
+                                    };
+                                    lo.cur_block = oob_b;
+                                    let und = lo.const_str("undefined");
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        und,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                    emit_nl(&mut lo);
+                                    lo.blocks[oob_b].term = LTerm::Branch {
+                                        block: join_b,
+                                        args: vec![],
+                                    };
+                                    lo.cur_block = join_b;
+                                    skip_nl = true;
                                 }
                                 Kind::Bool => {
                                     let iv = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
@@ -546,22 +750,28 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     }
                     // Console.log line terminator, as in TIR lowering:
                     // RefVm flushes its line buffer on a "\n" PRINT_STR and
-                    // native hosts write the raw string.
-                    let nl = lo.const_str("\n");
-                    lo.emit(LInst::new(
-                        op::PRINT_STR,
-                        LTy::Void,
-                        u32::MAX,
-                        nl,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ));
+                    // native hosts write the raw string. (ArrIdx prints
+                    // already emitted theirs inside each branch block.)
+                    if !skip_nl {
+                        let nl = lo.const_str("\n");
+                        lo.emit(LInst::new(
+                            op::PRINT_STR,
+                            LTy::Void,
+                            u32::MAX,
+                            nl,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ));
+                    }
                 }
                 ByteInst::Return => {
                     let v = match lo.pop_k() {
-                        Ok((_v, Kind::Str | Kind::IdxStr | Kind::Arr)) => {
+                        Ok((
+                            _v,
+                            Kind::Str | Kind::IdxStr | Kind::ArrNum | Kind::ArrBool | Kind::ArrIdx,
+                        )) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
                                 f.name
@@ -583,9 +793,10 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
             }
         }
         if !terminated {
-            // fallthrough to next leader block
-            let next_b = lo.cur_block + 1;
-            if next_b < lo.blocks.len() {
+            // fallthrough to the next leader block (tracked explicitly:
+            // checked-get splits may have moved cur_block to an appended
+            // join block past the leader blocks)
+            if let Some(next_b) = lo.resume {
                 lo.blocks[lo.cur_block].term = LTerm::Branch {
                     block: next_b,
                     args: vec![],
@@ -923,6 +1134,39 @@ mod tests {
     }
 
     #[test]
+    fn d1_timing_evidence() {
+        // ADR-50 trajectory data (not a gate): D0 interpreter vs
+        // D1-on-Cranelift on fib(22), best-of per-call times.
+        use tsn_cg::Backend as _;
+        let src = "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let reps = 5;
+        let mut best_d1 = f64::MAX;
+        for _ in 0..reps {
+            let t0 = std::time::Instant::now();
+            let r = cc.call("fib", &[tsn_cg::Scalar::F64(22.0)]).unwrap();
+            assert_eq!(r, tsn_cg::Scalar::F64(17711.0));
+            best_d1 = best_d1.min(t0.elapsed().as_secs_f64());
+        }
+        let mut best_d0 = f64::MAX;
+        for _ in 0..reps {
+            let mut vm = crate::DynVm::new(&dynm);
+            let t0 = std::time::Instant::now();
+            vm.call("fib", &[tsn_interp::Value::Num(22.0)]).unwrap();
+            best_d0 = best_d0.min(t0.elapsed().as_secs_f64());
+        }
+        eprintln!(
+            "TIMING fib(22): D0 best {:.3}ms/call, D1(Cranelift) best {:.3}ms/call, ratio {:.1}x",
+            best_d0 * 1e3,
+            best_d1 * 1e3,
+            best_d0 / best_d1
+        );
+    }
+
+    #[test]
     fn d1_string_methods() {
         use tsn_cg::Backend as _;
         let src = "function f() { const s = \"  Route  \"; console.log(s.trim().toLowerCase()); console.log(s.toUpperCase().trim()); console.log(s.trim().includes(\"out\")); console.log(s.slice(2, 6)); console.log(s.slice(-2)); }\n";
@@ -969,10 +1213,63 @@ mod tests {
     }
 
     #[test]
+    fn d1_checked_get_prints() {
+        use tsn_cg::Backend as _;
+        // B3 print-only checked get: in-range prints the element,
+        // out-of-range (incl. negative) prints "undefined".
+        let src = "function f() { const a = [10, 20, 30]; console.log(a[0]); console.log(a[3]); console.log(a[0 - 1]); const b = [true, false]; console.log(b[1]); console.log(b[9]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "10".to_string(),
+                "undefined".to_string(),
+                "undefined".to_string(),
+                "false".to_string(),
+                "undefined".to_string()
+            ]
+        );
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "10\nundefined\nundefined\nfalse\nundefined\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "10\nundefined\nundefined\nfalse\nundefined\n"
+        );
+    }
+
+    #[test]
     fn d1_rejects_array_indexing() {
-        // ArrayGet on a user array is an explicit Err in v0 (no bounds
-        // discipline in the LIR array ops; see module doc).
+        // Returning/arithmetic/storing a checked-get result are Errs
+        // (ArrIdx is print-only, B3 slice).
         let out = tsn_syntax::parse_source("function f() { const a = [1, 2]; return a[0]; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let out = tsn_syntax::parse_source("function f() { const a = [1, 2]; return a[0] + 1; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let out = tsn_syntax::parse_source(
+            "function f() { const a = [1, 2]; let x = a[0]; return x; }\n",
+        );
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
     }

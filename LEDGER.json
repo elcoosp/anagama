@@ -614,6 +614,30 @@
       "value": "Design evaluated, not implemented: GUARD is fatal-exit/non-uniform (rejected); print-only checked-get (B3) cheapest sound slice; full fix needs ADR-50 tagged undefined (B1)",
       "unit": "bool",
       "source": "docs/checked-array-get.md"
+    },
+    {
+      "name": "wasm_arr_index_scale_fix",
+      "value": "wasm LOAD_ARR/STORE_ARR address now base+idx*8+8 (was base+idx+8, latent since Batch G; TIR f0/f1/f2 = 10/20/30 after fix)",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs array_elements_under_wasmtime"
+    },
+    {
+      "name": "d1_checked_get_b3",
+      "value": "D1 print-only checked array get: in-range element or \"undefined\" (incl. negative index), verified on RefVm/Cranelift/stencil/wasm; other uses Err",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_prints (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d0_string_breadth",
+      "value": "D0 charAt/substring/replace direct calls match Node (22 D0 cases); replace $ patterns limited to $$/$& (others Err)",
+      "unit": "count",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-string-breadth"
+    },
+    {
+      "name": "d1_vs_d0_fib22_timing",
+      "value": "fib(22) best-of-5: D0 26.2-26.9ms/call, D1(Cranelift) 10.6ms/call, ratio ~2.5x (macOS arm64, locals-array D1 v0)",
+      "unit": "ms/call",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_timing_evidence (prints TIMING, not a gate)"
     }
   ],
   "perf": {

@@ -641,6 +641,18 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "route\ntrue\nRout\n");
+
+    // B3 print-only checked array get on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20, 30]; console.log(a[0]); console.log(a[3]); console.log(a[0 - 1]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(
+        printed.lock().unwrap().as_str(),
+        "10\nundefined\nundefined\n"
+    );
 }
 
 #[test]

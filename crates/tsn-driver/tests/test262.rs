@@ -336,6 +336,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const o = {push: function (x) { return x + 1; }};\nconsole.log(o.push(41));\n",
     ),
     (
+        "d0-string-breadth",
+        "const s = \"route\";\nconsole.log(s.charAt(0));\nconsole.log(s.charAt(99).length);\nconsole.log(s.substring(3, 1));\nconsole.log(s.substring(0 - 2, 3));\nconsole.log(s.replace(\"ut\", \"XX\"));\nconsole.log(s.replace(\"zz\", \"q\"));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

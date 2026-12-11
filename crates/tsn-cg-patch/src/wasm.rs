@@ -945,9 +945,12 @@ impl<'m> Emitter<'m> {
                 set_dst!();
             }
             op::LOAD_ARR => {
+                // Address: base + idx*8 + 8 (8-byte slots past the header).
                 insts.extend([
                     get!(inst.a),
                     get!(inst.b),
+                    Instruction::I64Const(8),
+                    Instruction::I64Mul,
                     Instruction::I64Const(8),
                     Instruction::I64Add,
                     Instruction::I64Add,
@@ -984,6 +987,8 @@ impl<'m> Emitter<'m> {
                 insts.extend([
                     get!(inst.a),
                     get!(inst.b),
+                    Instruction::I64Const(8),
+                    Instruction::I64Mul,
                     Instruction::I64Const(8),
                     Instruction::I64Add,
                     Instruction::I64Add,
@@ -1593,6 +1598,43 @@ mod wasm_witness_tests {
             .get_typed_func::<(), f64>(&mut store, "bench_existential")
             .unwrap();
         assert_eq!(existential.call(&mut store, ()).unwrap(), 180000.0);
+    }
+}
+
+#[cfg(all(test, feature = "wasm-e2e"))]
+mod wasm_array_tests {
+    // Regression: generic LOAD_ARR/STORE_ARR must scale the index by 8
+    // (base + idx*8 + 8). Element readback at idx 0/1/2 catches the
+    // historical base+idx+8 bug.
+    #[test]
+    fn array_elements_under_wasmtime() {
+        let src = "export function f(): number { const a: number[] = [10, 20, 30]; return a[0] + a[1] + a[2]; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_arr",
+                |mut caller: wasmtime::Caller<'_, u32>, n: i32| -> i32 {
+                    let ptr = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8 + 8;
+                    let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+                    mem.write(&mut caller, ptr as usize, &(n as i64).to_le_bytes())
+                        .unwrap();
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, 8192u32);
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 60.0);
     }
 }
 
