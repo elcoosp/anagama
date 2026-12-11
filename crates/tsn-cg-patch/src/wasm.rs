@@ -156,6 +156,11 @@ impl<'m> Emitter<'m> {
                         op::STR_CONCAT => needed.push("tsn_str_concat".into()),
                         op::STR_EQ => needed.push("tsn_str_eq".into()),
                         op::STR_CHAR_AT => needed.push("tsn_str_char_at".into()),
+                        op::STR_UPPER => needed.push("tsn_str_upper".into()),
+                        op::STR_LOWER => needed.push("tsn_str_lower".into()),
+                        op::STR_TRIM => needed.push("tsn_str_trim".into()),
+                        op::STR_INCLUDES => needed.push("tsn_str_includes".into()),
+                        op::STR_SLICE => needed.push("tsn_str_slice".into()),
                         op::HOST_IO => {
                             let n =
                                 tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
@@ -192,6 +197,14 @@ impl<'m> Emitter<'m> {
                     (vec![ValType::I32, ValType::I32], vec![ValType::I32])
                 }
                 "tsn_str_char_at" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
+                "tsn_str_upper" | "tsn_str_lower" | "tsn_str_trim" => {
+                    (vec![ValType::I32], vec![ValType::I32])
+                }
+                "tsn_str_includes" => (vec![ValType::I32, ValType::I32], vec![ValType::I32]),
+                "tsn_str_slice" => (
+                    vec![ValType::I32, ValType::I64, ValType::I64],
+                    vec![ValType::I32],
+                ),
                 n if n.starts_with("tsn_math_") => {
                     let kind = tsn_std::IntrinsicKind::from_code(
                         [
@@ -757,6 +770,42 @@ impl<'m> Emitter<'m> {
                     Instruction::I32WrapI64,
                     Instruction::Call(self.import_map["tsn_print_bool"]),
                 ]);
+            }
+            op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+                let name = match inst.op {
+                    op::STR_UPPER => "tsn_str_upper",
+                    op::STR_LOWER => "tsn_str_lower",
+                    _ => "tsn_str_trim",
+                };
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::Call(self.import_map[name]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::STR_INCLUDES => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    Instruction::Call(self.import_map["tsn_str_includes"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::STR_SLICE => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    get!(inst.c),
+                    Instruction::Call(self.import_map["tsn_str_slice"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
             }
             op::STR_CHAR_AT => {
                 insts.extend([

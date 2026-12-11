@@ -38,6 +38,11 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("tsn_str_concat", &[LTy::Ptr, LTy::Ptr], LTy::Ptr),
     ("tsn_str_eq", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     ("tsn_str_char_at", &[LTy::Ptr, LTy::I64], LTy::Ptr),
+    ("tsn_str_upper", &[LTy::Ptr], LTy::Ptr),
+    ("tsn_str_lower", &[LTy::Ptr], LTy::Ptr),
+    ("tsn_str_trim", &[LTy::Ptr], LTy::Ptr),
+    ("tsn_str_includes", &[LTy::Ptr, LTy::Ptr], LTy::I64),
+    ("tsn_str_slice", &[LTy::Ptr, LTy::I64, LTy::I64], LTy::Ptr),
     ("tsn_print_num", &[LTy::F64], LTy::Void),
     ("tsn_print_str", &[LTy::Ptr], LTy::Void),
     ("tsn_print_bool", &[LTy::I64], LTy::Void),
@@ -83,6 +88,11 @@ fn host_ptr(name: &str) -> usize {
         "tsn_str_concat" => host::tsn_str_concat as *const () as usize,
         "tsn_str_eq" => host::tsn_str_eq as *const () as usize,
         "tsn_str_char_at" => host::tsn_str_char_at as *const () as usize,
+        "tsn_str_upper" => host::tsn_str_upper as *const () as usize,
+        "tsn_str_lower" => host::tsn_str_lower as *const () as usize,
+        "tsn_str_trim" => host::tsn_str_trim as *const () as usize,
+        "tsn_str_includes" => host::tsn_str_includes as *const () as usize,
+        "tsn_str_slice" => host::tsn_str_slice as *const () as usize,
         "tsn_print_num" => host::tsn_print_num as *const () as usize,
         "tsn_print_str" => host::tsn_print_str as *const () as usize,
         "tsn_print_bool" => host::tsn_print_bool as *const () as usize,
@@ -515,6 +525,26 @@ fn emit_inst<M: ClifModule>(
         }
         op::STR_CHAR_AT => {
             let r = host_call!("tsn_str_char_at", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+            let name = match inst.op {
+                op::STR_UPPER => "tsn_str_upper",
+                op::STR_LOWER => "tsn_str_lower",
+                _ => "tsn_str_trim",
+            };
+            let r = host_call!(name, &[va.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_INCLUDES => {
+            let r = host_call!("tsn_str_includes", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_SLICE => {
+            let r = host_call!("tsn_str_slice", &[va.unwrap(), vb.unwrap(), vc.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }

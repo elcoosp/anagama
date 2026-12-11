@@ -63,6 +63,13 @@ pub enum ByteInst {
         method: String,
         argc: u32,
     },
+    /// Direct array-method call (push/pop/join/indexOf); receiver below
+    /// args on the stack. Object receivers fall back to the same-named
+    /// closure field; String receivers support indexOf only.
+    ArrCall {
+        method: String,
+        argc: u32,
+    },
     ObjectNew {
         shape: u32,
     },
@@ -212,6 +219,17 @@ impl Lower {
                             self.expr(a);
                         }
                         self.emit(ByteInst::Intrinsic(kind.code()));
+                        return;
+                    }
+                    if matches!(m.as_str(), "push" | "pop" | "join" | "indexOf") {
+                        self.expr(obj);
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::ArrCall {
+                            method: m.clone(),
+                            argc: args.len() as u32,
+                        });
                         return;
                     }
                     if matches!(
@@ -782,6 +800,64 @@ fn as_num(v: &Value) -> Result<f64, String> {
 
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
+fn arr_method_value(
+    a: &std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    match method {
+        "push" => {
+            if args.len() != 1 {
+                return Err("D0 array push bad arity".into());
+            }
+            let mut b = a.borrow_mut();
+            b.push(args[0].clone());
+            Ok(Value::Num(b.len() as f64))
+        }
+        "pop" => {
+            if !args.is_empty() {
+                return Err("D0 array pop bad arity".into());
+            }
+            Ok(a.borrow_mut().pop().unwrap_or(Value::Void))
+        }
+        "join" => {
+            if args.len() > 1 {
+                return Err("D0 array join bad arity".into());
+            }
+            let sep = match args.first() {
+                None => ",".to_string(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "D0 array join separator must be string, got {}",
+                        other.kind_name()
+                    ));
+                }
+            };
+            let parts: Vec<String> = a
+                .borrow()
+                .iter()
+                .map(|v| match v {
+                    Value::Void => String::new(),
+                    _ => v.to_display(),
+                })
+                .collect();
+            Ok(Value::Str(parts.join(&sep)))
+        }
+        "indexOf" => {
+            if args.len() != 1 {
+                return Err("D0 array indexOf bad arity".into());
+            }
+            let pos = a.borrow().iter().position(|v| dyn_eq(v, &args[0]));
+            Ok(Value::Num(match pos {
+                Some(i) => i as f64,
+                None => -1.0,
+            }))
+        }
+        other => Err(format!("D0 unsupported array method {other}")),
+    }
+}
+
 fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, String> {
     let arity = |want: std::ops::RangeInclusive<usize>| -> Result<(), String> {
         if want.contains(&args.len()) {
@@ -846,6 +922,18 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         }
         other => return Err(format!("D0 unsupported string method {other}")),
     })
+}
+
+fn dyn_eq(a: &Value, b: &Value) -> bool {
+    // Strict equality for scalar values (indexOf); aggregate/reference
+    // equality is outside the D0 array-method slice.
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Void, Value::Void) => true,
+        _ => false,
+    }
 }
 
 fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
@@ -1279,6 +1367,75 @@ impl<'m> DynVm<'m> {
                         _ => {
                             return Err(
                                 format!("D0 string method {method} on non-string value").into()
+                            );
+                        }
+                    }
+                }
+                ByteInst::ArrCall { method, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    match &recv {
+                        Value::Arr(a) => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
+                        }
+                        Value::Str(s) if method == "indexOf" => {
+                            if argv.len() != 1 {
+                                return Err("D0 string indexOf bad arity".into());
+                            }
+                            let Value::Str(needle) = &argv[0] else {
+                                return Err("D0 string indexOf arg must be string".into());
+                            };
+                            let n = match s.find(needle.as_str()) {
+                                Some(byte) => s[..byte].chars().count() as f64,
+                                None => -1.0,
+                            };
+                            stack.push(Value::Num(n));
+                        }
+                        Value::Obj { shape, fields } => {
+                            let names = self.shape_names(shape.get());
+                            let idx = names
+                                .iter()
+                                .position(|n| n.as_str() == method.as_str())
+                                .ok_or_else(|| format!("D0 object has no method {method}"))?;
+                            let fv = fields
+                                .borrow()
+                                .get(idx)
+                                .cloned()
+                                .ok_or("D0 method field missing")?;
+                            let Value::Fn(cl) = &fv else {
+                                return Err("D0 method field is not a function".into());
+                            };
+                            let tmpl = self
+                                .module
+                                .functions
+                                .get(cl.func as usize)
+                                .ok_or_else(|| {
+                                    format!("D0 closure func index {} out of range", cl.func)
+                                })?
+                                .clone();
+                            let mut locals2: Vec<Value> = argv.clone();
+                            locals2.extend(cl.captures.iter().cloned());
+                            if self.depth > 4096 {
+                                return Err("D0 call depth exceeded".into());
+                            }
+                            self.depth += 1;
+                            let r = self.exec_prepared(&tmpl, locals2);
+                            self.depth -= 1;
+                            match r {
+                                Ok(v) => stack.push(v),
+                                Err(DynFlow::Throw(v)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                format!("D0 array method {method} on non-array value").into()
                             );
                         }
                     }

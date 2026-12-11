@@ -164,6 +164,9 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
+        op::STR_INCLUDES => 7,
+        op::STR_SLICE => 8,
         op::HOST_CALL => {
             let kind =
                 tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
@@ -282,6 +285,11 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_str_concat",
         "tsn_str_eq",
         "tsn_str_char_at",
+        "tsn_str_upper",
+        "tsn_str_lower",
+        "tsn_str_trim",
+        "tsn_str_includes",
+        "tsn_str_slice",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -331,6 +339,21 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_CHAR_AT => {
                 needed.insert("tsn_str_char_at");
+            }
+            op::STR_UPPER => {
+                needed.insert("tsn_str_upper");
+            }
+            op::STR_LOWER => {
+                needed.insert("tsn_str_lower");
+            }
+            op::STR_TRIM => {
+                needed.insert("tsn_str_trim");
+            }
+            op::STR_INCLUDES => {
+                needed.insert("tsn_str_includes");
+            }
+            op::STR_SLICE => {
+                needed.insert("tsn_str_slice");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
@@ -666,6 +689,44 @@ fn emit_inst(
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
+        }
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+            let host = match inst.op {
+                op::STR_UPPER => "tsn_str_upper",
+                op::STR_LOWER => "tsn_str_lower",
+                _ => "tsn_str_trim",
+            };
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            let addr = base + host_pool_off + host_offsets[host];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::STR_INCLUDES => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            let addr = base + host_pool_off + host_offsets["tsn_str_includes"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::STR_SLICE => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            load_val(words, cur, LTy::I64, 2, inst.c);
+            let addr = base + host_pool_off + host_offsets["tsn_str_slice"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => {
             let host = match inst.op {

@@ -191,6 +191,26 @@ fn main() -> ExitCode {
                             tsn_cg_clif::host::tsn_str_char_at as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_str_upper",
+                            tsn_cg_clif::host::tsn_str_upper as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_str_lower",
+                            tsn_cg_clif::host::tsn_str_lower as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_str_trim",
+                            tsn_cg_clif::host::tsn_str_trim as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_str_includes",
+                            tsn_cg_clif::host::tsn_str_includes as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_str_slice",
+                            tsn_cg_clif::host::tsn_str_slice as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_math_abs",
                             tsn_cg_clif::host::tsn_math_abs as *const () as usize,
                         );

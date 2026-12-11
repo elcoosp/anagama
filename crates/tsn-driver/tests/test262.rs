@@ -324,6 +324,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "const o = {trim: function () { return \"obj\"; }};\nconsole.log(o.trim());\n",
     ),
     (
+        "d0-array-methods",
+        "const a = [10, 20, 30];\nconsole.log(a.push(40));\nconsole.log(a.length);\nconsole.log(a.pop());\nconsole.log(a.join(\"-\"));\nconsole.log(a.indexOf(20));\nconsole.log(a.indexOf(99));\n",
+    ),
+    (
+        "d0-string-indexof",
+        "const s = \"route\";\nconsole.log(s.indexOf(\"ut\"));\nconsole.log(s.indexOf(\"zz\"));\n",
+    ),
+    (
+        "d0-object-push-samename",
+        "const o = {push: function (x) { return x + 1; }};\nconsole.log(o.push(41));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

@@ -1,6 +1,6 @@
 ---
 milestone: nested array literals (26/26) + STR_CHAR_AT all backends + driver --wasm concat
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO]
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -555,18 +555,41 @@ toolchain here), self-host gate.
     kinds (in-range Num vs OOB Str cannot share one kind). Recorded as
     ADR-level future work; D1 array indexing stays explicit Err.
 
+## Batch S rows landed this session
+
+73. **D0 ByteInst::ArrCall slice**: direct-call push/pop/join/indexOf on
+    arrays (mutable Arr representation; join with default "," and
+    Void->"" element rendering; scalar strict-equality indexOf) and
+    string indexOf, with object same-name closure-field fallback
+    preserved. D0-vs-Node cases now 21. Detached method values remain
+    unsupported (extracting then calling a method is an Err path).
+74. **D1 string-method slice (five new LIR ops 73-77)**: STR_UPPER,
+    STR_LOWER, STR_TRIM, STR_INCLUDES, STR_SLICE implemented on RefVm,
+    Cranelift (host fns), aarch64 stencil (executed), x86_64 stencil
+    (mirror + cross-check), and wasm (imports, executed). D1 StrCall
+    lowering enforces kind discipline (string receivers only; includes
+    arg string-kind; slice end sentinel i64::MAX for omitted end).
+    Verified vs D0 on all four executable backends. (Batch N's
+    string-indexing NO-GO is superseded by Batch P's STR_CHAR_AT.)
+75. **Checked-array-get design note** (`docs/checked-array-get.md`):
+    GUARD-based bounds checking evaluated and rejected with evidence
+    (fatal-exit on Clif, absent on stencil); cheapest sound future
+    slice is a print-only checked get (B3); the full fix is ADR-50's
+    tagged-undefined representation (B1). No code change; D1 array
+    indexing stays explicit Err.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D1 StrCall slice**: lower the five D0 string methods in D1 via
-   host-backed LIR ops (new STR_* ops or HOST_CALL intrinsics) only if
-   every backend can execute them; otherwise record per-op NO-GO
-   evidence like Batch N/P.
-2. **Checked-array-get op design**: spec the ARR_GET_CHECKED op +
-   undefined representation (ADR-50 amendment candidate) with backend
-   cost table; implement only after the design row is recorded.
-3. **D0 array methods probe**: push/pop/join/indexOf on arrays —
-   probe DynVm support via harness cases; implement only the methods
-   that fit the existing Arr representation without new surface.
+1. **D1 ArrCall/ArrayGet via B3 print-only checked get**: implement the
+   design note's B3 slice (bounds compare + PRINT_UNDEFINED path) for
+   print-only array indexing, with per-backend tests; any other use of
+   the result stays Err.
+2. **D0 string-method breadth**: charAt/substring/replace probes via
+   harness cases; implement only methods fitting StrCall's direct-call
+   surface (no detached-method semantics).
+3. **BENCH-style D1 vs D0 timing evidence**: measure D1 (Cranelift)
+   vs D0 (DynVm) on fib/loop kernels in the driver bench harness and
+   record in LEDGER (ADR-50 exit trajectory data, not a gate).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -593,6 +616,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch S landed (continuation "until everything implemented"):
+  D0 array methods (push/pop/join/indexOf + string indexOf, 21 cases);
+  D1 string methods via five new LIR ops present on every backend;
+  checked-array-get evaluated in docs/checked-array-get.md (GUARD
+  rejected with evidence, print-only B3 slice pre-pinned).
 
 - 2026-12-11 Batch R landed (continuation "until everything implemented"):
   bitwise int ops completed on stencil (aarch64 executed, x86_64

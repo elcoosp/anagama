@@ -596,6 +596,24 @@
       "value": "NO-GO: LIR GUARD is a fatal type guard (Clif exits process, stencil unsupported) and cannot express yield-undefined; bounds-checked ArrayGet needs a checked-get op + undefined representation (ADR-level)",
       "unit": "bool",
       "source": "crates/tsn-cg-clif/src/host.rs tsn_guard_check exit(3); stencil has no GUARD arm; STATUS Batch R"
+    },
+    {
+      "name": "d0_array_methods",
+      "value": "D0 push/pop/join/indexOf (arrays) + string indexOf match Node (21 D0 cases); same-named object closure fields preserved",
+      "unit": "count",
+      "source": "tests:crates/tsn-driver/tests/test262.rs d0-array-methods, d0-string-indexof, d0-object-push-samename"
+    },
+    {
+      "name": "d1_string_methods",
+      "value": "D1 toUpperCase/toLowerCase/trim/includes/slice verified vs D0 on RefVm/Cranelift/stencil/wasm (route/ROUTE/true/Rout)",
+      "unit": "bool",
+      "source": "tests: d1_string_methods (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "checked_array_get_design",
+      "value": "Design evaluated, not implemented: GUARD is fatal-exit/non-uniform (rejected); print-only checked-get (B3) cheapest sound slice; full fix needs ADR-50 tagged undefined (B1)",
+      "unit": "bool",
+      "source": "docs/checked-array-get.md"
     }
   ],
   "perf": {

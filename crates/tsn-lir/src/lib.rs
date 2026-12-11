@@ -71,6 +71,11 @@ pub mod op {
     pub const STR_CONCAT: u8 = 70;
     pub const STR_EQ: u8 = 71;
     pub const STR_CHAR_AT: u8 = 72;
+    pub const STR_UPPER: u8 = 73;
+    pub const STR_LOWER: u8 = 74;
+    pub const STR_TRIM: u8 = 75;
+    pub const STR_INCLUDES: u8 = 76;
+    pub const STR_SLICE: u8 = 77;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -1408,6 +1413,45 @@ impl<'m> RefVm<'m> {
                         .unwrap_or_else(|| "undefined".to_string())
                 };
                 let id = self.alloc(HeapObj::Str(ch));
+                set(vals, inst, id);
+            }
+            op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+                let s = self.str_of(get(vals, inst.a));
+                let out = match inst.op {
+                    op::STR_UPPER => s.to_uppercase(),
+                    op::STR_LOWER => s.to_lowercase(),
+                    _ => s.trim().to_string(),
+                };
+                let id = self.alloc(HeapObj::Str(out));
+                set(vals, inst, id);
+            }
+            op::STR_INCLUDES => {
+                let s = self.str_of(get(vals, inst.a));
+                let needle = self.str_of(get(vals, inst.b));
+                set(vals, inst, if s.contains(&needle) { 1 } else { 0 });
+            }
+            op::STR_SLICE => {
+                let s = self.str_of(get(vals, inst.a));
+                let start = get(vals, inst.b);
+                let end = get(vals, inst.c);
+                let chars: Vec<char> = s.chars().collect();
+                let len = chars.len() as i64;
+                let norm = |v: i64| -> usize {
+                    let v = if v < 0 { len + v } else { v };
+                    v.clamp(0, len) as usize
+                };
+                let lo = norm(start);
+                let hi = if end == i64::MAX {
+                    len as usize
+                } else {
+                    norm(end)
+                };
+                let out = if lo >= hi {
+                    String::new()
+                } else {
+                    chars[lo..hi].iter().collect()
+                };
+                let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
             op::CONST_FN => {

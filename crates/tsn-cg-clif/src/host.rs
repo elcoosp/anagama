@@ -100,6 +100,63 @@ pub extern "C" fn tsn_str_char_at(ptr: i64, idx: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_str_upper(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(s.to_uppercase().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_str_lower(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(s.to_lowercase().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_str_trim(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(s.trim().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_str_includes(a: i64, b: i64) -> i64 {
+    let ba = unsafe { str_bytes(a) };
+    let bb = unsafe { str_bytes(b) };
+    let sa = String::from_utf8_lossy(&ba);
+    let sb = String::from_utf8_lossy(&bb);
+    sa.contains(sb.as_ref()) as i64
+}
+
+/// Slice semantics shared with RefVm/D0: negative indices count from
+/// the end (clamped); end == i64::MAX means "to the end" (D1 sentinel
+/// for the omitted-end form, since JS negative ends are meaningful).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as i64;
+    let norm = |v: i64| -> usize {
+        let v = if v < 0 { len + v } else { v };
+        v.clamp(0, len) as usize
+    };
+    let lo = norm(start);
+    let hi = if end == i64::MAX {
+        len as usize
+    } else {
+        norm(end)
+    };
+    if lo >= hi {
+        alloc_str_bytes(b"")
+    } else {
+        let out: String = chars[lo..hi].iter().collect();
+        alloc_str_bytes(out.as_bytes())
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tsn_str_eq(a: i64, b: i64) -> i64 {
     if unsafe { str_bytes(a) == str_bytes(b) } {
         1

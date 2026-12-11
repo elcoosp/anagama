@@ -355,6 +355,64 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     let v = lo.fresh(op::CALL, LTy::F64, 0, 0, *argc, start, *func);
                     lo.push(v);
                 }
+                ByteInst::StrCall { method, argc } => {
+                    let mut argvk = Vec::new();
+                    for _ in 0..*argc {
+                        argvk.push(lo.pop_k()?);
+                    }
+                    argvk.reverse();
+                    let (recv, kbase) = lo.pop_k()?;
+                    if !matches!(kbase, Kind::Str | Kind::IdxStr) {
+                        return Err(format!(
+                            "D1 v0: string method {method} on non-string kind {kbase:?} in {}",
+                            f.name
+                        ));
+                    }
+                    match method.as_str() {
+                        "toUpperCase" | "toLowerCase" | "trim" if *argc == 0 => {
+                            let opcode = match method.as_str() {
+                                "toUpperCase" => op::STR_UPPER,
+                                "toLowerCase" => op::STR_LOWER,
+                                _ => op::STR_TRIM,
+                            };
+                            let v = lo.fresh(opcode, LTy::Ptr, recv, 0, 0, 0, 0);
+                            lo.push_k(v, Kind::Str);
+                        }
+                        "includes" if *argc == 1 => {
+                            let (arg, karg) = argvk[0];
+                            if !matches!(karg, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: includes arg kind {karg:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let e = lo.fresh(op::STR_INCLUDES, LTy::I64, recv, arg, 0, 0, 0);
+                            let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                            lo.push_k(v, Kind::Bool);
+                        }
+                        "slice" if *argc == 1 || *argc == 2 => {
+                            let (sarg, sk) = argvk[0];
+                            lo.no_str("slice start", sk)?;
+                            let start = lo.fresh(op::TO_INT_F, LTy::I64, sarg, 0, 0, 0, 0);
+                            let end = if *argc == 2 {
+                                let (earg, ek) = argvk[1];
+                                lo.no_str("slice end", ek)?;
+                                lo.fresh(op::TO_INT_F, LTy::I64, earg, 0, 0, 0, 0)
+                            } else {
+                                // Sentinel: i64::MAX means "to the end".
+                                lo.const_i(i64::MAX)
+                            };
+                            let v = lo.fresh(op::STR_SLICE, LTy::Ptr, recv, start, end, 0, 0);
+                            lo.push_k(v, Kind::Str);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: string method {method} arity {argc} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    }
+                }
                 ByteInst::ArrayNew { len } => {
                     let mut elems = Vec::new();
                     for _ in 0..*len {
@@ -674,6 +732,14 @@ mod tests {
             ("tsn_str_char_at", h::tsn_str_char_at as *const () as usize),
             ("tsn_str_concat", h::tsn_str_concat as *const () as usize),
             ("tsn_str_eq", h::tsn_str_eq as *const () as usize),
+            ("tsn_str_upper", h::tsn_str_upper as *const () as usize),
+            ("tsn_str_lower", h::tsn_str_lower as *const () as usize),
+            ("tsn_str_trim", h::tsn_str_trim as *const () as usize),
+            (
+                "tsn_str_includes",
+                h::tsn_str_includes as *const () as usize,
+            ),
+            ("tsn_str_slice", h::tsn_str_slice as *const () as usize),
         ] {
             tsn_cg_patch::register_host(name, addr);
         }
@@ -857,8 +923,44 @@ mod tests {
     }
 
     #[test]
+    fn d1_string_methods() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const s = \"  Route  \"; console.log(s.trim().toLowerCase()); console.log(s.toUpperCase().trim()); console.log(s.trim().includes(\"out\")); console.log(s.slice(2, 6)); console.log(s.slice(-2)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "route\nROUTE\ntrue\nRout\n  \n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "route\nROUTE\ntrue\nRout\n  \n"
+        );
+    }
+
+    #[test]
     fn d1_rejects_str_methods() {
-        // ByteInst::StrCall is D0-only; D1 lowering must Err explicitly.
+        // StrCall lowers, but returning its Str result is still an Err.
         let out = tsn_syntax::parse_source(
             "function f() { const s = \"Route\"; return s.toLowerCase(); }\n",
         );

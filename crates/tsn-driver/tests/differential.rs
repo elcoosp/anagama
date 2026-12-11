@@ -404,6 +404,117 @@ fn d1_executes_on_wasm() {
                 },
             )
             .unwrap();
+        // String-method imports (upper/lower/trim/includes/slice).
+        for mname in ["tsn_str_upper", "tsn_str_lower", "tsn_str_trim"] {
+            let kind = mname;
+            linker
+                .func_wrap(
+                    "tsn",
+                    mname,
+                    move |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32| -> i32 {
+                        let text = {
+                            let mem = caller
+                                .get_export("memory")
+                                .and_then(|e| e.into_memory())
+                                .expect("exported memory");
+                            let data = mem.data(&caller);
+                            let len = i64::from_le_bytes(
+                                data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                            ) as usize;
+                            String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                                .into_owned()
+                        };
+                        let out_text = match kind {
+                            "tsn_str_upper" => text.to_uppercase(),
+                            "tsn_str_lower" => text.to_lowercase(),
+                            _ => text.trim().to_string(),
+                        };
+                        let out_ptr = caller.data().bump;
+                        caller.data_mut().bump += 8 + out_text.len() as u32;
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let mut buf = (out_text.len() as i64).to_le_bytes().to_vec();
+                        buf.extend_from_slice(out_text.as_bytes());
+                        mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                        out_ptr as i32
+                    },
+                )
+                .unwrap();
+        }
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_str_includes",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, a: i32, b: i32| -> i32 {
+                    let read = |caller: &mut wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&*caller);
+                        let len = i64::from_le_bytes(
+                            data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                        ) as usize;
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned()
+                    };
+                    (read(&mut caller, a).contains(&read(&mut caller, b))) as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_str_slice",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>,
+                 ptr: i32,
+                 start: i64,
+                 end: i64|
+                 -> i32 {
+                    let text = {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&caller);
+                        let len = i64::from_le_bytes(
+                            data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                        ) as usize;
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned()
+                    };
+                    let chars: Vec<char> = text.chars().collect();
+                    let len = chars.len() as i64;
+                    let norm = |v: i64| -> usize {
+                        let v = if v < 0 { len + v } else { v };
+                        v.clamp(0, len) as usize
+                    };
+                    let lo = norm(start);
+                    let hi = if end == i64::MAX {
+                        len as usize
+                    } else {
+                        norm(end)
+                    };
+                    let out_text = if lo >= hi {
+                        String::new()
+                    } else {
+                        chars[lo..hi].iter().collect()
+                    };
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + out_text.len() as u32;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let mut buf = (out_text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(out_text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i32
+                },
+            )
+            .unwrap();
         linker
             .func_wrap(
                 "tsn",
@@ -521,6 +632,15 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "3\n");
+
+    // String-method slice on wasm (STR_UPPER/LOWER/TRIM/INCLUDES/SLICE).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const s = \"  Route  \"; console.log(s.trim().toLowerCase()); console.log(s.trim().includes(\"out\")); console.log(s.slice(2, 6)); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "route\ntrue\nRout\n");
 }
 
 #[test]

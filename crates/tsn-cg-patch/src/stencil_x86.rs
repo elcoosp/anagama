@@ -165,6 +165,9 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         }
         op::PRINT_BOOL | op::PRINT_STR => 7 + 10 + 3 + 2,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 7 + 10 + 3 + 2 + 7,
+        op::STR_INCLUDES => 7 + 7 + 10 + 3 + 2 + 7,
+        op::STR_SLICE => 7 + 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         op::ARR_LEN => {
             put!(&load_reg(0, inst.a)); // rax = array ptr
@@ -261,6 +264,11 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_str_concat",
         "tsn_str_eq",
         "tsn_str_char_at",
+        "tsn_str_upper",
+        "tsn_str_lower",
+        "tsn_str_trim",
+        "tsn_str_includes",
+        "tsn_str_slice",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -311,6 +319,21 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_CHAR_AT => {
                 needed.insert("tsn_str_char_at");
+            }
+            op::STR_UPPER => {
+                needed.insert("tsn_str_upper");
+            }
+            op::STR_LOWER => {
+                needed.insert("tsn_str_lower");
+            }
+            op::STR_TRIM => {
+                needed.insert("tsn_str_trim");
+            }
+            op::STR_INCLUDES => {
+                needed.insert("tsn_str_includes");
+            }
+            op::STR_SLICE => {
+                needed.insert("tsn_str_slice");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
@@ -575,6 +598,28 @@ fn emit_inst(
             put!(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1,xmm1
             put!(&[0x66, 0x0F, 0x57, 0xC1]); // xorpd xmm0,xmm1
             put!(&store_xmm(0, dst));
+        }
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+            put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
+            host_call!(match inst.op {
+                op::STR_UPPER => "tsn_str_upper",
+                op::STR_LOWER => "tsn_str_lower",
+                _ => "tsn_str_trim",
+            });
+            put!(&store_reg(0, dst));
+        }
+        op::STR_INCLUDES => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            host_call!("tsn_str_includes");
+            put!(&store_reg(0, dst));
+        }
+        op::STR_SLICE => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            put!(&load_reg(2, inst.c)); // rdx = arg2 (SysV)
+            host_call!("tsn_str_slice");
+            put!(&store_reg(0, dst));
         }
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => {
             put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
