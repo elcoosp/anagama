@@ -646,13 +646,16 @@ fn lower_inst(
         }
         T::FieldGet { obj, shape, offset } => {
             let lo = a(idmap, *obj);
-            let fty = m
+            let field_ty = m
                 .shapes
                 .get(*shape as usize)
                 .and_then(|s| s.fields.get(*offset as usize))
-                .map(|(_, t)| map_ty(t))
-                .unwrap_or(LTy::F64);
+                .map(|(_, t)| t.clone());
+            let fty = field_ty.as_ref().map(map_ty).unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, fty);
+            if let Some(tsn_tir::Ty::Arr(elem)) = &field_ty {
+                arr_elem.insert(d, map_ty(elem));
+            }
             em.emit(Inst::new(op::LOAD_SLOT, fty, d, lo, 0, 0, 0, *offset));
         }
         T::FieldSet {

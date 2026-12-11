@@ -348,13 +348,32 @@ fn main() -> ExitCode {
 
 /// Link a runnable native binary: object (entry renamed to tsn_main) +
 /// C shim + the tsn-cg-clif host rlib built by cargo.
+fn find_workspace_root() -> Result<std::path::PathBuf, String> {
+    if let Ok(r) = std::env::var("TSN_WORKSPACE_ROOT") {
+        return Ok(std::path::PathBuf::from(r));
+    }
+    // Walk ancestors of the exe and of the cwd looking for the tsn-cg-clif
+    // crate. (The previous fixed-depth ancestor guess broke whenever the
+    // target dir was not <root>/target/<profile>.)
+    let mut starts: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        starts.push(exe);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    for start in &starts {
+        for anc in start.ancestors() {
+            if anc.join("crates/tsn-cg-clif/Cargo.toml").exists() {
+                return Ok(anc.to_path_buf());
+            }
+        }
+    }
+    Err("cannot locate workspace root (set TSN_WORKSPACE_ROOT)".into())
+}
+
 fn native_link(obj_path: &str, outdir: &str, stem: &str) -> Result<u64, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = exe
-        .ancestors()
-        .nth(3)
-        .ok_or("cannot locate workspace root from exe path")?
-        .to_path_buf();
+    let root = find_workspace_root()?;
     // Host runtime as a staticlib via a tiny shim crate in the outdir:
     // native objects only (rlib carries rustc bitcode Apple ld rejects).
     let shim = std::path::Path::new(outdir).join("host-shim");
@@ -373,6 +392,9 @@ fn native_link(obj_path: &str, outdir: &str, stem: &str) -> Result<u64, String> 
     let st = std::process::Command::new("cargo")
         .args(["build", "--release"])
         .current_dir(&shim)
+        // Pin the shim target dir: an inherited CARGO_TARGET_DIR would
+        // move the archive away from the path linked below.
+        .env("CARGO_TARGET_DIR", shim.join("target"))
         .status()
         .map_err(|e| format!("cargo build host shim: {e}"))?;
     if !st.success() {

@@ -10,6 +10,10 @@
 //! may only flow Dup/Pop/StoreLocal/LoadLocal -> Print (PRINT_STR).
 //! Any other use of a string-kind value (binop, call argument, return,
 //! branch condition) is an explicit Err, never a silent reinterpretation.
+//! String indexing (`s[0]`) is a recorded NO-GO slice (Batch N): LIR has
+//! no char-index op, and even STR_CONCAT/STR_EQ are implemented only on
+//! RefVm+Cranelift today (stencil/wasm have none), so a backend-complete
+//! D1 slice would need a new op across five backends first.
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 
@@ -626,6 +630,15 @@ mod tests {
     #[test]
     fn d1_rejects_string_numeric_use() {
         let out = tsn_syntax::parse_source("function f() { return \"x\" + 1; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_rejects_string_indexing() {
+        // D0 supports s[0] (DynVm ArrayGet on Str); D1 has no LIR op for
+        // it (see module NO-GO note), so lowering must Err, not miscompile.
+        let out = tsn_syntax::parse_source("function f() { const s = \"route\"; return s[0]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
     }

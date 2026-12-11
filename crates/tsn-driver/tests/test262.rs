@@ -107,6 +107,10 @@ const CASES: &[Case] = &[
         ts: "export type P = {x: number, y: number};\nexport function make(): P[] { return [{x: 1, y: 42}]; }\nexport function calc(): number { const a: P[] = make(); return a[0].y; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "field-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport type W = {items: P[]};\nexport function calc(): number { const w: W = {items: [{x: 1, y: 42}]}; return w.items[0].y; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "post-inc",
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },

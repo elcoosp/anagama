@@ -1,6 +1,6 @@
 ---
-milestone: returned-array elem typing (23/23) + x86_64 stencil cross-check + D0 string indexing
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index]
+milestone: field elem typing (24/24) + D1 string-index NO-GO + clean-target gate/native_link fix
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -444,19 +444,45 @@ toolchain here), self-host gate.
 57. **D0 string indexing probe**: s[0]/s[4] already work in DynVm and
     match Node; added as a permanent D0-vs-Node case (15 D0 cases).
 
+## Batch N rows landed this session
+
+58. **Array elem typing through fields**: LIR FieldGet seeds arr_elem
+    when the shape field type is Ty::Arr (nested Arr fields are accepted
+    by TIR lowering — probed first). Typed test262 skeleton 24/24
+    (field-array-of-objects case). Remaining F64-default ArrayGet paths:
+    arrays arriving via LOAD_SLOT of an Any/Boxed slot and similar
+    untyped flows (recorded limit).
+59. **D1 string indexing: NO-GO (with evidence)**: LIR has no char-index
+    op (only STR_CONCAT/STR_EQ, and those exist only on RefVm+Cranelift —
+    stencil/wasm have none, grep-verified). A backend-complete D1 slice
+    would need a new op across five backends including the x86_64
+    stencil, which cannot execute on this host. D1 string indexing
+    remains an explicit Err, pinned by test; D0 string indexing works
+    (DynVm-internal). Revisit only behind a five-backend op design.
+60. **Clean-target full-bundle verification**: fresh CARGO_TARGET_DIR
+    (/tmp/tsn-clean-target) gate, default features: fmt 0.2s, clippy
+    10.2s, workspace lib tests 25.6s, differential+test262 17.8s,
+    release check 7.1s, cg-patch wasm-e2e 43.7s — all pass. The clean
+    run exposed a real fragility: `native_link` guessed the workspace
+    root by fixed exe-ancestor depth and inherited CARGO_TARGET_DIR
+    for the shim build, both breaking under an external target dir.
+    Fixed: root found by upward search for crates/tsn-cg-clif
+    (TSN_WORKSPACE_ROOT override), shim target dir pinned.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Array elem typing through fields**: seed arr_elem at FieldGet
-   whose field type is Ty::Arr (object holding an object-array), with
-   a typed test262 case; drop the code if TIR shape lowering rejects
-   nested Arr fields (recorded explicitly either way).
-2. **D1 string indexing slice**: D1 ConstStr + IndexChar is NOT in the
-   current D1 slice (string-as-operand is Err); design a sound slice
-   only if LIR has a char-index op whose backends all support it —
-   otherwise record NO-GO with evidence.
-3. **Full-bundle verification**: fresh-clone-style gate from a clean
-   target dir for the default (non-feature) build, verifying no
-   feature flag is required for the standard gate; record timings.
+1. **STR_CONCAT/STR_EQ backend completeness**: implement the two
+   existing string ops on stencil (host fns) and wasm (host imports),
+   with differential tests — prerequisite evidence for any future
+   string-op breadth (unblocks re-evaluating row 59's NO-GO).
+2. **FieldGet elem typing through Any/Boxed slots**: audit remaining
+   ArrayGet F64-default paths (LOAD_SLOT-fed arrays) and either seed
+   from shape field types at LOAD_SLOT sites or record per-site
+   limits with a case each.
+3. **Driver `--tier d1`**: expose D1 as a run tier in the tsn CLI
+   (parse -> lower_dyn -> d1 -> Cranelift) with differential coverage
+   vs D0/Node for the current D1 subset, so D1 is reachable end-to-end
+   rather than only from tests.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -483,6 +509,13 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch N landed (continuation "until everything implemented"):
+  field-sourced array elem typing (24/24 typed skeleton); D1 string
+  indexing recorded NO-GO with backend evidence (no LIR op; STR ops
+  missing on stencil/wasm); clean-target gate green after fixing
+  native_link workspace-root/target-dir fragility exposed by the
+  external CARGO_TARGET_DIR run.
 
 - 2026-12-11 Batch M landed (continuation "until everything implemented"):
   returned-array element typing (typed skeleton 23/23, D0 15/15);
