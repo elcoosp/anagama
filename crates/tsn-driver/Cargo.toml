@@ -1,0 +1,29 @@
+[package]
+name = "tsn-driver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tsn-syntax = { path = "../tsn-syntax" }
+tsn-types = { path = "../tsn-types" }
+tsn-seal = { path = "../tsn-seal" }
+tsn-tir = { path = "../tsn-tir" }
+tsn-lower = { path = "../tsn-lower" }
+tsn-interp = { path = "../tsn-interp" }
+tsn-lir = { path = "../tsn-lir" }
+tsn-cg = { path = "../tsn-cg" }
+tsn-cg-clif = { path = "../tsn-cg-clif" }
+tsn-claims = { path = "../tsn-claims" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
+
+[[bin]]
+name = "tsn"
+path = "src/main.rs"
+
+[dev-dependencies]
+divan = "=0.1.21"
+
+[[bench]]
+name = "pipeline"
+harness = false

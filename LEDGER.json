@@ -1,0 +1,165 @@
+{
+  "toolchain": {
+    "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+    "channel": "1.100.1",
+    "msrv": "1.100.1 (pinned stable == MSRV)",
+    "edition": "2024"
+  },
+  "deps": {
+    "oxc_parser": "0.162.0",
+    "oxc_ast": "0.162.0",
+    "oxc_semantic": "0.162.0",
+    "oxc_span": "0.162.0",
+    "oxc_allocator": "0.162.0",
+    "cranelift-codegen": "0.138.1",
+    "cranelift-frontend": "0.138.1",
+    "cranelift-module": "0.138.1",
+    "cranelift-object": "0.138.1",
+    "cranelift-jit": "0.138.1",
+    "salsa": "0.28.7",
+    "serde": "1.0.230",
+    "serde_json": "1.0.157",
+    "postcard": "1.2.0",
+    "divan": "0.1.21",
+    "hashbrown": [
+      "0.16.1",
+      "0.17.2"
+    ],
+    "foldhash": "0.2.0",
+    "memchr": "2.8.4",
+    "target-lexicon": "0.13.6",
+    "cranelift-egraph": "0.91.1 (latest stable; NOT in Cargo.lock: its cranelift-codegen=0.129 requirement conflicts with codegen 0.138.1 unification; deferred to Q1 aegraph spike crate, see STATUS.md)"
+  },
+  "tsgo": {
+    "version": "7.0.2",
+    "binary": "tools/tsgo-dist/lib/tsc (typescript-darwin-arm64.tgz, microsoft/typescript-go release typescript/v7.0.2; gitignored, fetch recorded here)",
+    "role": "TypeOracle reference adapter: declaration emit = serialized resolved-type dump (ADR-31)"
+  },
+  "claims": [
+    {
+      "name": "differential_200_match",
+      "value": "200/200 (100%)",
+      "unit": "programs",
+      "source": "test:crates/tsn-driver/tests/differential.rs differential_200"
+    },
+    {
+      "name": "hello_t0_vs_clif_identical",
+      "value": true,
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs hello_binary_both_tiers"
+    },
+    {
+      "name": "fib25_clif_median_us",
+      "value": 535.1,
+      "unit": "us",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs fib_clif (release, macos-arm64)"
+    },
+    {
+      "name": "fib25_node_steady_us",
+      "value": 400,
+      "unit": "us",
+      "source": "measure: node v26.15.0 fib(25)x20 in-process elapsed 8ms/20 (manual run, /tmp/fib.js equivalent in STATUS)"
+    },
+    {
+      "name": "aa_noise_floor_pct",
+      "value": 0.8,
+      "unit": "percent",
+      "source": "bench:fib_clif A/A medians 535.1us vs 530.9us (two consecutive runs)"
+    },
+    {
+      "name": "hello_cli_cold_ms",
+      "value": 32.5,
+      "unit": "ms",
+      "source": "measure: target/release/tsn run hello.ts median of 7 (tsgo subprocess spawn dominates; NOT the <=1ms AOT-start target)"
+    },
+    {
+      "name": "tsn_build_repeat_ms",
+      "value": 31.1,
+      "unit": "ms",
+      "source": "measure: tsn build fib.ts median of 5 (no build cache yet; loss vs <=30ms no-op target published)"
+    },
+    {
+      "name": "tsn_build_one_fn_edit_ms",
+      "value": 30.5,
+      "unit": "ms",
+      "source": "measure: tsn build after body-only edit median of 5"
+    },
+    {
+      "name": "json_decode_100_clif_us",
+      "value": 34.6,
+      "unit": "us",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs json_decode_100_clif"
+    },
+    {
+      "name": "nbody_clif_median_us",
+      "value": 136.1,
+      "unit": "us",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs nbody_clif (20000 steps, field-by-field)"
+    }
+  ],
+  "perf": {
+    "host": "macos-arm64 (darwin), release profile lto=thin codegen-units=1 panic=abort opt-level=3",
+    "counters": "instructions-retired/cycles unavailable on this host (macOS arm64, no perf_event); wall time used with liveness asserted by result checks in benches/tests",
+    "aa_noise_floor": {
+      "fib_clif": {
+        "run1_median_us": 535.1,
+        "run2_median_us": 530.9,
+        "delta_pct": 0.8
+      }
+    },
+    "bench_medians_us": {
+      "array_loop_clif": 31.7,
+      "array_loop_t0": 2442,
+      "fib_clif": 535.1,
+      "fib_t0": 142900,
+      "field_access_clif": 261.8,
+      "interface_dispatch_clif": 4933,
+      "json_decode_100_clif": 34.6,
+      "json_decode_100_t0": 10.6,
+      "nbody_clif": 136.1,
+      "nbody_t0": 6268,
+      "string_build_clif": 1224,
+      "string_build_t0": 694.1,
+      "union_match_clif": 5910,
+      "union_match_t0": 33130
+    },
+    "losses_published": [
+      "hello CLI cold start 32.5ms vs v8 <=1ms AOT target (CLI includes tsgo spawn + JIT compile; AOT image/startup path not built in M1)",
+      "tsn build repeat 31.1ms vs <=30ms no-op target (no incremental cache/store yet)",
+      "string_build_clif (1224us) slower than string_build_t0 (694us): host concat copies the growing string O(n^2) with leaked allocations",
+      "json_decode_100_t0 (10.6us) faster than clif path (34.6us): JIT host JSON parse + registry indirection; T0 direct decode is leaner at this size"
+    ],
+    "vs_node": {
+      "fib25_steady": "tsn clif 535us vs Node ~400us per fib(25) steady-state (in-process x20 elapsed 8ms) => ~1.34x Node, inside the 2x exit gate; recorded actual, not a promise"
+    }
+  },
+  "compile_time": {
+    "budget": {
+      "one_line_rebuild_s": 15,
+      "test_changed_s": 30,
+      "gate_s": 60
+    },
+    "gate_local": "fmt+clippy+check+lib-tests green; differential_200 (non-blocking tier) 10.4s after batched tsgo invocation"
+  },
+  "differential": {
+    "programs": 200,
+    "matched": 200,
+    "pct": 100.0,
+    "gate": ">=98%",
+    "tiers": [
+      "T0 (tsn-interp)",
+      "Cranelift JIT via tsn-cg-clif",
+      "Node v26.15.0 on tsgo-7.0.2-compiled JS"
+    ]
+  },
+  "measured_and_not_kept": [
+    {
+      "item": "per-program tsgo spawn in differential harness (159s)",
+      "outcome": "rejected; batched single tsgo invocation (10.4s)"
+    },
+    {
+      "item": "cranelift-egraph 0.91.1 in tsn-cg-clif deps",
+      "outcome": "rejected for M1: forces cranelift-codegen 0.129 unification vs latest 0.138.1; deferred to Q1 spike"
+    }
+  ]
+}

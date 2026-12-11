@@ -1,0 +1,1307 @@
+//! `tsn-lir`: LIR model (32-byte instructions, block params), rooting-safe
+//! emitter (ADR-20), TIR->LIR lowering, verifier, reference interpreter (ADR-11).
+
+pub mod json;
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::marker::PhantomData;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LTy {
+    F64,
+    I64,
+    Ptr,
+    Void,
+}
+
+impl LTy {
+    pub fn code(&self) -> u8 {
+        match self {
+            LTy::F64 => 0,
+            LTy::I64 => 1,
+            LTy::Ptr => 2,
+            LTy::Void => 3,
+        }
+    }
+    pub fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => LTy::F64,
+            1 => LTy::I64,
+            2 => LTy::Ptr,
+            3 => LTy::Void,
+            _ => return None,
+        })
+    }
+}
+
+pub mod op {
+    pub const CONST_NUM: u8 = 1;
+    pub const CONST_INT: u8 = 2;
+    pub const CONST_STR: u8 = 3;
+    pub const ADD_F: u8 = 10;
+    pub const SUB_F: u8 = 11;
+    pub const MUL_F: u8 = 12;
+    pub const DIV_F: u8 = 13;
+    pub const REM_F: u8 = 14;
+    pub const CMP_F: u8 = 20;
+    pub const CMP_I: u8 = 21;
+    pub const ADD_I: u8 = 30;
+    pub const SUB_I: u8 = 31;
+    pub const MUL_I: u8 = 32;
+    pub const AND_I: u8 = 33;
+    pub const OR_I: u8 = 34;
+    pub const XOR_I: u8 = 35;
+    pub const SHL_I: u8 = 36;
+    pub const SHR_I: u8 = 37;
+    pub const USHR_I: u8 = 38;
+    pub const NEG_F: u8 = 40;
+    pub const NOT_I: u8 = 41;
+    pub const TO_INT_F: u8 = 42;
+    pub const TO_NUM_I: u8 = 43;
+    pub const GUARD: u8 = 44;
+    pub const LOAD_SLOT: u8 = 50;
+    pub const STORE_SLOT: u8 = 51;
+    pub const ALLOC_OBJ: u8 = 52;
+    pub const ALLOC_ARR: u8 = 60;
+    pub const LOAD_ARR: u8 = 61;
+    pub const STORE_ARR: u8 = 62;
+    pub const ARR_LEN: u8 = 63;
+    pub const STR_CONCAT: u8 = 70;
+    pub const STR_EQ: u8 = 71;
+    pub const CALL: u8 = 80;
+    pub const PRINT_NUM: u8 = 90;
+    pub const PRINT_STR: u8 = 91;
+    pub const PRINT_BOOL: u8 = 92;
+    pub const PRINT_OBJ: u8 = 93;
+    pub const JSON_PARSE: u8 = 100;
+    pub const NOP: u8 = 110;
+}
+
+/// Fixed 32-byte LIR instruction (ADR-11). Field order avoids padding.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Inst {
+    pub dst: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub imm: i64,
+    pub aux: u32,
+    pub op: u8,
+    pub ty: u8,
+    pub pad: [u8; 2],
+}
+
+pub const NO_DST: u32 = u32::MAX;
+
+impl Inst {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(op: u8, ty: LTy, dst: u32, a: u32, b: u32, c: u32, imm: i64, aux: u32) -> Self {
+        Self {
+            dst,
+            a,
+            b,
+            c,
+            imm,
+            aux,
+            op,
+            ty: ty.code(),
+            pad: [0; 2],
+        }
+    }
+    pub fn ty(&self) -> LTy {
+        LTy::from_code(self.ty).unwrap_or(LTy::Void)
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<Inst>() == 32,
+    "LIR inst must be 32 bytes"
+);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LTerm {
+    Return(Option<u32>),
+    Branch {
+        block: usize,
+        args: Vec<u32>,
+    },
+    CondBranch {
+        cond: u32,
+        then_block: usize,
+        then_args: Vec<u32>,
+        else_block: usize,
+        else_args: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LBlock {
+    pub param_tys: Vec<LTy>,
+    pub param_ids: Vec<u32>,
+    pub insts: Vec<Inst>,
+    pub term: LTerm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LShape {
+    pub name: String,
+    pub fields: Vec<(String, LTy)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LirFunction {
+    pub name: String,
+    pub params: Vec<LTy>,
+    pub ret: LTy,
+    pub blocks: Vec<LBlock>,
+    pub consts: Vec<f64>,
+    pub strings: Vec<String>,
+    pub arg_pool: Vec<u32>,
+    pub value_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LirModule {
+    pub shapes: Vec<LShape>,
+    pub functions: Vec<LirFunction>,
+}
+
+impl LirModule {
+    pub fn function(&self, name: &str) -> Option<&LirFunction> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+    pub fn to_text(&self) -> String {
+        let mut s = String::from("lir v0 (32B insts)\n");
+        for (i, sh) in self.shapes.iter().enumerate() {
+            s.push_str(&format!("shape {i} {} {sh:?}\n", sh.name));
+        }
+        for f in &self.functions {
+            s.push_str(&format!(
+                "fn {}({:?}) -> {:?} consts={:?} strings={:?}\n",
+                f.name, f.params, f.ret, f.consts, f.strings
+            ));
+            for (bi, b) in f.blocks.iter().enumerate() {
+                s.push_str(&format!(
+                    "  bb{bi}({:?} ids={:?}):\n",
+                    b.param_tys, b.param_ids
+                ));
+                for inst in &b.insts {
+                    s.push_str(&format!(
+                        "    dst={} op={} ty={:?} a={} b={} c={} imm={} aux={}\n",
+                        inst.dst,
+                        inst.op,
+                        inst.ty(),
+                        inst.a,
+                        inst.b,
+                        inst.c,
+                        inst.imm,
+                        inst.aux
+                    ));
+                }
+                s.push_str(&format!("    {:?}\n", b.term));
+            }
+        }
+        s
+    }
+}
+
+/// ADR-20 rooting-safe emitter values: `Managed` borrows the emitter and is
+/// not `Clone`; collecting emissions take `&mut self`. `Plain` is a freely
+/// copyable scalar handle obtained by consuming a `Managed`.
+#[derive(Debug)]
+pub struct Managed<'e> {
+    id: u32,
+    _e: PhantomData<&'e mut ()>,
+}
+impl<'e> Managed<'e> {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    pub fn plain(self) -> Plain {
+        Plain(self.id)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plain(pub u32);
+
+pub struct LirEmitter {
+    pub blocks: Vec<LBlock>,
+    pub cur: usize,
+    pub consts: Vec<f64>,
+    pub strings: Vec<String>,
+    pub arg_pool: Vec<u32>,
+    next_id: u32,
+    fn_index: HashMap<String, u32>,
+}
+
+impl LirEmitter {
+    pub fn new(param_count: u32) -> Self {
+        Self {
+            blocks: vec![LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts: vec![],
+                term: LTerm::Return(None),
+            }],
+            cur: 0,
+            consts: Vec::new(),
+            strings: Vec::new(),
+            arg_pool: Vec::new(),
+            next_id: param_count,
+            fn_index: HashMap::new(),
+        }
+    }
+    pub fn set_fn_index(&mut self, m: HashMap<String, u32>) {
+        self.fn_index = m;
+    }
+    pub fn fn_index(&self, name: &str) -> Option<u32> {
+        self.fn_index.get(name).copied()
+    }
+    pub fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+    pub fn value_count(&self) -> u32 {
+        self.next_id
+    }
+    pub fn new_block(&mut self, tys: Vec<LTy>) -> (usize, Vec<Plain>) {
+        let mut ids = Vec::new();
+        for _ in &tys {
+            ids.push(self.alloc_id());
+        }
+        self.blocks.push(LBlock {
+            param_tys: tys,
+            param_ids: ids.clone(),
+            insts: vec![],
+            term: LTerm::Return(None),
+        });
+        (self.blocks.len() - 1, ids.into_iter().map(Plain).collect())
+    }
+    pub fn const_num(&mut self, v: f64) -> Managed<'_> {
+        let idx = self.consts.len() as i64;
+        self.consts.push(v);
+        let dst = self.alloc_id();
+        self.blocks[self.cur]
+            .insts
+            .push(Inst::new(op::CONST_NUM, LTy::F64, dst, 0, 0, 0, idx, 0));
+        Managed {
+            id: dst,
+            _e: PhantomData,
+        }
+    }
+    pub fn const_int(&mut self, v: i64) -> Managed<'_> {
+        let dst = self.alloc_id();
+        self.blocks[self.cur]
+            .insts
+            .push(Inst::new(op::CONST_INT, LTy::I64, dst, 0, 0, 0, v, 0));
+        Managed {
+            id: dst,
+            _e: PhantomData,
+        }
+    }
+    pub fn emit(&mut self, inst: Inst) -> Managed<'_> {
+        let id = inst.dst;
+        self.blocks[self.cur].insts.push(inst);
+        Managed {
+            id,
+            _e: PhantomData,
+        }
+    }
+}
+
+/// TIR -> LIR lowering (through LIR only, ADR-11: never TIR->Cranelift directly).
+pub fn lower_module(m: &tsn_tir::Module) -> Result<LirModule, Vec<String>> {
+    let mut errors = Vec::new();
+    let fn_index: HashMap<String, u32> = m
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.clone(), i as u32))
+        .collect();
+    let shapes: Vec<LShape> = m
+        .shapes
+        .iter()
+        .map(|s| LShape {
+            name: s.name.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|(n, t)| (n.clone(), map_ty(t)))
+                .collect(),
+        })
+        .collect();
+    let mut functions = Vec::new();
+    for f in &m.functions {
+        match lower_function(m, f, &fn_index) {
+            Ok(lf) => functions.push(lf),
+            Err(e) => errors.push(format!("{}: {e}", f.name)),
+        }
+    }
+    if errors.is_empty() {
+        Ok(LirModule { shapes, functions })
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn map_ty(t: &tsn_tir::Ty) -> LTy {
+    match t {
+        tsn_tir::Ty::Num | tsn_tir::Ty::Any => LTy::F64,
+        tsn_tir::Ty::Bool => LTy::I64,
+        tsn_tir::Ty::Str | tsn_tir::Ty::Obj(_) | tsn_tir::Ty::Arr(_) => LTy::Ptr,
+        tsn_tir::Ty::Void => LTy::Void,
+        tsn_tir::Ty::Union(_) => LTy::Ptr,
+    }
+}
+
+fn lower_function(
+    m: &tsn_tir::Module,
+    f: &tsn_tir::Function,
+    fn_index: &HashMap<String, u32>,
+) -> Result<LirFunction, String> {
+    // Scalar unions have no single LIR representation in M1 subset.
+    for (_, t) in f
+        .params
+        .iter()
+        .chain(std::iter::once(&("ret".into(), f.ret.clone())))
+    {
+        if let tsn_tir::Ty::Union(u) = t
+            && u.iter().any(|x| !matches!(x, tsn_tir::Ty::Obj(_)))
+        {
+            return Err("scalar union unsupported in LIR M1 subset".into());
+        }
+    }
+    let mut em = LirEmitter::new(f.params.len() as u32);
+    em.set_fn_index(fn_index.clone());
+    let mut idmap: HashMap<u32, u32> = HashMap::new();
+    let mut tymap: HashMap<u32, LTy> = HashMap::new();
+    for (i, (_, t)) in f.params.iter().enumerate() {
+        idmap.insert(i as u32, i as u32);
+        tymap.insert(i as u32, map_ty(t));
+    }
+    let map_id = |em: &mut LirEmitter, idmap: &mut HashMap<u32, u32>, tir_id: u32| -> u32 {
+        if let Some(v) = idmap.get(&tir_id) {
+            return *v;
+        }
+        let v = em.alloc_id();
+        idmap.insert(tir_id, v);
+        v
+    };
+    let mut blocks: Vec<LBlock> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if bi == 0 {
+            em.blocks[0].param_tys = vec![];
+            em.blocks[0].param_ids = vec![];
+        } else {
+            em.new_block(b.params.iter().map(map_ty).collect());
+        }
+        em.cur = bi;
+        for (tid, ty) in b.param_ids.iter().zip(b.params.iter()) {
+            // new_block already allocated ids in order for bi>0
+            let lid = if bi == 0 {
+                map_id(&mut em, &mut idmap, *tid)
+            } else {
+                em.blocks[bi].param_ids[b.param_ids.iter().position(|x| x == tid).unwrap()]
+            };
+            idmap.insert(*tid, lid);
+            tymap.insert(lid, map_ty(ty));
+        }
+        for inst in &b.insts {
+            lower_inst(&mut em, m, inst, &mut idmap, &mut tymap)?;
+        }
+        // terminator
+        let term = match &b.term {
+            tsn_tir::Terminator::Return(v) => LTerm::Return(v.map(|tid| idmap[&tid])),
+            tsn_tir::Terminator::Branch(t) => LTerm::Branch {
+                block: t.block,
+                args: t.args.iter().map(|tid| idmap[tid]).collect(),
+            },
+            tsn_tir::Terminator::CondBranch { cond, then, els } => LTerm::CondBranch {
+                cond: idmap[cond],
+                then_block: then.block,
+                then_args: then.args.iter().map(|tid| idmap[tid]).collect(),
+                else_block: els.block,
+                else_args: els.args.iter().map(|tid| idmap[tid]).collect(),
+            },
+        };
+        em.blocks[bi].term = term;
+        blocks = em.blocks.clone();
+    }
+    Ok(LirFunction {
+        name: f.name.clone(),
+        params: f.params.iter().map(|(_, t)| map_ty(t)).collect(),
+        ret: map_ty(&f.ret),
+        blocks,
+        value_count: em.value_count(),
+        consts: std::mem::take(&mut em.consts),
+        strings: std::mem::take(&mut em.strings),
+        arg_pool: std::mem::take(&mut em.arg_pool),
+    })
+}
+
+fn lower_inst(
+    em: &mut LirEmitter,
+    m: &tsn_tir::Module,
+    inst: &tsn_tir::Inst,
+    idmap: &mut HashMap<u32, u32>,
+    tymap: &mut HashMap<u32, LTy>,
+) -> Result<(), String> {
+    let dst_lid = |em: &mut LirEmitter,
+                   idmap: &mut HashMap<u32, u32>,
+                   tymap: &mut HashMap<u32, LTy>,
+                   ty: LTy|
+     -> u32 {
+        let d = match inst.dst {
+            Some(tid) => {
+                if let Some(v) = idmap.get(&tid) {
+                    *v
+                } else {
+                    let v = em.alloc_id();
+                    idmap.insert(tid, v);
+                    v
+                }
+            }
+            None => NO_DST,
+        };
+        if d != NO_DST {
+            tymap.insert(d, ty);
+        }
+        d
+    };
+    let a = |idmap: &HashMap<u32, u32>, t: u32| idmap[&t];
+    use tsn_tir::Op as T;
+    match &inst.op {
+        T::ConstNum(n) => {
+            let managed = em.const_num(*n);
+            if let Some(tid) = inst.dst {
+                idmap.insert(tid, managed.id());
+                tymap.insert(managed.id(), LTy::F64);
+            }
+        }
+        T::ConstBool(b) => {
+            let managed = em.const_int(if *b { 1 } else { 0 });
+            if let Some(tid) = inst.dst {
+                idmap.insert(tid, managed.id());
+                tymap.insert(managed.id(), LTy::I64);
+            }
+        }
+        T::ConstStr(s) => {
+            if !em.strings.iter().any(|x| x == s) {
+                em.strings.push(s.clone());
+            }
+            let idx = em.strings.iter().position(|x| x == s).unwrap() as u32;
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::CONST_STR, LTy::Ptr, d, 0, 0, 0, 0, idx));
+        }
+        T::BinOp(bop, x, y) => {
+            use tsn_tir::BinOp as B;
+            let (lx, ly) = (a(idmap, *x), a(idmap, *y));
+            let xt = tymap.get(&lx).copied().unwrap_or(LTy::F64);
+            let d = dst_lid(em, idmap, tymap, xt);
+            let opcode = match (bop, xt) {
+                (B::Add, LTy::F64) => op::ADD_F,
+                (B::Sub, LTy::F64) => op::SUB_F,
+                (B::Mul, LTy::F64) => op::MUL_F,
+                (B::Div, LTy::F64) => op::DIV_F,
+                (B::Rem, LTy::F64) => op::REM_F,
+                (B::Add, _) => op::ADD_I,
+                (B::Sub, _) => op::SUB_I,
+                (B::Mul, _) => op::MUL_I,
+                (B::BitOr, _) => op::OR_I,
+                (B::BitAnd, _) => op::AND_I,
+                (B::BitXor, _) => op::XOR_I,
+                (B::Shl, _) => op::SHL_I,
+                (B::Shr, _) => op::SHR_I,
+                (B::UShr, _) => op::USHR_I,
+                (B::Div, _) => op::DIV_F,
+                (B::Rem, _) => op::REM_F,
+            };
+            // Bitwise on f64 operands: convert via TO_INT_F first.
+            let (lx, ly) = if matches!(
+                bop,
+                B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr
+            ) && xt == LTy::F64
+            {
+                let cx = dst_lid_noins(em, idmap, tymap, LTy::I64);
+                let cy = dst_lid_noins(em, idmap, tymap, LTy::I64);
+                // emit conversions with fresh dsts not in idmap
+                let vx = em.alloc_id();
+                em.blocks[em.cur]
+                    .insts
+                    .push(Inst::new(op::TO_INT_F, LTy::I64, vx, lx, 0, 0, 0, 0));
+                let vy = em.alloc_id();
+                em.blocks[em.cur]
+                    .insts
+                    .push(Inst::new(op::TO_INT_F, LTy::I64, vy, ly, 0, 0, 0, 0));
+                let _ = (cx, cy);
+                (vx, vy)
+            } else {
+                (lx, ly)
+            };
+            let rty = if matches!(
+                bop,
+                B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr
+            ) {
+                LTy::I64
+            } else {
+                xt
+            };
+            if rty != xt && inst.dst.is_some() {
+                tymap.insert(d, rty);
+            }
+            em.emit(Inst::new(opcode, rty, d, lx, ly, 0, 0, 0));
+        }
+        T::Cmp(cop, x, y) => {
+            let (lx, ly) = (a(idmap, *x), a(idmap, *y));
+            let xt = tymap.get(&lx).copied().unwrap_or(LTy::F64);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            let opcode = if xt == LTy::I64 { op::CMP_I } else { op::CMP_F };
+            em.emit(Inst::new(opcode, LTy::I64, d, lx, ly, 0, 0, cop_code(cop)));
+        }
+        T::Neg(x) => {
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(op::NEG_F, LTy::F64, d, lx, 0, 0, 0, 0));
+        }
+        T::Not(x) => {
+            let lx = a(idmap, *x);
+            let xt = tymap.get(&lx).copied().unwrap_or(LTy::I64);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            if xt == LTy::F64 {
+                let zero = em.const_num(0.0).id();
+                em.emit(Inst::new(op::CMP_F, LTy::I64, d, lx, zero, 0, 0, 1)); // Ne
+            } else {
+                em.emit(Inst::new(op::NOT_I, LTy::I64, d, lx, 0, 0, 0, 0));
+            }
+        }
+        T::ToInt(x) => {
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lx, 0, 0, 0, 0));
+        }
+        T::Guard { kind, value } => {
+            let lv = a(idmap, *value);
+            let vt = tymap.get(&lv).copied().unwrap_or(LTy::F64);
+            let d = dst_lid(em, idmap, tymap, vt);
+            let aux = guard_kind_code(kind);
+            em.emit(Inst::new(op::GUARD, vt, d, lv, 0, 0, 0, aux));
+        }
+        T::Call { func, args } => {
+            let fidx = em
+                .fn_index(func)
+                .ok_or_else(|| format!("call to unknown {func}"))?;
+            let start = em.arg_pool.len() as i64;
+            let largs: Vec<u32> = args.iter().map(|t| a(idmap, *t)).collect();
+            em.arg_pool.extend(largs.iter().copied());
+            let ret_ty = m.function(func).map(|f| map_ty(&f.ret)).unwrap_or(LTy::F64);
+            let d = dst_lid(em, idmap, tymap, ret_ty);
+            em.emit(Inst::new(op::CALL, ret_ty, d, 0, 0, 0, start, fidx));
+            // argc encoded in arg_pool slice length: store in c = argc
+            let n = em.blocks[em.cur].insts.len() - 1;
+            em.blocks[em.cur].insts[n].c = largs.len() as u32;
+        }
+        T::FieldGet { obj, shape, offset } => {
+            let lo = a(idmap, *obj);
+            let fty = m
+                .shapes
+                .get(*shape as usize)
+                .and_then(|s| s.fields.get(*offset as usize))
+                .map(|(_, t)| map_ty(t))
+                .unwrap_or(LTy::F64);
+            let d = dst_lid(em, idmap, tymap, fty);
+            em.emit(Inst::new(op::LOAD_SLOT, fty, d, lo, 0, 0, 0, *offset));
+        }
+        T::FieldSet {
+            obj, offset, val, ..
+        } => {
+            let (lo, lv) = (a(idmap, *obj), a(idmap, *val));
+            em.emit(Inst::new(
+                op::STORE_SLOT,
+                LTy::Void,
+                NO_DST,
+                lo,
+                lv,
+                0,
+                0,
+                *offset,
+            ));
+        }
+        T::ObjectNew { shape, values } => {
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(
+                op::ALLOC_OBJ,
+                LTy::Ptr,
+                d,
+                0,
+                0,
+                0,
+                *shape as i64,
+                values.len() as u32,
+            ));
+            for (i, v) in values.iter().enumerate() {
+                let lv = a(idmap, *v);
+                em.emit(Inst::new(
+                    op::STORE_SLOT,
+                    LTy::Void,
+                    NO_DST,
+                    d,
+                    lv,
+                    0,
+                    0,
+                    i as u32,
+                ));
+            }
+        }
+        T::ArrayNew { values } => {
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(
+                op::ALLOC_ARR,
+                LTy::Ptr,
+                d,
+                0,
+                0,
+                0,
+                0,
+                values.len() as u32,
+            ));
+            for (i, v) in values.iter().enumerate() {
+                let lv = a(idmap, *v);
+                let idx = em.const_int(i as i64).plain().0;
+                em.emit(Inst::new(
+                    op::STORE_ARR,
+                    LTy::Void,
+                    NO_DST,
+                    d,
+                    idx,
+                    lv,
+                    0,
+                    0,
+                ));
+            }
+        }
+        T::ArrayGet { arr, idx } => {
+            let (la, li) = (a(idmap, *arr), a(idmap, *idx));
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(op::LOAD_ARR, LTy::F64, d, la, li, 0, 0, 0));
+        }
+        T::ArraySet { arr, idx, val } => {
+            let (la, li, lv) = (a(idmap, *arr), a(idmap, *idx), a(idmap, *val));
+            em.emit(Inst::new(
+                op::STORE_ARR,
+                LTy::Void,
+                NO_DST,
+                la,
+                li,
+                lv,
+                0,
+                0,
+            ));
+        }
+        T::ArrayLen(x) => {
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(op::ARR_LEN, LTy::I64, d, lx, 0, 0, 0, 0));
+            // JS length is a number (f64): convert for consumers expecting F64.
+            // Consumers in TIR treat it as Num; LIR consumers that need F64 will
+            // see I64 — fix by converting here when dst used as Num. Easiest:
+            // keep I64 len and let CmpF sites convert (handled in ref interp
+            // via tag). CG sites: cmp on len vs f64 bound needs conversion —
+            // lower_binop/cmp conversions are the caller's; we convert now:
+            if let Some(tid) = inst.dst {
+                let conv = em.alloc_id();
+                em.blocks[em.cur].insts.push(Inst::new(
+                    op::TO_NUM_I,
+                    LTy::F64,
+                    conv,
+                    d,
+                    0,
+                    0,
+                    0,
+                    0,
+                ));
+                idmap.insert(tid, conv);
+                tymap.insert(conv, LTy::F64);
+            }
+        }
+        T::StrConcat(x, y) => {
+            let (lx, ly) = (a(idmap, *x), a(idmap, *y));
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_CONCAT, LTy::Ptr, d, lx, ly, 0, 0, 0));
+        }
+        T::StrEq(x, y) => {
+            let (lx, ly) = (a(idmap, *x), a(idmap, *y));
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
+        }
+        T::JsonParse { shape, src } => {
+            let ls = a(idmap, *src);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::JSON_PARSE, LTy::Ptr, d, ls, 0, 0, 0, *shape));
+        }
+        T::Print { value, newline } => {
+            let lv = a(idmap, *value);
+            let vt = tymap.get(&lv).copied().unwrap_or(LTy::F64);
+            let opcode = match vt {
+                LTy::F64 => op::PRINT_NUM,
+                LTy::I64 => op::PRINT_BOOL,
+                LTy::Ptr => {
+                    // Could be string or object: ref interp distinguishes;
+                    // CG uses PRINT_STR only for strings — object prints via PRINT_OBJ
+                    // decided by TIR type of the printed value: approximate with Str.
+                    op::PRINT_STR
+                }
+                LTy::Void => op::PRINT_NUM,
+            };
+            em.emit(Inst::new(opcode, LTy::Void, NO_DST, lv, 0, 0, 0, 0));
+            if *newline {
+                if !em.strings.iter().any(|s| s == "\n") {
+                    em.strings.push("\n".into());
+                }
+                let idx = em.strings.iter().position(|s| s == "\n").unwrap() as u32;
+                let sp = em.const_str_plain(idx);
+                em.emit(Inst::new(op::PRINT_STR, LTy::Void, NO_DST, sp, 0, 0, 0, 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dst_lid_noins(
+    em: &mut LirEmitter,
+    idmap: &mut HashMap<u32, u32>,
+    tymap: &mut HashMap<u32, LTy>,
+    ty: LTy,
+) -> u32 {
+    let _ = (em, idmap, tymap, ty);
+    NO_DST
+}
+
+pub fn cop_code(c: &tsn_tir::CmpOp) -> u32 {
+    match c {
+        tsn_tir::CmpOp::Eq => 0,
+        tsn_tir::CmpOp::Ne => 1,
+        tsn_tir::CmpOp::Lt => 2,
+        tsn_tir::CmpOp::Le => 3,
+        tsn_tir::CmpOp::Gt => 4,
+        tsn_tir::CmpOp::Ge => 5,
+    }
+}
+
+pub fn guard_kind_code(kind: &str) -> u32 {
+    match kind {
+        "number" => 0,
+        "string" => 1,
+        "boolean" => 2,
+        "object" => 3,
+        _ => 4,
+    }
+}
+
+impl LirEmitter {
+    pub fn const_str_plain(&mut self, idx: u32) -> u32 {
+        let dst = self.alloc_id();
+        self.blocks[self.cur]
+            .insts
+            .push(Inst::new(op::CONST_STR, LTy::Ptr, dst, 0, 0, 0, 0, idx));
+        dst
+    }
+}
+
+pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    for f in &m.functions {
+        if f.blocks.is_empty() {
+            errs.push(format!("{}: no blocks", f.name));
+            continue;
+        }
+        let mut defined: Vec<bool> = vec![false; f.value_count as usize];
+        for (i, _) in f.params.iter().enumerate() {
+            if i < defined.len() {
+                defined[i] = true;
+            }
+        }
+        for b in &f.blocks {
+            for id in &b.param_ids {
+                if (*id as usize) < defined.len() {
+                    defined[*id as usize] = true;
+                } else {
+                    errs.push(format!("{}: param id {id} >= value_count", f.name));
+                }
+            }
+        }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for inst in &b.insts {
+                if inst.dst != NO_DST {
+                    if (inst.dst as usize) >= defined.len() {
+                        errs.push(format!("{} bb{bi}: dst {} out of range", f.name, inst.dst));
+                    } else {
+                        defined[inst.dst as usize] = true;
+                    }
+                }
+                let uses: Vec<u32> = match inst.op {
+                    op::CONST_NUM
+                    | op::CONST_INT
+                    | op::CONST_STR
+                    | op::ALLOC_OBJ
+                    | op::ALLOC_ARR
+                    | op::NOP => vec![],
+                    op::CALL => {
+                        let start = inst.imm as usize;
+                        let cnt = inst.c as usize;
+                        if start + cnt > f.arg_pool.len() {
+                            errs.push(format!("{} bb{bi}: call arg pool out of range", f.name));
+                            vec![]
+                        } else {
+                            f.arg_pool[start..start + cnt].to_vec()
+                        }
+                    }
+                    _ => vec![inst.a, inst.b, inst.c]
+                        .into_iter()
+                        .filter(|x| {
+                            // c is only a use for STORE_ARR; harmless to include defined checks loosely
+                            *x != 0 || inst.op == op::STORE_ARR
+                        })
+                        .collect(),
+                };
+                for u in uses {
+                    if (u as usize) >= f.value_count as usize {
+                        errs.push(format!("{} bb{bi}: use v{u} out of range", f.name));
+                    }
+                }
+            }
+            let check_branch =
+                |block: usize, args: &[u32], errs: &mut Vec<String>| match f.blocks.get(block) {
+                    Some(tb) => {
+                        if tb.param_ids.len() != args.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: branch arity {} != {}",
+                                f.name,
+                                args.len(),
+                                tb.param_ids.len()
+                            ));
+                        }
+                    }
+                    None => errs.push(format!("{} bb{bi}: missing block {block}", f.name)),
+                };
+            match &b.term {
+                LTerm::Return(_) => {}
+                LTerm::Branch { block, args } => check_branch(*block, args, &mut errs),
+                LTerm::CondBranch {
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                    ..
+                } => {
+                    check_branch(*then_block, then_args, &mut errs);
+                    check_branch(*else_block, else_args, &mut errs);
+                }
+            }
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+// ---------- reference interpreter over LIR ----------
+
+#[derive(Debug, Clone)]
+pub enum HeapObj {
+    Slots(Vec<i64>),
+    Str(String),
+    Arr(Vec<i64>),
+}
+
+pub struct RefVm<'m> {
+    pub module: &'m LirModule,
+    pub heap: hashbrown::HashMap<i64, HeapObj, foldhash::fast::RandomState>,
+    next_heap: i64,
+    pub output: Vec<String>,
+    line: String,
+    depth: usize,
+}
+
+fn fbits(v: f64) -> i64 {
+    v.to_bits() as i64
+}
+fn frombits(v: i64) -> f64 {
+    f64::from_bits(v as u64)
+}
+
+impl<'m> RefVm<'m> {
+    pub fn new(module: &'m LirModule) -> Self {
+        Self {
+            module,
+            heap: hashbrown::HashMap::with_hasher(foldhash::fast::RandomState::default()),
+            next_heap: 1,
+            output: Vec::new(),
+            line: String::new(),
+            depth: 0,
+        }
+    }
+    fn alloc(&mut self, o: HeapObj) -> i64 {
+        let id = self.next_heap;
+        self.next_heap += 1;
+        self.heap.insert(id, o);
+        id
+    }
+    pub fn call(&mut self, name: &str, args: &[i64]) -> Result<i64, String> {
+        if self.depth > 4096 {
+            return Err("depth".into());
+        }
+        let f = self
+            .module
+            .function(name)
+            .ok_or_else(|| format!("no fn {name}"))?
+            .clone();
+        self.depth += 1;
+        let r = self.exec(&f, args);
+        self.depth -= 1;
+        r
+    }
+    fn truthy(&self, v: i64, ty_map: &HashMap<u32, LTy>, id: u32) -> bool {
+        match ty_map.get(&id).copied().unwrap_or(LTy::I64) {
+            LTy::F64 => frombits(v) != 0.0,
+            _ => v != 0,
+        }
+    }
+    fn exec(&mut self, f: &LirFunction, args: &[i64]) -> Result<i64, String> {
+        let mut vals: Vec<i64> = vec![0; f.value_count as usize];
+        for (i, a) in args.iter().enumerate() {
+            vals[i] = *a;
+        }
+        // type map by scanning inst tys + params + block params
+        let mut tymap: HashMap<u32, LTy> = HashMap::new();
+        for (i, t) in f.params.iter().enumerate() {
+            tymap.insert(i as u32, *t);
+        }
+        for b in &f.blocks {
+            for (id, t) in b.param_ids.iter().zip(b.param_tys.iter()) {
+                tymap.insert(*id, *t);
+            }
+            for inst in &b.insts {
+                if inst.dst != NO_DST {
+                    tymap.insert(inst.dst, inst.ty());
+                }
+            }
+        }
+        let mut bi = 0usize;
+        let mut steps: u64 = 0;
+        loop {
+            steps += 1;
+            if steps > 200_000_000 {
+                return Err("step limit".into());
+            }
+            let block = f.blocks[bi].clone();
+            for inst in &block.insts {
+                self.exec_inst(f, inst, &mut vals)?;
+            }
+            match &block.term {
+                LTerm::Return(v) => return Ok(v.map(|id| vals[id as usize]).unwrap_or(0)),
+                LTerm::Branch { block: tb, args } => {
+                    let av: Vec<i64> = args.iter().map(|id| vals[*id as usize]).collect();
+                    for (id, v) in f.blocks[*tb].param_ids.iter().zip(av) {
+                        vals[*id as usize] = v;
+                    }
+                    bi = *tb;
+                }
+                LTerm::CondBranch {
+                    cond,
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                } => {
+                    let c = vals[*cond as usize];
+                    let take = self.truthy(c, &tymap, *cond);
+                    let (tb, ta) = if take {
+                        (*then_block, then_args)
+                    } else {
+                        (*else_block, else_args)
+                    };
+                    let av: Vec<i64> = ta.iter().map(|id| vals[*id as usize]).collect();
+                    for (id, v) in f.blocks[tb].param_ids.iter().zip(av) {
+                        vals[*id as usize] = v;
+                    }
+                    bi = tb;
+                }
+            }
+        }
+    }
+    fn exec_inst(&mut self, f: &LirFunction, inst: &Inst, vals: &mut [i64]) -> Result<(), String> {
+        let get = |vals: &[i64], i: u32| -> i64 { vals[i as usize] };
+        let set = |vals: &mut [i64], inst: &Inst, v: i64| {
+            if inst.dst != NO_DST {
+                vals[inst.dst as usize] = v;
+            }
+        };
+        match inst.op {
+            op::NOP => {}
+            op::CONST_NUM => set(vals, inst, fbits(f.consts[inst.imm as usize])),
+            op::CONST_INT => set(vals, inst, inst.imm),
+            op::CONST_STR => {
+                let s = f.strings[inst.aux as usize].clone();
+                let id = self.alloc(HeapObj::Str(s));
+                set(vals, inst, id);
+            }
+            op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F | op::REM_F => {
+                let (x, y) = (frombits(get(vals, inst.a)), frombits(get(vals, inst.b)));
+                let r = match inst.op {
+                    op::ADD_F => x + y,
+                    op::SUB_F => x - y,
+                    op::MUL_F => x * y,
+                    op::DIV_F => x / y,
+                    _ => x % y,
+                };
+                set(vals, inst, fbits(r));
+            }
+            op::ADD_I
+            | op::SUB_I
+            | op::MUL_I
+            | op::AND_I
+            | op::OR_I
+            | op::XOR_I
+            | op::SHL_I
+            | op::SHR_I
+            | op::USHR_I => {
+                let (x, y) = (get(vals, inst.a), get(vals, inst.b));
+                let r = match inst.op {
+                    op::ADD_I => x.wrapping_add(y),
+                    op::SUB_I => x.wrapping_sub(y),
+                    op::MUL_I => x.wrapping_mul(y),
+                    op::AND_I => x & y,
+                    op::OR_I => x | y,
+                    op::XOR_I => x ^ y,
+                    op::SHL_I => x << (y as u32 & 63),
+                    op::SHR_I => x >> (y as u32 & 63),
+                    _ => ((x as u64) >> (y as u32 & 63)) as i64,
+                };
+                set(vals, inst, r);
+            }
+            op::CMP_F | op::CMP_I => {
+                let r = if inst.op == op::CMP_F {
+                    let (x, y) = (frombits(get(vals, inst.a)), frombits(get(vals, inst.b)));
+                    cmp_op(inst.aux, x == y, x != y, x < y, x <= y, x > y, x >= y)
+                } else {
+                    let (x, y) = (get(vals, inst.a), get(vals, inst.b));
+                    cmp_op(inst.aux, x == y, x != y, x < y, x <= y, x > y, x >= y)
+                };
+                set(vals, inst, if r { 1 } else { 0 });
+            }
+            op::NEG_F => set(vals, inst, fbits(-frombits(get(vals, inst.a)))),
+            op::NOT_I => set(vals, inst, if get(vals, inst.a) == 0 { 1 } else { 0 }),
+            op::TO_INT_F => set(vals, inst, frombits(get(vals, inst.a)).trunc() as i64),
+            op::TO_NUM_I => set(vals, inst, fbits(get(vals, inst.a) as f64)),
+            op::GUARD => {
+                let v = get(vals, inst.a);
+                let kind_ok = match inst.aux {
+                    4 => true,
+                    3 => matches!(
+                        self.heap.get(&v),
+                        Some(HeapObj::Slots(_)) | Some(HeapObj::Arr(_))
+                    ),
+                    1 => matches!(self.heap.get(&v), Some(HeapObj::Str(_))),
+                    _ => true,
+                };
+                if !kind_ok {
+                    return Err("guard failed in LIR ref interp".into());
+                }
+                set(vals, inst, v);
+            }
+            op::LOAD_SLOT => {
+                let o = get(vals, inst.a);
+                let r = match self.heap.get(&o) {
+                    Some(HeapObj::Slots(s)) => s.get(inst.aux as usize).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                set(vals, inst, r);
+            }
+            op::STORE_SLOT => {
+                let o = get(vals, inst.a);
+                let v = get(vals, inst.b);
+                if let Some(HeapObj::Slots(s)) = self.heap.get_mut(&o) {
+                    s[inst.aux as usize] = v;
+                }
+            }
+            op::ALLOC_OBJ => {
+                let id = self.alloc(HeapObj::Slots(vec![0; inst.aux as usize]));
+                set(vals, inst, id);
+            }
+            op::ALLOC_ARR => {
+                let mut v = vec![0i64; inst.aux as usize + 1];
+                v[0] = inst.aux as i64;
+                let id = self.alloc(HeapObj::Arr(v));
+                set(vals, inst, id);
+            }
+            op::LOAD_ARR => {
+                let o = get(vals, inst.a);
+                let i = get(vals, inst.b) as usize;
+                let r = match self.heap.get(&o) {
+                    Some(HeapObj::Arr(a)) => a.get(i + 1).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                set(vals, inst, r);
+            }
+            op::STORE_ARR => {
+                let o = get(vals, inst.a);
+                let i = get(vals, inst.b) as usize;
+                let v = get(vals, inst.c);
+                if let Some(HeapObj::Arr(a)) = self.heap.get_mut(&o) {
+                    a[i + 1] = v;
+                }
+            }
+            op::ARR_LEN => {
+                let o = get(vals, inst.a);
+                let n = match self.heap.get(&o) {
+                    Some(HeapObj::Arr(a)) => a[0],
+                    Some(HeapObj::Str(s)) => s.chars().count() as i64,
+                    _ => 0,
+                };
+                set(vals, inst, n);
+            }
+            op::STR_CONCAT => {
+                let sa = self.str_of(get(vals, inst.a));
+                let sb = self.str_of(get(vals, inst.b));
+                let id = self.alloc(HeapObj::Str(format!("{sa}{sb}")));
+                set(vals, inst, id);
+            }
+            op::STR_EQ => {
+                let r = self.str_of(get(vals, inst.a)) == self.str_of(get(vals, inst.b));
+                set(vals, inst, if r { 1 } else { 0 });
+            }
+            op::CALL => {
+                let start = inst.imm as usize;
+                let cnt = inst.c as usize;
+                let argv: Vec<i64> = f.arg_pool[start..start + cnt]
+                    .iter()
+                    .map(|id| vals[*id as usize])
+                    .collect();
+                let callee = self.module.functions[inst.aux as usize].clone();
+                let r = self.call(&callee.name.clone(), &argv)?;
+                set(vals, inst, r);
+            }
+            op::PRINT_NUM => {
+                let s = fmt_num(frombits(get(vals, inst.a)));
+                self.push_out(&s);
+            }
+            op::PRINT_STR => {
+                let s = self.str_of(get(vals, inst.a));
+                self.push_out(&s);
+            }
+            op::PRINT_BOOL => {
+                let s = if get(vals, inst.a) != 0 {
+                    "true"
+                } else {
+                    "false"
+                };
+                self.push_out(s);
+            }
+            op::PRINT_OBJ => self.push_out("[object Object]"),
+            op::JSON_PARSE => {
+                let src = self.str_of(get(vals, inst.a));
+                let shape = self.module.shapes[inst.aux as usize].clone();
+                let obj_json = match json::parse_json(&src)? {
+                    json::Json::Obj(m) => m,
+                    _ => return Err("guard failed: JSON root not object".into()),
+                };
+                let mut slots = vec![0i64; shape.fields.len()];
+                let mut str_fields: Vec<(usize, String)> = Vec::new();
+                for (i, (name, ty)) in shape.fields.iter().enumerate() {
+                    match (ty, obj_json.get(name)) {
+                        (LTy::F64, Some(json::Json::Num(n))) => slots[i] = fbits(*n),
+                        (LTy::Ptr, Some(json::Json::Str(s))) => str_fields.push((i, s.clone())),
+                        (LTy::I64, Some(json::Json::Bool(b))) => slots[i] = *b as i64,
+                        (LTy::I64, Some(json::Json::Num(n))) => slots[i] = *n as i64,
+                        (_, None) => {}
+                        _ => return Err(format!("guard failed: JSON field {name}")),
+                    }
+                }
+                let id = self.alloc(HeapObj::Slots(slots));
+                for (i, s) in str_fields {
+                    let sid = self.alloc(HeapObj::Str(s));
+                    if let Some(HeapObj::Slots(slots)) = self.heap.get_mut(&id) {
+                        slots[i] = sid;
+                    }
+                }
+                set(vals, inst, id);
+            }
+            _ => return Err(format!("unknown LIR op {}", inst.op)),
+        }
+        Ok(())
+    }
+    pub fn line_is_empty(&self) -> bool {
+        self.line.is_empty()
+    }
+    pub fn take_line(&mut self) -> String {
+        std::mem::take(&mut self.line)
+    }
+    fn push_out(&mut self, s: &str) {
+        if s == "\n" {
+            self.output.push(std::mem::take(&mut self.line));
+        } else {
+            if !self.line.is_empty() {
+                self.line.push(' ');
+            }
+            self.line.push_str(s);
+        }
+    }
+    fn str_of(&self, id: i64) -> String {
+        match self.heap.get(&id) {
+            Some(HeapObj::Str(s)) => s.clone(),
+            Some(HeapObj::Slots(_)) => "[object Object]".into(),
+            Some(HeapObj::Arr(a)) => a[1..]
+                .iter()
+                .map(|v| fmt_num(frombits(*v)))
+                .collect::<Vec<_>>()
+                .join(","),
+            None => String::new(),
+        }
+    }
+}
+
+pub fn fmt_num(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn cmp_op(aux: u32, eq: bool, ne: bool, lt: bool, le: bool, gt: bool, ge: bool) -> bool {
+    match aux {
+        0 => eq,
+        1 => ne,
+        2 => lt,
+        3 => le,
+        4 => gt,
+        _ => ge,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inst_is_32_bytes() {
+        assert_eq!(std::mem::size_of::<Inst>(), 32);
+    }
+
+    #[test]
+    fn lir_matches_t0() {
+        let src = "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nconsole.log(fib(12));\nconsole.log(\"hi\");\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        tsn_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (v0, lines0) = tsn_interp::run_entry(&tir, "main").unwrap();
+        let _ = v0;
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+    }
+}

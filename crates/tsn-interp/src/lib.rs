@@ -1,0 +1,618 @@
+//! `tsn-interp`: T0 executor over TIR — the semantic oracle (ADR-2/11).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tsn_tir::{BinOp, CmpOp, Inst, Module, Op, Terminator, Ty};
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Num(f64),
+    Bool(bool),
+    Str(String),
+    Obj {
+        shape: u32,
+        fields: Rc<RefCell<Vec<Value>>>,
+    },
+    Arr(Rc<RefCell<Vec<Value>>>),
+    Void,
+}
+
+impl Value {
+    pub fn to_display(&self) -> String {
+        match self {
+            Value::Num(n) => {
+                if *n == n.trunc() && n.abs() < 1e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            Value::Bool(b) => b.to_string(),
+            Value::Str(s) => s.clone(),
+            Value::Obj { .. } => "[object Object]".into(),
+            Value::Arr(a) => a
+                .borrow()
+                .iter()
+                .map(|v| v.to_display())
+                .collect::<Vec<_>>()
+                .join(","),
+            Value::Void => "undefined".into(),
+        }
+    }
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Value::Num(_) => "number",
+            Value::Bool(_) => "boolean",
+            Value::Str(_) => "string",
+            Value::Obj { .. } | Value::Arr(_) => "object",
+            Value::Void => "undefined",
+        }
+    }
+    fn truthy(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            Value::Num(n) => *n != 0.0 && !n.is_nan(),
+            Value::Str(s) => !s.is_empty(),
+            Value::Void => false,
+            _ => true,
+        }
+    }
+    fn as_num(&self) -> Result<f64, String> {
+        match self {
+            Value::Num(n) => Ok(*n),
+            Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            _ => Err(format!("expected number, got {}", self.kind_name())),
+        }
+    }
+}
+
+pub struct Vm<'m> {
+    module: &'m Module,
+    pub output: Vec<String>,
+    depth: usize,
+}
+
+impl<'m> Vm<'m> {
+    pub fn new(module: &'m Module) -> Self {
+        Self {
+            module,
+            output: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        if self.depth > 4096 {
+            return Err("call depth exceeded".into());
+        }
+        let f = self
+            .module
+            .function(name)
+            .ok_or_else(|| format!("no function {name}"))?
+            .clone();
+        self.depth += 1;
+        let r = self.exec_function(&f, args);
+        self.depth -= 1;
+        r
+    }
+
+    fn exec_function(&mut self, f: &tsn_tir::Function, args: &[Value]) -> Result<Value, String> {
+        let mut vals: Vec<Value> = vec![Value::Void; f.value_count as usize];
+        for (i, a) in args.iter().enumerate() {
+            vals[i] = a.clone();
+        }
+        let mut block_idx: usize = 0;
+        let mut partial_line = String::new();
+        loop {
+            let block = &f.blocks[block_idx];
+            for inst in &block.insts {
+                self.exec_inst(inst, &mut vals, &mut partial_line)?;
+            }
+            match &block.term {
+                Terminator::Return(v) => {
+                    if !partial_line.is_empty() {
+                        self.output.push(std::mem::take(&mut partial_line));
+                    }
+                    return Ok(v.map(|id| vals[id as usize].clone()).unwrap_or(Value::Void));
+                }
+                Terminator::Branch(t) => {
+                    let argvals: Vec<Value> =
+                        t.args.iter().map(|id| vals[*id as usize].clone()).collect();
+                    let ids = f.blocks[t.block].param_ids.clone();
+                    for (id, v) in ids.iter().zip(argvals) {
+                        vals[*id as usize] = v;
+                    }
+                    block_idx = t.block;
+                }
+                Terminator::CondBranch { cond, then, els } => {
+                    let take_then = vals[*cond as usize].truthy();
+                    let t = if take_then { then } else { els };
+                    let argvals: Vec<Value> =
+                        t.args.iter().map(|id| vals[*id as usize].clone()).collect();
+                    let ids = f.blocks[t.block].param_ids.clone();
+                    for (id, v) in ids.iter().zip(argvals) {
+                        vals[*id as usize] = v;
+                    }
+                    block_idx = t.block;
+                }
+            }
+        }
+    }
+
+    fn exec_inst(
+        &mut self,
+        inst: &Inst,
+        vals: &mut [Value],
+        partial: &mut String,
+    ) -> Result<(), String> {
+        let dst = inst.dst;
+        let set = |v: Value, vals: &mut [Value]| {
+            if let Some(d) = dst {
+                vals[d as usize] = v;
+            }
+        };
+        match &inst.op {
+            Op::ConstNum(n) => set(Value::Num(*n), vals),
+            Op::ConstBool(b) => set(Value::Bool(*b), vals),
+            Op::ConstStr(s) => set(Value::Str(s.clone()), vals),
+            Op::BinOp(op, a, b) => {
+                let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
+                let r = match op {
+                    BinOp::Add => {
+                        if let (Value::Str(s), t) = (&x, &y) {
+                            Value::Str(format!("{s}{}", t.to_display()))
+                        } else if let (s, Value::Str(t)) = (&x, &y) {
+                            Value::Str(format!("{}{}", s.to_display(), t))
+                        } else {
+                            Value::Num(x.as_num()? + y.as_num()?)
+                        }
+                    }
+                    BinOp::Sub => Value::Num(x.as_num()? - y.as_num()?),
+                    BinOp::Mul => Value::Num(x.as_num()? * y.as_num()?),
+                    BinOp::Div => Value::Num(x.as_num()? / y.as_num()?),
+                    BinOp::Rem => Value::Num(x.as_num()? % y.as_num()?),
+                    BinOp::BitOr => Value::Num((x.as_num()? as i32 | y.as_num()? as i32) as f64),
+                    BinOp::BitAnd => Value::Num((x.as_num()? as i32 & y.as_num()? as i32) as f64),
+                    BinOp::BitXor => Value::Num((x.as_num()? as i32 ^ y.as_num()? as i32) as f64),
+                    BinOp::Shl => {
+                        Value::Num(((x.as_num()? as i32) << (y.as_num()? as u32 & 31)) as f64)
+                    }
+                    BinOp::Shr => {
+                        Value::Num(((x.as_num()? as i32) >> (y.as_num()? as u32 & 31)) as f64)
+                    }
+                    BinOp::UShr => {
+                        Value::Num(((x.as_num()? as u32) >> (y.as_num()? as u32 & 31)) as f64)
+                    }
+                };
+                set(r, vals);
+            }
+            Op::Cmp(op, a, b) => {
+                let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
+                let r = match (&x, &y) {
+                    (Value::Str(s), Value::Str(t)) => match op {
+                        CmpOp::Eq => s == t,
+                        CmpOp::Ne => s != t,
+                        CmpOp::Lt => s < t,
+                        CmpOp::Le => s <= t,
+                        CmpOp::Gt => s > t,
+                        CmpOp::Ge => s >= t,
+                    },
+                    _ => {
+                        let (m, n) = (x.as_num()?, y.as_num()?);
+                        match op {
+                            CmpOp::Eq => m == n,
+                            CmpOp::Ne => m != n,
+                            CmpOp::Lt => m < n,
+                            CmpOp::Le => m <= n,
+                            CmpOp::Gt => m > n,
+                            CmpOp::Ge => m >= n,
+                        }
+                    }
+                };
+                set(Value::Bool(r), vals);
+            }
+            Op::Neg(a) => {
+                let v = vals[*a as usize].as_num()?;
+                set(Value::Num(-v), vals);
+            }
+            Op::Not(a) => {
+                let v = vals[*a as usize].truthy();
+                set(Value::Bool(!v), vals);
+            }
+            Op::ToInt(a) => {
+                let v = vals[*a as usize].as_num()?;
+                set(Value::Num(v.trunc()), vals);
+            }
+            Op::Guard { kind, value } => {
+                let v = vals[*value as usize].clone();
+                if kind != "any" && v.kind_name() != kind {
+                    return Err(format!(
+                        "guard failed: expected {kind}, got {}",
+                        v.kind_name()
+                    ));
+                }
+                set(v, vals);
+            }
+            Op::Call { func, args } => {
+                let argv: Vec<Value> = args.iter().map(|id| vals[*id as usize].clone()).collect();
+                let r = self.call(func, &argv)?;
+                set(r, vals);
+            }
+            Op::FieldGet { obj, offset, .. } => {
+                let Value::Obj { fields, .. } = &vals[*obj as usize] else {
+                    return Err("field get on non-object".into());
+                };
+                let v = fields
+                    .borrow()
+                    .get(*offset as usize)
+                    .cloned()
+                    .unwrap_or(Value::Void);
+                set(v, vals);
+            }
+            Op::FieldSet {
+                obj, offset, val, ..
+            } => {
+                let Value::Obj { fields, .. } = &vals[*obj as usize] else {
+                    return Err("field set on non-object".into());
+                };
+                fields.borrow_mut()[*offset as usize] = vals[*val as usize].clone();
+            }
+            Op::ObjectNew { shape, values } => {
+                let fs: Vec<Value> = values.iter().map(|id| vals[*id as usize].clone()).collect();
+                set(
+                    Value::Obj {
+                        shape: *shape,
+                        fields: Rc::new(RefCell::new(fs)),
+                    },
+                    vals,
+                );
+            }
+            Op::ArrayNew { values } => {
+                let fs: Vec<Value> = values.iter().map(|id| vals[*id as usize].clone()).collect();
+                set(Value::Arr(Rc::new(RefCell::new(fs))), vals);
+            }
+            Op::ArrayGet { arr, idx } => {
+                let i = vals[*idx as usize].as_num()? as usize;
+                let Value::Arr(a) = &vals[*arr as usize] else {
+                    return Err("index on non-array".into());
+                };
+                let v = a.borrow().get(i).cloned().unwrap_or(Value::Void);
+                set(v, vals);
+            }
+            Op::ArraySet { arr, idx, val } => {
+                let i = vals[*idx as usize].as_num()? as usize;
+                let Value::Arr(a) = &vals[*arr as usize] else {
+                    return Err("index set on non-array".into());
+                };
+                let mut b = a.borrow_mut();
+                if i >= b.len() {
+                    return Err(format!("array index {i} out of bounds (len {})", b.len()));
+                }
+                b[i] = vals[*val as usize].clone();
+            }
+            Op::ArrayLen(a) => {
+                let n = match &vals[*a as usize] {
+                    Value::Arr(v) => v.borrow().len() as f64,
+                    Value::Str(s) => s.chars().count() as f64,
+                    _ => return Err("length on non-array/string".into()),
+                };
+                set(Value::Num(n), vals);
+            }
+            Op::StrConcat(a, b) => {
+                let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
+                set(
+                    Value::Str(format!("{}{}", x.to_display(), y.to_display())),
+                    vals,
+                );
+            }
+            Op::StrEq(a, b) => {
+                let r = vals[*a as usize].to_display() == vals[*b as usize].to_display();
+                set(Value::Bool(r), vals);
+            }
+            Op::JsonParse { shape, src } => {
+                let text = match &vals[*src as usize] {
+                    Value::Str(s) => s.clone(),
+                    _ => return Err("JSON.parse source must be string".into()),
+                };
+                let v = decode_json(&text, *shape, self.module)?;
+                set(v, vals);
+            }
+            Op::Print { value, newline } => {
+                let s = vals[*value as usize].to_display();
+                if *newline {
+                    partial.push_str(&s);
+                    self.output.push(std::mem::take(partial));
+                } else {
+                    if !partial.is_empty() {
+                        partial.push(' ');
+                    }
+                    partial.push_str(&s);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn decode_json(text: &str, shape: u32, module: &Module) -> Result<Value, String> {
+    let root = parse_json(text)?;
+    let obj = match &root {
+        Json::Obj(m) => m,
+        _ => return Err("guard failed: JSON root is not an object".into()),
+    };
+    let sh = module.shapes.get(shape as usize).ok_or("bad shape")?;
+    let mut fields = Vec::new();
+    for (name, ty) in &sh.fields {
+        let v = obj.get(name).cloned().unwrap_or(Json::Void);
+        let val = match (ty, &v) {
+            (Ty::Num, Json::Num(n)) => Value::Num(*n),
+            (Ty::Str, Json::Str(s)) => Value::Str(s.clone()),
+            (Ty::Bool, Json::Bool(b)) => Value::Bool(*b),
+            (Ty::Any, _) => json_to_value(&v),
+            (_, Json::Void) => Value::Void,
+            (Ty::Obj(_), Json::Obj(_)) => Value::Void,
+            (t, _) => {
+                return Err(format!(
+                    "guard failed: field {name} expected {t:?}, got {}",
+                    v.kind()
+                ));
+            }
+        };
+        fields.push(val);
+    }
+    Ok(Value::Obj {
+        shape,
+        fields: Rc::new(RefCell::new(fields)),
+    })
+}
+
+fn json_to_value(j: &Json) -> Value {
+    match j {
+        Json::Num(n) => Value::Num(*n),
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Str(s) => Value::Str(s.clone()),
+        Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(a.iter().map(json_to_value).collect()))),
+        Json::Obj(m) => Value::Obj {
+            shape: 0,
+            fields: Rc::new(RefCell::new(m.values().map(json_to_value).collect())),
+        },
+        Json::Void => Value::Void,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Json {
+    Num(f64),
+    Bool(bool),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(HashMap<String, Json>),
+    Void,
+}
+
+impl Json {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Json::Num(_) => "number",
+            Json::Bool(_) => "boolean",
+            Json::Str(_) => "string",
+            Json::Arr(_) => "array",
+            Json::Obj(_) => "object",
+            Json::Void => "undefined",
+        }
+    }
+}
+
+pub fn parse_json(s: &str) -> Result<Json, String> {
+    let mut p = JsonParser {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    let v = p.value()?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err("trailing characters in JSON".into());
+    }
+    Ok(v)
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn peek(&mut self) -> Result<u8, String> {
+        self.ws();
+        self.b
+            .get(self.i)
+            .copied()
+            .ok_or_else(|| "unexpected end of JSON".to_string())
+    }
+    fn value(&mut self) -> Result<Json, String> {
+        match self.peek()? {
+            b'{' => {
+                self.i += 1;
+                let mut m = HashMap::new();
+                if self.peek()? == b'}' {
+                    self.i += 1;
+                    return Ok(Json::Obj(m));
+                }
+                loop {
+                    let k = match self.value()? {
+                        Json::Str(s) => s,
+                        _ => return Err("JSON object key must be string".into()),
+                    };
+                    if self.peek()? != b':' {
+                        return Err("expected : in JSON object".into());
+                    }
+                    self.i += 1;
+                    let v = self.value()?;
+                    m.insert(k, v);
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b'}' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return Err("expected , or } in JSON object".into()),
+                    }
+                }
+                Ok(Json::Obj(m))
+            }
+            b'[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                if self.peek()? == b']' {
+                    self.i += 1;
+                    return Ok(Json::Arr(a));
+                }
+                loop {
+                    a.push(self.value()?);
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b']' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return Err("expected , or ] in JSON array".into()),
+                    }
+                }
+                Ok(Json::Arr(a))
+            }
+            b'"' => Ok(Json::Str(self.string()?)),
+            b't' => self.lit("true", Json::Bool(true)),
+            b'f' => self.lit("false", Json::Bool(false)),
+            b'n' => self.lit("null", Json::Void),
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len()
+                    && matches!(
+                        self.b[self.i],
+                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                    )
+                {
+                    self.i += 1;
+                }
+                let txt = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad utf8")?;
+                txt.parse::<f64>()
+                    .map(Json::Num)
+                    .map_err(|e| format!("bad JSON number: {e}"))
+            }
+        }
+    }
+    fn lit(&mut self, word: &str, v: Json) -> Result<Json, String> {
+        if self.b[self.i..].starts_with(word.as_bytes()) {
+            self.i += word.len();
+            Ok(v)
+        } else {
+            Err(format!("expected {word}"))
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        // assumes peek == '"'
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let c = *self
+                .b
+                .get(self.i)
+                .ok_or_else(|| "unterminated JSON string".to_string())?;
+            self.i += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self
+                        .b
+                        .get(self.i)
+                        .ok_or_else(|| "unterminated escape".to_string())?;
+                    self.i += 1;
+                    match e {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'u' => {
+                            let hex = self
+                                .b
+                                .get(self.i..self.i + 4)
+                                .ok_or_else(|| "bad escape".to_string())?;
+                            let cp = u32::from_str_radix(
+                                std::str::from_utf8(hex).map_err(|_| "bad utf8")?,
+                                16,
+                            )
+                            .map_err(|_| "bad \\u")?;
+                            self.i += 4;
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err("bad JSON escape".into()),
+                    }
+                }
+                _ => {
+                    // collect one UTF-8 char
+                    let start = self.i - 1;
+                    let len = if c < 0x80 {
+                        1
+                    } else if c >= 0xF0 {
+                        4
+                    } else if c >= 0xE0 {
+                        3
+                    } else {
+                        2
+                    };
+                    let end = (start + len).min(self.b.len());
+                    out.push_str(
+                        std::str::from_utf8(&self.b[start..end])
+                            .map_err(|_| "bad utf8 in JSON string")?,
+                    );
+                    self.i = end;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Convenience: run `main` (or named entry) capturing printed lines.
+pub fn run_entry(module: &Module, entry: &str) -> Result<(Value, Vec<String>), String> {
+    let mut vm = Vm::new(module);
+    let v = vm.call(entry, &[])?;
+    Ok((v, vm.output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run_src(src: &str) -> (Value, Vec<String>) {
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let m = tsn_lower::lower_module(&out.module, &resolved).unwrap_or_else(|e| panic!("{e:?}"));
+        run_entry(&m, "main").unwrap_or_else(|e| panic!("run: {e}"))
+    }
+    #[test]
+    fn hello_and_fib() {
+        let (_, lines) = run_src("console.log(\"hello\");\n");
+        assert_eq!(lines, vec!["hello"]);
+        let (_, lines) = run_src(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nconsole.log(fib(15));\n",
+        );
+        assert_eq!(lines, vec!["610"]);
+    }
+    #[test]
+    fn json_guard() {
+        let (_, lines) = run_src(
+            "export function dec(s: string): number { const o = JSON.parse(s) as {a: number, b: number}; return o.a + o.b; }\nconsole.log(dec(\"{\\\"a\\\": 40, \\\"b\\\": 2}\"));\n",
+        );
+        assert_eq!(lines, vec!["42"]);
+    }
+}

@@ -1,0 +1,219 @@
+use std::sync::OnceLock;
+use tsn_cg::Scalar;
+use tsn_driver::{Pipeline, compile_clif, compile_source};
+
+fn fib_pipeline() -> &'static Pipeline {
+    static P: OnceLock<Pipeline> = OnceLock::new();
+    P.get_or_init(|| {
+        compile_source("export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nexport function bench(): number { return fib(25); }\n").unwrap()
+    })
+}
+
+fn clif_of(p: &Pipeline) -> Box<dyn tsn_cg::CompiledFn> {
+    compile_clif(p).unwrap()
+}
+
+static CLIF_CACHE: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Box<dyn tsn_cg::CompiledFn>>>,
+> = OnceLock::new();
+
+fn call_cached(key: &str, p: &Pipeline, entry: &str, args: &[Scalar]) -> Scalar {
+    let cache = CLIF_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().unwrap();
+    let compiled = guard.entry(key.to_string()).or_insert_with(|| clif_of(p));
+    compiled.call(entry, args).unwrap()
+}
+
+#[divan::bench]
+fn fib_t0() -> f64 {
+    let p = fib_pipeline();
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+
+#[divan::bench]
+fn fib_clif() -> f64 {
+    let p = fib_pipeline();
+    match call_cached("fib", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+const NBODY_SRC: &str = "export type Body = {x: number, y: number, vx: number, vy: number};\nexport function bench(): number { const b: Body = {x: 1, y: 2, vx: 0.1, vy: 0.2}; let s: number = 0; for (let i: number = 0; i < 20000; i++) { b.x = b.x + b.vx; b.y = b.y + b.vy; s = s + b.x * b.y; } return s; }\n";
+#[divan::bench]
+fn nbody_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(NBODY_SRC).unwrap())
+    };
+    match call_cached("nbody", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn nbody_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(NBODY_SRC).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+
+const FIELD_SRC: &str = "export type P = {x: number, y: number};\nexport function bench(): number { const p: P = {x: 3, y: 4}; let s: number = 0; for (let i: number = 0; i < 100000; i++) { s = s + p.x + p.y; } return s; }\n";
+#[divan::bench]
+fn field_access_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(FIELD_SRC).unwrap())
+    };
+    match call_cached("field_access", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+const DISPATCH_SRC: &str = "export type A = {kind: string, x: number};\nexport type B = {kind: string, y: number};\nexport type S = A | B;\nexport function bench(): number { let s: number = 0; for (let i: number = 0; i < 20000; i++) { const a: S = {kind: \"a\", x: 3}; s = s + area(a); const b: S = {kind: \"b\", y: 4}; s = s + area(b); } return s; }\nexport function area(s: S): number { if (s.kind === \"a\") { return s.x * s.x; } return s.y * 3; }\n";
+#[divan::bench]
+fn interface_dispatch_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(DISPATCH_SRC).unwrap())
+    };
+    match call_cached("interface_dispatch", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+const UNION_SRC: &str = "export type U = {kind: string, v: number} | {kind: string, w: number};\nexport function bench(): number { let s: number = 0; for (let i: number = 0; i < 50000; i++) { const u: U = {kind: \"a\", v: i % 7}; if (u.kind === \"a\") { s = s + u.v; } else { s = s + u.w; } } return s; }\n";
+#[divan::bench]
+fn union_match_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(UNION_SRC).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+#[divan::bench]
+fn union_match_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(UNION_SRC).unwrap())
+    };
+    match call_cached("union_match", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+const ARRAY_SRC: &str = "export function bench(): number { const xs: number[] = [1, 2, 3, 4, 5, 6, 7, 8]; let s: number = 0; for (let r: number = 0; r < 2000; r++) { for (let i: number = 0; i < xs.length; i++) { s = s + xs[i] * i; } } return s; }\n";
+#[divan::bench]
+fn array_loop_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(ARRAY_SRC).unwrap())
+    };
+    match call_cached("array_loop", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn array_loop_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(ARRAY_SRC).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+
+const STRING_SRC: &str = "export function bench(): number { let s: string = \"\"; for (let i: number = 0; i < 2000; i++) { s = s + \"ab\"; } return s.length; }\n";
+#[divan::bench]
+fn string_build_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(STRING_SRC).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+#[divan::bench]
+fn string_build_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(STRING_SRC).unwrap())
+    };
+    match call_cached("string_build", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+fn json_src() -> String {
+    let fields: Vec<String> = (0..100).map(|i| format!("f{i}: number")).collect();
+    let obj: Vec<String> = (0..100).map(|i| format!("\"f{i}\": {i}")).collect();
+    let terms: Vec<String> = (0..100).map(|i| format!("o.f{i}")).collect();
+    format!(
+        "export function sum100(s: string): number {{ const o = JSON.parse(s) as {{ {} }}; return {}; }}\nexport function bench(): number {{ return sum100(\"{{{}}}\"); }}\n",
+        fields.join(", "),
+        terms.join(" + "),
+        obj.join(", ").replace('"', "\\\"")
+    )
+}
+
+#[divan::bench]
+fn json_decode_100_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<String> = OnceLock::new();
+        let _ = P.get_or_init(json_src);
+        static PP: OnceLock<Pipeline> = OnceLock::new();
+        PP.get_or_init(|| compile_source(&json_src()).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+
+#[divan::bench]
+fn json_decode_100_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static PP: OnceLock<Pipeline> = OnceLock::new();
+        PP.get_or_init(|| compile_source(&json_src()).unwrap())
+    };
+    match call_cached("json_decode_100", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+fn main() {
+    divan::main();
+}

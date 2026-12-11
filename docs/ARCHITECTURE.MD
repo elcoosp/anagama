@@ -1,30 +1,30 @@
 # TS-Native Engine — Definitive Architecture v8
 
-_A self-contained consolidation of v1 (8 Nov 2026 blueprint),‭ v2 (Perry/Forge), v3 (dispatch/claims/self-host/rooting), v4 (the frontier landscape),⁪ v5 (oxide seam), v6 (modular-first/live-patch/regions), v7 (Ibex: certificates/verified-core/cage/seam/process). Supersedes all prior versions.︎ Every ADR is written out in full below;⁬ nothing is deferred to an earlier document.⁬ Prepared 11 Dec 2026.⁪_
+_A self-contained consolidation of v1 (8 Nov 2026 blueprint), v2 (Perry/Forge), v3 (dispatch/claims/self-host/rooting), v4 (the frontier landscape), v5 (oxide seam), v6 (modular-first/live-patch/regions), v7 (Ibex: certificates/verified-core/cage/seam/process). Supersedes all prior versions. Every ADR is written out in full below; nothing is deferred to an earlier document. Prepared 11 Dec 2026._
 
-_Evidence tags: **[V-code]** verified in a repository's code/internal docs at HEAD (Perry, Forge, Ibex read in prior sessions);‎ **[V]** verified in a primary source;︆ **[M]** memory/knowledge, not re-verified; **[E]** engineering judgment; **[A]** assumption/target, not a measured claim.⁪ All third-party numbers are self-reported,‍ not reproduced._
+_Evidence tags: **[V-code]** verified in a repository's code/internal docs at HEAD (Perry, Forge, Ibex read in prior sessions); **[V]** verified in a primary source; **[M]** memory/knowledge, not re-verified; **[E]** engineering judgment; **[A]** assumption/target, not a measured claim. All third-party numbers are self-reported, not reproduced._
 
 ---
 
 ## 0. Thesis and the four goals
 
-**The thesis.** TypeScript types are neither hints (Perry) nor truths (unsound). They are **contracts checked at every trust boundary**.︄ Inside a region where each entry is checked,⁫ the types are sound,︃ and representation, dispatch, allocation, incrementality and startup can all be earned **at build time,‭ once, with proof** — the five currencies a dynamic engine pays for at runtime.︃
+**The thesis.** TypeScript types are neither hints (Perry) nor truths (unsound). They are **contracts checked at every trust boundary**. Inside a region where each entry is checked, the types are sound, and representation, dispatch, allocation, incrementality and startup can all be earned **at build time, once, with proof** — the five currencies a dynamic engine pays for at runtime.
 
-**v8's change of emphasis.︍** Earlier versions bought the five currencies by _deliberately narrowing_ npm compatibility ("full dynamic npm: 40, deliberately low"). v8 rejects that trade.‬ The four goals are now co-equal:
+**v8's change of emphasis.** Earlier versions bought the five currencies by _deliberately narrowing_ npm compatibility ("full dynamic npm: 40, deliberately low"). v8 rejects that trade. The four goals are now co-equal:
 
-1. **Runtime performance** — the five currencies,⁯ SOTA on typed code.⁣
-2. **Compile time** — modular-first analysis, instant baseline tiers,︍ a query graph with exact early cutoff.︋
-3. **Developer experience** — live patching with heap migration,︍ an in-editor performance lens,‌ deterministic replay.
-4. **TypeScript + npm ecosystem compatibility** — the ecosystem runs,⁡ and the seal is an _automatic promotion_,︌ not a gate.‌
+1. **Runtime performance** — the five currencies, SOTA on typed code.
+2. **Compile time** — modular-first analysis, instant baseline tiers, a query graph with exact early cutoff.
+3. **Developer experience** — live patching with heap migration, an in-editor performance lens, deterministic replay.
+4. **TypeScript + npm ecosystem compatibility** — the ecosystem runs, and the seal is an _automatic promotion_, not a gate.
 
-**The reconciliation (the v8 centerpiece).︅** These aren't in tension if two things hold:
+**The reconciliation (the v8 centerpiece).** These aren't in tension if two things hold:
 
-- **The compatibility ladder is a performance ladder,⁮ and the runtime is unified.︅** Sealed (S), Guarded (G) and Dynamic (D) code share **one heap,⁣ one object model,‎ one GC, one set of backends**.‪ Crossing S↔D is a representation change (box/unbox), _not_ a cross-engine marshalling.︉ So admitting untyped npm code costs the _dynamic tier's_ speed,‌ never the sealed tier's,︉ and never a boundary tax.︃
-- **The dynamic tier is itself fast and AOT.︊** Untyped JS is not handed to a slow interpreter island;⁠ it runs in a bytecode tier (D0) that tier-ups to a boxed native AOT tier (D1) reusing the same LIR and backends.‎ Ibex proved an agent-scale team can make untyped AOT beat Hermes 21/21 and match Node/Bun on compact kernels [V-code]. The seal then _promotes_ code D→S automatically as types and constructs allow.⁬
+- **The compatibility ladder is a performance ladder, and the runtime is unified.** Sealed (S), Guarded (G) and Dynamic (D) code share **one heap, one object model, one GC, one set of backends**. Crossing S↔D is a representation change (box/unbox), _not_ a cross-engine marshalling. So admitting untyped npm code costs the _dynamic tier's_ speed, never the sealed tier's, and never a boundary tax.
+- **The dynamic tier is itself fast and AOT.** Untyped JS is not handed to a slow interpreter island; it runs in a bytecode tier (D0) that tier-ups to a boxed native AOT tier (D1) reusing the same LIR and backends. Ibex proved an agent-scale team can make untyped AOT beat Hermes 21/21 and match Node/Bun on compact kernels [V-code]. The seal then _promotes_ code D→S automatically as types and constructs allow.
 
-**Consequence for perf-critical deploys.︂** Runtime size tiers (ADR-24) mean a sealed-only binary links **zero** dynamic code;⁡ a compatibility binary links D0/D1. The S-tier is never taxed by D's presence — dead-code elimination removes D when unused.︂ You choose the envelope per deploy;︌ the engine optimizes all four goals within it.︅
+**Consequence for perf-critical deploys.** Runtime size tiers (ADR-24) mean a sealed-only binary links **zero** dynamic code; a compatibility binary links D0/D1. The S-tier is never taxed by D's presence — dead-code elimination removes D when unused. You choose the envelope per deploy; the engine optimizes all four goals within it.
 
-**What v8 deprioritizes.⁮** Market segmentation, beachhead scoring, value curves, pricing and launch playbooks are removed.⁭ oxide remains the first consumer and the framework that constructs the seal (ADR-25), treated as an integration contract,⁠ not a go-to-market strategy.︇ Competitors appear only as benchmark references (§9).
+**What v8 deprioritizes.** Market segmentation, beachhead scoring, value curves, pricing and launch playbooks are removed. oxide remains the first consumer and the framework that constructs the seal (ADR-25), treated as an integration contract, not a go-to-market strategy. Competitors appear only as benchmark references (§9).
 
 ---
 
@@ -60,7 +60,7 @@ Oxc AST (TS and JS) ─ tsn-syntax ── interface hash from explicit export ty
  Explain/claims/lens: boundary+fallback ledger, doc-claim markers, measured-and-not-kept, LSP inlay hints ─ tsn-claims
 ```
 
-### 1.︋2 Three modes,‬ one IR
+### 1.2 Three modes, one IR
 
 | Mode   | Command                                        | Analyses                   | Codegen                                                 | Linking                             | Latency target                                   |
 | ------ | ---------------------------------------------- | -------------------------- | ------------------------------------------------------- | ----------------------------------- | ------------------------------------------------ |
@@ -68,11 +68,11 @@ Oxc AST (TS and JS) ─ tsn-syntax ── interface hash from explicit export ty
 | Build  | `tsn build` / `oxide build`                    | Strata M+W; PGO if profile | T2 aegraph + backend; D1 for untyped                    | object writer / libwild / peregrine | no-op ≤30 ms; 1-fn edit ≤150 ms                  |
 | Deploy | `oxide deploy --target fly/lambda/fastly/bare` | as build + fleet profiles  | native AOT + image heap, or wasm32-wasi                 | release link                        | scale-to-zero init ≤5 ms native (excl. platform) |
 
-T0 is the semantic reference for **both** the typed and dynamic worlds;‎ every tier and backend is differential-tested against it.‬
+T0 is the semantic reference for **both** the typed and dynamic worlds; every tier and backend is differential-tested against it.
 
-### 1.‬3 Crate map (≤27 envelope; v8 adds two)
+### 1.3 Crate map (≤27 envelope; v8 adds two)
 
-Every crate exposes a trait + versioned serialized schema (JSON for review,‍ bincode for speed) so agents implement against a mock on day one.⁠ Crate policy: `workspace-architecture.json` classifies every member;︊ the deletion test gates new crates;⁢ LOC reported live,⁫ never committed; CI rejects unclassified members and forbidden edges.︆
+Every crate exposes a trait + versioned serialized schema (JSON for review, bincode for speed) so agents implement against a mock on day one. Crate policy: `workspace-architecture.json` classifies every member; the deletion test gates new crates; LOC reported live, never committed; CI rejects unclassified members and forbidden edges.
 
 | #   | Crate                  | Contract                                                              | Category        |
 | --- | ---------------------- | --------------------------------------------------------------------- | --------------- |
@@ -104,13 +104,13 @@ Every crate exposes a trait + versioned serialized schema (JSON for review,‍ b
 | 26  | **tsn-lower-dyn** (v8) | `lower_dyn(JsProgram) → tir::DynModule` (tagged ABI, shape ops)       | compiler-core   |
 | 27  | **tsn-npm** (v8)       | resolver, exports/conditions, CJS↔ESM, .d.ts discovery, D→S promotion | compiler-core   |
 
-oxide-side: `oxide-fw-compiler` gains the tsn backend wiring;︃ a thin `oxide-native` adapter owns the seam (no new engine crate).⁮
+oxide-side: `oxide-fw-compiler` gains the tsn backend wiring; a thin `oxide-native` adapter owns the seam (no new engine crate).
 
 ---
 
 ## 2. The compatibility ladder (v8 centerpiece)
 
-The ladder replaces "sealed vs island." Each module and function is placed on a rung;⁡ the rung determines representation,⁫ dispatch and allocation treatment,‭ **not whether the code runs**.‭
+The ladder replaces "sealed vs island." Each module and function is placed on a rung; the rung determines representation, dispatch and allocation treatment, **not whether the code runs**.
 
 | Rung            | What runs here                                            | Representation                                                  | Boundary cost                                         | How code arrives                    |
 | --------------- | --------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------- |
@@ -119,13 +119,13 @@ The ladder replaces "sealed vs island." Each module and function is placed on a 
 | **D — Dynamic** | untyped JS, full ES semantics                             | tagged 64-bit word; shape-guarded property access               | none to S/G (same heap)                               | default for untyped npm             |
 | **Exotic**      | constructs D0/D1 don't yet handle; native addons          | QuickJS-ng / FFI                                                | seam primitives (ADR-43)                              | rare tail                           |
 
-**D has two tiers (ADR-50):** D0 bytecode interpreter (full semantics, the dynamic oracle,⁫ instant start) → D1 boxed AOT (reuses LIR + backends;﻿ shape guards + optional inline caches;⁫ Hermes/Ibex-class speed). Hot untyped functions tier-up D0→D1 automatically.‌
+**D has two tiers (ADR-50):** D0 bytecode interpreter (full semantics, the dynamic oracle, instant start) → D1 boxed AOT (reuses LIR + backends; shape guards + optional inline caches; Hermes/Ibex-class speed). Hot untyped functions tier-up D0→D1 automatically.
 
-**Unified runtime is the load-bearing decision.⁣** S, G and D share one heap,⁣ one GC, one object model.‎ A sealed object handed to dynamic code is the _same object_;︄ dynamic access makes use of its layout descriptor with a shape guard,︃ not a hidden-class probe,︉ and not a copy.︃ This is what makes broad compat cheap: the boundary is a box/unbox, not a marshalling layer across two engines.⁯ (The seam law's "never alias a moving GC heap across languages" applies to the _exotic_ QuickJS/FFI tail, which is a separate engine;⁭ there we use the four primitives.⁫)
+**Unified runtime is the load-bearing decision.** S, G and D share one heap, one GC, one object model. A sealed object handed to dynamic code is the _same object_; dynamic access makes use of its layout descriptor with a shape guard, not a hidden-class probe, and not a copy. This is what makes broad compat cheap: the boundary is a box/unbox, not a marshalling layer across two engines. (The seam law's "never alias a moving GC heap across languages" applies to the _exotic_ QuickJS/FFI tail, which is a separate engine; there we use the four primitives.)
 
-**Promotion is a ratchet.︈** `tsn-npm` attempts to compile every D module as S when (a) types are available (`.d.ts`,⁣ `@types`,⁣ or sound inference),︎ (b) constructs are sealable,︃ (c) the boundary is guardable.‍ On success it promotes;⁣ on failure it stays D with a coded reason in the coverage report.‎ The **S-fraction of the dependency graph only moves up** as the compiler improves and as packages ship types.︃ Compatibility is therefore not a fixed trade — it's a measurable,‭ monotone climb.
+**Promotion is a ratchet.** `tsn-npm` attempts to compile every D module as S when (a) types are available (`.d.ts`, `@types`, or sound inference), (b) constructs are sealable, (c) the boundary is guardable. On success it promotes; on failure it stays D with a coded reason in the coverage report. The **S-fraction of the dependency graph only moves up** as the compiler improves and as packages ship types. Compatibility is therefore not a fixed trade — it's a measurable, monotone climb.
 
-**Nothing is rejected for being dynamic.︋** `eval`,︋ `with`,︋ `Proxy`,︋ prototype mutation, `arguments`,︌ getters/setters — all run in D.​ A diagnostic appears only for an unsupported host API or a missing capability grant (ADR-44), never for "this is too dynamic."
+**Nothing is rejected for being dynamic.** `eval`, `with`, `Proxy`, prototype mutation, `arguments`, getters/setters — all run in D. A diagnostic appears only for an unsupported host API or a missing capability grant (ADR-44), never for "this is too dynamic."
 
 ---
 
@@ -143,43 +143,43 @@ The ladder replaces "sealed vs island." Each module and function is placed on a 
 
 ## 4. The complete ADR register (1–53)
 
-_Status key: **Active** = in force;︆ **Superseded** = replaced, kept for lineage;⁫ **Amended** = modified by a later ADR,︇ text below reflects the current decision.​ v8 additions are 49–53._
+_Status key: **Active** = in force; **Superseded** = replaced, kept for lineage; **Amended** = modified by a later ADR, text below reflects the current decision. v8 additions are 49–53._
 
-### ADR-1 — Code generation backend.﻿ **Superseded by ADR-11.︌**
+### ADR-1 — Code generation backend. **Superseded by ADR-11.**
 
-Original: typed SSA IR is the contract;︃ Cranelift default JIT;︈ LLVM optional AOT;︄ no custom machine-code generator.︉ Current decision lives in ADR-11 (three IR levels,⁪ aegraph, pluggable backends, three-speed codegen). The irreversible decision is the IR contract,‪ not the backend.‎
+Original: typed SSA IR is the contract; Cranelift default JIT; LLVM optional AOT; no custom machine-code generator. Current decision lives in ADR-11 (three IR levels, aegraph, pluggable backends, three-speed codegen). The irreversible decision is the IR contract, not the backend.
 
 ### ADR-2 — Tiering. **Active; amended by ADR-11/13/32/50.**
 
-Tiers, none speculative: **T0** TIR interpreter (spec + oracle + cold code) → **T0.5/T1** copy-and-patch + single-pass baseline → **T2** aegraph + backend (hot/AOT, PGO). **No deoptimization infrastructure**: a failed guard calls the generic path;⁫ it never tears down frames.︄ In dev, an edited function recompiles at the tier it was running in and swaps through the indirection table (ADR-32). The dynamic world has its own parallel tiers D0/D1 (ADR-50). PGO, not speculation, is how hot code gets more compile effort.︊
+Tiers, none speculative: **T0** TIR interpreter (spec + oracle + cold code) → **T0.5/T1** copy-and-patch + single-pass baseline → **T2** aegraph + backend (hot/AOT, PGO). **No deoptimization infrastructure**: a failed guard calls the generic path; it never tears down frames. In dev, an edited function recompiles at the tier it was running in and swaps through the indirection table (ADR-32). The dynamic world has its own parallel tiers D0/D1 (ADR-50). PGO, not speculation, is how hot code gets more compile effort.
 
-### ADR-3 — The dynamic world.⁢ **Active; rewritten in v8;⁠ mechanism in ADR-49/50.**
+### ADR-3 — The dynamic world. **Active; rewritten in v8; mechanism in ADR-49/50.**
 
-The dynamic world is a **first-class tier (D) of the compatibility ladder**,︅ not an opt-in island.︉ Untyped JS runs in D0 (bytecode interpreter, full ES semantics,⁣ shared heap) and hot untyped code tier-ups to D1 (boxed AOT). QuickJS-ng is retained behind the `DynamicRealm` trait as a **conformance oracle and exotic fallback**,⁤ not the primary island.‭ Constructs are placed on the ladder,⁤ not rejected for being dynamic.︋ This deliberately reverses v1's "no custom JS engine in the critical path": to deliver both performance and npm compat,︈ the dynamic tier must share the runtime,︍ which means owning dynamic semantics (interpreter + AOT) reusing Oxc, LIR, the backends and the GC.⁬ Ibex demonstrated this is agent-scale feasible [V-code]. Mitigation: differential testing against QuickJS/Node + test262; the interpreter-is-spec pattern.‬
+The dynamic world is a **first-class tier (D) of the compatibility ladder**, not an opt-in island. Untyped JS runs in D0 (bytecode interpreter, full ES semantics, shared heap) and hot untyped code tier-ups to D1 (boxed AOT). QuickJS-ng is retained behind the `DynamicRealm` trait as a **conformance oracle and exotic fallback**, not the primary island. Constructs are placed on the ladder, not rejected for being dynamic. This deliberately reverses v1's "no custom JS engine in the critical path": to deliver both performance and npm compat, the dynamic tier must share the runtime, which means owning dynamic semantics (interpreter + AOT) reusing Oxc, LIR, the backends and the GC. Ibex demonstrated this is agent-scale feasible [V-code]. Mitigation: differential testing against QuickJS/Node + test262; the interpreter-is-spec pattern.
 
 ### ADR-4 — Generics: layout-class monomorphization. **Active.**
 
-Instantiate generic code once per **layout class** of each type argument — {f64, i32, bool, reference, each tagged-union layout,‍ each value-struct layout} — not per type.⁬ All reference-typed `T` share one instantiation (pointer-sized, GC-traced). Global code-size budget;︂ dictionary-passing fallback for polymorphic recursion / high fan-out. Consume **resolved** types only;‎ never re-evaluate type-level computation (the checker computes conditional/mapped types). Numeric generics (`Array<number>`,⁢ `Map<string,number>`) stay unboxed.
+Instantiate generic code once per **layout class** of each type argument — {f64, i32, bool, reference, each tagged-union layout, each value-struct layout} — not per type. All reference-typed `T` share one instantiation (pointer-sized, GC-traced). Global code-size budget; dictionary-passing fallback for polymorphic recursion / high fan-out. Consume **resolved** types only; never re-evaluate type-level computation (the checker computes conditional/mapped types). Numeric generics (`Array<number>`, `Map<string,number>`) stay unboxed.
 
-### ADR-5 — Memory management. **Superseded by ADR-8.︌**
+### ADR-5 — Memory management. **Superseded by ADR-8.**
 
-Original: precise mark-region Immix,⁤ non-moving, Cranelift stack maps or shadow stack.‍ Replaced because precise stack rooting couples every backend to the GC and produces a recurring hard-to-localize bug class (Perry's five-in-a-day rooting bugs [V-code]). Current decision in ADR-8.⁡
+Original: precise mark-region Immix, non-moving, Cranelift stack maps or shadow stack. Replaced because precise stack rooting couples every backend to the GC and produces a recurring hard-to-localize bug class (Perry's five-in-a-day rooting bugs [V-code]). Current decision in ADR-8.
 
-### ADR-6 — Structural typing vs fixed layouts.⁫ **Active; amended by ADR-17.‎**
+### ADR-6 — Structural typing vs fixed layouts. **Active; amended by ADR-17.**
 
-Object literals get a fixed layout at the literal site.⁫ Interface-typed values use **inline existential containers** (ADR-17): a 3-word inline buffer + metadata + witness table;‍ small values live inline (no heap box).⁫ Witness/offset tables built per (concrete layout, interface) pair; layout specialization where the concrete type is known.⁪ Property add/delete on typed values is rejected statically or placed in D.⁡ Optional fields are explicit tagged slots.﻿ Excess properties drop from layout only when no reflective use (`Object.keys`,‌ spread, `for…in`) reaches the value.﻿
+Object literals get a fixed layout at the literal site. Interface-typed values use **inline existential containers** (ADR-17): a 3-word inline buffer + metadata + witness table; small values live inline (no heap box). Witness/offset tables built per (concrete layout, interface) pair; layout specialization where the concrete type is known. Property add/delete on typed values is rejected statically or placed in D. Optional fields are explicit tagged slots. Excess properties drop from layout only when no reflective use (`Object.keys`, spread, `for…in`) reaches the value.
 
-### ADR-7 — Single representation authority.︍ **Active; amended by ADR-29/42.**
+### ADR-7 — Single representation authority. **Active; amended by ADR-29/42.**
 
-`tsn-repr` assigns exactly one machine representation to each value-holding node (locals, temporaries, params, returns, fields, array elements); codegen reads it and may not override.︂ Scalar lattice `I32 ⊑ F64 ⊑ Boxed`;‌ I32 requires an interval proof **plus int demand** (a value becomes I32 only if integral,⁪ in range, and some consumer needs an int: array index, bitwise op, `Math.imul`,⁠ int typed-array store,⁢ switch on int constants) [V-code Perry]. **Ring rule**: `+`/`−` on I32 exact in double below 2^33,︊ wrapping when all consumers are ToInt32;‪ `*` only when `|a·b|<2^53`.⁪ **−0 observability rule**: an interval may admit −0 only when no use observes the sign of zero.︈ **Structural-only rule**: representation is a field of the node's facts,⁤ no side tables.‭ Representation-typed signatures; boxed adapters only for escaping functions.⁠ Niche-packed unions (`T|undefined` → nullable pointer; `number|undefined` → reserved NaN payload;︎ small discriminated unions → tag+payload).︇ **v4/v7 additions:** caged u32 heap refs (4 GB isolate reservation,‭ branchless decompress), hardened into cage+EPT by ADR-42;︂ SoA transform for sealed object arrays;﻿ interned u32 string keys;⁭ Perceus-style reuse for map/update/spread under uniqueness proof;​ user-facing `local` mode + `@zero_alloc` verified by escape analysis.︋ **Acceptance: empty boundary census in sealed hot functions** (zero box/unbox calls, zero tag tests).⁠ The authority runs as two strata M/W (ADR-29). Exit: chess ≤1.⁠0× Bun instructions (Perry 2.5–3.4× [V-code]).
+`tsn-repr` assigns exactly one machine representation to each value-holding node (locals, temporaries, params, returns, fields, array elements); codegen reads it and may not override. Scalar lattice `I32 ⊑ F64 ⊑ Boxed`; I32 requires an interval proof **plus int demand** (a value becomes I32 only if integral, in range, and some consumer needs an int: array index, bitwise op, `Math.imul`, int typed-array store, switch on int constants) [V-code Perry]. **Ring rule**: `+`/`−` on I32 exact in double below 2^33, wrapping when all consumers are ToInt32; `*` only when `|a·b|<2^53`. **−0 observability rule**: an interval may admit −0 only when no use observes the sign of zero. **Structural-only rule**: representation is a field of the node's facts, no side tables. Representation-typed signatures; boxed adapters only for escaping functions. Niche-packed unions (`T|undefined` → nullable pointer; `number|undefined` → reserved NaN payload; small discriminated unions → tag+payload). **v4/v7 additions:** caged u32 heap refs (4 GB isolate reservation, branchless decompress), hardened into cage+EPT by ADR-42; SoA transform for sealed object arrays; interned u32 string keys; Perceus-style reuse for map/update/spread under uniqueness proof; user-facing `local` mode + `@zero_alloc` verified by escape analysis. **Acceptance: empty boundary census in sealed hot functions** (zero box/unbox calls, zero tag tests). The authority runs as two strata M/W (ADR-29). Exit: chess ≤1.0× Bun instructions (Perry 2.5–3.4× [V-code]).
 
 ### ADR-8 — GC: Riptide-by-default, LXR-by-option. **Active; amended by ADR-34/38.**
 
-Per-isolate **first-class heap** (mimalloc-style, destroyed wholesale at request end).‬ **Per-type IsoSubspace** (locality + a use-after-free can't type-confuse across types).︊ **Logical-version sticky marks** for generational behavior with **no copying nursery**.︊ Write barrier = `cellState` (black/white) + remembered set, single-check fast path `if cellState > blackThreshold return`,‭ **emitted in TIR** (backend-agnostic). **Conservative roots** via active safepoint + signal-for-registers;︌ **precise heap** via per-type layout descriptors.⁯ Concurrent mark with obstruction-free double-collect.⁡ Eager page purge;︅ deferred free + heartbeat.‎ **Budgeted nursery cap first,⁮ evacuation last** (Perry's −65% RSS came from the cap,‎ not copying; its copying collector is off by default due to a live UAF [V-code]). **LXR RC fast path** (temporal coarsening: coalescing + deferral; 2-bit stuck counts;‬ SATB tracing backup reusing the RC root set + decbuf) for request isolates,⁢ via MMTk Q4 spike.​ **No stack maps/statepoints/shadow stacks** → every backend GC-compatible by construction.‪ Precise-debug cross-check arm measures false retention (conservative Immix/RC reported within 2–3% of exact collectors;⁠ <0.01% falsely retained [V]). Heap sized to a GC-CPU target (ADR-38); regions per request (ADR-34). Exit: GC p99 <1 ms (<1 GB heap).︄
+Per-isolate **first-class heap** (mimalloc-style, destroyed wholesale at request end). **Per-type IsoSubspace** (locality + a use-after-free can't type-confuse across types). **Logical-version sticky marks** for generational behavior with **no copying nursery**. Write barrier = `cellState` (black/white) + remembered set, single-check fast path `if cellState > blackThreshold return`, **emitted in TIR** (backend-agnostic). **Conservative roots** via active safepoint + signal-for-registers; **precise heap** via per-type layout descriptors. Concurrent mark with obstruction-free double-collect. Eager page purge; deferred free + heartbeat. **Budgeted nursery cap first, evacuation last** (Perry's −65% RSS came from the cap, not copying; its copying collector is off by default due to a live UAF [V-code]). **LXR RC fast path** (temporal coarsening: coalescing + deferral; 2-bit stuck counts; SATB tracing backup reusing the RC root set + decbuf) for request isolates, via MMTk Q4 spike. **No stack maps/statepoints/shadow stacks** → every backend GC-compatible by construction. Precise-debug cross-check arm measures false retention (conservative Immix/RC reported within 2–3% of exact collectors; <0.01% falsely retained [V]). Heap sized to a GC-CPU target (ADR-38); regions per request (ADR-34). Exit: GC p99 <1 ms (<1 GB heap).
 
 ### ADR-9 — Schema-specialized I/O. **Active; amended by ADR-36/43.**
 
-`JSON.parse` into sealed `T` = guard-fused, **schema-directed on-demand** SIMD structural scan: read only fields `T` names, skip unknown keys without materializing,⁪ write straight into `T`'s (SoA) layout; generic fallback on first mismatch. Field names matched by build-time perfect hashing; string-literal-union values decode to integer tags (ADR-36). `JSON.stringify` of sealed `T` = straight-line encoder, precomputed key bytes. **rkyv zero-copy** for `structuredClone`/`postMessage`/snapshots; **simdutf** at boundaries. In oxide, the schema layer emits these decoders at every endpoint. Governed by the seam law (ADR-43). Exit: ≥2× Bun on typed JSON at 100 and 500k records (Perry wins 100-record but loses 500k: 1,649 ms vs Bun 647 ms [V-code] — the 500k row is the one to win).
+`JSON.parse` into sealed `T` = guard-fused, **schema-directed on-demand** SIMD structural scan: read only fields `T` names, skip unknown keys without materializing, write straight into `T`'s (SoA) layout; generic fallback on first mismatch. Field names matched by build-time perfect hashing; string-literal-union values decode to integer tags (ADR-36). `JSON.stringify` of sealed `T` = straight-line encoder, precomputed key bytes. **rkyv zero-copy** for `structuredClone`/`postMessage`/snapshots; **simdutf** at boundaries. In oxide, the schema layer emits these decoders at every endpoint. Governed by the seam law (ADR-43). Exit: ≥2× Bun on typed JSON at 100 and 500k records (Perry wins 100-record but loses 500k: 1,649 ms vs Bun 647 ms [V-code] — the 500k row is the one to win).
 
 ### ADR-10 — Builtins split by hotness. **Active.**
 
@@ -368,17 +368,17 @@ The dynamic world has two tiers sharing the unified runtime: **D0** — a byteco
 
 ### ADR-52 — Node/WinterTC API surface as a first-class goal (v8). **Active; amends ADR-27.**
 
-Compatibility is not just language semantics; it's the host API. Ship a published, versioned subset: `fs`/`fs.promises`, `path`, `buffer`, `stream` (incl. Web Streams), `http`/`https` (server + client), `crypto` (subtle + node), `fetch`/`URL`/`URLSearchParams`, `events`, `util`, `os`, `process`, `timers`, `net`/`tls` (client), `worker_threads` (→ isolates), `AsyncLocalStorage`. Built on the capability layer (ADR-37/44) so every API is simulatable and grant-gated. `node:` specifiers resolved; `Buffer` is a TypedArray view over the unified heap (zero-copy to S). A compat matrix is published per release; the suite is a blocking gate. Exit: ≥95% of a defined Node/WinterTC compat suite by Q13 (pulled forward from v1's Q13-as-afterthought to a co-equal goal); top-1000 packages' API usage covered or explicitly listed.︈
+Compatibility is not just language semantics; it's the host API. Ship a published, versioned subset: `fs`/`fs.promises`, `path`, `buffer`, `stream` (incl. Web Streams), `http`/`https` (server + client), `crypto` (subtle + node), `fetch`/`URL`/`URLSearchParams`, `events`, `util`, `os`, `process`, `timers`, `net`/`tls` (client), `worker_threads` (→ isolates), `AsyncLocalStorage`. Built on the capability layer (ADR-37/44) so every API is simulatable and grant-gated. `node:` specifiers resolved; `Buffer` is a TypedArray view over the unified heap (zero-copy to S). A compat matrix is published per release; the suite is a blocking gate. Exit: ≥95% of a defined Node/WinterTC compat suite by Q13 (pulled forward from v1's Q13-as-afterthought to a co-equal goal); top-1000 packages' API usage covered or explicitly listed.
 
 ### ADR-53 — Compatibility scoreboard + dynamic differential oracle (v8). **Active.**
 
-Compat is measured like performance,⁠ with the same claims-ledger discipline (ADR-18). Three numbers reported per release: **test262** (native-applicable subset, D-tier, combined); **top-1000 npm** (fraction running S/G/D/exotic with matching output,︆ and the S-fraction of sealable code);︉ **Node/WinterTC suite** pass rate.⁮ The dynamic differential oracle runs every D program through D0↔D1↔QuickJS-ng↔Node (outputs + exit + error types match);︂ grammar-aware JS generators + auto-minimize feed the regression corpus.⁮ test262 combined target ≥98% (native engines struggle on test262 because it exercises dynamism [V]; the D-tier is what closes that gap,⁪ not the S-tier).︈ Losses published; the S-fraction ratchet only moves up.︂
+Compat is measured like performance, with the same claims-ledger discipline (ADR-18). Three numbers reported per release: **test262** (native-applicable subset, D-tier, combined); **top-1000 npm** (fraction running S/G/D/exotic with matching output, and the S-fraction of sealable code); **Node/WinterTC suite** pass rate. The dynamic differential oracle runs every D program through D0↔D1↔QuickJS-ng↔Node (outputs + exit + error types match); grammar-aware JS generators + auto-minimize feed the regression corpus. test262 combined target ≥98% (native engines struggle on test262 because it exercises dynamism [V]; the D-tier is what closes that gap, not the S-tier). Losses published; the S-fraction ratchet only moves up.
 
 ---
 
 ## 5. Performance scoreboard
 
-Measure instructions retired + cycles from performance counters;⁮ wall time secondary;⁡ **liveness assertion on every row** (Perry's clock incident: a regenerated report read 0.⁮0 ms everywhere [V-code]). Targets [E]; references self-reported.
+Measure instructions retired + cycles from performance counters; wall time secondary; **liveness assertion on every row** (Perry's clock incident: a regenerated report read 0.0 ms everywhere [V-code]). Targets [E]; references self-reported.
 
 | Metric                           | Reference (Dec 2026)                                           | Target                                            | ADR         |
 | -------------------------------- | -------------------------------------------------------------- | ------------------------------------------------- | ----------- |
@@ -402,7 +402,7 @@ Measure instructions retired + cycles from performance counters;⁮ wall time se
 
 ## 6. Compile-time & DX scoreboard
 
-Measured on a 100k-line sealed reference app on 8 cores,‬ from Q6. Bars: Zig incremental single-digit-ms no-op updates;︆ Subsecond ThinLink <500 ms incremental Rust builds [V].
+Measured on a 100k-line sealed reference app on 8 cores, from Q6. Bars: Zig incremental single-digit-ms no-op updates; Subsecond ThinLink <500 ms incremental Rust builds [V].
 
 | Action / stage                               | Target                                                                                            | ADR         |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------- |
@@ -419,7 +419,7 @@ Measured on a 100k-line sealed reference app on 8 cores,‬ from Q6. Bars: Zig i
 | Dev build vs release on typed kernels        | ≤2× slower                                                                                        | 29          |
 | npm install → first run (top-100 pkg)        | ≤5 s warm store                                                                                   | 12/51       |
 
-**DX surface:** live patch + layout migration (32); in-editor performance lens with quick fixes (33); `tsn explain`/`oxide coverage` showing rung + refused proof + boundary census + S/G/D fraction (18/26/49); deterministic replay of any failing seed or recorded request (37); agent-VM fuel/checkpoints/realm-reset (45); the RULES/panel/orchestrate process (46). The inner loop never links;︋ the lens shows the cost of every line as it is written.⁤
+**DX surface:** live patch + layout migration (32); in-editor performance lens with quick fixes (33); `tsn explain`/`oxide coverage` showing rung + refused proof + boundary census + S/G/D fraction (18/26/49); deterministic replay of any failing seed or recorded request (37); agent-VM fuel/checkpoints/realm-reset (45); the RULES/panel/orchestrate process (46). The inner loop never links; the lens shows the cost of every line as it is written.
 
 ## 7. Compatibility scoreboard (v8)
 
@@ -435,41 +435,41 @@ Measured on a 100k-line sealed reference app on 8 cores,‬ from Q6. Bars: Zig i
 | Packages needing exotic fallback                  | ≤5% (eval-heavy/native-addon tail), published | 49/51 |
 | Native addons (N-API)                             | out of scope pre-1.0; FFI via seam            | 51    |
 
-Honesty: the S-tier alone will not pass test262 (it exercises dynamism [V]); the **D-tier is what delivers compat**,︇ and the unified runtime is what keeps it from taxing the S-tier.︈ The S-fraction is a ratchet,︈ not a fixed trade.⁯
+Honesty: the S-tier alone will not pass test262 (it exercises dynamism [V]); the **D-tier is what delivers compat**, and the unified runtime is what keeps it from taxing the S-tier. The S-fraction is a ratchet, not a fixed trade.
 
 ---
 
 ## 8. Roadmap (16 quarters, four-goal-anchored)
 
 **P0 — Foundations + the 90-day wedge (Q1–Q2).**
-Q1: Oxc + TypeOracle go/no-go (tsrs in-process vs tsgo 7.︄1 API);⁬ interface hashing; TIR v0; seal prototype; stratum-M spike; aegraph spike on `cranelift-egraph`;‍ copy-and-patch stencil prototype;‬ dispatch microbench; Forge-IR adaptability spike;︍ peregrine section-diff API design;‭ oxide seam spec;​ **RULES/NOT-DOING/LLP skeleton + panel/orchestrate skills + TCB/VERIFICATION skeleton**; **the public wedge = schema-directed JSON decode into a sealed layout with a discharged `no-alloc` certificate + a Verus-proved value-tag core + a blind-authored benchmark**.‍
-Q2: TIR + LIR interpreters beside each other;⁪ **D0 bytecode interpreter skeleton (dynamic oracle)**; Salsa query graph + analysis units,︎ early cutoff at interface hashes;⁣ claims-marker CI; differential harness vs tsc+Node;‭ test262 skeleton; **tsn-npm resolver v0 (exports/conditions/CJS↔ESM)**.
-Exit: oracle covers 100% of nodes in a 500-file corpus;︊ ≥98% match on a 2,︎000-program core corpus;︍ one currency proven publicly;︆ resolver passes Node resolution suite.︅
+Q1: Oxc + TypeOracle go/no-go (tsrs in-process vs tsgo 7.1 API); interface hashing; TIR v0; seal prototype; stratum-M spike; aegraph spike on `cranelift-egraph`; copy-and-patch stencil prototype; dispatch microbench; Forge-IR adaptability spike; peregrine section-diff API design; oxide seam spec; **RULES/NOT-DOING/LLP skeleton + panel/orchestrate skills + TCB/VERIFICATION skeleton**; **the public wedge = schema-directed JSON decode into a sealed layout with a discharged `no-alloc` certificate + a Verus-proved value-tag core + a blind-authored benchmark**.
+Q2: TIR + LIR interpreters beside each other; **D0 bytecode interpreter skeleton (dynamic oracle)**; Salsa query graph + analysis units, early cutoff at interface hashes; claims-marker CI; differential harness vs tsc+Node; test262 skeleton; **tsn-npm resolver v0 (exports/conditions/CJS↔ESM)**.
+Exit: oracle covers 100% of nodes in a 500-file corpus; ≥98% match on a 2,000-program core corpus; one currency proven publicly; resolver passes Node resolution suite.
 
 **P1 — Backend & runtime + oxide v0 (Q3–Q6).**
-Q3: T0.‎5 copy-and-patch + T1 single-pass;⁭ rooting-safe emitter; dev indirection tables + first live function patch.‪
-Q4: GC — MMTk spike (StickyImmix vs LXR) + mimalloc-style isolate heaps + capped nursery;⁣ precise-debug arm; Kani/Verus on unsafe core;⁯ region-per-request prototype + poisoning verifier;⁤ heap sizing by GC CPU target;︎ **hardened cage + EPT**.︇
-Q5: repr strata M/W (caged u32 + SoA + reuse + local/zero_alloc + type-driven layouts);︂ first `tsn explain` + lens v0; strings/arrays/collections; **certificates emitted by codegen**;⁠ **D1 boxed AOT v0 (untyped numeric/control subset)**.
-Q6: async/modules; zero-copy image heap + isolate pool;︋ startup ≤2 ms gate;⁭ layout migration; **oxide integration v0: one sealed route type runs native in oxide dev,⁬ sandbox-buildable, with live patching**;︅ **D0 full ES semantics + QuickJS conformance oracle wired**.⁯
-Exit: 50 real single-file TS programs identical to Node;‪ hello RSS <15 MB;︋ oxide sealed route native end-to-end;⁯ §6 inner-loop targets met;‍ D0 passes ≥90% test262.
+Q3: T0.5 copy-and-patch + T1 single-pass; rooting-safe emitter; dev indirection tables + first live function patch.
+Q4: GC — MMTk spike (StickyImmix vs LXR) + mimalloc-style isolate heaps + capped nursery; precise-debug arm; Kani/Verus on unsafe core; region-per-request prototype + poisoning verifier; heap sizing by GC CPU target; **hardened cage + EPT**.
+Q5: repr strata M/W (caged u32 + SoA + reuse + local/zero_alloc + type-driven layouts); first `tsn explain` + lens v0; strings/arrays/collections; **certificates emitted by codegen**; **D1 boxed AOT v0 (untyped numeric/control subset)**.
+Q6: async/modules; zero-copy image heap + isolate pool; startup ≤2 ms gate; layout migration; **oxide integration v0: one sealed route type runs native in oxide dev, sandbox-buildable, with live patching**; **D0 full ES semantics + QuickJS conformance oracle wired**.
+Exit: 50 real single-file TS programs identical to Node; hello RSS <15 MB; oxide sealed route native end-to-end; §6 inner-loop targets met; D0 passes ≥90% test262.
 
 **P2 — Compatibility frontier + design partners (Q5–Q8, overlapping).**
-Q7: guards + ladder placement;‪ marshalling; oxide coverage UX;︆ schema-layer integration; capability host + deterministic simulator;︊ **capsec grants**.
-Q8: **tsn-npm promotion pipeline (D→S) + .⁪d.ts/@types discovery**; top-1000 classified; schema-directed JSON + rkyv messages;︋ **D1 hot tier-up**;​ 5–10 design partners on a real oxide edge app.⁪
-Exit: guard overhead <5% on hot pathways;‌ ≥90% of top-1000 run (S/G/D) with matching output;︆ S-fraction ≥60% of sealable code;︉ three currencies on a real app vs Bun.⁣
+Q7: guards + ladder placement; marshalling; oxide coverage UX; schema-layer integration; capability host + deterministic simulator; **capsec grants**.
+Q8: **tsn-npm promotion pipeline (D→S) + .d.ts/@types discovery**; top-1000 classified; schema-directed JSON + rkyv messages; **D1 hot tier-up**; 5–10 design partners on a real oxide edge app.
+Exit: guard overhead <5% on hot pathways; ≥90% of top-1000 run (S/G/D) with matching output; S-fraction ≥60% of sealable code; three currencies on a real app vs Bun.
 
 **P3 — Performance (Q7–Q12).**
-Q9: three-way backend bake-off (Cranelift/Forge-IR/LLVM) behind the aegraph;⁪ safety-check validator gates every backend.‌
-Q10: PGO + BOLT-style layout + fastpath split + sibling tail calls + string-builder pass;︃ stratum W complete with SCC summaries.⁡
+Q9: three-way backend bake-off (Cranelift/Forge-IR/LLVM) behind the aegraph; safety-check validator gates every backend.
+Q10: PGO + BOLT-style layout + fastpath split + sibling tail calls + string-builder pass; stratum W complete with SCC summaries.
 Q11: LLVM AOT only if Q9 gap >25% (feature-flagged).
-Q12: builtins split + self-host gate + runtime size tiers;︍ oxide deploy adapters (Fly/Lambda/Fastly-wasm); **S-fraction ≥60% confirmed; D1 within 1.﻿5× Bun on compact untyped kernels**.⁤
-Exit: five currencies on the corpus;⁤ public ledger v1 with losses.‎
+Q12: builtins split + self-host gate + runtime size tiers; oxide deploy adapters (Fly/Lambda/Fastly-wasm); **S-fraction ≥60% confirmed; D1 within 1.5× Bun on compact untyped kernels**.
+Exit: five currencies on the corpus; public ledger v1 with losses.
 
 **P4 — Production hardening (Q11–Q16).**
-Q13: **Node/WinterTC subset ≥95% (ADR-52, co-equal goal)**; compat matrix published.⁢
-Q14: fuzzing/security — structure-aware fuzz of TIR + TIR-D + guards,︉ sanitizer matrices, external audit of unsafe;︍ 0 open memory-safety issues;⁣ 30 days fuzz-clean;⁡ backend advisory process.︇
-Q15: tooling — DWARF/source maps debugger,⁭ profiler, coverage UX, docs; production recorder + replay into `tsn dev`.︌
-Q16: **v1.⁡0 = oxide-native server/edge engine + standalone `tsn` CLI**; published compatibility matrix + support policy;‬ **top-1000 ≥95% running, S-fraction ≥80% of sealable code,︉ test262 combined ≥98%**.︎
+Q13: **Node/WinterTC subset ≥95% (ADR-52, co-equal goal)**; compat matrix published.
+Q14: fuzzing/security — structure-aware fuzz of TIR + TIR-D + guards, sanitizer matrices, external audit of unsafe; 0 open memory-safety issues; 30 days fuzz-clean; backend advisory process.
+Q15: tooling — DWARF/source maps debugger, profiler, coverage UX, docs; production recorder + replay into `tsn dev`.
+Q16: **v1.0 = oxide-native server/edge engine + standalone `tsn` CLI**; published compatibility matrix + support policy; **top-1000 ≥95% running, S-fraction ≥80% of sealable code, test262 combined ≥98%**.
 
 ---
 
@@ -483,18 +483,18 @@ Q16: **v1.⁡0 = oxide-native server/edge engine + standalone `tsn` CLI**; publi
 | **Bun**              | the dynamic-speed bar to beat on HTTP/JSON                                                                                                                                       | Rust runtime layer since 1.4, still JSC [V]                                                                                                                            |
 | **Node/V8**          | the compat bar; the default                                                                                                                                                      | universal npm; slowest cold start/memory [A]                                                                                                                           |
 
-Ibex is the quality bar and a potential interop partner (oxide can route embedded/agent targets to Ibex,‬ server/edge to tsn;⁬ the seam law is the contract).︃ It is not a server/edge competitor before 1.‬0 by its own binding non-goals.⁭
+Ibex is the quality bar and a potential interop partner (oxide can route embedded/agent targets to Ibex, server/edge to tsn; the seam law is the contract). It is not a server/edge competitor before 1.0 by its own binding non-goals.
 
 ---
 
 ## 10. Execution model & CI
 
-- **Roadmap-scale milestones per session** (a crate seam or vertical slice),︍ not knob loops.⁭ Bounded recon; this document committed in-repo.︎
-- **Machine-readable status ratchet:** milestone front matter + handoff log + `workspace-architecture.json` + claims ledger + `VERIFICATION.json`.︋ No rebuilt PR-body scoreboards.⁮
-- **Gate machinery (Perry/Forge/Ibex):** ratcheting baselines that only move down;‎ two-way parity snapshots (new failure red,︋ listed failure that starts passing also red;​ crashes never accepted);︊ pinned Node oracle;‌ four-ways-a-gate-cannot-fail checklist; knob kill-policy; per-crate LOC budgets;⁮ measured-and-not-kept ledger; A/A noise floor before landing any perf change;⁮ budgets-as-trades; report-all-failures; 3-round fix loops;⁭ agents-add-no-apparatus; only-implemented-specs-bind.
-- **Differential everything:** T0 is the typed spec,⁭ D0 the dynamic spec;⁭ every pass translation-validated;⁪ every backend compared to T0;︌ D0↔D1↔QuickJS↔Node;‌ grammar-aware generators + auto-minimize;​ the aegraph's declarative ISLE rules + verified lowering are the agent-friendly optimizer surface.﻿
-- **Sandbox fit:** V8-free engine; Cranelift default; LLVM + Verus/CBMC off in the 4 GB sandbox (run in CI);⁤ `cargo check/fmt` + V8-free tests locally;﻿ CI full matrix;⁬ user pastes CI errors.︍ The unified D-tier is V8-free,︉ so the full compat path also links locally.︅
-- **Direction → 5-seat blind panel;‬ code → blind multi-family review;‍ orchestrate fleet discipline** (probe load, specific box per lane,︂ warm worktrees, PID tracking, harness-tracked waits, 20-min judgment tick,︈ chunk small for xhigh).﻿
+- **Roadmap-scale milestones per session** (a crate seam or vertical slice), not knob loops. Bounded recon; this document committed in-repo.
+- **Machine-readable status ratchet:** milestone front matter + handoff log + `workspace-architecture.json` + claims ledger + `VERIFICATION.json`. No rebuilt PR-body scoreboards.
+- **Gate machinery (Perry/Forge/Ibex):** ratcheting baselines that only move down; two-way parity snapshots (new failure red, listed failure that starts passing also red; crashes never accepted); pinned Node oracle; four-ways-a-gate-cannot-fail checklist; knob kill-policy; per-crate LOC budgets; measured-and-not-kept ledger; A/A noise floor before landing any perf change; budgets-as-trades; report-all-failures; 3-round fix loops; agents-add-no-apparatus; only-implemented-specs-bind.
+- **Differential everything:** T0 is the typed spec, D0 the dynamic spec; every pass translation-validated; every backend compared to T0; D0↔D1↔QuickJS↔Node; grammar-aware generators + auto-minimize; the aegraph's declarative ISLE rules + verified lowering are the agent-friendly optimizer surface.
+- **Sandbox fit:** V8-free engine; Cranelift default; LLVM + Verus/CBMC off in the 4 GB sandbox (run in CI); `cargo check/fmt` + V8-free tests locally; CI full matrix; user pastes CI errors. The unified D-tier is V8-free, so the full compat path also links locally.
+- **Direction → 5-seat blind panel; code → blind multi-family review; orchestrate fleet discipline** (probe load, specific box per lane, warm worktrees, PID tracking, harness-tracked waits, 20-min judgment tick, chunk small for xhigh).
 
 ---
 
@@ -527,8 +527,8 @@ Ibex is the quality bar and a potential interop partner (oxide can route embedde
 
 ## 12. Sources & evidence
 
-- **[V-code] Ibex** (expo/ibex at HEAD,︇ read prior session): README; rules/RULES.md; rules/NOT-DOING.md (binding server/edge non-goals, dated trades 2026-12-06/09); TCB.md (T1b cage+EPT,︈ Verus 285 obligations,︊ verified-tier rule); LLP 0000 (Exact3, ≥Hermes bar, no-JIT, capsec, Lean4+Aristotle), 0020 (`.ibx.ts` TypedIR→C11/JS, codegen-enforced certificates, <100 KiB/<1.5 ms, untyped AOT beats Hermes 21/21), 0007 (seam law + SharedBytes/TypedSlab/FrameBuffer/OpaqueHandle), 0030 (interpreter microarch, A/A noise floor,⁫ land-or-withdraw), 0028 (selective TigerStyle, Verus/Lean4/Z3/CBMC counts); skills/panel, skills/orchestrate; bench/go-vs-ibx.
-- **[V-code] Perry, Forge** at HEAD (10 Dec 2026): representation.md, program-facts.md, garbage-collector.md, rfc-rooting-by-construction.md, fallback-diagnostics.md, AGENTS.md, crate-policy.md, README benchmark tables;⁫ forge ARCHITECTURE/benchmarks/engineering-notes/forge-opt README/releases.
-- **[V] Frontier landscape** (v4): Cranelift aegraph (cfallin Apr 2026),⁠ V8 Turboshaft/pointer-compression, Winch, copy-and-patch, JSC Riptide, LXR (PLDI'22), OxCaml, Perceus, flambda2, Zig incremental (mlugg Jul 2026),‬ Wild, GraalVM/Leyden JEP 483,⁠ ISLE Arrival/Crocus, Salsa, mimalloc v3, sonic-rs, rkyv, AssemblyScript, MLton/Stalin.
-- **[M] oxide/portfolio:** NativeCompiler seam, NativeRegistry auto/native/node, D40 CAS, V8-link sandbox constraint;⁪ peregrine (incremental relink GA,⁪ clone-and-patch tile emit),⁤ hobereau (two-level-key action graph + early cutoff),︅ ligature (Deny/Lint/Allow, byte-identical View IR,⁠ Host trait), falconry kernel/siblings. Verify oxide against `docs/spec-v0.2-draft.md` at Q1.
-- **[A]** All scoreboard targets;⁠ market/compat adoption fractions.︆ All third-party performance numbers self-reported,︆ not reproduced.
+- **[V-code] Ibex** (expo/ibex at HEAD, read prior session): README; rules/RULES.md; rules/NOT-DOING.md (binding server/edge non-goals, dated trades 2026-12-06/09); TCB.md (T1b cage+EPT, Verus 285 obligations, verified-tier rule); LLP 0000 (Exact3, ≥Hermes bar, no-JIT, capsec, Lean4+Aristotle), 0020 (`.ibx.ts` TypedIR→C11/JS, codegen-enforced certificates, <100 KiB/<1.5 ms, untyped AOT beats Hermes 21/21), 0007 (seam law + SharedBytes/TypedSlab/FrameBuffer/OpaqueHandle), 0030 (interpreter microarch, A/A noise floor, land-or-withdraw), 0028 (selective TigerStyle, Verus/Lean4/Z3/CBMC counts); skills/panel, skills/orchestrate; bench/go-vs-ibx.
+- **[V-code] Perry, Forge** at HEAD (10 Dec 2026): representation.md, program-facts.md, garbage-collector.md, rfc-rooting-by-construction.md, fallback-diagnostics.md, AGENTS.md, crate-policy.md, README benchmark tables; forge ARCHITECTURE/benchmarks/engineering-notes/forge-opt README/releases.
+- **[V] Frontier landscape** (v4): Cranelift aegraph (cfallin Apr 2026), V8 Turboshaft/pointer-compression, Winch, copy-and-patch, JSC Riptide, LXR (PLDI'22), OxCaml, Perceus, flambda2, Zig incremental (mlugg Jul 2026), Wild, GraalVM/Leyden JEP 483, ISLE Arrival/Crocus, Salsa, mimalloc v3, sonic-rs, rkyv, AssemblyScript, MLton/Stalin.
+- **[M] oxide/portfolio:** NativeCompiler seam, NativeRegistry auto/native/node, D40 CAS, V8-link sandbox constraint; peregrine (incremental relink GA, clone-and-patch tile emit), hobereau (two-level-key action graph + early cutoff), ligature (Deny/Lint/Allow, byte-identical View IR, Host trait), falconry kernel/siblings. Verify oxide against `docs/spec-v0.2-draft.md` at Q1.
+- **[A]** All scoreboard targets; market/compat adoption fractions. All third-party performance numbers self-reported, not reproduced.

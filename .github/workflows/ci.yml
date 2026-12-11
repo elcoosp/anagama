@@ -1,0 +1,93 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # weekly, Mondays
+
+jobs:
+  gate:
+    name: blocking gate (<=5 checks, <=60s, all failures reported)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (pinned stable, MSRV = pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - name: fmt
+        id: fmt
+        continue-on-error: true
+        run: cargo fmt --all --check
+      - name: clippy -D warnings
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo check (LLVM off, no V8)
+        id: check
+        continue-on-error: true
+        run: cargo check --workspace
+      - name: unit tests (V8-free/LLVM-free)
+        id: test
+        continue-on-error: true
+        run: cargo test --workspace --lib
+      - name: docs zero-width check
+        id: docs
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import glob, sys
+          bad = []
+          for path in glob.glob("docs/**/*", recursive=True):
+              try:
+                  text = open(path, encoding="utf-8").read()
+              except Exception:
+                  continue
+              for i, ch in enumerate(text):
+                  if ch in "\u200b\u200c\u200d\ufeff\u2060" or "\ufe00" <= ch <= "\ufe0f":
+                      bad.append(f"{path}:{i}: U+{ord(ch):04X}")
+          if bad:
+              print("\n".join(bad)); sys.exit(1)
+          print("docs clean")
+          PY
+      - name: gate verdict (reports every failed check above)
+        run: |
+          fail=0
+          for s in fmt clippy check test docs; do
+            if [ "${{ steps[s].outcome }}" != "success" ]; then echo "FAILED: $s"; fail=1; fi
+          done
+          exit $fail
+
+  matrix:
+    name: full matrix (non-blocking)
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - run: cargo test --workspace
+      - run: cargo bench --workspace --no-run
+
+  weekly-update:
+    name: weekly cargo update (non-blocking)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - run: cargo update
+      - run: cargo check --workspace

@@ -1,0 +1,1034 @@
+//! `tsn-syntax`: wraps real oxc_parser + oxc_semantic (ADR-31 pipeline front).
+//! Converts the sealed M1 subset to an owned AST with stable NodeIds and
+//! computes the ADR-30 interface hash from explicit export types.
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::{GetSpan, SourceType};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TyExpr {
+    Num,
+    Bool,
+    Str,
+    Void,
+    Any,
+    Named(String),
+    Obj(Vec<(String, TyExpr)>),
+    Union(Vec<TyExpr>),
+    Arr(Box<TyExpr>),
+    /// String/numeric literal type, e.g. `"a"` in a tag field.
+    Literal(String),
+}
+
+impl std::fmt::Display for TyExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TyExpr::Num => write!(f, "number"),
+            TyExpr::Bool => write!(f, "boolean"),
+            TyExpr::Str => write!(f, "string"),
+            TyExpr::Void => write!(f, "void"),
+            TyExpr::Any => write!(f, "any"),
+            TyExpr::Named(n) => write!(f, "{n}"),
+            TyExpr::Literal(s) => write!(f, "\"{s}\""),
+            TyExpr::Arr(t) => write!(f, "{t}[]"),
+            TyExpr::Union(ts) => {
+                for (i, t) in ts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " | ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                Ok(())
+            }
+            TyExpr::Obj(fields) => {
+                write!(f, "{{")?;
+                for (n, t) in fields {
+                    write!(f, " {n}: {t};")?;
+                }
+                write!(f, " }}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinOpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitOr,
+    BitAnd,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Expr {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Ident(String),
+    BinOp(BinOpKind, Box<Expr>, Box<Expr>),
+    UnaryNeg(Box<Expr>),
+    UnaryNot(Box<Expr>),
+    /// `x++` / `++x` desugared by lower as update statement value.
+    PostInc(String),
+    Call(Box<Expr>, Vec<Expr>),
+    Member(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    ObjectLit(Vec<(String, Expr)>),
+    ArrayLit(Vec<Expr>),
+    /// `expr as T`
+    TypeCast(Box<Expr>, TyExpr),
+    /// Ternary `c ? a : b`
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StmtKind {
+    VarDecl {
+        name: String,
+        ty: Option<TyExpr>,
+        init: Expr,
+    },
+    Assign {
+        target: Expr,
+        value: Expr,
+    },
+    ExprStmt(Expr),
+    Return(Option<Expr>),
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        els: Vec<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    For {
+        init: Box<Stmt>,
+        cond: Expr,
+        update: Box<Stmt>,
+        body: Vec<Stmt>,
+    },
+    Block(Vec<Stmt>),
+    Break,
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stmt {
+    pub id: u32,
+    pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDecl {
+    pub node_id: u32,
+    pub name: String,
+    pub params: Vec<(String, Option<TyExpr>)>,
+    pub ret: Option<TyExpr>,
+    pub body: Vec<Stmt>,
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypeAlias {
+    pub node_id: u32,
+    pub name: String,
+    pub ty: TyExpr,
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyntaxModule {
+    pub functions: Vec<FunctionDecl>,
+    pub aliases: Vec<TypeAlias>,
+    /// Top-level statements (lowered into synthetic `main`).
+    pub toplevel: Vec<Stmt>,
+}
+
+impl SyntaxModule {
+    pub fn function(&self, name: &str) -> Option<&FunctionDecl> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+    pub fn alias(&self, name: &str) -> Option<&TypeAlias> {
+        self.aliases.iter().find(|a| a.name == name)
+    }
+    /// ADR-30: syntactic hash of the declaration surface (explicit export types).
+    pub fn interface_hash(&self) -> String {
+        let mut canon = String::new();
+        for f in self.functions.iter().filter(|f| f.exported) {
+            let _ = write!(canon, "fn {}(", f.name);
+            for (i, (n, t)) in f.params.iter().enumerate() {
+                if i > 0 {
+                    canon.push(';');
+                }
+                match t {
+                    Some(t) => {
+                        let _ = write!(canon, "{n}:{t}");
+                    }
+                    None => {
+                        let _ = write!(canon, "{n}:<implicit>");
+                    }
+                }
+            }
+            match &f.ret {
+                Some(t) => {
+                    let _ = writeln!(canon, "):{t}");
+                }
+                None => canon.push_str("):<implicit>\n"),
+            }
+        }
+        for a in self.aliases.iter().filter(|a| a.exported) {
+            let _ = writeln!(canon, "type {} = {};", a.name, a.ty);
+        }
+        fnv1a_hex(canon.as_bytes())
+    }
+}
+
+pub fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+pub struct ParseOutcome {
+    pub module: SyntaxModule,
+    pub semantic_diagnostics: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+struct Ctx {
+    next_id: u32,
+    errors: Vec<String>,
+}
+
+impl Ctx {
+    fn id(&mut self) -> u32 {
+        let i = self.next_id;
+        self.next_id += 1;
+        i
+    }
+    fn err(&mut self, msg: impl Into<String>) {
+        self.errors.push(msg.into());
+    }
+}
+
+pub fn parse_source(source: &str) -> ParseOutcome {
+    let allocator = Allocator::default();
+    let source_type = SourceType::ts();
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    let mut ctx = Ctx {
+        next_id: 0,
+        errors: Vec::new(),
+    };
+    for d in &ret.diagnostics {
+        ctx.err(format!("parse: {d}"));
+    }
+    let program = ret.program;
+    let semantic = SemanticBuilder::new().build(&program);
+    let semantic_diagnostics: Vec<String> = semantic
+        .diagnostics
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect();
+    let mut module = SyntaxModule::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(fd) = convert_function(&mut ctx, f) {
+                    module.functions.push(fd);
+                }
+            }
+            Statement::TSTypeAliasDeclaration(a) => {
+                module.aliases.push(TypeAlias {
+                    node_id: ctx.id(),
+                    name: a.id.name.to_string(),
+                    ty: convert_ty(&mut ctx, &a.type_annotation),
+                    exported: true,
+                });
+            }
+            Statement::TSInterfaceDeclaration(iface) => {
+                let fields = iface_ty_fields(&mut ctx, iface);
+                module.aliases.push(TypeAlias {
+                    node_id: ctx.id(),
+                    name: iface.id.name.to_string(),
+                    ty: TyExpr::Obj(fields),
+                    exported: true,
+                });
+            }
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(mut fd) = convert_function(&mut ctx, f) {
+                        fd.exported = true;
+                        module.functions.push(fd);
+                    }
+                }
+                Declaration::TSInterfaceDeclaration(iface) => {
+                    module.aliases.push(TypeAlias {
+                        node_id: ctx.id(),
+                        name: iface.id.name.to_string(),
+                        ty: TyExpr::Obj(iface_ty_fields(&mut ctx, iface)),
+                        exported: true,
+                    });
+                }
+                Declaration::TSTypeAliasDeclaration(a) => {
+                    module.aliases.push(TypeAlias {
+                        node_id: ctx.id(),
+                        name: a.id.name.to_string(),
+                        ty: convert_ty(&mut ctx, &a.type_annotation),
+                        exported: true,
+                    });
+                }
+                _ => ctx.err("unsupported export declaration in M1 subset"),
+            },
+            Statement::ExportNamedDeclaration(_) => {
+                ctx.err("export {} list unsupported in M1 subset");
+            }
+            other => {
+                if let Some(s) = convert_stmt(&mut ctx, other) {
+                    module.toplevel.push(s);
+                }
+            }
+        }
+    }
+    ParseOutcome {
+        module,
+        semantic_diagnostics,
+        errors: ctx.errors,
+    }
+}
+
+fn iface_ty_fields(ctx: &mut Ctx, iface: &TSInterfaceDeclaration<'_>) -> Vec<(String, TyExpr)> {
+    let mut fields = Vec::new();
+    for m in &iface.body.body {
+        if let TSSignature::TSPropertySignature(p) = m {
+            let name = match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                PropertyKey::StaticStringLiteral(s) => s.value.as_str().unwrap_or("").to_string(),
+                other => {
+                    fields.push(("?".into(), TyExpr::Any));
+                    let _ = other;
+                    continue;
+                }
+            };
+            let ty = p
+                .type_annotation
+                .as_ref()
+                .map(|a| convert_ty(ctx, &a.type_annotation))
+                .unwrap_or(TyExpr::Any);
+            fields.push((name, ty));
+        } else {
+            ctx.err("unsupported interface member");
+        }
+    }
+    fields
+}
+
+fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
+    let name = f.id.as_ref().map(|i| i.name.to_string())?;
+    let node_id = ctx.id();
+    let mut params = Vec::new();
+    for p in &f.params.items {
+        let pname = match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+            _ => {
+                ctx.err(format!("unsupported parameter pattern in {name}"));
+                "exparam".into()
+            }
+        };
+        let ty = p
+            .type_annotation
+            .as_ref()
+            .map(|a| convert_ty(ctx, &a.type_annotation));
+        params.push((pname, ty));
+    }
+    let ret = f
+        .return_type
+        .as_ref()
+        .map(|a| convert_ty(ctx, &a.type_annotation));
+    let body = match &f.body {
+        Some(b) => b
+            .statements
+            .iter()
+            .filter_map(|s| convert_stmt(ctx, s))
+            .collect(),
+        None => Vec::new(),
+    };
+    if ret.is_none() {
+        ctx.err(format!(
+            "function {name} lacks explicit return type (ADR-30)"
+        ));
+    }
+    Some(FunctionDecl {
+        node_id,
+        name,
+        params,
+        ret,
+        body,
+        exported: false,
+    })
+}
+
+pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
+    match t {
+        TSType::TSNumberKeyword(_) => TyExpr::Num,
+        TSType::TSStringKeyword(_) => TyExpr::Str,
+        TSType::TSBooleanKeyword(_) => TyExpr::Bool,
+        TSType::TSVoidKeyword(_) => TyExpr::Void,
+        TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => TyExpr::Any,
+        TSType::TSUndefinedKeyword(_) => TyExpr::Named("undefined".into()),
+        TSType::TSNullKeyword(_) => TyExpr::Named("null".into()),
+        TSType::TSArrayType(a) => TyExpr::Arr(Box::new(convert_ty(ctx, &a.element_type))),
+        TSType::TSUnionType(u) => {
+            TyExpr::Union(u.types.iter().map(|x| convert_ty(ctx, x)).collect())
+        }
+        TSType::TSParenthesizedType(p) => convert_ty(ctx, &p.type_annotation),
+        TSType::TSTypeReference(r) => TyExpr::Named(match &r.type_name {
+            TSTypeName::IdentifierReference(i) => i.name.to_string(),
+            _ => "<qualified>".into(),
+        }),
+        TSType::TSLiteralType(l) => match &l.literal {
+            TSLiteral::StringLiteral(s) => {
+                TyExpr::Literal(s.value.as_str().unwrap_or("").to_string())
+            }
+            TSLiteral::NumericLiteral(n) => TyExpr::Literal(n.value.to_string()),
+            TSLiteral::BooleanLiteral(b) => TyExpr::Literal(b.value.to_string()),
+            _ => {
+                ctx.err("unsupported literal type");
+                TyExpr::Any
+            }
+        },
+        TSType::TSTypeLiteral(lit) => {
+            let mut fields = Vec::new();
+            for m in &lit.members {
+                match m {
+                    TSSignature::TSPropertySignature(p) => {
+                        let name = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StaticStringLiteral(s) => {
+                                s.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => "?".into(),
+                        };
+                        let ty = p
+                            .type_annotation
+                            .as_ref()
+                            .map(|a| convert_ty(ctx, &a.type_annotation))
+                            .unwrap_or(TyExpr::Any);
+                        fields.push((name, ty));
+                    }
+                    _ => ctx.err("unsupported type-literal member"),
+                }
+            }
+            TyExpr::Obj(fields)
+        }
+        other => {
+            ctx.err(format!("unsupported type construct: {other:?}"));
+            TyExpr::Any
+        }
+    }
+}
+
+fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
+    b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect()
+}
+
+fn stmt_as_block(ctx: &mut Ctx, s: &Statement<'_>) -> Vec<Stmt> {
+    match s {
+        Statement::BlockStatement(b) => convert_block(ctx, b),
+        other => match convert_stmt(ctx, other) {
+            Some(st) => vec![st],
+            None => Vec::new(),
+        },
+    }
+}
+
+fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
+    let id = ctx.id();
+    let span = s.span();
+    let _ = span;
+    let kind = match s {
+        Statement::BlockStatement(b) => StmtKind::Block(convert_block(ctx, b)),
+        Statement::ExpressionStatement(e) => {
+            if let Expression::AssignmentExpression(a) = &e.expression {
+                let target = match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        Expr::Ident(id.name.to_string())
+                    }
+                    AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
+                        Box::new(convert_expr(ctx, &m.object)?),
+                        m.property.name.to_string(),
+                    ),
+                    AssignmentTarget::ComputedMemberExpression(m) => Expr::Index(
+                        Box::new(convert_expr(ctx, &m.object)?),
+                        Box::new(convert_expr(ctx, &m.expression)?),
+                    ),
+                    other => {
+                        ctx.err(format!("unsupported assignment target {other:?}"));
+                        return None;
+                    }
+                };
+                let value = convert_expr(ctx, &a.right)?;
+                let op = match a.operator {
+                    AssignmentOperator::Assign => None,
+                    AssignmentOperator::Addition => Some(BinOpKind::Add),
+                    AssignmentOperator::Subtraction => Some(BinOpKind::Sub),
+                    AssignmentOperator::Multiplication => Some(BinOpKind::Mul),
+                    AssignmentOperator::Division => Some(BinOpKind::Div),
+                    AssignmentOperator::Remainder => Some(BinOpKind::Rem),
+                    _ => {
+                        ctx.err("unsupported compound assignment in M1 subset");
+                        return None;
+                    }
+                };
+                let value = match op {
+                    None => value,
+                    Some(op) => Expr::BinOp(op, Box::new(target.clone()), Box::new(value)),
+                };
+                return Some(Stmt {
+                    id,
+                    kind: StmtKind::Assign { target, value },
+                });
+            }
+            StmtKind::ExprStmt(convert_expr(ctx, &e.expression)?)
+        }
+        Statement::VariableDeclaration(v) => {
+            // M1 subset: single declarator with initializer.
+            let d = v.declarations.first()?;
+            let name = match &d.id {
+                BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                _ => {
+                    ctx.err("unsupported binding pattern in variable declarator");
+                    return None;
+                }
+            };
+            let ty = d
+                .type_annotation
+                .as_ref()
+                .map(|a| convert_ty(ctx, &a.type_annotation));
+            let init = match &d.init {
+                Some(e) => convert_expr(ctx, e)?,
+                None => {
+                    ctx.err(format!("variable {name} without initializer unsupported"));
+                    return None;
+                }
+            };
+            StmtKind::VarDecl { name, ty, init }
+        }
+        Statement::ReturnStatement(r) => {
+            let v = match &r.argument {
+                Some(e) => Some(convert_expr(ctx, e)?),
+                None => None,
+            };
+            StmtKind::Return(v)
+        }
+        Statement::IfStatement(ifst) => StmtKind::If {
+            cond: convert_expr(ctx, &ifst.test)?,
+            then: stmt_as_block(ctx, &ifst.consequent),
+            els: match &ifst.alternate {
+                Some(a) => stmt_as_block(ctx, a),
+                None => Vec::new(),
+            },
+        },
+        Statement::WhileStatement(w) => StmtKind::While {
+            cond: convert_expr(ctx, &w.test)?,
+            body: stmt_as_block(ctx, &w.body),
+        },
+        Statement::ForStatement(forst) => {
+            let init_s = match &forst.init {
+                Some(ForStatementInit::VariableDeclaration(v)) => {
+                    let d = v.declarations.first()?;
+                    let name = match &d.id {
+                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                        _ => return None,
+                    };
+                    let ty = d
+                        .type_annotation
+                        .as_ref()
+                        .map(|a| convert_ty(ctx, &a.type_annotation));
+                    let init_e = convert_expr(ctx, d.init.as_ref()?)?;
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            name,
+                            ty,
+                            init: init_e,
+                        },
+                    }
+                }
+                Some(other) => {
+                    ctx.err(format!("unsupported for-init {other:?}"));
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(vec![]),
+                    }
+                }
+                None => Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(vec![]),
+                },
+            };
+            let update_s = Stmt {
+                id: ctx.id(),
+                kind: StmtKind::ExprStmt(match &forst.update {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Num(0.0),
+                }),
+            };
+            StmtKind::For {
+                init: Box::new(init_s),
+                cond: match &forst.test {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Bool(true),
+                },
+                update: Box::new(update_s),
+                body: stmt_as_block(ctx, &forst.body),
+            }
+        }
+        Statement::BreakStatement(_) => StmtKind::Break,
+        Statement::ContinueStatement(_) => StmtKind::Continue,
+        other => {
+            ctx.err(format!("unsupported statement at span {:?}", other.span()));
+            return None;
+        }
+    };
+    Some(Stmt { id, kind })
+}
+
+fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
+    Some(match op {
+        BinaryOperator::Addition => BinOpKind::Add,
+        BinaryOperator::Subtraction => BinOpKind::Sub,
+        BinaryOperator::Multiplication => BinOpKind::Mul,
+        BinaryOperator::Division => BinOpKind::Div,
+        BinaryOperator::Remainder => BinOpKind::Rem,
+        BinaryOperator::BitwiseOR => BinOpKind::BitOr,
+        BinaryOperator::BitwiseAnd => BinOpKind::BitAnd,
+        BinaryOperator::BitwiseXOR => BinOpKind::BitXor,
+        BinaryOperator::ShiftLeft => BinOpKind::Shl,
+        BinaryOperator::ShiftRight => BinOpKind::Shr,
+        BinaryOperator::ShiftRightZeroFill => BinOpKind::UShr,
+        BinaryOperator::StrictEquality => BinOpKind::Eq,
+        BinaryOperator::StrictInequality => BinOpKind::Ne,
+        BinaryOperator::LessThan => BinOpKind::Lt,
+        BinaryOperator::LessEqualThan => BinOpKind::Le,
+        BinaryOperator::GreaterThan => BinOpKind::Gt,
+        BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
+        _ => return None,
+    })
+}
+
+pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
+    match e {
+        Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
+        Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        Expression::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
+        Expression::BinaryExpression(b) => {
+            let op = binop_kind(b.operator)?;
+            let l = convert_expr(ctx, &b.left)?;
+            let r = convert_expr(ctx, &b.right)?;
+            Some(Expr::BinOp(op, Box::new(l), Box::new(r)))
+        }
+        Expression::LogicalExpression(l) => {
+            match l.operator {
+                LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
+                LogicalOperator::Or => {
+                    let a = convert_expr(ctx, &l.left)?;
+                    let b = convert_expr(ctx, &l.right)?;
+                    // `a || b` for booleans: !a ? a : b
+                    Some(Expr::Ternary(
+                        Box::new(Expr::UnaryNot(Box::new(clone_boolish(&a)))),
+                        Box::new(a),
+                        Box::new(b),
+                    ))
+                }
+                LogicalOperator::Coalesce => {
+                    ctx.err("?? unsupported in M1 subset");
+                    None
+                }
+            }
+        }
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => {
+                Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            UnaryOperator::LogicalNot => {
+                Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            _ => {
+                ctx.err("unsupported unary operator");
+                None
+            }
+        },
+        Expression::UpdateExpression(u) => {
+            let name = match &u.argument {
+                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    id.name.to_string()
+                }
+                _ => {
+                    ctx.err("unsupported update target");
+                    return None;
+                }
+            };
+            if !matches!(u.operator, UpdateOperator::Increment) {
+                ctx.err("only ++ supported in M1 subset");
+                return None;
+            }
+            Some(Expr::PostInc(name))
+        }
+        Expression::AssignmentExpression(a) => {
+            // Assignments as expressions desugar at statement level in lower via ExprStmt handling;
+            // here represent as Call to synthetic? Instead lower handles AssignExpr by rewriting:
+            // We encode as BinOp Add with special? Keep: return PostInc-like via Ident? Not possible.
+            // Encode assignment-expr as Ternary-free marker: use Call(Ident "__assign_<target>") - lower rejects.
+            ctx.err("assignment expression nested unsupported; use statement assignment");
+            let _ = a;
+            None
+        }
+        Expression::CallExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let mut args = Vec::new();
+            for a in &c.arguments {
+                args.push(convert_argument(ctx, a)?);
+            }
+            Some(Expr::Call(Box::new(callee), args))
+        }
+        Expression::StaticMemberExpression(m) => {
+            let obj = convert_expr(ctx, &m.object)?;
+            Some(Expr::Member(Box::new(obj), m.property.name.to_string()))
+        }
+        Expression::ComputedMemberExpression(m) => {
+            let obj = convert_expr(ctx, &m.object)?;
+            let idx = convert_expr(ctx, &m.expression)?;
+            Some(Expr::Index(Box::new(obj), Box::new(idx)))
+        }
+        Expression::ObjectExpression(o) => {
+            let mut fields = Vec::new();
+            for p in &o.properties {
+                match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        let key = match &prop.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StaticStringLiteral(s) => {
+                                s.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => {
+                                ctx.err("unsupported object literal key");
+                                return None;
+                            }
+                        };
+                        fields.push((key, convert_expr(ctx, &prop.value)?));
+                    }
+                    ObjectPropertyKind::SpreadProperty(_) => {
+                        ctx.err("spread in object literal unsupported");
+                        return None;
+                    }
+                    ObjectPropertyKind::MethodProperty(_) => {
+                        ctx.err("method in object literal unsupported");
+                        return None;
+                    }
+                }
+            }
+            Some(Expr::ObjectLit(fields))
+        }
+        Expression::ArrayExpression(a) => {
+            let mut elems = Vec::new();
+            for el in &a.elements {
+                elems.push(convert_array_element(ctx, el)?);
+            }
+            Some(Expr::ArrayLit(elems))
+        }
+        Expression::TSAsExpression(a) => {
+            let inner = convert_expr(ctx, &a.expression)?;
+            Some(Expr::TypeCast(
+                Box::new(inner),
+                convert_ty(ctx, &a.type_annotation),
+            ))
+        }
+        Expression::TSSatisfiesExpression(a) => convert_expr(ctx, &a.expression),
+        Expression::ConditionalExpression(c) => Some(Expr::Ternary(
+            Box::new(convert_expr(ctx, &c.test)?),
+            Box::new(convert_expr(ctx, &c.consequent)?),
+            Box::new(convert_expr(ctx, &c.alternate)?),
+        )),
+        Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
+        other => {
+            ctx.err(format!("unsupported expression at span {:?}", other.span()));
+            None
+        }
+    }
+}
+
+pub(crate) fn convert_object(ctx: &mut Ctx, o: &ObjectExpression<'_>) -> Option<Expr> {
+    let mut fields = Vec::new();
+    for p in &o.properties {
+        match p {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                let key = match &prop.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                    PropertyKey::StaticStringLiteral(s) => {
+                        s.value.as_str().unwrap_or("").to_string()
+                    }
+                    _ => {
+                        ctx.err("unsupported object literal key");
+                        return None;
+                    }
+                };
+                fields.push((key, convert_expr(ctx, &prop.value)?));
+            }
+            ObjectPropertyKind::SpreadProperty(_) => {
+                ctx.err("spread in object literal unsupported");
+                return None;
+            }
+            ObjectPropertyKind::MethodProperty(_) => {
+                ctx.err("method in object literal unsupported");
+                return None;
+            }
+        }
+    }
+    Some(Expr::ObjectLit(fields))
+}
+pub(crate) fn convert_argument(ctx: &mut Ctx, a: &Argument<'_>) -> Option<Expr> {
+    match a {
+        Argument::SpreadElement(_) => {
+            ctx.err("spread call unsupported");
+            None
+        }
+        Argument::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        Argument::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
+        Argument::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        Argument::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
+        Argument::BinaryExpression(b) => Some(Expr::BinOp(
+            binop_kind(b.operator)?,
+            Box::new(convert_expr(ctx, &b.left)?),
+            Box::new(convert_expr(ctx, &b.right)?),
+        )),
+        Argument::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => {
+                Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            UnaryOperator::LogicalNot => {
+                Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            _ => {
+                ctx.err("unsupported unary operator");
+                None
+            }
+        },
+        Argument::LogicalExpression(l) => match l.operator {
+            LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
+            LogicalOperator::Or => {
+                let x = convert_expr(ctx, &l.left)?;
+                let y = convert_expr(ctx, &l.right)?;
+                let n = Expr::UnaryNot(Box::new(x.clone()));
+                Some(Expr::Ternary(Box::new(n), Box::new(x), Box::new(y)))
+            }
+            _ => {
+                ctx.err("unsupported logical operator");
+                None
+            }
+        },
+        Argument::StaticMemberExpression(m) => Some(Expr::Member(
+            Box::new(convert_expr(ctx, &m.object)?),
+            m.property.name.to_string(),
+        )),
+        Argument::ComputedMemberExpression(m) => Some(Expr::Index(
+            Box::new(convert_expr(ctx, &m.object)?),
+            Box::new(convert_expr(ctx, &m.expression)?),
+        )),
+        Argument::TSAsExpression(a2) => Some(Expr::TypeCast(
+            Box::new(convert_expr(ctx, &a2.expression)?),
+            convert_ty(ctx, &a2.type_annotation),
+        )),
+        Argument::ConditionalExpression(c) => Some(Expr::Ternary(
+            Box::new(convert_expr(ctx, &c.test)?),
+            Box::new(convert_expr(ctx, &c.consequent)?),
+            Box::new(convert_expr(ctx, &c.alternate)?),
+        )),
+        Argument::ParenthesizedExpression(p2) => convert_expr(ctx, &p2.expression),
+        Argument::CallExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let mut args = Vec::new();
+            for a2 in &c.arguments {
+                args.push(convert_argument(ctx, a2)?);
+            }
+            Some(Expr::Call(Box::new(callee), args))
+        }
+        Argument::ObjectExpression(o) => convert_object(ctx, o),
+        Argument::ArrayExpression(a2) => {
+            let mut elems = Vec::new();
+            for el in &a2.elements {
+                elems.push(convert_array_element(ctx, el)?);
+            }
+            Some(Expr::ArrayLit(elems))
+        }
+        Argument::UpdateExpression(u) => {
+            let name = match &u.argument {
+                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    id.name.to_string()
+                }
+                _ => {
+                    ctx.err("unsupported update target");
+                    return None;
+                }
+            };
+            Some(Expr::PostInc(name))
+        }
+        other => {
+            ctx.err(format!("unsupported argument {other:?}"));
+            None
+        }
+    }
+}
+pub(crate) fn convert_array_element(
+    ctx: &mut Ctx,
+    el: &ArrayExpressionElement<'_>,
+) -> Option<Expr> {
+    match el {
+        ArrayExpressionElement::SpreadElement(_) => {
+            ctx.err("spread in array literal unsupported");
+            None
+        }
+        ArrayExpressionElement::Elision(_) => {
+            ctx.err("array holes unsupported");
+            None
+        }
+        ArrayExpressionElement::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        ArrayExpressionElement::StringLiteral(s) => {
+            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
+        }
+        ArrayExpressionElement::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        ArrayExpressionElement::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
+        ArrayExpressionElement::BinaryExpression(b) => Some(Expr::BinOp(
+            binop_kind(b.operator)?,
+            Box::new(convert_expr(ctx, &b.left)?),
+            Box::new(convert_expr(ctx, &b.right)?),
+        )),
+        ArrayExpressionElement::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => {
+                Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            UnaryOperator::LogicalNot => {
+                Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            _ => {
+                ctx.err("unsupported unary operator");
+                None
+            }
+        },
+        ArrayExpressionElement::LogicalExpression(l) => match l.operator {
+            LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
+            LogicalOperator::Or => {
+                let x = convert_expr(ctx, &l.left)?;
+                let y = convert_expr(ctx, &l.right)?;
+                let n = Expr::UnaryNot(Box::new(x.clone()));
+                Some(Expr::Ternary(Box::new(n), Box::new(x), Box::new(y)))
+            }
+            _ => {
+                ctx.err("unsupported logical operator");
+                None
+            }
+        },
+        ArrayExpressionElement::StaticMemberExpression(m) => Some(Expr::Member(
+            Box::new(convert_expr(ctx, &m.object)?),
+            m.property.name.to_string(),
+        )),
+        ArrayExpressionElement::ComputedMemberExpression(m) => Some(Expr::Index(
+            Box::new(convert_expr(ctx, &m.object)?),
+            Box::new(convert_expr(ctx, &m.expression)?),
+        )),
+        ArrayExpressionElement::TSAsExpression(a2) => Some(Expr::TypeCast(
+            Box::new(convert_expr(ctx, &a2.expression)?),
+            convert_ty(ctx, &a2.type_annotation),
+        )),
+        ArrayExpressionElement::ConditionalExpression(c) => Some(Expr::Ternary(
+            Box::new(convert_expr(ctx, &c.test)?),
+            Box::new(convert_expr(ctx, &c.consequent)?),
+            Box::new(convert_expr(ctx, &c.alternate)?),
+        )),
+        ArrayExpressionElement::ParenthesizedExpression(p2) => convert_expr(ctx, &p2.expression),
+        ArrayExpressionElement::CallExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let mut args = Vec::new();
+            for a2 in &c.arguments {
+                args.push(convert_argument(ctx, a2)?);
+            }
+            Some(Expr::Call(Box::new(callee), args))
+        }
+        ArrayExpressionElement::ObjectExpression(o) => convert_object(ctx, o),
+        ArrayExpressionElement::UpdateExpression(u) => {
+            let name = match &u.argument {
+                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    id.name.to_string()
+                }
+                _ => {
+                    ctx.err("unsupported update target");
+                    return None;
+                }
+            };
+            Some(Expr::PostInc(name))
+        }
+        other => {
+            ctx.err(format!("unsupported array element {other:?}"));
+            None
+        }
+    }
+}
+
+fn clone_boolish(e: &Expr) -> Expr {
+    e.clone()
+}
+
+fn ternary_and(ctx: &mut Ctx, l: &Expression<'_>, r: &Expression<'_>) -> Option<Expr> {
+    let a = convert_expr(ctx, l)?;
+    let b = convert_expr(ctx, r)?;
+    // For boolean operands: a && b == a ? b : a. Type-correct for bool/num guards in subset.
+    Some(Expr::Ternary(Box::new(a.clone()), Box::new(b), Box::new(a)))
+}
+
+/// Statement-level assignment detection lives here: `x = e`, `o.f = e`, `a[i] = e`, `x++`
+/// in expression-statement position are rewritten by callers via `as_assign`.
+pub fn as_assign(_expr: &Expr) -> Option<(Expr, Expr)> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_and_hashes() {
+        let src = "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1); }\n";
+        let out = parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let m = &out.module;
+        assert_eq!(m.function("fib").unwrap().node_id, 0);
+        let h1 = m.interface_hash();
+        let src2 = "export function fib(n: number): number { return 42; }\n";
+        let h2 = parse_source(src2).module.interface_hash();
+        assert_eq!(h1, h2, "body edit must not change ADR-30 hash");
+        let src3 = "export function fib(n: string): number { return 42; }\n";
+        assert_ne!(h2, parse_source(src3).module.interface_hash());
+    }
+}

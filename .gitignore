@@ -1,0 +1,4 @@
+/target
+/tools/tsgo-dist
+/tsn-out
+.DS_Store

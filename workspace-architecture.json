@@ -1,0 +1,33 @@
+{
+  "envelope_max": 27,
+  "spec": "docs/ARCHITECTURE.MD v8, section 1.3",
+  "crates": [
+    {"name": "tsn-syntax", "category": "compiler-core", "decision": "keep", "milestone": "M1: oxc wrapper, stable NodeIds, ADR-30 interface hash from explicit export types"},
+    {"name": "tsn-types", "category": "compiler-core", "decision": "keep", "milestone": "M1: TypeOracle trait + tsgo subprocess adapter (serialized resolved-type dump)"},
+    {"name": "tsn-seal", "category": "compiler-core", "decision": "keep", "milestone": "M1: S/G/D classification, guard synthesis specs at any/as/JSON boundaries"},
+    {"name": "tsn-tir", "category": "compiler-core", "decision": "keep", "milestone": "M1: TIR v0 typed CFG SSA, validator, text format, serde, certificates"},
+    {"name": "tsn-lower", "category": "compiler-core", "decision": "keep", "milestone": "M1: syntax+resolved types -> TIR, stratum-M ABI shapes"},
+    {"name": "tsn-interp", "category": "compiler-core", "decision": "keep", "milestone": "M1: T0 executor (semantic oracle)"},
+    {"name": "tsn-lir", "category": "compiler-core", "decision": "keep", "milestone": "M1: LIR 32-byte insts, block params, verifier, reference interp, TIR->LIR lowering"},
+    {"name": "tsn-db", "category": "compiler-core", "decision": "keep", "milestone": "M1: salsa query graph, analysis units, early cutoff at interface hashes"},
+    {"name": "tsn-repr", "category": "compiler-core", "decision": "defer", "milestone": "deferred: stratum W arrives with repr work (Q5); no directory yet"},
+    {"name": "tsn-opt", "category": "compiler-core", "decision": "defer", "milestone": "deferred: aegraph spike is Q1 row 1 on cranelift-egraph; no directory yet"},
+    {"name": "tsn-cg", "category": "compiler-core", "decision": "keep", "milestone": "M1: Backend trait + safety-check validator"},
+    {"name": "tsn-cg-clif", "category": "codegen-adapter", "decision": "keep", "milestone": "M1: Cranelift through LIR, ADR-20 rooting-safe emitter use, JIT + object emit; cranelift-egraph deferred to Q1 spike (version unification conflict, see STATUS.md)"},
+    {"name": "tsn-cg-patch", "category": "codegen-adapter", "decision": "defer", "milestone": "deferred: copy-and-patch stencil prototype is Q1 row 2; no directory yet"},
+    {"name": "tsn-cg-forge", "category": "codegen-adapter", "decision": "defer", "milestone": "deferred: Forge-IR feature candidate, ADR-11 gate; no directory yet"},
+    {"name": "tsn-cg-llvm", "category": "codegen-adapter", "decision": "defer", "milestone": "deferred: LLVM feature/oracle only; OFF in sandbox (ADR-46); no directory yet"},
+    {"name": "tsn-link", "category": "compiler-core", "decision": "defer", "milestone": "deferred: object writer/libwild/peregrine after Q1; no directory yet"},
+    {"name": "tsn-dev", "category": "product", "decision": "defer", "milestone": "deferred: live patching Q3; no directory yet"},
+    {"name": "tsn-rt", "category": "runtime-core", "decision": "defer", "milestone": "deferred: unified object model Q4/Q5 (no GC this session per NOT-DOING); no directory yet"},
+    {"name": "tsn-gc", "category": "runtime-core", "decision": "defer", "milestone": "deferred: Q4 MMTk spike; explicitly NOT built in M1; no directory yet"},
+    {"name": "tsn-std", "category": "runtime-core", "decision": "defer", "milestone": "deferred: builtins split by hotness; no directory yet"},
+    {"name": "tsn-host", "category": "runtime-core", "decision": "defer", "milestone": "deferred: capability layer; no directory yet"},
+    {"name": "tsn-dyn", "category": "runtime-core", "decision": "defer", "milestone": "deferred: QuickJS-ng DynamicRealm oracle; no directory yet"},
+    {"name": "tsn-store", "category": "compiler-core", "decision": "defer", "milestone": "deferred: chained-id CAS; no directory yet"},
+    {"name": "tsn-driver", "category": "product", "decision": "keep", "milestone": "M1: tsn build/run/explain for hello + fib/nbody + sealed JSON-decode-100 micro"},
+    {"name": "tsn-claims", "category": "tool", "decision": "keep", "milestone": "M1: explain v0 boundary ledger, doc-claim markers, LEDGER wiring"},
+    {"name": "tsn-lower-dyn", "category": "compiler-core", "decision": "defer", "milestone": "deferred: D-tier Q2+ (NOT-DOING this session); no directory yet"},
+    {"name": "tsn-npm", "category": "compiler-core", "decision": "defer", "milestone": "deferred: resolver v0 Q2, promotion Q8 (NOT-DOING this session); no directory yet"}
+  ]
+}

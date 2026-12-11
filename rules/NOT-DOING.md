@@ -1,0 +1,20 @@
+# NOT-DOING — binding non-goals
+
+Moving an item off this list requires a dated trade naming what is removed instead (ADR-46).
+
+- **No JIT in the D1 pre-1.0 tier.** D1 is AOT/boxed when it lands; a baseline-JIT
+  seam stays open at zero cost, but no JIT work ships pre-1.0. (2026-12-11, M0/M1)
+- **No N-API / native addons pre-1.0.** Exotic tail goes through FFI seam primitives
+  (ADR-43/51), never N-API hosting. (2026-12-11, M0/M1)
+- **No custom backend** unless the ADR-11 gate fires: Cranelift and Forge-IR both
+  miss targets by >20% attributable to codegen. Cranelift is the default. (2026-12-11, M0/M1)
+- **No product/market work.** No pricing, launch, segmentation, or GTM artifacts;
+  oxide is an integration contract, not a market play (v8 §0). (2026-12-11, M0/M1)
+- **No GC this session (M0/M1).** Numeric/stack subset only; allocations in the
+  Cranelift host runtime are process-lifetime leaks, labeled as such. Object model
+  + GC is Q4 (ADR-8). No fake GC. (2026-12-11, M0/M1)
+- **No dynamic D-tier implementation this session** (no D0/D1/DynModule). Placement
+  is classified and recorded; execution of D code waits for its roadmap rows. (2026-12-11, M1)
+- **No npm resolver this session.** ADR-51 lands later; M1 has no resolver code. (2026-12-11, M1)
+- **No LLVM in the sandbox.** LLVM feature stays OFF; Cranelift default; everything
+  links locally V8-free/LLVM-free. (2026-12-11, M0)

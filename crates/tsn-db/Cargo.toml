@@ -1,0 +1,14 @@
+[package]
+name = "tsn-db"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+salsa = { version = "=0.28.7" }
+serde = { version = "=1.0.230", features = ["derive"] }
+tsn-syntax = { path = "../tsn-syntax" }
+tsn-types = { path = "../tsn-types" }
+tsn-tir = { path = "../tsn-tir" }
+tsn-lower = { path = "../tsn-lower" }
+tsn-lir = { path = "../tsn-lir" }
+tsn-seal = { path = "../tsn-seal" }

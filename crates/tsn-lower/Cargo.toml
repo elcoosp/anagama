@@ -1,0 +1,10 @@
+[package]
+name = "tsn-lower"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tsn-syntax = { path = "../tsn-syntax" }
+tsn-tir = { path = "../tsn-tir" }
+tsn-seal = { path = "../tsn-seal" }
+tsn-types = { path = "../tsn-types" }

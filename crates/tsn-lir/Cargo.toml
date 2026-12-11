@@ -1,0 +1,17 @@
+[package]
+name = "tsn-lir"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+memchr = "=2.8.4"
+hashbrown = "=0.17.2"
+foldhash = "=0.2.0"
+tsn-tir = { path = "../tsn-tir" }
+
+[dev-dependencies]
+tsn-syntax = { path = "../tsn-syntax" }
+tsn-types = { path = "../tsn-types" }
+tsn-lower = { path = "../tsn-lower" }
+tsn-interp = { path = "../tsn-interp" }

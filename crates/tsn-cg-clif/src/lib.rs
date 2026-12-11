@@ -1,0 +1,743 @@
+//! `tsn-cg-clif`: Cranelift backend THROUGH LIR (ADR-11). Never TIR->Cranelift.
+
+pub mod host;
+pub mod json_registry;
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{AbiParam, InstBuilder as _, Signature, Type, UserFuncName};
+use cranelift_codegen::settings;
+use cranelift_codegen::settings::Configurable as _;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as ClifModule};
+use std::collections::HashMap;
+use tsn_cg::{Backend, CompiledFn, Scalar};
+use tsn_lir::{Inst as LInst, LTy, LirModule, op};
+
+fn cty(t: LTy) -> Type {
+    match t {
+        LTy::F64 => cranelift_codegen::ir::types::F64,
+        LTy::I64 | LTy::Ptr => cranelift_codegen::ir::types::I64,
+        LTy::Void => cranelift_codegen::ir::types::I64, // placeholder; void values are never defined
+    }
+}
+fn sig(params: &[LTy], ret: LTy) -> Signature {
+    let mut s = Signature::new(cranelift_codegen::isa::CallConv::Fast);
+    for p in params {
+        s.params.push(AbiParam::new(cty(*p)));
+    }
+    if ret != LTy::Void {
+        s.returns.push(AbiParam::new(cty(ret)));
+    }
+    s
+}
+
+const HOSTS: &[(&str, &[LTy], LTy)] = &[
+    ("tsn_alloc_obj", &[LTy::I64], LTy::Ptr),
+    ("tsn_alloc_arr", &[LTy::I64], LTy::Ptr),
+    ("tsn_str_concat", &[LTy::Ptr, LTy::Ptr], LTy::Ptr),
+    ("tsn_str_eq", &[LTy::Ptr, LTy::Ptr], LTy::I64),
+    ("tsn_print_num", &[LTy::F64], LTy::Void),
+    ("tsn_print_str", &[LTy::Ptr], LTy::Void),
+    ("tsn_print_bool", &[LTy::I64], LTy::Void),
+    ("tsn_print_obj", &[LTy::Ptr], LTy::Void),
+    ("tsn_guard_check", &[LTy::Ptr, LTy::I64], LTy::Ptr),
+    (
+        "tsn_json_parse",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::Ptr,
+    ),
+    (
+        "tsn_json_parse_shape",
+        &[LTy::Ptr, LTy::I64, LTy::I64],
+        LTy::Ptr,
+    ),
+    ("tsn_rem_f", &[LTy::F64, LTy::F64], LTy::F64),
+];
+
+fn host_ptr(name: &str) -> usize {
+    match name {
+        "tsn_alloc_obj" => host::tsn_alloc_obj as *const () as usize,
+        "tsn_alloc_arr" => host::tsn_alloc_arr as *const () as usize,
+        "tsn_str_concat" => host::tsn_str_concat as *const () as usize,
+        "tsn_str_eq" => host::tsn_str_eq as *const () as usize,
+        "tsn_print_num" => host::tsn_print_num as *const () as usize,
+        "tsn_print_str" => host::tsn_print_str as *const () as usize,
+        "tsn_print_bool" => host::tsn_print_bool as *const () as usize,
+        "tsn_print_obj" => host::tsn_print_obj as *const () as usize,
+        "tsn_guard_check" => host::tsn_guard_check as *const () as usize,
+        "tsn_json_parse" => host::tsn_json_parse as *const () as usize,
+        "tsn_json_parse_shape" => tsn_json_parse_shape as *const () as usize,
+        "tsn_rem_f" => host::tsn_rem_f as *const () as usize,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_json_parse_shape(src: i64, shape_idx: i64, n: i64) -> i64 {
+    let (names, types) = json_registry::get(shape_idx as u32).unwrap_or_default();
+    let names_ptr = Box::leak(names.into_boxed_slice()).as_mut_ptr() as i64;
+    let types_ptr = Box::leak(types.into_boxed_slice()).as_mut_ptr() as i64;
+    host::tsn_json_parse(src, names_ptr, types_ptr, n)
+}
+
+struct Ctx {
+    func_ids: HashMap<String, FuncId>,
+    host_ids: HashMap<String, FuncId>,
+    string_data: HashMap<(String, u32), DataId>,
+}
+
+fn define_string_data<M: ClifModule>(
+    module: &mut M,
+    lir: &LirModule,
+) -> Result<HashMap<(String, u32), DataId>, String> {
+    let mut map = HashMap::new();
+    for f in &lir.functions {
+        for (i, s) in f.strings.iter().enumerate() {
+            let name = format!("tsn_str_{}_{}", f.name.replace('-', "_"), i);
+            let mut bytes: Vec<u8> = (s.len() as i64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(s.as_bytes());
+            bytes.push(0);
+            let id = module
+                .declare_data(&name, Linkage::Local, false, false)
+                .map_err(|e| e.to_string())?;
+            let mut desc = DataDescription::new();
+            desc.define(bytes.into_boxed_slice());
+            module.define_data(id, &desc).map_err(|e| e.to_string())?;
+            map.insert((f.name.clone(), i as u32), id);
+        }
+    }
+    Ok(map)
+}
+
+fn compile_into<M: ClifModule>(
+    module: &mut M,
+    lir: &LirModule,
+    ctx: &mut Ctx,
+) -> Result<(), String> {
+    for (name, params, ret) in HOSTS {
+        let id = module
+            .declare_function(name, Linkage::Import, &sig(params, *ret))
+            .map_err(|e| e.to_string())?;
+        ctx.host_ids.insert(name.to_string(), id);
+    }
+    for f in &lir.functions {
+        let id = module
+            .declare_function(&f.name, Linkage::Export, &sig(&f.params, f.ret))
+            .map_err(|e| e.to_string())?;
+        ctx.func_ids.insert(f.name.clone(), id);
+    }
+    ctx.string_data = define_string_data(module, lir)?;
+    let mut codegen_ctx = cranelift_codegen::Context::new();
+    for f in &lir.functions {
+        let func_id = ctx.func_ids[&f.name];
+        module.clear_context(&mut codegen_ctx);
+        codegen_ctx.func.signature = sig(&f.params, f.ret);
+        codegen_ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut builder = FunctionBuilder::new(&mut codegen_ctx.func, &mut fb_ctx);
+            compile_function(module, &mut builder, lir, f, ctx)?;
+        }
+        module
+            .define_function(func_id, &mut codegen_ctx)
+            .map_err(|e| format!("{e:?}\n{}", codegen_ctx.func))?;
+    }
+    Ok(())
+}
+
+fn compile_function<M: ClifModule>(
+    module: &mut M,
+    builder: &mut FunctionBuilder<'_>,
+    lir: &LirModule,
+    f: &tsn_lir::LirFunction,
+    ctx: &Ctx,
+) -> Result<(), String> {
+    let mut blocks = Vec::new();
+    for _ in &f.blocks {
+        blocks.push(builder.create_block());
+    }
+    let mut varmap: HashMap<u32, Variable> = HashMap::new();
+    builder.switch_to_block(blocks[0]);
+    for (i, pty) in f.params.iter().enumerate() {
+        let v = builder.append_block_param(blocks[0], cty(*pty));
+        let var = builder.declare_var(cty(*pty));
+        builder.def_var(var, v);
+        varmap.insert(i as u32, var);
+    }
+    for (bi, block) in f.blocks.iter().enumerate() {
+        if bi > 0 {
+            builder.switch_to_block(blocks[bi]);
+            for (pid, pty) in block.param_ids.iter().zip(block.param_tys.iter()) {
+                let v = builder.append_block_param(blocks[bi], cty(*pty));
+                let var = builder.declare_var(cty(*pty));
+                builder.def_var(var, v);
+                varmap.insert(*pid, var);
+            }
+        }
+        for inst in &block.insts {
+            emit_inst(module, builder, lir, f, inst, &mut varmap, ctx)?;
+        }
+        match &block.term {
+            tsn_lir::LTerm::Return(v) => {
+                let args: Vec<_> = v
+                    .map(|id| vec![builder.use_var(varmap[&id])])
+                    .unwrap_or_default();
+                builder.ins().return_(&args);
+            }
+            tsn_lir::LTerm::Branch { block: tb, args } => {
+                let av: Vec<_> = args.iter().map(|id| builder.use_var(varmap[id])).collect();
+                builder.ins().jump(
+                    blocks[*tb],
+                    &av.iter()
+                        .map(|v| cranelift_codegen::ir::BlockArg::Value(*v))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            tsn_lir::LTerm::CondBranch {
+                cond,
+                then_block,
+                then_args,
+                else_block,
+                else_args,
+            } => {
+                let c = builder.use_var(varmap[cond]);
+                let ta: Vec<_> = then_args
+                    .iter()
+                    .map(|id| builder.use_var(varmap[id]))
+                    .collect();
+                let ea: Vec<_> = else_args
+                    .iter()
+                    .map(|id| builder.use_var(varmap[id]))
+                    .collect();
+                builder.ins().brif(
+                    c,
+                    blocks[*then_block],
+                    &ta.iter()
+                        .map(|v| cranelift_codegen::ir::BlockArg::Value(*v))
+                        .collect::<Vec<_>>(),
+                    blocks[*else_block],
+                    &ea.iter()
+                        .map(|v| cranelift_codegen::ir::BlockArg::Value(*v))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+    for b in &blocks {
+        builder.seal_block(*b);
+    }
+    Ok(())
+}
+
+type V = cranelift_codegen::ir::Value;
+
+fn emit_inst<M: ClifModule>(
+    module: &mut M,
+    builder: &mut FunctionBuilder<'_>,
+    lir: &LirModule,
+    f: &tsn_lir::LirFunction,
+    inst: &LInst,
+    varmap: &mut HashMap<u32, Variable>,
+    ctx: &Ctx,
+) -> Result<(), String> {
+    let va = varmap.get(&inst.a).map(|v| builder.use_var(*v));
+    let vb = varmap.get(&inst.b).map(|v| builder.use_var(*v));
+    let vc = varmap.get(&inst.c).map(|v| builder.use_var(*v));
+
+    macro_rules! def {
+        ($v:expr, $ty:expr) => {{
+            if inst.dst != u32::MAX {
+                let actual_ty = builder.func.dfg.value_type($v);
+                let var = *varmap
+                    .entry(inst.dst)
+                    .or_insert_with(|| builder.declare_var(actual_ty));
+                builder.def_var(var, $v);
+            }
+        }};
+    }
+    macro_rules! host_call {
+        ($name:expr, $args:expr) => {{
+            let fr = module.declare_func_in_func(ctx.host_ids[$name], &mut builder.func);
+            builder.ins().call(fr, $args)
+        }};
+    }
+    let i64t = cranelift_codegen::ir::types::I64;
+    match inst.op {
+        op::CONST_NUM => {
+            let v = builder.ins().f64const(f.consts[inst.imm as usize]);
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::CONST_INT => {
+            let v = builder.ins().iconst(i64t, inst.imm);
+            def!(v, i64t);
+        }
+        op::CONST_STR => {
+            let data_id = ctx.string_data[&(f.name.clone(), inst.aux)];
+            let g = module.declare_data_in_func(data_id, builder.func);
+            let v = builder.ins().symbol_value(i64t, g);
+            def!(v, i64t);
+        }
+        op::ADD_F => {
+            let v = builder.ins().fadd(va.unwrap(), vb.unwrap());
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::SUB_F => {
+            let v = builder.ins().fsub(va.unwrap(), vb.unwrap());
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::MUL_F => {
+            let v = builder.ins().fmul(va.unwrap(), vb.unwrap());
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::DIV_F => {
+            let v = builder.ins().fdiv(va.unwrap(), vb.unwrap());
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::REM_F => {
+            let r = host_call!("tsn_rem_f", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::ADD_I => {
+            let v = builder.ins().iadd(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::SUB_I => {
+            let v = builder.ins().isub(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::MUL_I => {
+            let v = builder.ins().imul(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::AND_I => {
+            let v = builder.ins().band(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::OR_I => {
+            let v = builder.ins().bor(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::XOR_I => {
+            let v = builder.ins().bxor(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::SHL_I => {
+            let v = builder.ins().ishl(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::SHR_I => {
+            let v = builder.ins().sshr(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::USHR_I => {
+            let v = builder.ins().ushr(va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::NEG_F => {
+            let v = builder.ins().fneg(va.unwrap());
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::NOT_I => {
+            let one = builder.ins().iconst(i64t, 1);
+            let v = builder.ins().bxor(va.unwrap(), one);
+            def!(v, i64t);
+        }
+        op::TO_INT_F => {
+            let v = builder.ins().fcvt_to_sint(i64t, va.unwrap());
+            def!(v, i64t);
+        }
+        op::TO_NUM_I => {
+            let v = builder
+                .ins()
+                .fcvt_from_sint(cranelift_codegen::ir::types::F64, va.unwrap());
+            def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::CMP_F => {
+            let cc = match inst.aux {
+                0 => FloatCC::Equal,
+                1 => FloatCC::NotEqual,
+                2 => FloatCC::LessThan,
+                3 => FloatCC::LessThanOrEqual,
+                4 => FloatCC::GreaterThan,
+                _ => FloatCC::GreaterThanOrEqual,
+            };
+            let v = builder.ins().fcmp(cc, va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::CMP_I => {
+            let cc = match inst.aux {
+                0 => IntCC::Equal,
+                1 => IntCC::NotEqual,
+                2 => IntCC::SignedLessThan,
+                3 => IntCC::SignedLessThanOrEqual,
+                4 => IntCC::SignedGreaterThan,
+                _ => IntCC::SignedGreaterThanOrEqual,
+            };
+            let v = builder.ins().icmp(cc, va.unwrap(), vb.unwrap());
+            def!(v, i64t);
+        }
+        op::GUARD => {
+            if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                let kind = builder.ins().iconst(i64t, inst.aux as i64);
+                let r = host_call!("tsn_guard_check", &[va.unwrap(), kind]);
+                let v = builder.inst_results(r)[0];
+                def!(v, i64t);
+            } else if inst.dst != u32::MAX {
+                let v = va.unwrap();
+                def!(v, cty(inst.ty()));
+            }
+        }
+        op::LOAD_SLOT => {
+            let v = builder.ins().load(
+                cty(inst.ty()),
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                va.unwrap(),
+                cranelift_codegen::ir::immediates::Offset32::new((inst.aux as i32) * 8),
+            );
+            def!(v, cty(inst.ty()));
+        }
+        op::STORE_SLOT => {
+            builder.ins().store(
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                vb.unwrap(),
+                va.unwrap(),
+                cranelift_codegen::ir::immediates::Offset32::new((inst.aux as i32) * 8),
+            );
+        }
+        op::ALLOC_OBJ => {
+            let n = builder.ins().iconst(i64t, inst.aux as i64);
+            let r = host_call!("tsn_alloc_obj", &[n]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::ALLOC_ARR => {
+            let n = builder.ins().iconst(i64t, inst.aux as i64);
+            let r = host_call!("tsn_alloc_arr", &[n]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::LOAD_ARR => {
+            let off = builder.ins().imul_imm_s(vb.unwrap(), 8);
+            let off = builder.ins().iadd_imm_s(off, 8);
+            let ptr = builder.ins().iadd(va.unwrap(), off);
+            let v = builder.ins().load(
+                cty(inst.ty()),
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                ptr,
+                0,
+            );
+            def!(v, cty(inst.ty()));
+        }
+        op::STORE_ARR => {
+            let off = builder.ins().imul_imm_s(vb.unwrap(), 8);
+            let off = builder.ins().iadd_imm_s(off, 8);
+            let ptr = builder.ins().iadd(va.unwrap(), off);
+            builder.ins().store(
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                vc.unwrap(),
+                ptr,
+                0,
+            );
+        }
+        op::ARR_LEN => {
+            let v = builder.ins().load(
+                i64t,
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                va.unwrap(),
+                0,
+            );
+            def!(v, i64t);
+        }
+        op::STR_CONCAT => {
+            let r = host_call!("tsn_str_concat", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_EQ => {
+            let r = host_call!("tsn_str_eq", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::CALL => {
+            let callee = lir.functions[inst.aux as usize].clone();
+            let fr = module.declare_func_in_func(ctx.func_ids[&callee.name], builder.func);
+            let start = inst.imm as usize;
+            let args: Vec<V> = f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .map(|id| builder.use_var(varmap[id]))
+                .collect();
+            let r = builder.ins().call(fr, &args);
+            if inst.dst != u32::MAX {
+                let v = builder.inst_results(r)[0];
+                def!(v, cty(inst.ty()));
+            }
+        }
+        op::PRINT_NUM => {
+            host_call!("tsn_print_num", &[va.unwrap()]);
+        }
+        op::PRINT_STR => {
+            host_call!("tsn_print_str", &[va.unwrap()]);
+        }
+        op::PRINT_BOOL => {
+            host_call!("tsn_print_bool", &[va.unwrap()]);
+        }
+        op::PRINT_OBJ => {
+            host_call!("tsn_print_obj", &[va.unwrap()]);
+        }
+        op::JSON_PARSE => {
+            let shape_idx = builder.ins().iconst(i64t, inst.aux as i64);
+            let n = builder
+                .ins()
+                .iconst(i64t, lir.shapes[inst.aux as usize].fields.len() as i64);
+            let r = host_call!("tsn_json_parse_shape", &[va.unwrap(), shape_idx, n]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::NOP => {}
+        other => return Err(format!("unsupported LIR op {other} in cranelift backend")),
+    }
+    Ok(())
+}
+
+pub struct ClifCompiled {
+    module: JITModule,
+    sigs: HashMap<String, (Vec<LTy>, LTy)>,
+    func_ids: HashMap<String, FuncId>,
+}
+
+impl ClifCompiled {
+    fn ptr_of(&self, name: &str) -> Result<usize, String> {
+        let id = self
+            .func_ids
+            .get(name)
+            .ok_or_else(|| format!("no function {name}"))?;
+        Ok(self.module.get_finalized_function(*id) as usize)
+    }
+}
+
+impl CompiledFn for ClifCompiled {
+    fn names(&self) -> Vec<String> {
+        self.sigs.keys().cloned().collect()
+    }
+    fn call(&mut self, name: &str, args: &[Scalar]) -> Result<Scalar, String> {
+        let (ptys, ret) = self
+            .sigs
+            .get(name)
+            .ok_or_else(|| format!("unknown function {name}"))?
+            .clone();
+        if ptys.len() != args.len() {
+            return Err(format!("{name}: arity {} != {}", args.len(), ptys.len()));
+        }
+        for (a, t) in args.iter().zip(ptys.iter()) {
+            if a.ty() != *t {
+                // Ptr passed where F64 expected etc is a caller bug; be strict except Any-ish F64 for I64 indices handled by driver.
+                return Err(format!("{name}: arg type mismatch {:?} vs {:?}", a.ty(), t));
+            }
+        }
+        let ptr = self.ptr_of(name)?;
+        let fv: Vec<f64> = args
+            .iter()
+            .map(|a| if let Scalar::F64(x) = a { *x } else { 0.0 })
+            .collect();
+        let iv: Vec<i64> = args.iter().map(|a| a.to_bits()).collect();
+        let out: i64 = match (ptys.as_slice(), ret) {
+            ([], LTy::F64) => {
+                let f: extern "C" fn() -> f64 = unsafe { std::mem::transmute(ptr) };
+                f();
+                f().to_bits() as i64
+            }
+            ([], LTy::I64) | ([], LTy::Ptr) => {
+                let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+                f()
+            }
+            ([], LTy::Void) => {
+                let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
+                f();
+                0
+            }
+            ([LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0]).to_bits() as i64
+            }
+            ([LTy::F64], LTy::I64) | ([LTy::F64], LTy::Ptr) => {
+                let f: extern "C" fn(f64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0])
+            }
+            ([LTy::F64], LTy::Void) => {
+                let f: extern "C" fn(f64) = unsafe { std::mem::transmute(ptr) };
+                f(fv[0]);
+                0
+            }
+            ([LTy::I64], LTy::F64) | ([LTy::Ptr], LTy::F64) => {
+                let f: extern "C" fn(i64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0]).to_bits() as i64
+            }
+            ([LTy::I64], LTy::I64)
+            | ([LTy::Ptr], LTy::I64)
+            | ([LTy::I64], LTy::Ptr)
+            | ([LTy::Ptr], LTy::Ptr) => {
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0])
+            }
+            ([LTy::I64], LTy::Void) | ([LTy::Ptr], LTy::Void) => {
+                let f: extern "C" fn(i64) = unsafe { std::mem::transmute(ptr) };
+                f(iv[0]);
+                0
+            }
+            ([LTy::F64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1]).to_bits() as i64
+            }
+            ([LTy::F64, LTy::F64], LTy::I64) => {
+                let f: extern "C" fn(f64, f64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1])
+            }
+            ([LTy::F64, LTy::F64], LTy::Void) => {
+                let f: extern "C" fn(f64, f64) = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1]);
+                0
+            }
+            ([LTy::F64, LTy::F64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64, f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1], fv[2]).to_bits() as i64
+            }
+            ([LTy::I64, LTy::I64], LTy::I64) => {
+                let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0], iv[1])
+            }
+            ([LTy::F64, LTy::I64], LTy::F64) | ([LTy::F64, LTy::Ptr], LTy::F64) => {
+                let f: extern "C" fn(f64, i64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], iv[1]).to_bits() as i64
+            }
+            ([LTy::I64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(i64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0], fv[1]).to_bits() as i64
+            }
+            _ => {
+                return Err(
+                    "unsupported signature shape for direct call (extend ClifCompiled::call)"
+                        .into(),
+                );
+            }
+        };
+        Ok(Scalar::from_bits(ret, out))
+    }
+}
+
+pub struct ClifBackend;
+
+impl Backend for ClifBackend {
+    fn name(&self) -> &str {
+        "cranelift-jit"
+    }
+    fn compile(&self, lir: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
+        tsn_cg::validate_safety(lir).map_err(|e| format!("{e:?}"))?;
+        // Populate JSON shape registry for the host fn.
+        let mut reg = HashMap::new();
+        for (si, shape) in lir.shapes.iter().enumerate() {
+            let names: Vec<i64> = shape
+                .fields
+                .iter()
+                .map(|(n, _)| host::make_string(n))
+                .collect();
+            let types: Vec<i64> = shape
+                .fields
+                .iter()
+                .map(|(_, t)| match t {
+                    LTy::F64 => 0,
+                    LTy::Ptr => 1,
+                    LTy::I64 => 2,
+                    LTy::Void => 0,
+                })
+                .collect();
+            reg.insert(si as u32, (names, types));
+        }
+        json_registry::set(reg);
+        let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
+            .map_err(|e| e.to_string())?;
+        for (name, _, _) in HOSTS {
+            builder.symbol(*name, host_ptr(name) as *const u8);
+        }
+        let mut module = JITModule::new(builder);
+        let mut ctx = Ctx {
+            func_ids: HashMap::new(),
+            host_ids: HashMap::new(),
+            string_data: HashMap::new(),
+        };
+        compile_into(&mut module, lir, &mut ctx)?;
+        module.finalize_definitions().map_err(|e| e.to_string())?;
+        let sigs = lir
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), (f.params.clone(), f.ret)))
+            .collect();
+        Ok(Box::new(ClifCompiled {
+            sigs,
+            func_ids: ctx.func_ids.clone(),
+            module,
+        }))
+    }
+}
+
+/// Emit an object file through LIR (build path). Host symbols stay undefined imports.
+pub fn emit_object(lir: &LirModule, path: &std::path::Path) -> Result<(), String> {
+    tsn_cg::validate_safety(lir).map_err(|e| format!("{e:?}"))?;
+    let mut fb = settings::builder();
+    fb.set("enable_nan_canonicalization", "true")
+        .map_err(|e| e.to_string())?;
+    let flags = settings::Flags::new(fb);
+    let isa = cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
+        .map_err(|e| e.to_string())?
+        .finish(flags)
+        .map_err(|e| e.to_string())?;
+    let builder = cranelift_object::ObjectBuilder::new(
+        isa,
+        "tsn_module",
+        Box::new(cranelift_module::default_libcall_names()),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut module = cranelift_object::ObjectModule::new(builder);
+    let mut ctx = Ctx {
+        func_ids: HashMap::new(),
+        host_ids: HashMap::new(),
+        string_data: HashMap::new(),
+    };
+    compile_into(&mut module, lir, &mut ctx)?;
+    let product = module.finish();
+    let bytes = product.emit().map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pipeline(src: &str) -> LirModule {
+        let out = tsn_syntax::parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir =
+            tsn_lower::lower_module(&out.module, &resolved).unwrap_or_else(|e| panic!("{e:?}"));
+        tsn_lir::lower_module(&tir).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    #[test]
+    fn fib_jit() {
+        let lir = pipeline(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nconsole.log(fib(15));\n",
+        );
+        tsn_lir::validate(&lir).unwrap();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        let r = compiled.call("fib", &[Scalar::F64(15.0)]).unwrap();
+        assert_eq!(r, Scalar::F64(610.0));
+    }
+    #[test]
+    fn hello_and_objects_jit() {
+        let lir = pipeline(
+            "export type P = {x: number, y: number};\nexport function sum(p: P): number { return p.x + p.y; }\nconsole.log(sum({x: 20, y: 22}));\n",
+        );
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        let r = compiled.call("main", &[]).unwrap();
+        assert_eq!(r, Scalar::Void);
+    }
+}

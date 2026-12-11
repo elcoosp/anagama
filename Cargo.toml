@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/tsn-syntax", "crates/tsn-types", "crates/tsn-seal", "crates/tsn-tir", "crates/tsn-lower", "crates/tsn-interp", "crates/tsn-lir", "crates/tsn-cg", "crates/tsn-cg-clif", "crates/tsn-db", "crates/tsn-claims", "crates/tsn-driver"]
+
+[profile.dev]
+opt-level = 1
+debug = true
+incremental = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

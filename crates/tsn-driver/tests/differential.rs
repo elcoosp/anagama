@@ -1,0 +1,172 @@
+//! Exit gate: generated 200-program core subset vs tsc(tsgo)+Node, T0 and Cranelift.
+
+use std::process::Command;
+use tsn_cg::Scalar;
+use tsn_driver::{compile_clif, compile_source};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 11
+    }
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() % ((hi - lo) as u64)) as i64
+    }
+}
+
+fn gen_prog(rng: &mut Rng, typed: bool) -> String {
+    let (a, b, m, n, step, big) = (
+        rng.range(-50, 50),
+        rng.range(2, 17),
+        rng.range(3, 29),
+        rng.range(5, 60),
+        rng.range(1, 40),
+        rng.range(50, 400),
+    );
+    let ty = if typed { ": number" } else { "" };
+    format!(
+        "export function calc(): number {{\n let a{ty} = {a};\n let b{ty} = {b};\n a = a * 3 + b;\n if (a > 10) {{ a = a - b % {m}; }} else {{ a = a + b; }}\n let s{ty} = 0;\n for (let i{ty} = 0; i < {n}; i++) {{ s = s + (i * a) % 97; }}\n while (s > {big}) {{ s = s - {step}; }}\n return a * 1000 + s;\n}}\nconsole.log(calc());\n",
+        a = a,
+        b = b,
+        m = m,
+        n = n,
+        big = big,
+        step = step
+    )
+}
+
+fn node_path() -> Option<String> {
+    let out = Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn tsgo_path() -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)?
+        .to_path_buf();
+    let p = root.join("tools/tsgo-dist/lib/tsc");
+    if p.exists() { Some(p) } else { None }
+}
+
+#[test]
+fn differential_200() {
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    let node = node_path();
+    let tsgo = tsgo_path();
+    let dir = std::env::temp_dir().join(format!("tsn-diff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources: Vec<String> = (0..200).map(|_| gen_prog(&mut rng, true)).collect();
+    // One batched tsgo invocation for all 200 programs (was 200 spawns).
+    let tsgo_ok = tsgo.is_some() && {
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(dir.join(format!("p{i}.ts")), s).unwrap();
+        }
+        let files: Vec<String> = (0..200)
+            .map(|i| dir.join(format!("p{i}.ts")).to_str().unwrap().to_string())
+            .collect();
+        let mut cmd = Command::new(tsgo.as_ref().unwrap());
+        cmd.args(&files).args([
+            "--outDir",
+            dir.to_str().unwrap(),
+            "--module",
+            "commonjs",
+            "--target",
+            "es2022",
+        ]);
+        let out = cmd.output().unwrap();
+        out.status.success()
+    };
+    let mut matched = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for (i, ts_src) in sources.iter().enumerate() {
+        let ts_src = ts_src.as_str();
+        // typed source -> our pipeline (T0 + Cranelift call)
+        let p = match compile_source(ts_src) {
+            Ok(p) => p,
+            Err(e) => {
+                failures.push(format!("#{i} compile: {e:?}"));
+                continue;
+            }
+        };
+        let (t0v, _) = tsn_driver::run_t0(&p, "calc", &[]).unwrap();
+        let t0 = match t0v {
+            tsn_interp::Value::Num(n) => n,
+            _ => f64::NAN,
+        };
+        let mut c = compile_clif(&p).unwrap();
+        let clif = match c.call("calc", &[]).unwrap() {
+            Scalar::F64(n) => n,
+            _ => f64::NAN,
+        };
+        // Node oracle: prefer tsgo-compiled JS, else type-erased twin regenerated with same seed state.
+        let node_val: Option<f64> = node.as_ref().map(|node_bin| {
+            let js_file = dir.join(format!("p{i}.js"));
+            let emit_ok = if tsgo_ok {
+                dir.join(format!("p{i}.js")).exists()
+            } else {
+                // type-erased twin: strip `: number` annotations
+                let erased = ts_src.replace(": number", "");
+                std::fs::write(&js_file, erased).unwrap();
+                true
+            };
+            if !emit_ok {
+                return f64::NAN;
+            }
+            let out = Command::new(node_bin).arg(&js_file).output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            stdout.parse::<f64>().unwrap_or(f64::NAN)
+        });
+        let ok = (t0 == clif) && node_val.map(|n| (n - t0).abs() < 1e-9).unwrap_or(true);
+        if ok {
+            matched += 1;
+        } else {
+            failures.push(format!(
+                "#{i}: t0={t0} clif={clif} node={node_val:?}\n{ts_src}"
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    println!(
+        "differential: {matched}/200 matched (node={}, tsgo={})",
+        node.is_some(),
+        tsgo.is_some()
+    );
+    for f in failures.iter().take(5) {
+        println!("FAIL {f}");
+    }
+    assert!(
+        matched >= 196,
+        "exit gate: >=98% of 200, got {matched}; failures={}",
+        failures.len()
+    );
+}
+
+#[test]
+fn hello_binary_both_tiers() {
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));
+    let run = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", &file, "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(run("t0"), run("clif"));
+    assert_eq!(run("t0"), "hello, kiln\n42\n");
+}
