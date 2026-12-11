@@ -1,0 +1,12 @@
+[package]
+name = "tsn-repr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tsn-tir = { path = "../tsn-tir" }
+
+[dev-dependencies]
+tsn-syntax = { path = "../tsn-syntax" }
+tsn-types = { path = "../tsn-types" }
+tsn-lower = { path = "../tsn-lower" }

@@ -376,3 +376,32 @@ impl Scanner<'_> {
         }
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_abs(a: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Abs, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_floor(a: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Floor, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_ceil(a: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Ceil, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_sqrt(a: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Sqrt, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_min(a: f64, b: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Min, &[a, b])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_max(a: f64, b: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Max, &[a, b])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_math_imul(a: f64, b: f64) -> f64 {
+    tsn_std::eval(tsn_std::IntrinsicKind::Imul, &[a, b])
+}

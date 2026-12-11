@@ -358,6 +358,14 @@ impl<'m> Vm<'m> {
                 drop(b);
                 set(obj, vals);
             }
+            Op::Intrinsic { kind, args } => {
+                let k = tsn_std::IntrinsicKind::from_code(*kind).ok_or("bad intrinsic kind")?;
+                let mut argv = Vec::new();
+                for a in args {
+                    argv.push(vals[*a as usize].as_num()?);
+                }
+                set(Value::Num(tsn_std::eval(k, &argv)), vals);
+            }
             Op::JsonParse { shape, src } => {
                 let text = match &vals[*src as usize] {
                     Value::Str(s) => s.clone(),

@@ -29,6 +29,7 @@ pub enum ByteInst {
     Call { func: u32, argc: u32 },
     MakeClosure { func: u32, ncaptures: u32 },
     CallValue { argc: u32 },
+    Intrinsic(u8),
     SetupTry { catch_pc: u32 },
     EndTry,
     Throw,
@@ -176,6 +177,15 @@ impl Lower {
                             argc: args.len() as u32,
                         });
                         self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if matches!(&**obj, Expr::Ident(n) if n == "Math")
+                        && let Some(kind) = tsn_std::IntrinsicKind::from_math_name(m)
+                    {
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::Intrinsic(kind.code()));
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
@@ -892,6 +902,16 @@ impl<'m> DynVm<'m> {
                     if !truthy(&v) {
                         pc = t as usize;
                     }
+                }
+                ByteInst::Intrinsic(code) => {
+                    let kind =
+                        tsn_std::IntrinsicKind::from_code(code).ok_or("D0 bad intrinsic kind")?;
+                    let mut argv = Vec::new();
+                    for _ in 0..kind.arity() {
+                        argv.push(as_num(&stack.pop().ok_or("D0 stack underflow")?)?);
+                    }
+                    argv.reverse();
+                    stack.push(Value::Num(tsn_std::eval(kind, &argv)));
                 }
                 ByteInst::SetupTry { catch_pc } => {
                     handlers.push((catch_pc as usize, stack.len()));

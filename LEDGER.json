@@ -271,6 +271,24 @@
       "value": "21/21 D0-vs-Node cases (shape transitions + closures + try/catch + string index)",
       "unit": "cases",
       "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
+    },
+    {
+      "name": "store_noop_hit",
+      "value": "second identical build prints store hit, skips object emit (66ms->34ms incl tsgo spawn)",
+      "unit": "ms",
+      "source": "manual:tsn build fib.ts twice into fresh outdir (this session)"
+    },
+    {
+      "name": "repr_abi_body_independence",
+      "value": true,
+      "unit": "bool",
+      "source": "test:crates/tsn-repr/src/lib.rs stratum_m_abi_is_body_independent"
+    },
+    {
+      "name": "math_intrinsics_parity",
+      "value": "typed+t0+clif+patch+d0 all produce 19 for abs/sqrt/imul probe",
+      "unit": "value",
+      "source": "test:crates/tsn-driver/tests/test262.rs math-intrinsics + d0-math; manual patch tier run"
     }
   ],
   "perf": {

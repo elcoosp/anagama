@@ -131,6 +131,11 @@ pub enum Op {
         value: u32,
         newline: bool,
     },
+    /// tsn-std intrinsic (kind code per tsn_std::IntrinsicKind).
+    Intrinsic {
+        kind: u8,
+        args: Vec<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -357,5 +362,6 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::Guard { value, .. } => out.push(*value),
         Op::JsonParse { src, .. } => out.push(*src),
         Op::JsonDecodeInto { src, dst, .. } => out.extend([*src, *dst]),
+        Op::Intrinsic { args, .. } => out.extend(args.iter().copied()),
     }
 }

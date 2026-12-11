@@ -124,6 +124,46 @@ fn main() -> ExitCode {
                             "tsn_print_str",
                             tsn_cg_clif::host::tsn_print_str as *const () as usize,
                         );
+                        tsn_cg_patch::register_host(
+                            "tsn_alloc_arr",
+                            tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_alloc_obj",
+                            tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_rem_f",
+                            tsn_cg_clif::host::tsn_rem_f as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_abs",
+                            tsn_cg_clif::host::tsn_math_abs as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_floor",
+                            tsn_cg_clif::host::tsn_math_floor as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_ceil",
+                            tsn_cg_clif::host::tsn_math_ceil as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_sqrt",
+                            tsn_cg_clif::host::tsn_math_sqrt as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_min",
+                            tsn_cg_clif::host::tsn_math_min as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_max",
+                            tsn_cg_clif::host::tsn_math_max as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_math_imul",
+                            tsn_cg_clif::host::tsn_math_imul as *const () as usize,
+                        );
                         let backend = tsn_cg_patch::PatchBackend;
                         let mut c = tsn_cg::Backend::compile(&backend, &pipeline.lir)?;
                         c.call("main", &[])?;
@@ -182,19 +222,44 @@ fn main() -> ExitCode {
             }
             let native = args.iter().any(|a| a == "--native");
             let obj_path = format!("{outdir}/{stem}.o");
-            let emit_res = if native {
-                tsn_cg_clif::emit_object_named(
-                    &pipeline.lir,
-                    std::path::Path::new(&obj_path),
-                    true,
-                    Some(("main", "tsn_main")),
-                )
+            // tsn-store no-op fast path (non-native): identical LIR under the
+            // same interface hash skips object emit entirely.
+            let store =
+                tsn_store::Store::open(&std::path::Path::new(&outdir).join(".tsn-store")).ok();
+            let lir_text = pipeline.lir.to_text();
+            let deps = vec![pipeline.syntax.interface_hash()];
+            let store_hit = !native
+                && store
+                    .as_ref()
+                    .map(|s| s.is_noop(&stem, &deps, lir_text.as_bytes()))
+                    .unwrap_or(false)
+                && std::path::Path::new(&obj_path).exists();
+            if store_hit {
+                println!("store hit (no-op rebuild): {stem}");
             } else {
-                tsn_cg_clif::emit_object_ex(&pipeline.lir, std::path::Path::new(&obj_path), true)
-            };
-            if let Err(e) = emit_res {
-                eprintln!("tsn build: object emit failed: {e}");
-                return ExitCode::from(1);
+                let emit_res = if native {
+                    tsn_cg_clif::emit_object_named(
+                        &pipeline.lir,
+                        std::path::Path::new(&obj_path),
+                        true,
+                        Some(("main", "tsn_main")),
+                    )
+                } else {
+                    tsn_cg_clif::emit_object_ex(
+                        &pipeline.lir,
+                        std::path::Path::new(&obj_path),
+                        true,
+                    )
+                };
+                if let Err(e) = emit_res {
+                    eprintln!("tsn build: object emit failed: {e}");
+                    return ExitCode::from(1);
+                }
+                if let Some(s) = &store
+                    && !native
+                {
+                    let _ = s.store_if_new(&stem, &deps, lir_text.as_bytes());
+                }
             }
             if native {
                 match native_link(&obj_path, &outdir, &stem) {

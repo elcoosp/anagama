@@ -17,6 +17,7 @@ tsn-cg-patch = { path = "../tsn-cg-patch" }
 tsn-claims = { path = "../tsn-claims" }
 tsn-opt = { path = "../tsn-opt" }
 tsn-lower-dyn = { path = "../tsn-lower-dyn" }
+tsn-store = { path = "../tsn-store" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157" }
 

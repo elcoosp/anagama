@@ -664,6 +664,24 @@ impl<'a> FnLower<'a> {
             if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
                 return Err("bare JSON.parse without schema cast unsupported; add `as T`".into());
             }
+            if matches!(&**obj, Expr::Ident(n) if n == "Math")
+                && let Some(kind) = tsn_std::IntrinsicKind::from_math_name(m)
+            {
+                if args.len() != kind.arity() {
+                    return Err(format!("Math.{} expects {} args", m, kind.arity()));
+                }
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(self.lower_expr(env, a, Some(&Ty::Num))?);
+                }
+                return Ok(self.emit(
+                    Op::Intrinsic {
+                        kind: kind.code(),
+                        args: vals,
+                    },
+                    true,
+                ));
+            }
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }
         if let Expr::Ident(name) = callee {

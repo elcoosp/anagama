@@ -154,6 +154,11 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STORE_ARR | op::LOAD_ARR => 7,
         op::LOAD_SLOT | op::STORE_SLOT => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
+        op::HOST_CALL => {
+            let kind =
+                tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
+            kind.arity() + 5
+        }
         op::CONST_FN => 3,
         op::CALL_INDIRECT => inst.c as usize + 2 + if inst.dst == u32::MAX { 0 } else { 1 },
         op::CONST_STR => 3,
@@ -257,6 +262,13 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_alloc_arr",
         "tsn_alloc_obj",
         "tsn_rem_f",
+        "tsn_math_abs",
+        "tsn_math_floor",
+        "tsn_math_ceil",
+        "tsn_math_sqrt",
+        "tsn_math_min",
+        "tsn_math_max",
+        "tsn_math_imul",
     ];
     let mut host_pool: Vec<u8> = Vec::new();
     let mut host_offsets: HashMap<String, usize> = HashMap::new();
@@ -274,6 +286,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
                     | op::ALLOC_ARR
                     | op::ALLOC_OBJ
                     | op::REM_F
+                    | op::HOST_CALL
             )
         });
     for name in host_names {
@@ -487,7 +500,7 @@ fn emit_inst(
         }
         op::NEG_F => {
             load_val(words, cur, LTy::F64, 0, inst.a);
-            push(words, cur, fbin(FNEG, 0, 0, 31));
+            push(words, cur, FNEG); // fneg d0,d0 (Rm field is opcode, must stay 0)
             push(words, cur, str_d(0, X19, slot(dst)));
         }
         op::CMP_F => {
@@ -545,6 +558,25 @@ fn emit_inst(
             push(words, cur, adrp(16, pc, addr));
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
             push(words, cur, str_x(16, X19, slot(dst)));
+        }
+        op::HOST_CALL => {
+            let kind =
+                tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
+            let start = inst.imm as usize;
+            for (i, a) in f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .enumerate()
+            {
+                let _ = i;
+                load_val(words, cur, LTy::F64, i as u32, *a);
+            }
+            let addr = base + host_pool_off + host_offsets[kind.host_name()];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_d(0, X19, slot(dst)));
         }
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => {
             let host = match inst.op {
@@ -976,6 +1008,13 @@ mod tests {
             c.call("bench_existential", &[]).unwrap(),
             Scalar::F64(180000.0)
         );
+    }
+    #[test]
+    fn neg_stencil_regression() {
+        // FNEG encoding regression: Rm field is opcode bits, must be 0.
+        let m = lir("export function f(x: number): number { return -x + 40; }\n");
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[Scalar::F64(2.0)]).unwrap(), Scalar::F64(38.0));
     }
     #[test]
     fn compile_is_fast() {

@@ -79,6 +79,7 @@ pub mod op {
     pub const PRINT_OBJ: u8 = 93;
     pub const JSON_PARSE: u8 = 100;
     pub const JSON_DECODE_INTO: u8 = 101;
+    pub const HOST_CALL: u8 = 102;
     pub const NOP: u8 = 110;
 }
 
@@ -356,12 +357,12 @@ pub fn lower_module(m: &tsn_tir::Module) -> Result<LirModule, Vec<String>> {
 }
 
 pub fn map_ty(t: &tsn_tir::Ty) -> LTy {
-    match t {
-        tsn_tir::Ty::Num | tsn_tir::Ty::Any => LTy::F64,
-        tsn_tir::Ty::Bool => LTy::I64,
-        tsn_tir::Ty::Str | tsn_tir::Ty::Obj(_) | tsn_tir::Ty::Arr(_) => LTy::Ptr,
-        tsn_tir::Ty::Void => LTy::Void,
-        tsn_tir::Ty::Union(_) => LTy::Ptr,
+    // Stratum-M ABI authority lives in tsn-repr (ADR-29); LIR consumes it.
+    match tsn_repr::abi_of(t) {
+        tsn_repr::Abi::F64 | tsn_repr::Abi::Boxed => LTy::F64,
+        tsn_repr::Abi::I64 => LTy::I64,
+        tsn_repr::Abi::Ptr => LTy::Ptr,
+        tsn_repr::Abi::Void => LTy::Void,
     }
 }
 
@@ -760,6 +761,22 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
         }
+        T::Intrinsic { kind, args } => {
+            let start = em.arg_pool.len() as i64;
+            let largs: Vec<u32> = args.iter().map(|t| a(idmap, *t)).collect();
+            em.arg_pool.extend(largs.iter().copied());
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(
+                op::HOST_CALL,
+                LTy::F64,
+                d,
+                0,
+                0,
+                largs.len() as u32,
+                start,
+                *kind as u32,
+            ));
+        }
         T::JsonDecodeInto { shape, src, dst } => {
             let (ls, ld) = (a(idmap, *src), a(idmap, *dst));
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
@@ -900,6 +917,19 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                             let mut v = f.arg_pool[start..start + cnt].to_vec();
                             v.push(inst.a);
                             v
+                        }
+                    }
+                    op::HOST_CALL => {
+                        let start = inst.imm as usize;
+                        let cnt = inst.c as usize;
+                        if start + cnt > f.arg_pool.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: host call arg pool out of range",
+                                f.name
+                            ));
+                            vec![]
+                        } else {
+                            f.arg_pool[start..start + cnt].to_vec()
                         }
                     }
                     op::CALL => {
@@ -1245,6 +1275,17 @@ impl<'m> RefVm<'m> {
                 }
                 let r = self.call(&self.module.functions[idx].name.clone(), &argv)?;
                 set(vals, inst, r);
+            }
+            op::HOST_CALL => {
+                let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)
+                    .ok_or("bad intrinsic kind")?;
+                let start = inst.imm as usize;
+                let cnt = inst.c as usize;
+                let argv: Vec<f64> = f.arg_pool[start..start + cnt]
+                    .iter()
+                    .map(|id| frombits(vals[*id as usize]))
+                    .collect();
+                set(vals, inst, fbits(tsn_std::eval(kind, &argv)));
             }
             op::CALL => {
                 let start = inst.imm as usize;

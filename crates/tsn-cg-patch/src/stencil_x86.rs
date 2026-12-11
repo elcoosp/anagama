@@ -150,6 +150,14 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             n
         }
         op::PRINT_NUM => 8 + 10 + 3 + 2,
+        op::HOST_CALL => {
+            let kind =
+                tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
+            match kind.arity() {
+                1 => 8 + 10 + 3 + 2 + 8,
+                _ => 8 + 8 + 10 + 3 + 2 + 8,
+            }
+        }
         op::PRINT_BOOL | op::PRINT_STR => 7 + 10 + 3 + 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         op::LOAD_ARR => match inst.ty() {
@@ -238,6 +246,13 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_alloc_arr",
         "tsn_alloc_obj",
         "tsn_rem_f",
+        "tsn_math_abs",
+        "tsn_math_floor",
+        "tsn_math_ceil",
+        "tsn_math_sqrt",
+        "tsn_math_min",
+        "tsn_math_max",
+        "tsn_math_imul",
     ];
     let host_pool_off = total + pool.len() * 8 + str_pool.len();
     let mut host_pool: Vec<u8> = Vec::new();
@@ -592,6 +607,23 @@ fn emit_inst(
                     _ => put!(&store_reg(0, dst)),
                 }
             }
+        }
+        op::HOST_CALL => {
+            let kind =
+                tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
+            let start = inst.imm as usize;
+            for (i, a) in f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .enumerate()
+            {
+                put!(&load_xmm(i as u8, *a));
+            }
+            let addr = base + host_pool_off + host_offsets[kind.host_name()];
+            let pc = at(cur);
+            put!(&movabs_rax(addr as u64));
+            put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
+            put!(&CALL_RAX);
+            put!(&store_xmm(0, dst));
         }
         op::PRINT_NUM => {
             put!(&load_xmm(0, inst.a));

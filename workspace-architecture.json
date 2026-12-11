@@ -53,8 +53,8 @@
     {
       "name": "tsn-repr",
       "category": "compiler-core",
-      "decision": "defer",
-      "milestone": "deferred: stratum W arrives with repr work (Q5); no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 formalized: stratum-M ABI authority (abi_of pure), lattice join, int-demand interval analysis; stratum-W reporting only (no clone emission yet)"
     },
     {
       "name": "tsn-opt",
@@ -119,8 +119,8 @@
     {
       "name": "tsn-std",
       "category": "runtime-core",
-      "decision": "defer",
-      "milestone": "deferred: builtins split by hotness; no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 core: Math intrinsics (abs/floor/ceil/sqrt/min/max/imul) single eval table across T0/LIR/Cranelift/D0/stencils"
     },
     {
       "name": "tsn-host",
@@ -137,8 +137,8 @@
     {
       "name": "tsn-store",
       "category": "compiler-core",
-      "decision": "defer",
-      "milestone": "deferred: chained-id CAS; no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 v0: chained-id CAS + two-level manifest, wired into tsn build no-op path (store hit skips object emit)"
     },
     {
       "name": "tsn-driver",
