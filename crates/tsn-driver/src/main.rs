@@ -25,6 +25,43 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if cmd == "run" && flag("--tier").as_deref() == Some("d0") {
+        let outcome = tsn_syntax::parse_source(&source);
+        let hard: Vec<&String> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        if !hard.is_empty() {
+            for e in &hard {
+                eprintln!("tsn: {e}");
+            }
+            return ExitCode::from(1);
+        }
+        return match tsn_lower_dyn::lower_dyn(&outcome.module) {
+            Ok(m) => {
+                let mut vm = tsn_lower_dyn::DynVm::new(&m);
+                match vm.call("main", &[]) {
+                    Ok(_) => {
+                        for l in &vm.output {
+                            println!("{l}");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("tsn run (d0): {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Err(es) => {
+                for e in &es {
+                    eprintln!("tsn: {e}");
+                }
+                ExitCode::from(1)
+            }
+        };
+    }
     let started = std::time::Instant::now();
     let pipeline = match compile_source(&source) {
         Ok(p) => p,

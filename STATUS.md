@@ -1,6 +1,6 @@
 ---
-milestone: Q1 wedge + TypeOracle go/no-go + test262/D0 decision
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision]
+milestone: D0 skeleton + per-function sections + CALL_INDIRECT witness dispatch
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -146,14 +146,33 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
    D0 skeleton = GO as next row; full test262 vendoring deferred by dated
    trade in `rules/NOT-DOING.md`. Official suite not vendored (labeled).
 
+## Rows landed this session
+
+10. **D0 skeleton (`tsn-lower-dyn`, new crate)**: stack-machine bytecode +
+    interpreter over tagged values for untyped JS subset (numeric/control/
+    string/array/object, direct calls, interned hidden-class shapes with
+    runtime name resolution). Dynamic shape *addition* is an explicit error
+    in the skeleton. `tsn run --tier d0`; 8 untyped cases byte-identical to
+    Node (test262 harness). Two stencil-era bugs worth noting were in the
+    *stencil* backend, not D0 (below).
+11. **Per-function sections**: `emit_object_ex(per_function=true)` (now the
+    `tsn build` default) + symbol-granularity diff in tsn-link (Mach-O
+    symbols carry no size — derived from sorted addresses). One-fn edit:
+    only that function's symbol changes.
+12. **CALL_INDIRECT + CONST_FN** across RefVm (synthetic fnptrs), Cranelift
+    (`func_addr` + `call_indirect`), and stencil (`blr` via slot; stencil
+    also gained ALLOC/LOAD/STORE arr+slot and REM_F-via-host). True witness
+    benches: table clif 357.8µs / patch 211.8µs / existential clif 619.5µs /
+    direct baseline 121.2µs per 20k iterations (shapes differ; LEDGER).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D0 skeleton**: bytecode interpreter for the untyped numeric/control
-   subset reusing LIR substrate; differential vs Node via the test262 skeleton.
-2. **Per-function sections** for section-diff granularity (tsn-link follow-up):
-   emit per-function sections from Cranelift object backend, re-measure diff.
-3. **CALL_INDIRECT + true witness dispatch**: LIR indirect call op across
-   RefVm/Cranelift/stencil, replacing the TS-level witness-id dispatch model.
+1. **tsn-npm resolver v0** (§8 Q2): exports/conditions + CJS↔ESM resolution
+   over a fixture node_modules tree, Node-resolution-suite-shaped tests.
+2. **D0 broaden**: shape transitions (dynamic field addition), closures
+   decision, and more test262-skeleton cases through D0.
+3. **wasm32-wasi compile check** (ADR-27 secondary wedge): sealed subset
+   builds for wasm32-wasi; record what breaks (JIT tiers excluded).
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -180,6 +199,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 D0/per-function/CALL_INDIRECT rows landed (continuation session):
+  tsn-lower-dyn D0 skeleton (`--tier d0`, 8/8 vs Node); per-function object
+  sections + symbol diff; CALL_INDIRECT/CONST_FN across RefVm/Cranelift/
+  stencil with true witness benches. Stencil bugs found+fixed along the way:
+  branch patching double-counted start_word for non-first functions, LSL
+  immediate encoding (imms=63-sh), witness test never registered host fns.
 - 2026-12-11 Q1 wedge/GNG rows landed (continuation session): JsonDecodeInto
   wedge end-to-end (TIR/LIR/interp/Cranelift streaming host) with discharged
   certificates; tsrs measured 10/10 identical to tsgo (GO subprocess, defer

@@ -175,6 +175,42 @@
       "value": "18/18",
       "unit": "cases",
       "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+    },
+    {
+      "name": "d0_subset_vs_node",
+      "value": "8/8 cases identical stdout",
+      "unit": "cases",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
+    },
+    {
+      "name": "symbol_diff_isolation",
+      "value": "fa unchanged, only fb changed on 1-fn edit (per-function sections + symbol diff)",
+      "unit": "sections/symbols",
+      "source": "test:crates/tsn-link/src/lib.rs per_function_sections_isolate_edits"
+    },
+    {
+      "name": "witness_table_clif_us",
+      "value": 357.8,
+      "unit": "us median (20000 indirect dispatches)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_table_clif"
+    },
+    {
+      "name": "witness_table_patch_us",
+      "value": 211.8,
+      "unit": "us median (stencil)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_table_patch"
+    },
+    {
+      "name": "witness_existential_clif_us",
+      "value": 619.5,
+      "unit": "us median (alloc per dispatch)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_existential_clif"
+    },
+    {
+      "name": "witness_direct_clif_us",
+      "value": 121.2,
+      "unit": "us median (2 direct calls/iter baseline)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_direct_clif"
     }
   ],
   "perf": {
@@ -226,6 +262,11 @@
       "wedge": "decodeInto reuses caller object (no destination allocation); CG host streams fields without DOM; RefVm/T0 use DOM parse (oracle). Bench: clif 9.0ms vs t0 11.5ms per 20k decodes. Stencil backend does not support JsonDecodeInto yet (explicit Err).",
       "bitwise_bug_found_by_skeleton": "LIR bitwise/shift results now materialize TO_NUM_I back to f64; regression-pinned by test262 bitwise case + differential still 200/200",
       "typeoracle": "GO tsrs as subprocess dev-oracle via TSN_TSGO (10/10 d.ts agreement); NO-GO defer in-process crates (not on crates.io)"
+    },
+    "q1_rows_789_10": {
+      "d0": "skeleton only: direct calls, name-resolved fields via interned shapes, no dynamic shape addition (explicit error), fuel cap 50M steps. Differential: 8 untyped cases vs Node identical.",
+      "per_function_sections": "cranelift-object per_function_section(true) + symbol-granularity diff (Mach-O symbols carry no size; derived from sorted addresses). tsn build now emits per-function sections.",
+      "call_indirect": "LIR op 81/82 across RefVm (synthetic fnptrs), Cranelift (func_addr + call_indirect), stencil (blr via slot). True witness bench: table clif 357.8us / patch 211.8us / existential clif 619.5us per 20k dispatches; direct baseline 121.2us per 40k direct calls. Shapes differ per bench \u2014 recorded raw."
     }
   },
   "compile_time": {

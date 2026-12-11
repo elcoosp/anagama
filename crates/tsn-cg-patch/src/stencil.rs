@@ -70,6 +70,10 @@ fn mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
     // MADD rd, rn, rm, xzr
     0x9B00_0000 | (rm << 16) | (31 << 10) | (rn << 5) | rd
 }
+fn lsl_x_imm(rd: u32, rn: u32, sh: u32) -> u32 {
+    // UBFM rd, rn, #64-sh, #63
+    0xD340_0000 | ((64 - sh) << 16) | ((63 - sh) << 10) | (rn << 5) | rd
+}
 fn subs_xzr(rn: u32, rm: u32) -> u32 {
     0xEB00_0000 | (rm << 16) | (rn << 5) | 31
 }
@@ -150,6 +154,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::CONST_NUM => 4,
         op::CONST_INT => 5,
         op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => 4,
+        op::REM_F => 7,
         op::NEG_F => 3,
         op::CMP_F => {
             if is_order_cond(inst.aux) {
@@ -162,7 +167,12 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::ADD_I | op::SUB_I | op::MUL_I => 4,
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
+        op::ALLOC_ARR | op::ALLOC_OBJ => 6,
+        op::STORE_ARR | op::LOAD_ARR => 7,
+        op::LOAD_SLOT | op::STORE_SLOT => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
+        op::CONST_FN => 3,
+        op::CALL_INDIRECT => inst.c as usize + 2 + if inst.dst == u32::MAX { 0 } else { 1 },
         op::CONST_STR => 3,
         op::CALL => {
             let callee_nargs = f.arg_pool.len(); // upper bound refined by caller via module; use c+3 fixed below
@@ -257,7 +267,14 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let pool_off = code_bytes;
     let str_pool_off = pool_off + pool.len() * 8;
     // Host-address pool (absolute addresses; ADRP range is only +/-4GB).
-    let host_names = ["tsn_print_num", "tsn_print_bool", "tsn_print_str"];
+    let host_names = [
+        "tsn_print_num",
+        "tsn_print_bool",
+        "tsn_print_str",
+        "tsn_alloc_arr",
+        "tsn_alloc_obj",
+        "tsn_rem_f",
+    ];
     let mut host_pool: Vec<u8> = Vec::new();
     let mut host_offsets: HashMap<String, usize> = HashMap::new();
     let uses_print = module
@@ -265,7 +282,17 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         .iter()
         .flat_map(|f| f.blocks.iter())
         .flat_map(|b| b.insts.iter())
-        .any(|i| matches!(i.op, op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR));
+        .any(|i| {
+            matches!(
+                i.op,
+                op::PRINT_NUM
+                    | op::PRINT_BOOL
+                    | op::PRINT_STR
+                    | op::ALLOC_ARR
+                    | op::ALLOC_OBJ
+                    | op::REM_F
+            )
+        });
     for name in host_names {
         let addr = if uses_print {
             host_addr(name).unwrap_or(0)
@@ -554,6 +581,110 @@ fn emit_inst(
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
         }
+        op::REM_F => {
+            load_val(words, cur, LTy::F64, 0, inst.a);
+            load_val(words, cur, LTy::F64, 1, inst.b);
+            let addr = base + host_pool_off + host_offsets["tsn_rem_f"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_d(0, X19, slot(dst)));
+        }
+        op::ALLOC_ARR | op::ALLOC_OBJ => {
+            let host = if inst.op == op::ALLOC_ARR {
+                "tsn_alloc_arr"
+            } else {
+                "tsn_alloc_obj"
+            };
+            push(words, cur, movz_x(0, inst.aux, 0));
+            let addr = base + host_pool_off + host_offsets[host];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::STORE_ARR => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            load_val(words, cur, LTy::I64, 2, inst.c);
+            push(words, cur, lsl_x_imm(1, 1, 3));
+            push(words, cur, add_x(0, 0, 1));
+            push(words, cur, add_imm(0, 0, 8));
+            push(words, cur, str_x(2, 0, 0));
+        }
+        op::LOAD_ARR => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            push(words, cur, lsl_x_imm(1, 1, 3));
+            push(words, cur, add_x(0, 0, 1));
+            push(words, cur, add_imm(0, 0, 8));
+            match inst.ty() {
+                LTy::F64 => push(words, cur, ldr_d(0, 0, 0)),
+                _ => push(words, cur, ldr_x(0, 0, 0)),
+            }
+            match inst.ty() {
+                LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                _ => push(words, cur, str_x(0, X19, slot(dst))),
+            }
+        }
+        op::LOAD_SLOT => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            match inst.ty() {
+                LTy::F64 => push(words, cur, ldr_d(0, 0, inst.aux * 8)),
+                _ => push(words, cur, ldr_x(0, 0, inst.aux * 8)),
+            }
+            match inst.ty() {
+                LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                _ => push(words, cur, str_x(0, X19, slot(dst))),
+            }
+        }
+        op::STORE_SLOT => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 2, inst.b);
+            push(words, cur, str_x(2, 0, inst.aux * 8));
+        }
+        op::CONST_FN => {
+            let callee = &module.functions[inst.aux as usize];
+            let addr = base + fn_offsets[&callee.name];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, str_x(16, X19, slot(dst)));
+        }
+        op::CALL_INDIRECT => {
+            let callee = &module.functions[inst.aux as usize];
+            let start = inst.imm as usize;
+            let mut xi = 0u32;
+            let mut di = 0u32;
+            for (i, arg_id) in f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .enumerate()
+            {
+                let ty = callee.params[i];
+                match ty {
+                    LTy::F64 => {
+                        load_val(words, cur, ty, di, *arg_id);
+                        di += 1;
+                    }
+                    _ => {
+                        load_val(words, cur, ty, xi, *arg_id);
+                        xi += 1;
+                    }
+                }
+            }
+            push(words, cur, ldr_x(16, X19, slot(inst.a)));
+            push(words, cur, blr_xn(16));
+            if dst != u32::MAX {
+                match inst.ty() {
+                    LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                    _ => push(words, cur, str_x(0, X19, slot(dst))),
+                }
+            }
+        }
         op::CALL => {
             let callee = &module.functions[inst.aux as usize];
             let start = inst.imm as usize;
@@ -654,7 +785,7 @@ fn emit_term(
         }
         LTerm::Branch { block, args } => {
             store_args(words, cur, f, *block, args);
-            let from = layout.start_word + *cur;
+            let from = *cur;
             let to = block_start[*block];
             let off = ((to as i64) - (from as i64)) * 4;
             push(words, cur, b_word(off));
@@ -824,6 +955,44 @@ mod tests {
         let m = lir("console.log(\"hi\");\nconsole.log(42);\n");
         let mut c = PatchBackend.compile(&m).unwrap();
         c.call("main", &[]).unwrap();
+    }
+    #[test]
+    fn witness_demo_on_stencil() {
+        crate::register_host(
+            "tsn_print_num",
+            tsn_cg_clif::host::tsn_print_num as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_str",
+            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_bool",
+            tsn_cg_clif::host::tsn_print_bool as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_alloc_arr",
+            tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_alloc_obj",
+            tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_rem_f",
+            tsn_cg_clif::host::tsn_rem_f as *const () as usize,
+        );
+        let m = tsn_lir::witness_demo::witness_module();
+        let mut c = PatchBackend.compile(&m).unwrap();
+        eprintln!("calling bench_direct");
+        assert_eq!(c.call("bench_direct", &[]).unwrap(), Scalar::F64(420000.0));
+        eprintln!("calling bench_witness");
+        assert_eq!(c.call("bench_witness", &[]).unwrap(), Scalar::F64(180000.0));
+        eprintln!("calling bench_existential");
+        assert_eq!(
+            c.call("bench_existential", &[]).unwrap(),
+            Scalar::F64(180000.0)
+        );
     }
     #[test]
     fn compile_is_fast() {

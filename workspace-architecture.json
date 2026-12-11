@@ -155,8 +155,8 @@
     {
       "name": "tsn-lower-dyn",
       "category": "compiler-core",
-      "decision": "defer",
-      "milestone": "deferred: D-tier Q2+ (NOT-DOING this session); no directory yet"
+      "decision": "keep",
+      "milestone": "Q1 D0 skeleton landed: bytecode interp for untyped numeric/control/string/object subset (tsn run --tier d0); full D0/DynModule breadth is Q2"
     },
     {
       "name": "tsn-npm",

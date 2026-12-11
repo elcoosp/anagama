@@ -297,3 +297,80 @@ fn json_decode_into_t0() -> f64 {
         -1.0
     }
 }
+
+// --- True witness dispatch via CALL_INDIRECT (LIR-level, witness_demo) ---
+fn witness_module() -> &'static tsn_lir::LirModule {
+    static M: OnceLock<tsn_lir::LirModule> = OnceLock::new();
+    M.get_or_init(tsn_lir::witness_demo::witness_module)
+}
+fn witness_clif() -> std::sync::MutexGuard<'static, Box<dyn tsn_cg::CompiledFn>> {
+    static C: OnceLock<std::sync::Mutex<Box<dyn tsn_cg::CompiledFn>>> = OnceLock::new();
+    C.get_or_init(|| {
+        std::sync::Mutex::new(
+            <tsn_cg_clif::ClifBackend as tsn_cg::Backend>::compile(
+                &tsn_cg_clif::ClifBackend,
+                witness_module(),
+            )
+            .unwrap(),
+        )
+    })
+    .lock()
+    .unwrap()
+}
+#[divan::bench]
+fn witness_direct_clif() -> f64 {
+    match witness_clif().call("bench_direct", &[]).unwrap() {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn witness_table_clif() -> f64 {
+    match witness_clif().call("bench_witness", &[]).unwrap() {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn witness_existential_clif() -> f64 {
+    match witness_clif().call("bench_existential", &[]).unwrap() {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn witness_table_patch() -> f64 {
+    static C: OnceLock<std::sync::Mutex<Box<dyn tsn_cg::CompiledFn>>> = OnceLock::new();
+    let c = C.get_or_init(|| {
+        tsn_cg_patch::register_host(
+            "tsn_alloc_arr",
+            tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+        );
+        tsn_cg_patch::register_host(
+            "tsn_alloc_obj",
+            tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+        );
+        tsn_cg_patch::register_host(
+            "tsn_rem_f",
+            tsn_cg_clif::host::tsn_rem_f as *const () as usize,
+        );
+        std::sync::Mutex::new(
+            <tsn_cg_patch::PatchBackend as tsn_cg::Backend>::compile(
+                &tsn_cg_patch::PatchBackend,
+                witness_module(),
+            )
+            .unwrap(),
+        )
+    });
+    match c.lock().unwrap().call("bench_witness", &[]).unwrap() {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn witness_table_refvm() -> f64 {
+    let m = witness_module();
+    let mut vm = tsn_lir::RefVm::new(m);
+    let r = vm.call("bench_witness", &[]).unwrap();
+    f64::from_bits(r as u64)
+}

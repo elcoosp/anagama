@@ -1712,6 +1712,7 @@ dependencies = [
  "tsn-interp",
  "tsn-lir",
  "tsn-lower",
+ "tsn-lower-dyn",
  "tsn-opt",
  "tsn-seal",
  "tsn-syntax",
@@ -1762,6 +1763,15 @@ dependencies = [
  "tsn-syntax",
  "tsn-tir",
  "tsn-types",
+]
+
+[[package]]
+name = "tsn-lower-dyn"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tsn-interp",
+ "tsn-syntax",
 ]
 
 [[package]]

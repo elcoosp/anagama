@@ -484,6 +484,28 @@ fn emit_inst<M: ClifModule>(
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }
+        op::CONST_FN => {
+            let callee = &lir.functions[inst.aux as usize];
+            let fr = module.declare_func_in_func(ctx.func_ids[&callee.name], builder.func);
+            let v = builder.ins().func_addr(i64t, fr);
+            def!(v, i64t);
+        }
+        op::CALL_INDIRECT => {
+            let callee = &lir.functions[inst.aux as usize];
+            let sig_ref = builder
+                .func
+                .import_signature(sig(&callee.params, callee.ret));
+            let start = inst.imm as usize;
+            let args: Vec<V> = f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .map(|id| builder.use_var(varmap[id]))
+                .collect();
+            let r = builder.ins().call_indirect(sig_ref, va.unwrap(), &args);
+            if inst.dst != u32::MAX {
+                let v = builder.inst_results(r)[0];
+                def!(v, cty(inst.ty()));
+            }
+        }
         op::CALL => {
             let callee = lir.functions[inst.aux as usize].clone();
             let fr = module.declare_func_in_func(ctx.func_ids[&callee.name], builder.func);
@@ -719,6 +741,16 @@ impl Backend for ClifBackend {
 
 /// Emit an object file through LIR (build path). Host symbols stay undefined imports.
 pub fn emit_object(lir: &LirModule, path: &std::path::Path) -> Result<(), String> {
+    emit_object_ex(lir, path, false)
+}
+
+/// Emit an object file, optionally with one section per function
+/// (section-diff granularity for incremental relink, ADR-12/tsn-link).
+pub fn emit_object_ex(
+    lir: &LirModule,
+    path: &std::path::Path,
+    per_function: bool,
+) -> Result<(), String> {
     tsn_cg::validate_safety(lir).map_err(|e| format!("{e:?}"))?;
     let mut fb = settings::builder();
     fb.set("enable_nan_canonicalization", "true")
@@ -728,13 +760,14 @@ pub fn emit_object(lir: &LirModule, path: &std::path::Path) -> Result<(), String
         .map_err(|e| e.to_string())?
         .finish(flags)
         .map_err(|e| e.to_string())?;
-    let builder = cranelift_object::ObjectBuilder::new(
+    let mut ob = cranelift_object::ObjectBuilder::new(
         isa,
         "tsn_module",
         Box::new(cranelift_module::default_libcall_names()),
     )
     .map_err(|e| e.to_string())?;
-    let mut module = cranelift_object::ObjectModule::new(builder);
+    ob.per_function_section(per_function);
+    let mut module = cranelift_object::ObjectModule::new(ob);
     let mut ctx = Ctx {
         func_ids: HashMap::new(),
         host_ids: HashMap::new(),
@@ -775,5 +808,29 @@ mod tests {
         let mut compiled = ClifBackend.compile(&lir).unwrap();
         let r = compiled.call("main", &[]).unwrap();
         assert_eq!(r, Scalar::Void);
+    }
+}
+
+#[cfg(test)]
+mod witness_tests2 {
+    use crate::ClifBackend;
+    use tsn_cg::Backend as _;
+    #[test]
+    fn witness_demo_on_cranelift() {
+        let m = tsn_lir::witness_demo::witness_module();
+        tsn_lir::validate(&m).unwrap();
+        let mut c = ClifBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("bench_direct", &[]).unwrap(),
+            tsn_cg::Scalar::F64(420000.0)
+        );
+        assert_eq!(
+            c.call("bench_witness", &[]).unwrap(),
+            tsn_cg::Scalar::F64(180000.0)
+        );
+        assert_eq!(
+            c.call("bench_existential", &[]).unwrap(),
+            tsn_cg::Scalar::F64(180000.0)
+        );
     }
 }

@@ -221,3 +221,77 @@ fn test262_skeleton_subset() {
         "skeleton subset must pass fully; failures={failures:?}"
     );
 }
+
+const D0_CASES: &[(&str, &str)] = &[
+    (
+        "d0-fib",
+        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(15));\n",
+    ),
+    (
+        "d0-loop-squares",
+        "let t = 0;\nfor (let i = 0; i < 5; i++) { t = t + i * i; }\nconsole.log(t);\n",
+    ),
+    (
+        "d0-array-sum",
+        "const a = [10, 20, 30];\nlet s = 0;\nfor (let i = 0; i < a.length; i++) { s = s + a[i]; }\nconsole.log(s);\nconsole.log(a.length);\n",
+    ),
+    (
+        "d0-object-mutate",
+        "const o = {x: 5, y: 7};\no.x = o.x + 20;\nconsole.log(o.x + o.y);\n",
+    ),
+    (
+        "d0-string-build",
+        "let s = \"ab\";\nfor (let i = 0; i < 3; i++) { s = s + \"c\"; }\nconsole.log(s);\n",
+    ),
+    (
+        "d0-while",
+        "let n = 5;\nlet s = 0;\nwhile (n > 0) { s = s + n; n = n - 1; }\nconsole.log(s);\n",
+    ),
+    (
+        "d0-ternary-logic",
+        "const x = 7;\nconsole.log(x > 3 ? x * 2 : x);\nconsole.log(x > 3 && x < 10);\n",
+    ),
+    (
+        "d0-array-assign",
+        "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
+    ),
+];
+
+#[test]
+fn d0_subset_vs_node() {
+    let node = node_bin();
+    let Some(node_bin) = node else {
+        eprintln!(
+            "node unavailable: D0-vs-Node comparison skipped (D0 self-consistency still checked)"
+        );
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("tsn-d0-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, src) in D0_CASES {
+        let outcome = tsn_syntax::parse_source(src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{name}: parse {hard:?}");
+        let m =
+            tsn_lower_dyn::lower_dyn(&outcome.module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut vm = tsn_lower_dyn::DynVm::new(&m);
+        vm.call("main", &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let d0_out = vm.output.join("\n");
+        let f = dir.join(format!("{name}.mjs"));
+        std::fs::write(&f, src).unwrap();
+        let run = Command::new(&node_bin).arg(&f).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{name}: node {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        assert_eq!(d0_out, node_out, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

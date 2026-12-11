@@ -71,6 +71,8 @@ pub mod op {
     pub const STR_CONCAT: u8 = 70;
     pub const STR_EQ: u8 = 71;
     pub const CALL: u8 = 80;
+    pub const CALL_INDIRECT: u8 = 81;
+    pub const CONST_FN: u8 = 82;
     pub const PRINT_NUM: u8 = 90;
     pub const PRINT_STR: u8 = 91;
     pub const PRINT_BOOL: u8 = 92;
@@ -79,6 +81,10 @@ pub mod op {
     pub const JSON_DECODE_INTO: u8 = 101;
     pub const NOP: u8 = 110;
 }
+
+/// Synthetic function-pointer values in the reference interpreter:
+/// fnptr(idx) = FNPTR_BASE + idx. Real backends use native addresses.
+pub const FNPTR_BASE: i64 = 1_000_000_000;
 
 /// Fixed 32-byte LIR instruction (ADR-11). Field order avoids padding.
 #[repr(C)]
@@ -880,6 +886,22 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     | op::ALLOC_OBJ
                     | op::ALLOC_ARR
                     | op::NOP => vec![],
+                    op::CONST_FN => vec![],
+                    op::CALL_INDIRECT => {
+                        let start = inst.imm as usize;
+                        let cnt = inst.c as usize;
+                        if start + cnt > f.arg_pool.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: indirect call arg pool out of range",
+                                f.name
+                            ));
+                            vec![inst.a]
+                        } else {
+                            let mut v = f.arg_pool[start..start + cnt].to_vec();
+                            v.push(inst.a);
+                            v
+                        }
+                    }
                     op::CALL => {
                         let start = inst.imm as usize;
                         let cnt = inst.c as usize;
@@ -1204,6 +1226,26 @@ impl<'m> RefVm<'m> {
                 let r = self.str_of(get(vals, inst.a)) == self.str_of(get(vals, inst.b));
                 set(vals, inst, if r { 1 } else { 0 });
             }
+            op::CONST_FN => {
+                set(vals, inst, FNPTR_BASE + inst.aux as i64);
+            }
+            op::CALL_INDIRECT => {
+                let start = inst.imm as usize;
+                let cnt = inst.c as usize;
+                let argv: Vec<i64> = f.arg_pool[start..start + cnt]
+                    .iter()
+                    .map(|id| vals[*id as usize])
+                    .collect();
+                let ptr = get(vals, inst.a);
+                let idx = (ptr - FNPTR_BASE) as usize;
+                if idx >= self.module.functions.len() {
+                    // Native-address fnptr (from Cranelift-compiled code paths
+                    // are not executed by RefVm; CONST_FN is the only source).
+                    return Err(format!("indirect call through unknown fnptr {ptr}"));
+                }
+                let r = self.call(&self.module.functions[idx].name.clone(), &argv)?;
+                set(vals, inst, r);
+            }
             op::CALL => {
                 let start = inst.imm as usize;
                 let cnt = inst.c as usize;
@@ -1370,5 +1412,300 @@ mod tests {
         vm.call("main", &[]).unwrap();
         let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+    }
+}
+
+/// Hand-built LIR fixture for indirect-dispatch measurements (used by
+/// backend tests and driver benches; not produced by TIR lowering).
+pub mod witness_demo {
+    use super::*;
+
+    pub struct FB {
+        pub blocks: Vec<LBlock>,
+        pub consts: Vec<f64>,
+        pub pool: Vec<u32>,
+        pub next: u32,
+    }
+
+    impl FB {
+        pub fn new() -> Self {
+            Self {
+                blocks: Vec::new(),
+                consts: Vec::new(),
+                pool: Vec::new(),
+                next: 0,
+            }
+        }
+        pub fn alloc(&mut self) -> u32 {
+            let id = self.next;
+            self.next += 1;
+            id
+        }
+        pub fn block(&mut self, params: &[(LTy, u32)]) -> usize {
+            let mut param_tys = Vec::new();
+            let mut param_ids = Vec::new();
+            for (t, id) in params {
+                param_tys.push(*t);
+                param_ids.push(*id);
+            }
+            self.blocks.push(LBlock {
+                param_tys,
+                param_ids,
+                insts: Vec::new(),
+                term: LTerm::Return(None),
+            });
+            self.blocks.len() - 1
+        }
+        pub fn emit(&mut self, bi: usize, inst: Inst) -> u32 {
+            let d = inst.dst;
+            self.blocks[bi].insts.push(inst);
+            d
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn fresh(
+            &mut self,
+            bi: usize,
+            op: u8,
+            ty: LTy,
+            a: u32,
+            b: u32,
+            c: u32,
+            imm: i64,
+            aux: u32,
+        ) -> u32 {
+            let d = self.alloc();
+            self.emit(bi, Inst::new(op, ty, d, a, b, c, imm, aux));
+            d
+        }
+        pub fn const_f(&mut self, bi: usize, v: f64) -> u32 {
+            let idx = self.consts.len() as i64;
+            self.consts.push(v);
+            self.fresh(bi, op::CONST_NUM, LTy::F64, 0, 0, 0, idx, 0)
+        }
+        pub fn const_i(&mut self, bi: usize, v: i64) -> u32 {
+            self.fresh(bi, op::CONST_INT, LTy::I64, 0, 0, 0, v, 0)
+        }
+        pub fn args(&mut self, ids: &[u32]) -> (i64, u32) {
+            let start = self.pool.len() as i64;
+            self.pool.extend(ids.iter().copied());
+            (start, ids.len() as u32)
+        }
+        pub fn term(&mut self, bi: usize, t: LTerm) {
+            self.blocks[bi].term = t;
+        }
+        pub fn finish(self, name: &str, params: Vec<LTy>, ret: LTy) -> LirFunction {
+            LirFunction {
+                name: name.to_string(),
+                params,
+                ret,
+                blocks: self.blocks,
+                consts: self.consts,
+                strings: Vec::new(),
+                arg_pool: self.pool,
+                value_count: self.next,
+            }
+        }
+    }
+
+    impl Default for FB {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    fn area_a() -> LirFunction {
+        let mut fb = FB::new();
+        fb.next = 1; // param x occupies id 0
+        let b0 = fb.block(&[]);
+        let r = fb.fresh(b0, op::MUL_F, LTy::F64, 0, 0, 0, 0, 0);
+        fb.term(b0, LTerm::Return(Some(r)));
+        fb.finish("area_a", vec![LTy::F64], LTy::F64)
+    }
+    fn area_b() -> LirFunction {
+        let mut fb = FB::new();
+        fb.next = 1; // param x occupies id 0
+        let b0 = fb.block(&[]);
+        let c = fb.const_f(b0, 3.0);
+        let r = fb.fresh(b0, op::MUL_F, LTy::F64, 0, c, 0, 0, 0);
+        fb.term(b0, LTerm::Return(Some(r)));
+        fb.finish("area_b", vec![LTy::F64], LTy::F64)
+    }
+
+    pub fn witness_module() -> LirModule {
+        let shapes = vec![LShape {
+            name: "existential".into(),
+            fields: vec![("fn".into(), LTy::Ptr), ("v".into(), LTy::F64)],
+        }];
+        // --- bench_direct ---
+        let direct = {
+            let mut fb = FB::new();
+            let entry = fb.block(&[]);
+            let i0 = fb.const_f(entry, 0.0);
+            let s0 = fb.const_f(entry, 0.0);
+            let hi = fb.alloc();
+            let hs = fb.alloc();
+            let head = fb.block(&[(LTy::F64, hi), (LTy::F64, hs)]);
+            let exc_i = fb.alloc();
+            let exc_s = fb.alloc();
+            let exit = fb.block(&[(LTy::F64, exc_i), (LTy::F64, exc_s)]);
+            let _ = exit;
+            let body = fb.block(&[]);
+            fb.term(
+                entry,
+                LTerm::Branch {
+                    block: head,
+                    args: vec![i0, s0],
+                },
+            );
+            let lim = fb.const_f(head, 20000.0);
+            let cmp = fb.fresh(head, op::CMP_F, LTy::I64, hi, lim, 0, 0, 2);
+            fb.term(
+                head,
+                LTerm::CondBranch {
+                    cond: cmp,
+                    then_block: body,
+                    then_args: vec![],
+                    else_block: exit,
+                    else_args: vec![hi, hs],
+                },
+            );
+            let three = fb.const_f(body, 3.0);
+            let (st, cnt) = fb.args(&[three]);
+            let ra = fb.fresh(body, op::CALL, LTy::F64, 0, 0, cnt, st, 0);
+            let four = fb.const_f(body, 4.0);
+            let (st, cnt) = fb.args(&[four]);
+            let rb = fb.fresh(body, op::CALL, LTy::F64, 0, 0, cnt, st, 1);
+            let sum1 = fb.fresh(body, op::ADD_F, LTy::F64, ra, rb, 0, 0, 0);
+            let sum2 = fb.fresh(body, op::ADD_F, LTy::F64, hs, sum1, 0, 0, 0);
+            let one = fb.const_f(body, 1.0);
+            let ni = fb.fresh(body, op::ADD_F, LTy::F64, hi, one, 0, 0, 0);
+            fb.term(
+                body,
+                LTerm::Branch {
+                    block: head,
+                    args: vec![ni, sum2],
+                },
+            );
+            fb.term(exit, LTerm::Return(Some(exc_s)));
+            fb.finish("bench_direct", vec![], LTy::F64)
+        };
+        // --- shared loop skeleton for witness/existential ---
+        let make_loop = |existential: bool| -> LirFunction {
+            let mut fb = FB::new();
+            let entry = fb.block(&[]);
+            let tbl = fb.fresh(entry, op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 2);
+            let fa = fb.fresh(entry, op::CONST_FN, LTy::I64, 0, 0, 0, 0, 0);
+            let zi = fb.const_i(entry, 0);
+            fb.emit(
+                entry,
+                Inst::new(op::STORE_ARR, LTy::Void, NO_DST, tbl, zi, fa, 0, 0),
+            );
+            let fb_id = fb.fresh(entry, op::CONST_FN, LTy::I64, 0, 0, 0, 0, 1);
+            let oi = fb.const_i(entry, 1);
+            fb.emit(
+                entry,
+                Inst::new(op::STORE_ARR, LTy::Void, NO_DST, tbl, oi, fb_id, 0, 0),
+            );
+            let i0 = fb.const_f(entry, 0.0);
+            let s0 = fb.const_f(entry, 0.0);
+            let hi = fb.alloc();
+            let hs = fb.alloc();
+            let ht = fb.alloc();
+            let head = fb.block(&[(LTy::F64, hi), (LTy::F64, hs), (LTy::Ptr, ht)]);
+            let exc_i = fb.alloc();
+            let exc_s = fb.alloc();
+            let exc_t = fb.alloc();
+            let exit = fb.block(&[(LTy::F64, exc_i), (LTy::F64, exc_s), (LTy::Ptr, exc_t)]);
+            let body = fb.block(&[]);
+            fb.term(
+                entry,
+                LTerm::Branch {
+                    block: head,
+                    args: vec![i0, s0, tbl],
+                },
+            );
+            let lim = fb.const_f(head, 20000.0);
+            let cmp = fb.fresh(head, op::CMP_F, LTy::I64, hi, lim, 0, 0, 2);
+            fb.term(
+                head,
+                LTerm::CondBranch {
+                    cond: cmp,
+                    then_block: body,
+                    then_args: vec![],
+                    else_block: exit,
+                    else_args: vec![hi, hs, ht],
+                },
+            );
+            // body: idx = i % 2 -> toint -> load table
+            let two = fb.const_f(body, 2.0);
+            let rem = fb.fresh(body, op::REM_F, LTy::F64, hi, two, 0, 0, 0);
+            let idxi = fb.fresh(body, op::TO_INT_F, LTy::I64, rem, 0, 0, 0, 0);
+            let fnptr = fb.fresh(body, op::LOAD_ARR, LTy::I64, ht, idxi, 0, 0, 0);
+            let (call_fn, call_arg) = if existential {
+                let obj = fb.fresh(body, op::ALLOC_OBJ, LTy::Ptr, 0, 0, 0, 0, 2);
+                fb.emit(
+                    body,
+                    Inst::new(op::STORE_SLOT, LTy::Void, NO_DST, obj, fnptr, 0, 0, 0),
+                );
+                let three = fb.const_f(body, 3.0);
+                fb.emit(
+                    body,
+                    Inst::new(op::STORE_SLOT, LTy::Void, NO_DST, obj, three, 0, 0, 1),
+                );
+                let f2 = fb.fresh(body, op::LOAD_SLOT, LTy::I64, obj, 0, 0, 0, 0);
+                let a2 = fb.fresh(body, op::LOAD_SLOT, LTy::F64, obj, 0, 0, 0, 1);
+                (f2, a2)
+            } else {
+                let three = fb.const_f(body, 3.0);
+                (fnptr, three)
+            };
+            let (st, cnt) = fb.args(&[call_arg]);
+            let r = fb.fresh(body, op::CALL_INDIRECT, LTy::F64, call_fn, 0, cnt, st, 0);
+            let sum2 = fb.fresh(body, op::ADD_F, LTy::F64, hs, r, 0, 0, 0);
+            let one = fb.const_f(body, 1.0);
+            let ni = fb.fresh(body, op::ADD_F, LTy::F64, hi, one, 0, 0, 0);
+            fb.term(
+                body,
+                LTerm::Branch {
+                    block: head,
+                    args: vec![ni, sum2, ht],
+                },
+            );
+            fb.term(exit, LTerm::Return(Some(exc_s)));
+            fb.finish(
+                if existential {
+                    "bench_existential"
+                } else {
+                    "bench_witness"
+                },
+                vec![],
+                LTy::F64,
+            )
+        };
+        let witness = make_loop(false);
+        let existential = make_loop(true);
+        LirModule {
+            shapes,
+            functions: vec![area_a(), area_b(), direct, witness, existential],
+        }
+    }
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+    #[test]
+    fn witness_demo_refvm() {
+        let m = witness_demo::witness_module();
+        validate(&m).unwrap_or_else(|e| panic!("{e:?}\n{}", m.to_text()));
+        let mut vm = RefVm::new(&m);
+        let r = vm.call("bench_direct", &[]).unwrap();
+        assert_eq!(f64::from_bits(r as u64), 420000.0);
+        let mut vm = RefVm::new(&m);
+        let r = vm.call("bench_witness", &[]).unwrap();
+        assert_eq!(f64::from_bits(r as u64), 180000.0);
+        let mut vm = RefVm::new(&m);
+        let r = vm.call("bench_existential", &[]).unwrap();
+        assert_eq!(f64::from_bits(r as u64), 180000.0);
     }
 }

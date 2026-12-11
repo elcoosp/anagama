@@ -107,6 +107,83 @@ pub fn section_diff(old: &[u8], new: &[u8]) -> Result<SectionDiff, String> {
     Ok(diff)
 }
 
+/// Per-symbol byte ranges within their sections (Mach-O subsections and
+/// whole-module `__text` both surface here even when section granularity
+/// is coarse). Key: symbol name; value: content hash of its bytes.
+pub fn symbol_hashes(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let file = object::File::parse(bytes).map_err(|e| format!("object parse: {e}"))?;
+    let mut out = std::collections::BTreeMap::new();
+    let Some(syms) = file.symbol_table() else {
+        return Ok(out);
+    };
+    let sections: Vec<_> = file.sections().collect();
+    // Mach-O object symbols carry no size: derive it from the next
+    // symbol address within the same section (section end for the last).
+    let mut entries: Vec<(String, usize, u64, u64)> = Vec::new(); // name, sec_idx0, addr, declared_size
+    for sym in syms.symbols() {
+        let Ok(name) = sym.name() else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        let Some(si) = sym.section_index() else {
+            continue;
+        };
+        entries.push((name.to_string(), si.0 - 1, sym.address(), sym.size()));
+    }
+    entries.sort_by_key(|e| (e.1, e.2));
+    for (i, (name, si, addr, declared)) in entries.iter().enumerate() {
+        let Some(sec) = sections.get(*si) else {
+            continue;
+        };
+        let data = sec.data().unwrap_or(&[]);
+        let start = *addr as usize;
+        if start >= data.len() {
+            continue;
+        }
+        let mut end = (*declared as usize).max(1);
+        if end == 1 && *declared == 0 {
+            // derive from next symbol in same section
+            let next = entries[i + 1..]
+                .iter()
+                .filter(|e| e.1 == *si)
+                .map(|e| e.2 as usize)
+                .next()
+                .unwrap_or(data.len());
+            end = next.saturating_sub(start).max(1);
+        }
+        let end = (start + end).min(data.len());
+        out.insert(name.clone(), fnv1a(&data[start..end]));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SymbolDiff {
+    pub unchanged: Vec<String>,
+    pub changed: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// Symbol-granularity diff (the granularity that survives Mach-O).
+pub fn symbol_diff(old: &[u8], new: &[u8]) -> Result<SymbolDiff, String> {
+    let (o, n) = (symbol_hashes(old)?, symbol_hashes(new)?);
+    let mut d = SymbolDiff::default();
+    for (name, h) in &n {
+        match o.get(name) {
+            None => d.added.push(name.clone()),
+            Some(oh) if oh == h => d.unchanged.push(name.clone()),
+            Some(_) => d.changed.push(name.clone()),
+        }
+    }
+    for name in o.keys() {
+        if !n.contains_key(name) {
+            d.removed.push(name.clone());
+        }
+    }
+    Ok(d)
+}
+
 /// Tile indices (tile-sized chunks) whose bytes differ between two images.
 /// Length mismatch counts the tail tiles as changed. Mirrors peregrine's
 /// 16 KiB clone-and-patch granularity (pass 16384 for production parity).
@@ -130,7 +207,7 @@ pub fn changed_tiles(a: &[u8], b: &[u8], tile: usize) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    fn emit(src: &str) -> Vec<u8> {
+    fn emit_ex(src: &str, per_function: bool) -> Vec<u8> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let p = tsn_driver::compile_source(src).unwrap();
@@ -141,8 +218,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.o");
-        tsn_cg_clif::emit_object(&p.lir, &path).unwrap();
+        tsn_cg_clif::emit_object_ex(&p.lir, &path, per_function).unwrap();
         std::fs::read(&path).unwrap()
+    }
+
+    fn emit(src: &str) -> Vec<u8> {
+        emit_ex(src, false)
+    }
+
+    #[test]
+    fn per_function_sections_isolate_edits() {
+        let a_src = "export function fa(n: number): number { return n + 1; }\nexport function fb(n: number): number { return n * 2; }\n";
+        let b_src = "export function fa(n: number): number { return n + 1; }\nexport function fb(n: number): number { return n * 3; }\n";
+        let a = emit_ex(a_src, true);
+        let b = emit_ex(b_src, true);
+        let d = symbol_diff(&a, &b).unwrap();
+        assert!(
+            d.unchanged.iter().any(|s| s.contains("fa")),
+            "fa symbol should be unchanged: {d:?}"
+        );
+        assert!(
+            d.changed.iter().all(|s| s.contains("fb")),
+            "only fb may change: {d:?}"
+        );
+        assert!(!d.changed.is_empty(), "{d:?}");
     }
 
     #[test]
