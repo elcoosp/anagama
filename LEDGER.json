@@ -482,6 +482,18 @@
       "value": "LIR validate reports const_num/const_str/call-target/json-shape OOB in one pass; RefVm STORE_SLOT/JSON_DECODE slot OOB are Errs",
       "unit": "bool",
       "source": "tests:crates/tsn-lir/src/lib.rs validate_rejects_table_index_oob + refvm_store_slot_oob_is_err"
+    },
+    {
+      "name": "typed_cases_23",
+      "value": "test262 skeleton typed CASES 23/23 vs Node+T0+Clif (added returned-array-of-objects); D0 cases 15/15 (added string indexing)",
+      "unit": "count",
+      "source": "test:crates/tsn-driver/tests/test262.rs"
+    },
+    {
+      "name": "x86_stencil_cross_check",
+      "value": "cargo check -p tsn-cg-patch --target x86_64-pc-windows-gnu passes (execution tests cfg(x86_64), not run on arm64 host)",
+      "unit": "bool",
+      "source": "command output 2026-12-11"
     }
   ],
   "perf": {

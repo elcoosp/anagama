@@ -103,6 +103,10 @@ const CASES: &[Case] = &[
         ts: "export type P = {x: number, y: number};\nexport function firstY(a: P[]): number { return a[0].y; }\nexport function calc(): number { const a: P[] = [{x: 1, y: 42}]; return firstY(a); }\nconsole.log(calc());\n",
     },
     Case {
+        name: "returned-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport function make(): P[] { return [{x: 1, y: 42}]; }\nexport function calc(): number { const a: P[] = make(); return a[0].y; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "post-inc",
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
@@ -290,6 +294,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-closure-capture",
         "function make(n) { return function () { return n + 1; }; }\nconst f = make(41);\nconsole.log(f());\n",
+    ),
+    (
+        "d0-string-index",
+        "const s = \"route\";\nconsole.log(s[0]);\nconsole.log(s[4]);\n",
     ),
     (
         "d0-array-assign",

@@ -636,6 +636,9 @@ fn lower_inst(
             em.arg_pool.extend(largs.iter().copied());
             let ret_ty = m.function(func).map(|f| map_ty(&f.ret)).unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, ret_ty);
+            if let Some(tsn_tir::Ty::Arr(elem)) = m.function(func).map(|f| &f.ret) {
+                arr_elem.insert(d, map_ty(elem));
+            }
             em.emit(Inst::new(op::CALL, ret_ty, d, 0, 0, 0, start, fidx));
             // argc encoded in arg_pool slice length: store in c = argc
             let n = em.blocks[em.cur].insts.len() - 1;
