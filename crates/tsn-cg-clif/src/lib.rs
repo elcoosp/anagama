@@ -378,6 +378,10 @@ fn emit_inst<M: ClifModule>(
             let v = builder.ins().icmp(cc, va.unwrap(), vb.unwrap());
             def!(v, i64t);
         }
+        op::COPY => {
+            let v = va.unwrap();
+            def!(v, cty(inst.ty()));
+        }
         op::GUARD => {
             if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
                 let kind = builder.ins().iconst(i64t, inst.aux as i64);

@@ -60,6 +60,7 @@ pub mod op {
     pub const TO_INT_F: u8 = 42;
     pub const TO_NUM_I: u8 = 43;
     pub const GUARD: u8 = 44;
+    pub const COPY: u8 = 45;
     pub const LOAD_SLOT: u8 = 50;
     pub const STORE_SLOT: u8 = 51;
     pub const ALLOC_OBJ: u8 = 52;
@@ -1094,6 +1095,7 @@ impl<'m> RefVm<'m> {
             op::NOT_I => set(vals, inst, if get(vals, inst.a) == 0 { 1 } else { 0 }),
             op::TO_INT_F => set(vals, inst, frombits(get(vals, inst.a)).trunc() as i64),
             op::TO_NUM_I => set(vals, inst, fbits(get(vals, inst.a) as f64)),
+            op::COPY => set(vals, inst, get(vals, inst.a)),
             op::GUARD => {
                 let v = get(vals, inst.a);
                 let kind_ok = match inst.aux {

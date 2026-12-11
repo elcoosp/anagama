@@ -13,7 +13,9 @@ tsn-interp = { path = "../tsn-interp" }
 tsn-lir = { path = "../tsn-lir" }
 tsn-cg = { path = "../tsn-cg" }
 tsn-cg-clif = { path = "../tsn-cg-clif" }
+tsn-cg-patch = { path = "../tsn-cg-patch" }
 tsn-claims = { path = "../tsn-claims" }
+tsn-opt = { path = "../tsn-opt" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157" }
 

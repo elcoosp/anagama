@@ -217,3 +217,56 @@ fn json_decode_100_clif() -> f64 {
 fn main() {
     divan::main();
 }
+
+// --- Row 3 dispatch variants (TS-level models behind the same LIR pipeline) ---
+const DIRECT_SRC: &str = "export function area_a(x: number): number { return x * x; }\nexport function area_b(x: number): number { return x * 3; }\nexport function bench(): number { let s: number = 0; for (let i: number = 0; i < 20000; i++) { s = s + area_a(3); s = s + area_b(4); } return s; }\n";
+#[divan::bench]
+fn dispatch_direct_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(DIRECT_SRC).unwrap())
+    };
+    match call_cached("dispatch_direct", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+
+const WITNESS_SRC: &str = "export type W = {wid: number, x: number};\nexport function apply(w: W): number { if (w.wid == 0) { return w.x * w.x; } return w.x * 3; }\nexport function bench(): number { let s: number = 0; for (let i: number = 0; i < 20000; i++) { if (i % 2 == 0) { const w: W = {wid: 0, x: 3}; s = s + apply(w); } else { const w: W = {wid: 1, x: 4}; s = s + apply(w); } } return s; }\n";
+#[divan::bench]
+fn dispatch_witness_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(WITNESS_SRC).unwrap())
+    };
+    match call_cached("dispatch_witness", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}
+#[divan::bench]
+fn dispatch_witness_t0() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(WITNESS_SRC).unwrap())
+    };
+    let (v, _) = tsn_driver::run_t0(p, "bench", &[]).unwrap();
+    if let tsn_interp::Value::Num(n) = v {
+        n
+    } else {
+        -1.0
+    }
+}
+
+const EXISTENTIAL_SRC: &str = "export type E = {wid: number, x: number, y: number};\nexport function applye(e: E): number { if (e.wid == 0) { return e.x * e.x; } return e.y * 3; }\nexport function bench(): number { let s: number = 0; for (let i: number = 0; i < 20000; i++) { const e: E = {wid: i % 2, x: 3, y: 4}; s = s + applye(e); } return s; }\n";
+#[divan::bench]
+fn dispatch_existential_clif() -> f64 {
+    let p: &'static Pipeline = {
+        static P: OnceLock<Pipeline> = OnceLock::new();
+        P.get_or_init(|| compile_source(EXISTENTIAL_SRC).unwrap())
+    };
+    match call_cached("dispatch_existential", p, "bench", &[]) {
+        Scalar::F64(n) => n,
+        _ => -1.0,
+    }
+}

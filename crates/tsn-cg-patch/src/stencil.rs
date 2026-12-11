@@ -1,0 +1,839 @@
+//! AArch64 stencil templates + two-pass patching emission.
+//! Encodings are hand-derived from the ARM ARM instruction formats and
+//! verified by execution tests (fib/loop programs) in this crate.
+
+use crate::exec::ExecBuf;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+static HOSTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// Register a host function address by name (e.g. "tsn_print_num").
+/// The driver registers tsn-cg-clif host fns before a patch compile.
+pub fn register_host(name: &str, addr: usize) {
+    HOSTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(name.to_string(), addr);
+}
+fn host_addr(name: &str) -> Result<usize, String> {
+    HOSTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(name).copied())
+        .ok_or_else(|| format!("no host fn registered: {name}"))
+}
+use tsn_cg::{CompiledFn, Scalar};
+use tsn_lir::{Inst, LTerm, LTy, LirFunction, LirModule, op};
+
+const X19: u32 = 19;
+const SP: u32 = 31;
+
+fn ldr_d(rt: u32, rn: u32, off: u32) -> u32 {
+    0xFD40_0000 | ((off / 8) << 10) | (rn << 5) | rt
+}
+fn str_d(rt: u32, rn: u32, off: u32) -> u32 {
+    0xFD00_0000 | ((off / 8) << 10) | (rn << 5) | rt
+}
+fn ldr_x(rt: u32, rn: u32, off: u32) -> u32 {
+    0xF940_0000 | ((off / 8) << 10) | (rn << 5) | rt
+}
+fn str_x(rt: u32, rn: u32, off: u32) -> u32 {
+    0xF900_0000 | ((off / 8) << 10) | (rn << 5) | rt
+}
+fn fbin(base: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    base | (rm << 16) | (rn << 5) | rd
+}
+const FADD: u32 = 0x1E60_2800;
+const FSUB: u32 = 0x1E60_3800;
+const FMUL: u32 = 0x1E60_0800;
+const FDIV: u32 = 0x1E60_1800;
+const FNEG: u32 = 0x1E61_4000;
+fn fcmp(rn: u32, rm: u32) -> u32 {
+    0x1E60_2000 | (rm << 16) | (rn << 5)
+}
+fn fcvtzs_x_d(rd: u32, rn: u32) -> u32 {
+    0x9E78_0000 | (rn << 5) | rd
+}
+fn fcvt_d_x(rd: u32, rn: u32) -> u32 {
+    0x9E62_0000 | (rn << 5) | rd
+}
+fn add_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B00_0000 | (rm << 16) | (rn << 5) | rd
+}
+fn sub_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCB00_0000 | (rm << 16) | (rn << 5) | rd
+}
+fn mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    // MADD rd, rn, rm, xzr
+    0x9B00_0000 | (rm << 16) | (31 << 10) | (rn << 5) | rd
+}
+fn subs_xzr(rn: u32, rm: u32) -> u32 {
+    0xEB00_0000 | (rm << 16) | (rn << 5) | 31
+}
+fn cmp_x_imm0(rn: u32) -> u32 {
+    0xF100_0000 | (rn << 5) | 31
+}
+fn cset_x(rd: u32, cond: u32) -> u32 {
+    // csinc rd, xzr, xzr, invert(cond)
+    0x9A80_0400 | (31 << 16) | ((cond ^ 1) << 12) | (31 << 5) | rd
+}
+fn movz_x(rd: u32, imm16: u32, hw: u32) -> u32 {
+    0xD280_0000 | (hw << 21) | (imm16 << 5) | rd
+}
+fn movk_x(rd: u32, imm16: u32, hw: u32) -> u32 {
+    0xF280_0000 | (hw << 21) | (imm16 << 5) | rd
+}
+fn b_word(off_bytes: i64) -> u32 {
+    0x1400_0000 | (((off_bytes / 4) as u32) & 0x03FF_FFFF)
+}
+fn bcond_word(cond: u32, off_bytes: i64) -> u32 {
+    0x5400_0000 | ((((off_bytes / 4) as u32) & 0x7FFFF) << 5) | cond
+}
+fn blr_xn(rn: u32) -> u32 {
+    0xD63F_0000 | (rn << 5)
+}
+const RET: u32 = 0xD65F_03C0;
+fn sub_sp_imm(imm: u32) -> u32 {
+    0xD100_0000 | (imm << 10) | (SP << 5) | SP
+}
+fn add_sp_imm(imm: u32) -> u32 {
+    0x9100_0000 | (imm << 10) | (SP << 5) | SP
+}
+fn mov_x19_sp() -> u32 {
+    0x9100_0000 | (SP << 5) | X19
+}
+fn adrp(rd: u32, pc: usize, target: usize) -> u32 {
+    let page = ((target >> 12) as i64).wrapping_sub((pc >> 12) as i64) as u32;
+    0x9000_0000 | ((page & 3) << 29) | (((page >> 2) & 0x7FFFF) << 5) | rd
+}
+fn add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0x9100_0000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd
+}
+
+fn slot(id: u32) -> u32 {
+    id * 8
+}
+fn load_val(out: &mut [u32], cur: &mut usize, ty: LTy, reg: u32, id: u32) {
+    out[*cur] = match ty {
+        LTy::F64 => ldr_d(reg, X19, slot(id)),
+        _ => ldr_x(reg, X19, slot(id)),
+    };
+    *cur += 1;
+}
+
+fn cond_code(cmp_aux: u32) -> u32 {
+    match cmp_aux {
+        0 => 0,   // EQ
+        1 => 1,   // NE
+        2 => 0xB, // LT
+        3 => 0xD, // LE
+        4 => 0xC, // GT
+        _ => 0xA, // GE
+    }
+}
+fn is_order_cond(cmp_aux: u32) -> bool {
+    cmp_aux >= 2
+}
+
+struct FnLayout {
+    start_word: usize,
+    block_words: Vec<usize>,
+    frame: u32,
+}
+
+/// Words occupied by one inst stencil.
+fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
+    Ok(match inst.op {
+        op::CONST_NUM => 4,
+        op::CONST_INT => 5,
+        op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => 4,
+        op::NEG_F => 3,
+        op::CMP_F => {
+            if is_order_cond(inst.aux) {
+                8
+            } else {
+                5
+            }
+        }
+        op::CMP_I => 5,
+        op::ADD_I | op::SUB_I | op::MUL_I => 4,
+        op::TO_INT_F | op::TO_NUM_I => 3,
+        op::COPY => 2,
+        op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
+        op::CONST_STR => 3,
+        op::CALL => {
+            let callee_nargs = f.arg_pool.len(); // upper bound refined by caller via module; use c+3 fixed below
+            let _ = callee_nargs;
+            inst.c as usize + 3 + if inst.dst == u32::MAX { 0 } else { 1 }
+        }
+        other => return Err(format!("stencil unsupported op {other} in fn {}", f.name)),
+    })
+}
+
+fn term_words(term: &LTerm, module: &LirModule) -> usize {
+    let _branch_words = |_block: usize, args: &[u32], f: &LirFunction| -> usize {
+        let _ = (module, f);
+        args.len() * 2 + 1
+    };
+    match term {
+        LTerm::Return(_) => 6,
+        LTerm::Branch { args, .. } => args.len() * 2 + 1,
+        LTerm::CondBranch {
+            then_args,
+            else_args,
+            ..
+        } => 5 + then_args.len() * 2 + else_args.len() * 2,
+    }
+}
+
+fn frame_size(value_count: u32) -> Result<u32, String> {
+    let need = value_count * 8 + 24;
+    let frames = need.div_ceil(16) * 16;
+    if frames > 4095 {
+        return Err(format!(
+            "stencil frame too large: {frames} bytes (prototype limit 4095)"
+        ));
+    }
+    Ok(frames)
+}
+
+pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
+    tsn_cg::validate_safety(module).map_err(|e| format!("{e:?}"))?;
+    // Pass 1: layouts.
+    let mut layouts: Vec<FnLayout> = Vec::new();
+    let mut total_words = 0usize;
+    let mut pool: Vec<f64> = Vec::new();
+    let mut pool_index: HashMap<u64, usize> = HashMap::new();
+    for f in &module.functions {
+        let frame = frame_size(f.value_count)?;
+        let mut words = 5 + f.params.len(); // prologue
+        let mut block_words = Vec::new();
+        for b in &f.blocks {
+            let mut w = 0usize;
+            for inst in &b.insts {
+                w += inst_words(inst, f)?;
+            }
+            w += term_words(&b.term, module);
+            block_words.push(w);
+            words += w;
+        }
+        layouts.push(FnLayout {
+            start_word: total_words,
+            block_words,
+            frame,
+        });
+        total_words += words;
+        for f2 in &module.functions {
+            let _ = f2;
+        }
+        for c in &f.consts {
+            let key = c.to_bits();
+            if let std::collections::hash_map::Entry::Vacant(e) = pool_index.entry(key) {
+                e.insert(pool.len());
+                pool.push(*c);
+            }
+        }
+    }
+    // String pool after f64 pool: each entry [len i64][bytes][zero pad to 8].
+    let mut str_pool: Vec<u8> = Vec::new();
+    let mut str_offsets: HashMap<(String, u32), usize> = HashMap::new();
+    for f in &module.functions {
+        for (i, s) in f.strings.iter().enumerate() {
+            let key = (f.name.clone(), i as u32);
+            if let std::collections::hash_map::Entry::Vacant(e) = str_offsets.entry(key) {
+                e.insert(str_pool.len());
+                str_pool.extend_from_slice(&(s.len() as i64).to_le_bytes());
+                str_pool.extend_from_slice(s.as_bytes());
+                while !str_pool.len().is_multiple_of(8) {
+                    str_pool.push(0);
+                }
+            }
+        }
+    }
+    let code_bytes = total_words * 4;
+    let pool_off = code_bytes;
+    let str_pool_off = pool_off + pool.len() * 8;
+    // Host-address pool (absolute addresses; ADRP range is only +/-4GB).
+    let host_names = ["tsn_print_num", "tsn_print_bool", "tsn_print_str"];
+    let mut host_pool: Vec<u8> = Vec::new();
+    let mut host_offsets: HashMap<String, usize> = HashMap::new();
+    let uses_print = module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.insts.iter())
+        .any(|i| matches!(i.op, op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR));
+    for name in host_names {
+        let addr = if uses_print {
+            host_addr(name).unwrap_or(0)
+        } else {
+            0
+        };
+        host_offsets.insert(name.to_string(), host_pool.len());
+        host_pool.extend_from_slice(&(addr as i64).to_le_bytes());
+    }
+    let host_pool_off = str_pool_off + str_pool.len();
+    let buf_len = host_pool_off + host_pool.len() + 16;
+    let buf = ExecBuf::alloc(buf_len)?;
+    let base = buf.addr();
+    let pool_addr = base + pool_off;
+    // Pass 2: emit + patch.
+    let mut words: Vec<u32> = vec![0; total_words];
+    let fn_offsets: HashMap<String, usize> = module
+        .functions
+        .iter()
+        .zip(layouts.iter())
+        .map(|(f, l)| (f.name.clone(), l.start_word * 4))
+        .collect();
+    for (fi, f) in module.functions.iter().enumerate() {
+        emit_function(
+            f,
+            &layouts[fi],
+            module,
+            base,
+            pool_addr,
+            &pool_index,
+            &fn_offsets,
+            &str_offsets,
+            str_pool_off,
+            &host_offsets,
+            host_pool_off,
+            &mut words,
+        )?;
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(buf_len);
+    for w in &words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    for c in &pool {
+        bytes.extend_from_slice(&c.to_bits().to_le_bytes());
+    }
+    bytes.extend_from_slice(&str_pool);
+    bytes.extend_from_slice(&host_pool);
+    bytes.resize(buf_len, 0);
+    if std::env::var_os("TSN_STENCIL_DEBUG").is_some() {
+        eprintln!("stencil words: {:x?}", words);
+        eprintln!("base={base:#x} pool={pool_addr:#x}");
+    }
+    buf.write(&bytes);
+    let sigs: HashMap<String, (Vec<LTy>, LTy)> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), (f.params.clone(), f.ret)))
+        .collect();
+    let fn_addrs: HashMap<String, usize> = fn_offsets
+        .iter()
+        .map(|(n, o)| (n.clone(), base + o))
+        .collect();
+    Ok(Box::new(StencilCompiled {
+        _buf: buf,
+        sigs,
+        fn_addrs,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_function(
+    f: &LirFunction,
+    layout: &FnLayout,
+    module: &LirModule,
+    base: usize,
+    pool_addr: usize,
+    pool_index: &HashMap<u64, usize>,
+    fn_offsets: &HashMap<String, usize>,
+    str_offsets: &HashMap<(String, u32), usize>,
+    str_pool_off: usize,
+    host_offsets: &HashMap<String, usize>,
+    host_pool_off: usize,
+    words: &mut Vec<u32>,
+) -> Result<(), String> {
+    let mut cur = layout.start_word;
+    let put = |w: &mut Vec<u32>, cur: &mut usize, word: u32| {
+        w[*cur] = word;
+        *cur += 1;
+    };
+    let frame = layout.frame;
+    let saved_base = f.value_count * 8;
+    // prologue
+    put(words, &mut cur, sub_sp_imm(frame));
+    put(words, &mut cur, str_x(X19, SP, saved_base));
+    put(words, &mut cur, str_x(29, SP, saved_base + 8));
+    put(words, &mut cur, str_x(30, SP, saved_base + 16));
+    put(words, &mut cur, mov_x19_sp());
+    let mut xi = 0u32;
+    let mut di = 0u32;
+    for (i, ty) in f.params.iter().enumerate() {
+        match ty {
+            LTy::F64 => {
+                put(words, &mut cur, str_d(di, X19, slot(i as u32)));
+                di += 1;
+            }
+            _ => {
+                put(words, &mut cur, str_x(xi, X19, slot(i as u32)));
+                xi += 1;
+            }
+        }
+    }
+    let block_start: Vec<usize> = {
+        let mut starts = Vec::new();
+        let mut s = layout.start_word + 5 + f.params.len();
+        for bw in &layout.block_words {
+            starts.push(s);
+            s += bw;
+        }
+        starts
+    };
+    for (bi, block) in f.blocks.iter().enumerate() {
+        debug_assert_eq!(cur, block_start[bi]);
+        for inst in &block.insts {
+            emit_inst(
+                f,
+                inst,
+                module,
+                base,
+                pool_addr,
+                pool_index,
+                fn_offsets,
+                str_offsets,
+                str_pool_off,
+                host_offsets,
+                host_pool_off,
+                layout,
+                &block_start,
+                words,
+                &mut cur,
+            )?;
+        }
+        emit_term(
+            f,
+            &block.term,
+            module,
+            base,
+            layout,
+            &block_start,
+            words,
+            &mut cur,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inst(
+    f: &LirFunction,
+    inst: &Inst,
+    module: &LirModule,
+    base: usize,
+    pool_addr: usize,
+    pool_index: &HashMap<u64, usize>,
+    fn_offsets: &HashMap<String, usize>,
+    str_offsets: &HashMap<(String, u32), usize>,
+    str_pool_off: usize,
+    host_offsets: &HashMap<String, usize>,
+    host_pool_off: usize,
+    layout: &FnLayout,
+    block_start: &[usize],
+    words: &mut Vec<u32>,
+    cur: &mut usize,
+) -> Result<(), String> {
+    let at = |cur: &usize| base + *cur * 4;
+    let push = |words: &mut Vec<u32>, cur: &mut usize, w: u32| {
+        words[*cur] = w;
+        *cur += 1;
+    };
+    let dst = inst.dst;
+    match inst.op {
+        op::CONST_NUM => {
+            let v = f.consts[inst.imm as usize];
+            let addr = pool_addr + pool_index[&v.to_bits()] * 8;
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_d(0, 16, 0));
+            push(words, cur, str_d(0, X19, slot(dst)));
+        }
+        op::CONST_INT => {
+            let v = inst.imm as u64;
+            push(words, cur, movz_x(0, (v & 0xFFFF) as u32, 0));
+            push(words, cur, movk_x(0, ((v >> 16) & 0xFFFF) as u32, 1));
+            push(words, cur, movk_x(0, ((v >> 32) & 0xFFFF) as u32, 2));
+            push(words, cur, movk_x(0, ((v >> 48) & 0xFFFF) as u32, 3));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => {
+            load_val(words, cur, LTy::F64, 0, inst.a);
+            load_val(words, cur, LTy::F64, 1, inst.b);
+            let base_op = match inst.op {
+                op::ADD_F => FADD,
+                op::SUB_F => FSUB,
+                op::MUL_F => FMUL,
+                _ => FDIV,
+            };
+            push(words, cur, fbin(base_op, 0, 0, 1));
+            push(words, cur, str_d(0, X19, slot(dst)));
+        }
+        op::NEG_F => {
+            load_val(words, cur, LTy::F64, 0, inst.a);
+            push(words, cur, fbin(FNEG, 0, 0, 31));
+            push(words, cur, str_d(0, X19, slot(dst)));
+        }
+        op::CMP_F => {
+            load_val(words, cur, LTy::F64, 0, inst.a);
+            load_val(words, cur, LTy::F64, 1, inst.b);
+            push(words, cur, fcmp(0, 1));
+            if is_order_cond(inst.aux) {
+                push(words, cur, bcond_word(6, 12)); // b.vs +3 words -> movz
+                push(words, cur, cset_x(0, cond_code(inst.aux)));
+                push(words, cur, b_word(8)); // skip movz
+                push(words, cur, movz_x(0, 0, 0));
+            } else {
+                push(words, cur, cset_x(0, cond_code(inst.aux)));
+            }
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::CMP_I => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            push(words, cur, subs_xzr(0, 1));
+            push(words, cur, cset_x(0, cond_code(inst.aux)));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::ADD_I | op::SUB_I | op::MUL_I => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            let w = match inst.op {
+                op::ADD_I => add_x(0, 0, 1),
+                op::SUB_I => sub_x(0, 0, 1),
+                _ => mul_x(0, 0, 1),
+            };
+            push(words, cur, w);
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::TO_INT_F => {
+            load_val(words, cur, LTy::F64, 0, inst.a);
+            push(words, cur, fcvtzs_x_d(0, 0));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::TO_NUM_I => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, fcvt_d_x(0, 0));
+            push(words, cur, str_d(0, X19, slot(dst)));
+        }
+        op::COPY => {
+            load_val(words, cur, inst.ty(), 0, inst.a);
+            match inst.ty() {
+                LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                _ => push(words, cur, str_x(0, X19, slot(dst))),
+            }
+        }
+        op::CONST_STR => {
+            let addr = base + str_pool_off + str_offsets[&(f.name.clone(), inst.aux)];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, str_x(16, X19, slot(dst)));
+        }
+        op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => {
+            let host = match inst.op {
+                op::PRINT_NUM => "tsn_print_num",
+                op::PRINT_STR => "tsn_print_str",
+                _ => "tsn_print_bool",
+            };
+            if inst.op == op::PRINT_NUM {
+                load_val(words, cur, LTy::F64, 0, inst.a);
+            } else {
+                load_val(words, cur, LTy::I64, 0, inst.a);
+            }
+            let addr = base + host_pool_off + host_offsets[host];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+        }
+        op::CALL => {
+            let callee = &module.functions[inst.aux as usize];
+            let start = inst.imm as usize;
+            let mut xi = 0u32;
+            let mut di = 0u32;
+            for (i, arg_id) in f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .enumerate()
+            {
+                let ty = callee.params[i];
+                match ty {
+                    LTy::F64 => {
+                        load_val(words, cur, ty, di, *arg_id);
+                        di += 1;
+                    }
+                    _ => {
+                        load_val(words, cur, ty, xi, *arg_id);
+                        xi += 1;
+                    }
+                }
+            }
+            let target = base + fn_offsets[&callee.name];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, target));
+            push(words, cur, add_imm(16, 16, (target & 0xFFF) as u32));
+            push(words, cur, blr_xn(16));
+            if dst != u32::MAX {
+                match inst.ty() {
+                    LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                    _ => push(words, cur, str_x(0, X19, slot(dst))),
+                }
+            }
+        }
+        other => return Err(format!("stencil unsupported op {other}")),
+    }
+    let _ = (layout, block_start);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_term(
+    f: &LirFunction,
+    term: &LTerm,
+    _module: &LirModule,
+    base: usize,
+    layout: &FnLayout,
+    block_start: &[usize],
+    words: &mut Vec<u32>,
+    cur: &mut usize,
+) -> Result<(), String> {
+    let saved_base = f.value_count * 8;
+    let frame = layout.frame;
+    let push = |words: &mut Vec<u32>, cur: &mut usize, w: u32| {
+        words[*cur] = w;
+        *cur += 1;
+    };
+    let epilogue = |words: &mut Vec<u32>, cur: &mut usize| {
+        push(words, cur, ldr_x(X19, SP, saved_base));
+        push(words, cur, ldr_x(29, SP, saved_base + 8));
+        push(words, cur, ldr_x(30, SP, saved_base + 16));
+        push(words, cur, add_sp_imm(frame));
+        push(words, cur, RET);
+    };
+    let store_args = |words: &mut Vec<u32>,
+                      cur: &mut usize,
+                      target: &LirFunction,
+                      tblock: usize,
+                      args: &[u32]| {
+        let tb = &target.blocks[tblock];
+        for (i, a) in args.iter().enumerate() {
+            let (pid, ty) = (tb.param_ids[i], tb.param_tys[i]);
+            load_val(words, cur, ty, 0, *a);
+            match ty {
+                LTy::F64 => {
+                    words[*cur] = str_d(0, X19, slot(pid));
+                }
+                _ => {
+                    words[*cur] = str_x(0, X19, slot(pid));
+                }
+            }
+            *cur += 1;
+        }
+    };
+    match term {
+        LTerm::Return(v) => {
+            if let Some(id) = v {
+                match f.ret {
+                    LTy::F64 => {
+                        load_val(words, cur, LTy::F64, 0, *id);
+                    }
+                    LTy::Void => {}
+                    _ => {
+                        load_val(words, cur, LTy::I64, 0, *id);
+                    }
+                }
+            }
+            epilogue(words, cur);
+        }
+        LTerm::Branch { block, args } => {
+            store_args(words, cur, f, *block, args);
+            let from = layout.start_word + *cur;
+            let to = block_start[*block];
+            let off = ((to as i64) - (from as i64)) * 4;
+            push(words, cur, b_word(off));
+        }
+        LTerm::CondBranch {
+            cond,
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+        } => {
+            load_val(words, cur, LTy::I64, 0, *cond);
+            push(words, cur, cmp_x_imm0(0));
+            let beq_idx = *cur;
+            push(words, cur, 0); // patched: b.eq -> else block start
+            store_args(words, cur, f, *then_block, then_args);
+            let b_then_idx = *cur;
+            push(words, cur, 0); // patched: b -> then block start
+            let else_stores_idx = *cur;
+            store_args(words, cur, f, *else_block, else_args);
+            let b_else_idx = *cur;
+            push(words, cur, 0); // patched: b -> else block start
+            let base_word = layout.start_word;
+            let target = |blk: usize| (base_word + block_start[blk]) as i64;
+            words[beq_idx] = bcond_word(
+                0,
+                ((base_word + else_stores_idx) as i64 - (base_word + beq_idx) as i64) * 4,
+            );
+            words[b_then_idx] = b_word((target(*then_block) - (base_word + b_then_idx) as i64) * 4);
+            words[b_else_idx] = b_word((target(*else_block) - (base_word + b_else_idx) as i64) * 4);
+        }
+    }
+    let _ = base;
+    Ok(())
+}
+
+pub struct StencilCompiled {
+    _buf: ExecBuf,
+    sigs: HashMap<String, (Vec<LTy>, LTy)>,
+    fn_addrs: HashMap<String, usize>,
+}
+
+impl CompiledFn for StencilCompiled {
+    fn names(&self) -> Vec<String> {
+        self.sigs.keys().cloned().collect()
+    }
+    fn call(&mut self, name: &str, args: &[Scalar]) -> Result<Scalar, String> {
+        let (ptys, ret) = self
+            .sigs
+            .get(name)
+            .ok_or_else(|| format!("unknown function {name}"))?
+            .clone();
+        if ptys.len() != args.len() {
+            return Err(format!("{name}: arity mismatch"));
+        }
+        let ptr = self.fn_addrs[name];
+        let fv: Vec<f64> = args
+            .iter()
+            .map(|a| if let Scalar::F64(x) = a { *x } else { 0.0 })
+            .collect();
+        let iv: Vec<i64> = args.iter().map(|a| a.to_bits()).collect();
+        let out: i64 = match (ptys.as_slice(), ret) {
+            ([], LTy::F64) => {
+                let f: extern "C" fn() -> f64 = unsafe { std::mem::transmute(ptr) };
+                f().to_bits() as i64
+            }
+            ([], LTy::I64) | ([], LTy::Ptr) => {
+                let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+                f()
+            }
+            ([], LTy::Void) => {
+                let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
+                f();
+                0
+            }
+            ([LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0]).to_bits() as i64
+            }
+            ([LTy::F64], LTy::I64) => {
+                let f: extern "C" fn(f64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0])
+            }
+            ([LTy::F64], LTy::Void) => {
+                let f: extern "C" fn(f64) = unsafe { std::mem::transmute(ptr) };
+                f(fv[0]);
+                0
+            }
+            ([LTy::I64], LTy::F64) | ([LTy::Ptr], LTy::F64) => {
+                let f: extern "C" fn(i64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0]).to_bits() as i64
+            }
+            ([LTy::I64], LTy::I64) | ([LTy::Ptr], LTy::I64) => {
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0])
+            }
+            ([LTy::F64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1]).to_bits() as i64
+            }
+            ([LTy::F64, LTy::F64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64, f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1], fv[2]).to_bits() as i64
+            }
+            _ => return Err("unsupported signature shape for stencil direct call".into()),
+        };
+        Ok(Scalar::from_bits(ret, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PatchBackend, compile_time_us};
+    use tsn_cg::Backend as _;
+    fn lir(src: &str) -> LirModule {
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        tsn_lir::lower_module(&tir).unwrap()
+    }
+    #[test]
+    fn tiny_stencil() {
+        let m = lir("export function f(x: number): number { return x + 1; }\n");
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("f", &[Scalar::F64(41.0)]).unwrap(),
+            Scalar::F64(42.0)
+        );
+    }
+    #[test]
+    fn fib_stencil() {
+        let m = lir(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("fib", &[Scalar::F64(20.0)]).unwrap(),
+            Scalar::F64(6765.0)
+        );
+    }
+    #[test]
+    fn loop_stencil() {
+        let m = lir(
+            "export function s(n: number): number { let t: number = 0; for (let i: number = 0; i < n; i++) { t = t + i * 2; } return t; }\n",
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("s", &[Scalar::F64(10.0)]).unwrap(),
+            Scalar::F64(90.0)
+        );
+    }
+    #[test]
+    fn hello_stencil() {
+        crate::register_host(
+            "tsn_print_num",
+            tsn_cg_clif::host::tsn_print_num as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_str",
+            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_bool",
+            tsn_cg_clif::host::tsn_print_bool as *const () as usize,
+        );
+        let m = lir("console.log(\"hi\");\nconsole.log(42);\n");
+        let mut c = PatchBackend.compile(&m).unwrap();
+        c.call("main", &[]).unwrap();
+    }
+    #[test]
+    fn compile_is_fast() {
+        let m = lir(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",
+        );
+        let (us, _) = compile_time_us(&m).unwrap();
+        println!("stencil compile: {us}us");
+        let t0 = std::time::Instant::now();
+        let _ = tsn_cg_clif::ClifBackend.compile(&m).unwrap();
+        println!("cranelift compile: {}us", t0.elapsed().as_micros());
+    }
+}

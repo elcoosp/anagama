@@ -35,6 +35,21 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let pipeline = if args.iter().any(|a| a == "--opt") {
+        let (lir, stats) = tsn_opt::optimize_module(&pipeline.lir);
+        eprintln!(
+            "tsn: aegraph opt pure={} nodes={} cse={} rewrites={} insts {}->{}",
+            stats.pure_insts,
+            stats.nodes_added,
+            stats.cse_hits,
+            stats.rewrites,
+            stats.insts_before,
+            stats.insts_after
+        );
+        tsn_driver::Pipeline { lir, ..pipeline }
+    } else {
+        pipeline
+    };
     match cmd {
         "run" => {
             let tier = flag("--tier").unwrap_or_else(|| "t0".into());
@@ -56,6 +71,24 @@ fn main() -> ExitCode {
                     }
                     "clif" => {
                         let mut c = compile_clif(&pipeline)?;
+                        c.call("main", &[])?;
+                        Ok(())
+                    }
+                    "patch" => {
+                        tsn_cg_patch::register_host(
+                            "tsn_print_num",
+                            tsn_cg_clif::host::tsn_print_num as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_print_bool",
+                            tsn_cg_clif::host::tsn_print_bool as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_print_str",
+                            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+                        );
+                        let backend = tsn_cg_patch::PatchBackend;
+                        let mut c = tsn_cg::Backend::compile(&backend, &pipeline.lir)?;
                         c.call("main", &[])?;
                         Ok(())
                     }

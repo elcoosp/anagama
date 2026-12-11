@@ -1,6 +1,6 @@
 ---
-milestone: M0+M1
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice]
+milestone: Q1 rows 1-3 (spikes)
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -27,11 +27,13 @@ status: exit gates met locally; CI matrix (linux/windows) not yet run remotely �
 | tsn-cg-clif | Cranelift 0.138 **through LIR only**: JIT (`CraneliftCompiler` path) + object-file emit (`emit_object`); host runtime (alloc/print/concat/eq/JSON/rem) with honest no-GC labeling; JSON via shape registry host fn |
 | tsn-db | Real salsa 0.28 graph: `Source` input, tracked `syntax_module`/`interface_hash`/`placements`/`tir_module`/`lir_module`; early-cutoff test at ADR-30 hashes (body edit hash-stable, signature edit changes it) |
 | tsn-claims | `tsn explain` v0 boundary/fallback ledger (oracle row, guard rows, JSON-decode rows, host-IO rows, certificates, seal guards); LEDGER load/save/verify; doc `CLAIM(name=value)` marker scan |
-| tsn-driver | `tsn run` (tiers t0/lir/clif/both), `tsn build` (TIR+LIR text, explain, real `.o` via cranelift-object), `tsn explain`; examples: hello, fib, nbody, objects, union, dispatch, fieldaccess, arrayloop, stringbuild, jsondecode-100 |
+| tsn-driver | `tsn run` (tiers t0/lir/clif/**patch**/both, `--opt` aegraph), `tsn build` (TIR+LIR text, explain, real `.o` via cranelift-object), `tsn explain`; examples: hello, fib, nbody, objects, union, dispatch, fieldaccess, arrayloop, stringbuild, jsondecode-100 |
+| tsn-opt | **Q1 row 1 spike**: aegraph on cranelift-egraph 0.91.1 over pure LIR runs — hash-cons CSE, const folding via analysis, IEEE-sound identities only (Sub(x,0), Mul/Div by 1, Neg(Neg(x)), int identities; **no** float reassociation, **no** x+0.0 (signed-zero), **no** x*0), cost extraction, use-renaming instead of copies. GO for pure-run LIR-opt (see LEDGER). |
+| tsn-cg-patch | **Q1 row 2 prototype**: aarch64 copy-and-patch stencils through LIR (consts incl. string pool, arithmetic, float/int cmp with unordered guards, internal calls, branches, print via host registry). x86_64 stencils not yet; unsupported ops are explicit `Err`. |
 
 M0 process: `rules/RULES.md` (366 words ≤700), `rules/NOT-DOING.md` (binding,
 incl. no-JIT-D1/no-N-API/no-custom-backend/no-GC-this-session),
-`workspace-architecture.json` (full 27 envelope; 12 keep / 15 defer with reasons;
+`workspace-architecture.json` (full 27 envelope; 14 keep / 13 defer with reasons;
 deferred crates have NO directory), `STATUS.md` (this file), `LEDGER.json`
 (claims+deps+perf), docs zero-width CI check, blocking gate
 (fmt + clippy -D warnings + cargo check + lib unit tests, all-failures-reported,
@@ -45,11 +47,11 @@ serde 1.0.230; serde_json 1.0.157; postcard 1.2.0; divan 0.1.21;
 hashbrown 0.17.2 (direct; 0.16.1 also present transitively); foldhash 0.2.0;
 memchr 2.8.4; target-lexicon 0.13.6 (needed by cranelift-object 0.138 API).
 
-**Deviation (recorded, not hidden): `cranelift-egraph` is NOT in Cargo.lock.**
-Latest stable is 0.91.1, which requires cranelift-codegen 0.129.x; adding it
-forces the whole Cranelift stack off latest 0.138.1. M1 chose latest codegen for
-the real backend and deferred egraph to the pre-pinned Q1 spike row below
-(it will live in/near `tsn-opt` then). See LEDGER `measured_and_not_kept`.
+**Correction (Q1): the M1 egraph deviation was a misdiagnosis.** cranelift-egraph
+0.91.1 has *no* cranelift-codegen dependency (verified in its manifest); the
+0.129 resolution in the first scaffold came from wildcard `*` versions. It now
+resolves cleanly alongside codegen 0.138.1 in Cargo.lock (`tsn-opt` crate).
+The M1 record is corrected here and in LEDGER `measured_and_not_kept`.
 
 ## Perf baselines (actuals; losses published in LEDGER.perf.losses_published)
 
@@ -89,28 +91,37 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
   `cargo test --workspace --lib` — all pass (see Handoff log for the one
   tsn-types parse bug found and fixed during the final run).
 
+## Q1 rows landed this session
+
+1. **aegraph spike (tsn-opt)**: GO for pure-run LIR optimization. Correctness by
+   RefVm + Cranelift equivalence tests (fib, duplicate-expr, signed-zero cases).
+   Negative result recorded: the obvious float rewrites (reassociation, x+0.0,
+   x*0) are unsound; only the IEEE-safe subset is applied.
+2. **copy-and-patch prototype (tsn-cg-patch, aarch64)**: compile 4.4µs vs
+   Cranelift 55.1µs median for the fib module (~12.6×). Runtime steady-state
+   vs Cranelift not yet benched — compile-time win only, claimed as such.
+3. **dispatch microbench**: direct 134.9µs / witness-id 29.1µs / inline-existential
+   638.7µs medians (medians; work-per-iteration differs — see LEDGER caveat).
+   True indirect-call witness dispatch awaits a CALL_INDIRECT LIR op (follow-up,
+   not built this session).
+
 ## Next 3 contiguous Q1 rows (pre-pinned, not started)
 
-1. **aegraph spike on cranelift-egraph** — resolve the 0.91.1/codegen-0.129
-   unification (isolated spike crate under the deferred `tsn-opt` envelope slot):
-   lift pure LIR ops to an e-graph, run ISLE/egg rewrites, extract, and measure
-   vs the current LIR pipeline on fib/nbody. Go/no-go on aegraph for TIR-opt/LIR-opt.
-2. **copy-and-patch stencil prototype** (deferred `tsn-cg-patch` slot): one stencil
-   per LIR op shape, load-time µs-scale compile comparison vs Cranelift JIT compile
-   time per function on the bench corpus.
-3. **dispatch microbench: direct-vs-witness-vs-inline-existential** — extend the
-   `interface_dispatch` bench (currently tag-dispatch over merged union shapes) with
-   a witness-table variant and an inline-existential variant behind the same LIR;
-   record the ADR-17 exit numbers (method_calls vs direct) in LEDGER.
+1. **Forge-IR adaptability spike** (spec §8 Q1): assess whether LIR lowers to
+   Forge-IR shapes without a second IR; go/no-go for the release-candidate backend.
+2. **peregrine section-diff API design** (spec §8 Q1): design doc + minimal
+   prototype of compiler-supplied section diff for incremental relink (ADR-12);
+   no linker shipped yet.
+3. **oxide seam spec verification** (spec §8 Q1/§12): verify `NativeCompiler` seam
+   against the actual oxide repo (`docs/spec-v0.2-draft.md`); record drift.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
 
 ## Approval requests (apparatus — nothing added without approval)
 
-1. Create the Q1 aegraph spike crate (proposed: `crates/tsn-opt` spike, still inside
-   the 27-crate envelope; needs its own workspace membership + cranelift-egraph dep
-   decision). — requested, not done.
+1. ~~Create the Q1 aegraph spike crate~~ — DONE 2026-12-11 (`tsn-opt`, approved via
+   "continue"; cranelift-egraph 0.91.1 resolved alongside codegen 0.138.1).
 2. A `tools/fetch-tsgo.sh` script to fetch/verify the tsgo 7.0.2 binary per platform
    (currently: manual download, gitignored binary, version+URL recorded in LEDGER).
    — requested, not done.
@@ -129,6 +140,16 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 Q1 rows 1-3 landed (continuation session, approved by "continue"):
+  tsn-opt aegraph spike + `tsn --opt`, tsn-cg-patch aarch64 stencil prototype +
+  `tsn run --tier patch`, dispatch-variant benches. New crates: tsn-opt,
+  tsn-cg-patch (both inside the 27 envelope; workspace-architecture updated).
+  Stencil bugs found by execution tests and fixed in-session: SIMD D-register
+  load/store encodings were single-precision bases; fcvt/scvtf opcode errors;
+  CondBranch trampoline targeted block starts instead of arg-store trampolines;
+  CONST_STR loaded the length prefix as the pointer; host calls exceeded ADRP
+  ±4GB range (fixed via literal-pool indirect). Cranelift-0.138-style RW→RX
+  mprotect pattern adopted after MAP_JIT write-protect SIGBUS.
 - 2026-12-11 M0+M1 landed in one session (this commit). Crates: 12 created
   (tsn-syntax/types/seal/tir/lower/interp/lir/cg/cg-clif/db/claims/driver);
   15 deferred per workspace-architecture.json (no directories).

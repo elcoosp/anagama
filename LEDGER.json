@@ -28,7 +28,8 @@
     "foldhash": "0.2.0",
     "memchr": "2.8.4",
     "target-lexicon": "0.13.6",
-    "cranelift-egraph": "0.91.1 (latest stable; NOT in Cargo.lock: its cranelift-codegen=0.129 requirement conflicts with codegen 0.138.1 unification; deferred to Q1 aegraph spike crate, see STATUS.md)"
+    "cranelift-egraph": "0.91.1",
+    "cranelift-entity": "0.91.1"
   },
   "tsgo": {
     "version": "7.0.2",
@@ -95,6 +96,42 @@
       "value": 136.1,
       "unit": "us",
       "source": "bench:crates/tsn-driver/benches/pipeline.rs nbody_clif (20000 steps, field-by-field)"
+    },
+    {
+      "name": "stencil_compile_fib_us",
+      "value": 4.4,
+      "unit": "us median",
+      "source": "bench:crates/tsn-cg-patch/benches/compile_time.rs stencil_compile_fib"
+    },
+    {
+      "name": "cranelift_compile_fib_us",
+      "value": 55.1,
+      "unit": "us median",
+      "source": "bench:crates/tsn-cg-patch/benches/compile_time.rs cranelift_compile_fib"
+    },
+    {
+      "name": "dispatch_direct_clif_us",
+      "value": 134.9,
+      "unit": "us median (2 dispatches/iter)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs dispatch_direct_clif"
+    },
+    {
+      "name": "dispatch_witness_clif_us",
+      "value": 29.1,
+      "unit": "us median (1 dispatch/iter)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs dispatch_witness_clif"
+    },
+    {
+      "name": "dispatch_existential_clif_us",
+      "value": 638.7,
+      "unit": "us median (1 dispatch/iter + inline alloc)",
+      "source": "bench:crates/tsn-driver/benches/pipeline.rs dispatch_existential_clif"
+    },
+    {
+      "name": "aegraph_fib_semantics",
+      "value": "preserved (RefVm + Cranelift)",
+      "unit": "bool",
+      "source": "test:crates/tsn-opt/src/lib.rs aegraph_preserves_fib_semantics / aegraph_output_runs_on_cranelift"
     }
   ],
   "perf": {
@@ -131,6 +168,11 @@
     ],
     "vs_node": {
       "fib25_steady": "tsn clif 535us vs Node ~400us per fib(25) steady-state (in-process x20 elapsed 8ms) => ~1.34x Node, inside the 2x exit gate; recorded actual, not a promise"
+    },
+    "q1": {
+      "aegraph_spike": "GO for pure-run LIR optimization (CSE + IEEE-sound identities + const folding via analysis). Measured on duplicate-expr program: 13->13 insts at tiny size (renames replace copies), 49->48 on nbody example via tsn run --opt; correctness by RefVm+Cranelift equivalence tests. NO float reassociation and NO x+0.0 folding (signed-zero unsound) \u2014 recorded as the spike's main negative result.",
+      "stencil": "copy-and-patch compile 4.4us median vs Cranelift 55.1us for fib module (~12.6x faster load compile, aarch64, subset only). Stencil runtime not yet benched vs Cranelift steady state.",
+      "dispatch": "TS-level models behind same LIR: direct 134.9us (2 dispatches/iter), witness-id 29.1us (1/iter), inline-existential 638.7us (1/iter + per-iter inline alloc). Iteration work differs \u2014 do not read as pure dispatch overhead ratio. True indirect-call witness awaits CALL_INDIRECT LIR op (follow-up)."
     }
   },
   "compile_time": {
@@ -158,8 +200,8 @@
       "outcome": "rejected; batched single tsgo invocation (10.4s)"
     },
     {
-      "item": "cranelift-egraph 0.91.1 in tsn-cg-clif deps",
-      "outcome": "rejected for M1: forces cranelift-codegen 0.129 unification vs latest 0.138.1; deferred to Q1 spike"
+      "item": "M1 claim that cranelift-egraph conflicts with codegen 0.138",
+      "outcome": "CORRECTED in Q1: egraph 0.91.1 has no codegen dep; the 0.129 resolution was an artifact of wildcard '*' versions. Coexists with 0.138.1 in Cargo.lock."
     }
   ]
 }
