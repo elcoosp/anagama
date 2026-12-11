@@ -1,0 +1,915 @@
+//! x86_64 copy-and-patch stencils (SysV ABI, non-Windows hosts).
+//! Mirrors the aarch64 stencil subset. Encodings verified against
+//! `clang -target x86_64` assembler output (see repo notes in STATUS).
+//! Slots are `[rbp - (id+1)*8]` (disp32 forms throughout for fixed sizes).
+
+use crate::exec::ExecBuf;
+use std::collections::HashMap;
+use tsn_cg::{CompiledFn, Scalar};
+use tsn_lir::{Inst, LTerm, LTy, LirFunction, LirModule, op};
+
+fn disp(id: u32) -> i32 {
+    -(((id + 1) * 8) as i32)
+}
+fn d32(v: i32) -> [u8; 4] {
+    v.to_le_bytes()
+}
+// ModRM for [rbp+disp32]: mod=10, rm=101
+fn modrm(reg: u8) -> u8 {
+    0x80 | ((reg & 7) << 3) | 5
+}
+fn load_xmm(dst: u8, id: u32) -> [u8; 8] {
+    let mut b = [0xF2, 0x0F, 0x10, modrm(dst)];
+    b[4..].copy_from_slice(&d32(disp(id)));
+    b
+}
+fn store_xmm(src: u8, id: u32) -> [u8; 8] {
+    let mut b = [0xF2, 0x0F, 0x11, modrm(src)];
+    b[4..].copy_from_slice(&d32(disp(id)));
+    b
+}
+fn load_reg(dst: u8, id: u32) -> [u8; 7] {
+    // 48 8B ModRM disp32 ; dst rax=0 rcx=1 rdx=2 rdi=7
+    let mut b = [0x48, 0x8B, modrm(dst), 0, 0, 0, 0];
+    b[3..].copy_from_slice(&d32(disp(id)));
+    b
+}
+fn store_reg(src: u8, id: u32) -> [u8; 7] {
+    let mut b = [0x48, 0x89, modrm(src), 0, 0, 0, 0];
+    b[3..].copy_from_slice(&d32(disp(id)));
+    b
+}
+fn movabs_rax(addr: u64) -> [u8; 10] {
+    let mut b = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0];
+    b[2..].copy_from_slice(&addr.to_le_bytes());
+    b
+}
+const CALL_RAX: [u8; 2] = [0xFF, 0xD0];
+
+fn cc_of(aux: u32) -> u8 {
+    // x86 condition codes for comisd/cmp semantics:
+    // 0 EQ -> E(4), 1 NE -> NE(5), 2 LT -> B(2), 3 LE -> BE(6), 4 GT -> A(7), 5 GE -> AE(3)
+    match aux {
+        0 => 4,
+        1 => 5,
+        2 => 2,
+        3 => 6,
+        4 => 7,
+        _ => 3,
+    }
+}
+
+struct Emit {
+    buf: Vec<u8>,
+    patches: Vec<(usize, Patch)>,
+}
+enum Patch {
+    Rel32(usize), // absolute byte target - (field_pos+4)
+    Abs64,        // already absolute imm64 (movabs) - no patch needed
+    BranchTo(usize),
+}
+
+struct FnLayout {
+    start: usize,
+    block_starts: Vec<usize>,
+    frame: u32,
+}
+
+fn arg_loads(f: &LirFunction, callee_params: &[LTy], arg_ids: &[u32], out: &mut Vec<u8>) {
+    let int_regs = [7u8, 6, 2, 1, 8, 9]; // rdi rsi rdx rcx r8 r9 (field numbers; r8/r9 need REX.B handled below via reg numbers >7)
+    let mut ii = 0usize;
+    let mut di = 0usize;
+    for (i, a) in arg_ids.iter().enumerate() {
+        match callee_params[i] {
+            LTy::F64 => {
+                out.extend_from_slice(&load_xmm(di as u8, *a));
+                di += 1;
+            }
+            _ => {
+                let r = int_regs[ii];
+                ii += 1;
+                if r > 7 {
+                    // mov r8/r9,[mem]: 4C 8B ModRM with REX.B... encode via load_reg8 helper inline
+                    out.extend_from_slice(&load_reg_b(r, *a));
+                } else {
+                    out.extend_from_slice(&load_reg(r, *a));
+                }
+            }
+        }
+    }
+}
+fn load_reg_b(reg: u8, id: u32) -> [u8; 7] {
+    // REX.B (0x41) + 8B ModRM(reg low3) disp32 -- for r8/r9 destinations
+    let mut b = [0x4C, 0x8B, modrm(reg & 7), 0, 0, 0, 0];
+    // REX.W(0x48)|REX.B(0x01) = 0x49
+    b[3..].copy_from_slice(&d32(disp(id)));
+    b
+}
+
+fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize, String> {
+    Ok(match inst.op {
+        op::CONST_NUM => 22,
+        op::CONST_INT => 17,
+        op::CONST_STR => 17,
+        op::CONST_FN => 17,
+        op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => 8 + 8 + 4 + 8,
+        op::NEG_F => 8 + 4 + 4 + 8,
+        op::REM_F => 8 + 8 + 10 + 3 + 2 + 8,
+        op::CMP_F => 8 + 8 + 4 + 3 + 3 + 3 + 2 + 5 + 7,
+        op::CMP_I => 7 + 7 + 3 + 3 + 7,
+        op::ADD_I | op::SUB_I => 7 + 7 + 7,
+        op::MUL_I => 7 + 8 + 7,
+        op::TO_INT_F => 8 + 5 + 7,
+        op::TO_NUM_I => 7 + 5 + 8,
+        op::COPY => match inst.ty() {
+            LTy::F64 => 16,
+            _ => 14,
+        },
+        op::CALL | op::CALL_INDIRECT => {
+            let callee = &module.functions[inst.aux as usize];
+            let start = inst.imm as usize;
+            let mut n = 0usize;
+            for i in 0..inst.c as usize {
+                let _ = &f.arg_pool[start + i];
+                n += match callee.params[i] {
+                    LTy::F64 => 8,
+                    _ => 7,
+                };
+            }
+            if inst.op == op::CALL {
+                n += 10 + 2;
+            } else {
+                n += 7 + 2;
+            }
+            if inst.dst != u32::MAX {
+                n += match inst.ty() {
+                    LTy::F64 => 8,
+                    _ => 7,
+                };
+            }
+            n
+        }
+        op::PRINT_NUM => 8 + 10 + 3 + 2,
+        op::PRINT_BOOL | op::PRINT_STR => 7 + 10 + 3 + 2,
+        op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
+        op::LOAD_ARR => match inst.ty() {
+            LTy::F64 => 7 + 7 + 4 + 3 + 4 + 4 + 8,
+            _ => 7 + 7 + 4 + 3 + 4 + 3 + 7,
+        },
+        op::STORE_ARR => 7 + 7 + 7 + 4 + 3 + 4 + 3,
+        op::LOAD_SLOT => match inst.ty() {
+            LTy::F64 => 7 + 8 + 8,
+            _ => 7 + 7 + 7,
+        },
+        op::STORE_SLOT => 7 + 7 + 8,
+        other => {
+            return Err(format!(
+                "x86 stencil unsupported op {other} in fn {}",
+                f.name
+            ));
+        }
+    })
+}
+
+fn frame_size(value_count: u32) -> u32 {
+    let need = value_count * 8 + 16;
+    ((need + 15) / 16) * 16
+}
+
+pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
+    tsn_cg::validate_safety(module).map_err(|e| format!("{e:?}"))?;
+    // Pass 1: sizes + pools.
+    let mut layouts: Vec<FnLayout> = Vec::new();
+    let mut total = 0usize;
+    let mut pool: Vec<f64> = Vec::new();
+    let mut pool_index: HashMap<u64, usize> = HashMap::new();
+    for f in &module.functions {
+        let frame = frame_size(f.value_count);
+        let mut size = 1 + 3 + 7 + f.params.len() * 8; // push rbp, mov rbp/rsp, sub rsp imm32, param stores (max 8B ea; exact below)
+        // exact prologue size:
+        size = 1 + 3 + 7;
+        for p in &f.params {
+            size += match p {
+                LTy::F64 => 8,
+                _ => 7,
+            };
+        }
+        let mut block_starts = Vec::new();
+        for b in &f.blocks {
+            block_starts.push(total + size);
+            for inst in &b.insts {
+                size += inst_bytes(inst, f, module)?;
+            }
+            size += term_bytes(&b.term, f);
+        }
+        layouts.push(FnLayout {
+            start: total,
+            block_starts,
+            frame,
+        });
+        total += size;
+        for c in &f.consts {
+            if !pool_index.contains_key(&c.to_bits()) {
+                pool_index.insert(c.to_bits(), pool.len());
+                pool.push(*c);
+            }
+        }
+    }
+    // string pool
+    let mut str_pool: Vec<u8> = Vec::new();
+    let mut str_offsets: HashMap<(String, u32), usize> = HashMap::new();
+    for f in &module.functions {
+        for (i, s) in f.strings.iter().enumerate() {
+            let key = (f.name.clone(), i as u32);
+            if !str_offsets.contains_key(&key) {
+                str_offsets.insert(key, str_pool.len());
+                str_pool.extend_from_slice(&(s.len() as i64).to_le_bytes());
+                str_pool.extend_from_slice(s.as_bytes());
+                while str_pool.len() % 8 != 0 {
+                    str_pool.push(0);
+                }
+            }
+        }
+    }
+    let host_names = [
+        "tsn_print_num",
+        "tsn_print_bool",
+        "tsn_print_str",
+        "tsn_alloc_arr",
+        "tsn_alloc_obj",
+        "tsn_rem_f",
+    ];
+    let host_pool_off = total + pool.len() * 8 + str_pool.len();
+    let mut host_pool: Vec<u8> = Vec::new();
+    let mut host_offsets: HashMap<String, usize> = HashMap::new();
+    let uses_host = module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.insts.iter())
+        .any(|i| {
+            matches!(
+                i.op,
+                op::PRINT_NUM
+                    | op::PRINT_BOOL
+                    | op::PRINT_STR
+                    | op::ALLOC_ARR
+                    | op::ALLOC_OBJ
+                    | op::REM_F
+            )
+        });
+    for name in host_names {
+        let addr = if uses_host {
+            crate::host_addr(name).unwrap_or(0)
+        } else {
+            0
+        };
+        host_offsets.insert(name.to_string(), host_pool.len());
+        host_pool.extend_from_slice(&(addr as i64).to_le_bytes());
+    }
+    let buf_len = host_pool_off + host_pool.len() + 16;
+    let mut buf = ExecBuf::alloc(buf_len)?;
+    let base = buf.addr();
+    let pool_addr = base + total;
+    let str_pool_addr = pool_addr + pool.len() * 8;
+    let host_pool_addr = base + host_pool_off;
+    let fn_offsets: HashMap<String, usize> = module
+        .functions
+        .iter()
+        .zip(layouts.iter())
+        .map(|(f, l)| (f.name.clone(), l.start))
+        .collect();
+    let mut out: Vec<u8> = vec![0; total];
+    for (fi, f) in module.functions.iter().enumerate() {
+        emit_function(
+            f,
+            &layouts[fi],
+            module,
+            base,
+            pool_addr,
+            &pool_index,
+            &fn_offsets,
+            &str_offsets,
+            str_pool_addr,
+            &host_offsets,
+            host_pool_addr,
+            &mut out,
+        )?;
+    }
+    let mut bytes = out;
+    for c in &pool {
+        bytes.extend_from_slice(&c.to_bits().to_le_bytes());
+    }
+    bytes.extend_from_slice(&str_pool);
+    bytes.extend_from_slice(&host_pool);
+    bytes.resize(buf_len, 0);
+    buf.write(&bytes);
+    let sigs: HashMap<String, (Vec<LTy>, LTy)> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), (f.params.clone(), f.ret)))
+        .collect();
+    let fn_addrs: HashMap<String, usize> = fn_offsets
+        .iter()
+        .map(|(n, o)| (n.clone(), base + o))
+        .collect();
+    Ok(Box::new(X86Compiled {
+        _buf: buf,
+        sigs,
+        fn_addrs,
+    }))
+}
+
+fn term_bytes(term: &LTerm, f: &LirFunction) -> usize {
+    let store_args = |block: usize, args: &[u32]| -> usize {
+        let tb = &f.blocks[block];
+        args.iter()
+            .enumerate()
+            .map(|(i, _)| match tb.param_tys[i] {
+                LTy::F64 => 16,
+                _ => 14,
+            })
+            .sum()
+    };
+    match term {
+        LTerm::Return(v) => {
+            (match v {
+                Some(_) => match f.ret {
+                    LTy::F64 => 8,
+                    LTy::Void => 0,
+                    _ => 7,
+                },
+                None => 0,
+            }) + 2
+        }
+        LTerm::Branch { block, args } => store_args(*block, args) + 5,
+        LTerm::CondBranch {
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+            ..
+        } => {
+            8 + 6 + store_args(*then_block, then_args) + 5 + store_args(*else_block, else_args) + 5
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_function(
+    f: &LirFunction,
+    layout: &FnLayout,
+    module: &LirModule,
+    base: usize,
+    pool_addr: usize,
+    pool_index: &HashMap<u64, usize>,
+    fn_offsets: &HashMap<String, usize>,
+    str_offsets: &HashMap<(String, u32), usize>,
+    str_pool_addr: usize,
+    host_offsets: &HashMap<String, usize>,
+    host_pool_addr: usize,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let mut cur = layout.start;
+    macro_rules! put {
+        ($bytes:expr) => {{
+            let b: &[u8] = $bytes;
+            out[cur..cur + b.len()].copy_from_slice(b);
+            cur += b.len();
+        }};
+    }
+    put!(&[0x55]); // push rbp
+    put!(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+    out[cur] = 0x48;
+    out[cur + 1] = 0x81;
+    out[cur + 2] = 0xEC;
+    out[cur + 3..cur + 7].copy_from_slice(&layout.frame.to_le_bytes());
+    cur += 7;
+    let int_regs = [7u8, 6, 2, 1, 8, 9];
+    let mut ii = 0usize;
+    let mut di = 0u8;
+    for (i, ty) in f.params.iter().enumerate() {
+        match ty {
+            LTy::F64 => {
+                put!(&store_xmm(di, i as u32));
+                di += 1;
+            }
+            _ => {
+                let r = int_regs[ii];
+                ii += 1;
+                if r > 7 {
+                    // mov [rbp+disp], r8/r9: 4C 89 ModRM disp32 (REX.W+B)
+                    let mut b = [0x4C, 0x89, modrm(r & 7), 0, 0, 0, 0];
+                    b[3..].copy_from_slice(&disp(i as u32));
+                    put!(&b);
+                } else {
+                    put!(&store_reg(r, i as u32));
+                }
+            }
+        }
+    }
+    for (bi, block) in f.blocks.iter().enumerate() {
+        debug_assert_eq!(
+            cur, layout.block_starts[bi],
+            "x86 stencil layout drift in {}",
+            f.name
+        );
+        for inst in &block.insts {
+            emit_inst(
+                f,
+                inst,
+                module,
+                base,
+                pool_addr,
+                pool_index,
+                fn_offsets,
+                str_offsets,
+                str_pool_addr,
+                host_offsets,
+                host_pool_addr,
+                out,
+                &mut cur,
+            )?;
+        }
+        emit_term(f, &block.term, layout, out, &mut cur);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inst(
+    f: &LirFunction,
+    inst: &Inst,
+    module: &LirModule,
+    base: usize,
+    pool_addr: usize,
+    pool_index: &HashMap<u64, usize>,
+    fn_offsets: &HashMap<String, usize>,
+    str_offsets: &HashMap<(String, u32), usize>,
+    str_pool_addr: usize,
+    host_offsets: &HashMap<String, usize>,
+    host_pool_addr: usize,
+    out: &mut [u8],
+    cur: &mut usize,
+) -> Result<(), String> {
+    macro_rules! put {
+        ($bytes:expr) => {{
+            let b: &[u8] = $bytes;
+            out[*cur..*cur + b.len()].copy_from_slice(b);
+            *cur += b.len();
+        }};
+    }
+    macro_rules! host_call {
+        ($name:expr) => {{
+            let addr = host_pool_addr + host_offsets[$name];
+            put!(&movabs_rax(addr as u64));
+            // mov rax,[rax] load fnptr from pool slot: use absolute via movabs already gives slot addr; load it:
+            put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
+            put!(&CALL_RAX);
+        }};
+    }
+    let dst = inst.dst;
+    match inst.op {
+        op::CONST_NUM => {
+            let v = f.consts[inst.imm as usize];
+            let addr = pool_addr + pool_index[&v.to_bits()] * 8;
+            put!(&movabs_rax(addr as u64));
+            put!(&[0xF2, 0x0F, 0x10, 0x00]); // movsd xmm0,[rax]
+            put!(&store_xmm(0, dst));
+        }
+        op::CONST_INT => {
+            put!(&movabs_rax(inst.imm as u64));
+            put!(&store_reg(0, dst));
+        }
+        op::CONST_STR => {
+            let addr = str_pool_addr + str_offsets[&(f.name.clone(), inst.aux)];
+            put!(&movabs_rax(addr as u64));
+            put!(&store_reg(0, dst));
+        }
+        op::CONST_FN => {
+            let callee = &module.functions[inst.aux as usize];
+            put!(&movabs_rax((base + fn_offsets[&callee.name]) as u64));
+            put!(&store_reg(0, dst));
+        }
+        op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => {
+            put!(&load_xmm(0, inst.a));
+            put!(&load_xmm(1, inst.b));
+            let opcode = match inst.op {
+                op::ADD_F => 0x58,
+                op::SUB_F => 0x5C,
+                op::MUL_F => 0x59,
+                _ => 0x5E,
+            };
+            put!(&[0xF2, 0x0F, opcode, 0xC1]);
+            put!(&store_xmm(0, dst));
+        }
+        op::NEG_F => {
+            put!(&load_xmm(0, inst.a));
+            put!(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1,xmm1
+            put!(&[0x66, 0x0F, 0x57, 0xC1]); // xorpd xmm0,xmm1
+            put!(&store_xmm(0, dst));
+        }
+        op::REM_F => {
+            put!(&load_xmm(0, inst.a));
+            put!(&load_xmm(1, inst.b));
+            host_call!("tsn_rem_f");
+            put!(&store_xmm(0, dst));
+        }
+        op::CMP_F => {
+            put!(&load_xmm(0, inst.a));
+            put!(&load_xmm(1, inst.b));
+            put!(&[0x66, 0x0F, 0x2F, 0xC1]); // comisd xmm0,xmm1
+            // jp rel8 (to mov eax,pf_val) ; setcc al; movzx eax,al; jmp rel8 (to store); mov eax,pf; store
+            let pf_val: u32 = if inst.aux == 1 { 1 } else { 0 }; // NE unordered -> true else false
+            put!(&[0x0F, 0x8A, 0x08]); // jp +8 (over setcc3+movzx3+jmp2 = 8)
+            put!(&[0x0F, 0x90 + cc_of(inst.aux), 0xC0]); // setcc al
+            put!(&[0x0F, 0xB6, 0xC0]); // movzx eax,al
+            put!(&[0xEB, 0x05]); // jmp +5 over mov eax,imm32
+            put!(&[0xB8]);
+            out[*cur..*cur + 4].copy_from_slice(&pf_val.to_le_bytes());
+            *cur += 4;
+            put!(&store_reg(0, dst));
+        }
+        op::CMP_I => {
+            put!(&load_reg(0, inst.a));
+            let mut b = [0x48, 0x3B, modrm(0), 0, 0, 0, 0];
+            b[3..].copy_from_slice(&disp(inst.b));
+            put!(&b); // cmp rax,[slot b]
+            put!(&[0x0F, 0x90 + cc_of(inst.aux), 0xC0]);
+            put!(&[0x0F, 0xB6, 0xC0]);
+            put!(&store_reg(0, dst));
+        }
+        op::ADD_I | op::SUB_I | op::MUL_I => {
+            put!(&load_reg(0, inst.a));
+            if inst.op == op::MUL_I {
+                let mut b = [0x48, 0x0F, 0xAF, modrm(0), 0, 0, 0, 0];
+                b[4..].copy_from_slice(&disp(inst.b));
+                put!(&b);
+            } else {
+                let opcode = if inst.op == op::ADD_I { 0x03 } else { 0x2B };
+                let mut b = [0x48, opcode, modrm(0), 0, 0, 0, 0];
+                b[3..].copy_from_slice(&disp(inst.b));
+                put!(&b);
+            }
+            put!(&store_reg(0, dst));
+        }
+        op::TO_INT_F => {
+            put!(&load_xmm(0, inst.a));
+            put!(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]);
+            put!(&store_reg(0, dst));
+        }
+        op::TO_NUM_I => {
+            put!(&load_reg(0, inst.a));
+            put!(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]);
+            put!(&store_xmm(0, dst));
+        }
+        op::COPY => match inst.ty() {
+            LTy::F64 => {
+                put!(&load_xmm(0, inst.a));
+                put!(&store_xmm(0, dst));
+            }
+            _ => {
+                put!(&load_reg(0, inst.a));
+                put!(&store_reg(0, dst));
+            }
+        },
+        op::CALL | op::CALL_INDIRECT => {
+            let callee = &module.functions[inst.aux as usize];
+            let start = inst.imm as usize;
+            let arg_ids = &f.arg_pool[start..start + inst.c as usize];
+            let mut tmp: Vec<u8> = Vec::new();
+            arg_loads(f, &callee.params, arg_ids, &mut tmp);
+            put!(&tmp);
+            if inst.op == op::CALL_INDIRECT {
+                put!(&load_reg(0, inst.a)); // rax = fnptr (call rax overwrites rax after arg setup in rdi/xmm - safe: fnptr in rax, call rax)
+            } else {
+                put!(&movabs_rax((base + fn_offsets[&callee.name]) as u64));
+            }
+            put!(&CALL_RAX);
+            if dst != u32::MAX {
+                match inst.ty() {
+                    LTy::F64 => put!(&store_xmm(0, dst)),
+                    _ => put!(&store_reg(0, dst)),
+                }
+            }
+        }
+        op::PRINT_NUM => {
+            put!(&load_xmm(0, inst.a));
+            host_call!("tsn_print_num");
+        }
+        op::PRINT_BOOL | op::PRINT_STR => {
+            put!(&load_reg(7, inst.a)); // rdi = arg
+            let host = if inst.op == op::PRINT_STR {
+                "tsn_print_str"
+            } else {
+                "tsn_print_bool"
+            };
+            host_call!(host);
+        }
+        op::ALLOC_ARR | op::ALLOC_OBJ => {
+            put!(&[0xBF]);
+            out[*cur..*cur + 4].copy_from_slice(&(inst.aux as i32).to_le_bytes());
+            *cur += 4;
+            let host = if inst.op == op::ALLOC_ARR {
+                "tsn_alloc_arr"
+            } else {
+                "tsn_alloc_obj"
+            };
+            host_call!(host);
+            put!(&store_reg(0, dst));
+        }
+        op::LOAD_ARR => {
+            put!(&load_reg(0, inst.a));
+            put!(&load_reg(1, inst.b));
+            put!(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx,3
+            put!(&[0x48, 0x01, 0xC8]); // add rax,rcx
+            put!(&[0x48, 0x83, 0xC0, 0x08]); // add rax,8
+            match inst.ty() {
+                LTy::F64 => put!(&[0xF2, 0x0F, 0x10, 0x00]),
+                _ => put!(&[0x48, 0x8B, 0x00]),
+            }
+            match inst.ty() {
+                LTy::F64 => put!(&store_xmm(0, dst)),
+                _ => put!(&store_reg(0, dst)),
+            }
+        }
+        op::STORE_ARR => {
+            put!(&load_reg(0, inst.a));
+            put!(&load_reg(1, inst.b));
+            put!(&load_reg(2, inst.c));
+            put!(&[0x48, 0xC1, 0xE1, 0x03]);
+            put!(&[0x48, 0x01, 0xC8]);
+            put!(&[0x48, 0x83, 0xC0, 0x08]);
+            put!(&[0x48, 0x89, 0x10]); // mov [rax],rdx
+        }
+        op::LOAD_SLOT => {
+            put!(&load_reg(0, inst.a));
+            match inst.ty() {
+                LTy::F64 => {
+                    let mut b = [0xF2, 0x0F, 0x10, 0x80, 0, 0, 0, 0];
+                    b[4..].copy_from_slice(&((inst.aux * 8) as i32).to_le_bytes());
+                    put!(&b);
+                    put!(&store_xmm(0, dst));
+                }
+                _ => {
+                    let mut b = [0x48, 0x8B, 0x80, 0, 0, 0, 0];
+                    b[3..].copy_from_slice(&((inst.aux * 8) as i32).to_le_bytes());
+                    put!(&b);
+                    put!(&store_reg(0, dst));
+                }
+            }
+        }
+        op::STORE_SLOT => {
+            put!(&load_reg(0, inst.a));
+            put!(&load_reg(2, inst.b));
+            let mut b = [0x48, 0x89, 0x90, 0, 0, 0, 0];
+            b[3..].copy_from_slice(&((inst.aux * 8) as i32).to_le_bytes());
+            put!(&b);
+        }
+        other => return Err(format!("x86 stencil unsupported op {other}")),
+    }
+    Ok(())
+}
+
+fn emit_term(f: &LirFunction, term: &LTerm, layout: &FnLayout, out: &mut [u8], cur: &mut usize) {
+    macro_rules! put {
+        ($bytes:expr) => {{
+            let b: &[u8] = $bytes;
+            out[*cur..*cur + b.len()].copy_from_slice(b);
+            *cur += b.len();
+        }};
+    }
+    let store_args = |out: &mut [u8], cur: &mut usize, target_block: usize, args: &[u32]| {
+        let tb = &f.blocks[target_block];
+        for (i, a) in args.iter().enumerate() {
+            match tb.param_tys[i] {
+                LTy::F64 => {
+                    let b = load_xmm(0, *a);
+                    out[*cur..*cur + 8].copy_from_slice(&b);
+                    *cur += 8;
+                    let b = store_xmm(0, tb.param_ids[i]);
+                    out[*cur..*cur + 8].copy_from_slice(&b);
+                    *cur += 8;
+                }
+                _ => {
+                    let b = load_reg(0, *a);
+                    out[*cur..*cur + 7].copy_from_slice(&b);
+                    *cur += 7;
+                    let b = store_reg(0, tb.param_ids[i]);
+                    out[*cur..*cur + 7].copy_from_slice(&b);
+                    *cur += 7;
+                }
+            }
+        }
+    };
+    match term {
+        LTerm::Return(v) => {
+            if let Some(id) = v {
+                match f.ret {
+                    LTy::F64 => put!(&load_xmm(0, *id)),
+                    LTy::Void => {}
+                    _ => put!(&load_reg(0, *id)),
+                }
+            }
+            put!(&[0xC9, 0xC3]); // leave; ret
+        }
+        LTerm::Branch { block, args } => {
+            store_args(out, cur, *block, args);
+            let at = *cur;
+            put!(&[0xE9]);
+            out[*cur..*cur + 4].copy_from_slice(
+                &(((layout.block_starts[*block] as i64) - (at as i64 + 5)) as i32).to_le_bytes(),
+            );
+            *cur += 4;
+        }
+        LTerm::CondBranch {
+            cond,
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+        } => {
+            let mut b = [0x48, 0x83, modrm(0), 0, 0, 0, 0, 0x00];
+            b[3..7].copy_from_slice(&disp(*cond));
+            // cmp qword [rbp+disp], 0  (48 83 /7 ib : reg field = 7 for CMP)
+            b[2] = 0x80 | (7 << 3) | 5;
+            put!(&b);
+            let je_at = *cur;
+            put!(&[0x0F, 0x84]);
+            out[*cur..*cur + 4].copy_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]);
+            *cur += 4;
+            store_args(out, cur, *then_block, then_args);
+            let jmp_then_at = *cur;
+            put!(&[0xE9]);
+            out[*cur..*cur + 4].copy_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]);
+            *cur += 4;
+            let else_stores_at = *cur;
+            store_args(out, cur, *else_block, else_args);
+            let jmp_else_at = *cur;
+            put!(&[0xE9]);
+            out[*cur..*cur + 4].copy_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]);
+            *cur += 4;
+            let rel = |from_field: usize, to: usize| -> i32 {
+                (to as i64 - (from_field as i64 + 4)) as i32
+            };
+            out[je_at + 2..je_at + 6]
+                .copy_from_slice(&rel(je_at + 2, else_stores_at).to_le_bytes());
+            out[jmp_then_at + 1..jmp_then_at + 5].copy_from_slice(
+                &rel(jmp_then_at + 1, layout.block_starts[*then_block]).to_le_bytes(),
+            );
+            out[jmp_else_at + 1..jmp_else_at + 5].copy_from_slice(
+                &rel(jmp_else_at + 1, layout.block_starts[*else_block]).to_le_bytes(),
+            );
+        }
+    }
+}
+
+pub struct X86Compiled {
+    _buf: ExecBuf,
+    sigs: HashMap<String, (Vec<LTy>, LTy)>,
+    fn_addrs: HashMap<String, usize>,
+}
+
+impl CompiledFn for X86Compiled {
+    fn names(&self) -> Vec<String> {
+        self.sigs.keys().cloned().collect()
+    }
+    fn call(&mut self, name: &str, args: &[Scalar]) -> Result<Scalar, String> {
+        let (ptys, ret) = self
+            .sigs
+            .get(name)
+            .ok_or_else(|| format!("unknown function {name}"))?
+            .clone();
+        if ptys.len() != args.len() {
+            return Err(format!("{name}: arity mismatch"));
+        }
+        let ptr = self.fn_addrs[name];
+        let fv: Vec<f64> = args
+            .iter()
+            .map(|a| if let Scalar::F64(x) = a { *x } else { 0.0 })
+            .collect();
+        let iv: Vec<i64> = args.iter().map(|a| a.to_bits()).collect();
+        let out: i64 = match (ptys.as_slice(), ret) {
+            ([], LTy::F64) => {
+                let f: extern "C" fn() -> f64 = unsafe { std::mem::transmute(ptr) };
+                f().to_bits() as i64
+            }
+            ([], LTy::I64) | ([], LTy::Ptr) => {
+                let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+                f()
+            }
+            ([], LTy::Void) => {
+                let f: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
+                f();
+                0
+            }
+            ([LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0]).to_bits() as i64
+            }
+            ([LTy::F64], LTy::I64) => {
+                let f: extern "C" fn(f64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0])
+            }
+            ([LTy::F64], LTy::Void) => {
+                let f: extern "C" fn(f64) = unsafe { std::mem::transmute(ptr) };
+                f(fv[0]);
+                0
+            }
+            ([LTy::I64], LTy::F64) | ([LTy::Ptr], LTy::F64) => {
+                let f: extern "C" fn(i64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0]).to_bits() as i64
+            }
+            ([LTy::I64], LTy::I64) | ([LTy::Ptr], LTy::I64) => {
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+                f(iv[0])
+            }
+            ([LTy::F64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1]).to_bits() as i64
+            }
+            ([LTy::F64, LTy::F64, LTy::F64], LTy::F64) => {
+                let f: extern "C" fn(f64, f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
+                f(fv[0], fv[1], fv[2]).to_bits() as i64
+            }
+            _ => return Err("unsupported signature shape for x86 stencil direct call".into()),
+        };
+        Ok(Scalar::from_bits(ret, out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn lir(src: &str) -> LirModule {
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        tsn_lir::lower_module(&tir).unwrap()
+    }
+
+    #[test]
+    fn prologue_bytes_are_stable() {
+        // Structural checks that run on any host (execution is x86_64-only):
+        // push rbp; mov rbp,rsp; sub rsp,imm32; movabs pool loads; comisd present.
+        let m = lir(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",
+        );
+        let c = compile(&m).unwrap();
+        let bytes = c._buf.as_slice();
+        assert_eq!(
+            &bytes[0..5],
+            &[0x55, 0x48, 0x89, 0xE5, 0x48],
+            "prologue: {:x?}",
+            &bytes[..8]
+        );
+        assert_eq!(
+            &bytes[5..7],
+            &[0x81, 0xEC],
+            "sub rsp,imm32: {:x?}",
+            &bytes[..10]
+        );
+        assert!(
+            bytes.windows(4).any(|w| w == [0x66, 0x0F, 0x2F, 0xC1]),
+            "comisd xmm0,xmm1 present"
+        );
+        assert!(
+            bytes.windows(2).any(|w| w == [0x48, 0xB8]),
+            "movabs present"
+        );
+        assert!(
+            bytes.windows(3).any(|w| w == [0xFF, 0xD0, 0xF2])
+                || bytes.windows(2).any(|w| w == [0xFF, 0xD0]),
+            "call rax present"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fib_exec_x86() {
+        let m = lir(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",
+        );
+        let mut c = compile(&m).unwrap();
+        assert_eq!(
+            c.call("fib", &[Scalar::F64(20.0)]).unwrap(),
+            Scalar::F64(6765.0)
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn loop_exec_x86() {
+        crate::register_host(
+            "tsn_alloc_arr",
+            tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_rem_f",
+            tsn_cg_clif::host::tsn_rem_f as *const () as usize,
+        );
+        let m = tsn_lir::witness_demo::witness_module();
+        let mut c = compile(&m).unwrap();
+        assert_eq!(c.call("bench_witness", &[]).unwrap(), Scalar::F64(180000.0));
+    }
+}

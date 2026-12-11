@@ -219,16 +219,34 @@
       "source": "test:crates/tsn-npm/src/lib.rs (5 tests)"
     },
     {
-      "name": "d0_broadened_cases",
-      "value": "12/12 D0-vs-Node cases (incl. shape transitions, divergent adds, string index)",
-      "unit": "cases",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
-    },
-    {
       "name": "wasm32_wasip1_check",
       "value": "15/17 workspace crates cargo-check OK; tsn-cg-clif + tsn-driver excluded (JIT/native-only)",
       "unit": "crates",
       "source": "manual:docs/wasm-check recorded in STATUS (rustup target wasm32-wasip1, rustc 1.100.1)"
+    },
+    {
+      "name": "d0_closures_vs_node",
+      "value": "5/5 closure cases identical (adder, counter, nested, fn-value, object capture)",
+      "unit": "cases",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node (17 D0 cases total)"
+    },
+    {
+      "name": "npm_types_discovery",
+      "value": "types-field/sibling/@types all discovered in fixtures",
+      "unit": "test groups",
+      "source": "test:crates/tsn-npm/src/lib.rs types_tests::discovers_types_field_and_sibling_and_at_types"
+    },
+    {
+      "name": "x86_stencil_bytes",
+      "value": "prologue/comisd/movabs/call structural bytes verified vs clang assembler output; execution tests x86_64-only (CI)",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/stencil_x86.rs prologue_bytes_are_stable"
+    },
+    {
+      "name": "d0_broadened_cases",
+      "value": "17/17 D0-vs-Node cases (shape transitions + closures + string index)",
+      "unit": "cases",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
     }
   ],
   "perf": {

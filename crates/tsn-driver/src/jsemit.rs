@@ -65,6 +65,11 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ternary(c, a, b) => {
             format!("({} ? {} : {})", emit_expr(c), emit_expr(a), emit_expr(b))
         }
+        Expr::FnExpr { params, body } => {
+            let mut inner = String::new();
+            emit_stmts(body, 1, &mut inner);
+            format!("({}) => {{\n{inner}  }}", params.join(", "))
+        }
     }
 }
 
@@ -149,6 +154,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),
             Expr::ArrayLit(es) => es.iter().any(expr),
             Expr::Ternary(a, b, c) => expr(a) || expr(b) || expr(c),
+            Expr::FnExpr { body, .. } => body.iter().any(stmt),
             Expr::PostInc(_) => false,
             _ => false,
         }

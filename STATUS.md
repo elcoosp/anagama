@@ -1,6 +1,6 @@
 ---
-milestone: tsn-npm resolver v0 + D0 broaden + wasm32-wasi check
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check]
+milestone: D0 closures + tsn-npm types discovery + x86_64 stencils
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -181,15 +181,33 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     and tsn-driver (depends on it). tsn-cg-patch cfg-gating fixed en route.
     No CI job added for this (apparatus needs approval — see requests).
 
+## Rows landed this session
+
+16. **D0 closures**: `Value::Fn` closures with by-value capture snapshots
+    (object captures alias via Rc, so counter-through-object matches Node);
+    free-variable analysis, template functions, `MakeClosure`/`CallValue`.
+    5 new differential cases vs Node (adder, counter, nested, fn-value,
+    object capture). Sealed tier explicitly rejects FnExpr.
+17. **tsn-npm types discovery**: `types`/`typings` fields, exports `types`
+    condition, sibling `.d.ts`, `@types/<name>` (scoped name mangling),
+    `index.d.ts` fallback; `coverage_report` logs promotion attempts
+    (Ready/NoTypes/NotPromotable) — execution remains Q8.
+18. **x86_64 stencils** (tsn-cg-patch, SysV non-Windows): same LIR subset as
+    aarch64 via rbp-slot templates; encodings cross-checked against clang
+    assembler output; structural byte tests run on any host, execution tests
+    cfg(x86_64) for CI hosts. Windows ABI explicitly unsupported.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D0 closures**: function values + captured environments in D0 (decision
-   design in docs/test262-d0-decision.md), differential vs Node.
-2. **tsn-npm .d.ts discovery + promotion attempt logging** (§8 Q8 early):
-   `@types`/`types` field lookup recorded in coverage output (no promotion
-   execution yet — D-tier still skeleton).
-3. **Stencils on x86_64** (tsn-cg-patch): x86_64 stencil templates for the
-   same LIR subset; CI matrix hosts are x86_64 Linux/Windows.
+1. **D0 broaden II**: dynamic shape-add via *new* shapes per object (true
+   transitions replacing the shared-mutation skeleton model) + exceptions
+   subset (`throw`/`try`) decision.
+2. **Promotion pipeline v0** (§8 Q8 early): execute the logged Ready
+   attempts — compile a `.d.ts`-typed package through the sealed pipeline
+   and record S-fraction movement in coverage output.
+3. **Native AOT via stencil/object link** (ADR-11 T2 seed): link a
+   per-function-section object from `tsn build` with the system linker on
+   this host and run it (hello), recording binary size vs ADR-24 tiers.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -216,6 +234,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 closures/types/x86-stencil rows landed (continuation session):
+  D0 closures (by-value captures; 17/17 D0-vs-Node); tsn-npm types discovery
+  + promotion logging; x86_64 stencil backend (encodings assembler-verified,
+  execution tests CI-only on this arm64 host). Stencil bugs fixed en route:
+  branch patching double-counted start_word for non-first functions, LSL
+  imm encoding, host-pool zero-address gate.
 - 2026-12-11 resolver/D0-broaden/wasm rows landed (continuation session):
   tsn-npm resolver v0 (5 fixture groups); D0 shape transitions + string
   indexing (12/12 vs Node), closures deferred by recorded decision;

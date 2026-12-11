@@ -520,23 +520,23 @@ mod tests {
     use super::*;
     use std::fs;
 
-    struct Tree {
-        root: PathBuf,
+    pub(crate) struct Tree {
+        pub(crate) root: PathBuf,
     }
     impl Tree {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let root = std::env::temp_dir().join(format!("tsn-npm-{}-{tag}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(root.join("src")).unwrap();
             fs::write(root.join("src/main.ts"), "import x from 'pkg'").unwrap();
             Self { root }
         }
-        fn w(&self, rel: &str, content: &str) {
+        pub(crate) fn w(&self, rel: &str, content: &str) {
             let p = self.root.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(&p, content).unwrap();
         }
-        fn from(&self) -> PathBuf {
+        pub(crate) fn from(&self) -> PathBuf {
             self.root.join("src/main.ts")
         }
     }
@@ -652,5 +652,240 @@ mod tests {
         assert!(rd.path.ends_with("browser.js"), "{rd:?}");
         let rn = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
         assert!(rn.path.ends_with("node.js"), "{rn:?}");
+    }
+}
+
+// ---------------- .d.ts discovery + promotion-attempt logging (Q2) ----------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromotionAttempt {
+    /// Types found; promotion *would* be attempted by the Q8 pipeline.
+    /// v0 only logs the attempt — no promotion is executed here.
+    Ready { types: PathBuf },
+    /// No declaration file found anywhere we look.
+    NoTypes,
+    /// JSON modules and other non-JS formats are not promotable.
+    NotPromotable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverageEntry {
+    pub spec: String,
+    pub resolved: Option<Resolved>,
+    pub error: Option<String>,
+    pub types: Option<PathBuf>,
+    pub promotion: PromotionAttempt,
+}
+
+fn types_from_exports(exports: &Json, pkg_dir: &Path, pkg_path: &Path) -> Option<PathBuf> {
+    // Look for a "types" condition at the "." entry (exact key only in v0).
+    let dot = match exports {
+        Json::Object(m) => m.get(".")?,
+        _ => return None,
+    };
+    let target = resolve_target(dot, &["types".to_string()], None, pkg_path).ok()??;
+    let p = pkg_dir.join(&target);
+    if is_file(&p) { Some(p) } else { None }
+}
+
+/// Discover declaration files for a resolved package entry, in Node/@types
+/// lookup order: package.json `types`/`typings` field, exports "." types
+/// condition, sibling `.d.ts` next to the entry file, `@types/<name>` in
+/// enclosing node_modules, then `index.d.ts` at the package root.
+pub fn discover_types(r: &Resolved) -> Option<PathBuf> {
+    if r.format == Format::Json {
+        return None;
+    }
+    let pj_path = r.package_json.clone()?;
+    let pkg_dir = pj_path.parent()?.to_path_buf();
+    let v = read_json(&pj_path)?;
+    for field in ["types", "typings"] {
+        if let Some(t) = v.get(field).and_then(|x| x.as_str()) {
+            let p = pkg_dir.join(t);
+            if is_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(exports) = v.get("exports")
+        && let Some(p) = types_from_exports(exports, &pkg_dir, &pj_path)
+    {
+        return Some(p);
+    }
+    // sibling .d.ts
+    let sibling = r.path.with_extension("d.ts");
+    if is_file(&sibling) {
+        return Some(sibling);
+    }
+    // @types/<name> (scoped packages map @scope/name -> @types/scope__name)
+    if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+        let types_name = if let Some(rest) = name.strip_prefix('@') {
+            match rest.split_once('/') {
+                Some((scope, pkg)) => format!("{scope}__{pkg}"),
+                None => rest.to_string(),
+            }
+        } else {
+            name.to_string()
+        };
+        let mut dir = Some(pkg_dir.clone());
+        while let Some(d) = dir {
+            let cand = d.join(format!("../@types/{types_name}"));
+            // normalize .. segments lexically via components join is fine for existence checks
+            for entry in ["index.d.ts", "index.d.mts"] {
+                let p = cand.join(entry);
+                if is_file(&p) {
+                    return Some(p);
+                }
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    let idx = pkg_dir.join("index.d.ts");
+    if is_file(&idx) {
+        return Some(idx);
+    }
+    None
+}
+
+pub fn promotion_attempt(r: &Resolved) -> PromotionAttempt {
+    if r.format == Format::Json {
+        return PromotionAttempt::NotPromotable {
+            reason: "json module".into(),
+        };
+    }
+    match discover_types(r) {
+        Some(types) => PromotionAttempt::Ready { types },
+        None => PromotionAttempt::NoTypes,
+    }
+}
+
+/// Resolve a list of specifiers and log promotion attempts (v0: logging only).
+pub fn coverage_report(
+    specs: &[&str],
+    from_file: &Path,
+    mode: Mode,
+    custom_conditions: &[&str],
+) -> Vec<CoverageEntry> {
+    specs
+        .iter()
+        .map(
+            |spec| match resolve(spec, from_file, mode, custom_conditions) {
+                Ok(r) => {
+                    let promotion = promotion_attempt(&r);
+                    let types = match &promotion {
+                        PromotionAttempt::Ready { types } => Some(types.clone()),
+                        _ => None,
+                    };
+                    CoverageEntry {
+                        spec: (*spec).to_string(),
+                        resolved: Some(r),
+                        error: None,
+                        types,
+                        promotion,
+                    }
+                }
+                Err(e) => CoverageEntry {
+                    spec: (*spec).to_string(),
+                    resolved: None,
+                    error: Some(e.to_string()),
+                    types: None,
+                    promotion: PromotionAttempt::NoTypes,
+                },
+            },
+        )
+        .collect()
+}
+
+pub fn render_coverage(entries: &[CoverageEntry]) -> String {
+    let mut s = String::from("tsn coverage (promotion attempts are logged, not executed in v0)\n");
+    for e in entries {
+        match &e.resolved {
+            Some(r) => {
+                let promo = match &e.promotion {
+                    PromotionAttempt::Ready { types } => {
+                        format!("ready(types={})", types.display())
+                    }
+                    PromotionAttempt::NoTypes => "no-types".to_string(),
+                    PromotionAttempt::NotPromotable { reason } => {
+                        format!("not-promotable({reason})")
+                    }
+                };
+                s.push_str(&format!(
+                    "{} -> {} [{:?}] promotion={promo}\n",
+                    e.spec,
+                    r.path.display(),
+                    r.format
+                ));
+            }
+            None => s.push_str(&format!(
+                "{} -> ERROR {}\n",
+                e.spec,
+                e.error.clone().unwrap_or_default()
+            )),
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod types_tests {
+    use super::tests::Tree;
+    use super::*;
+
+    #[test]
+    fn discovers_types_field_and_sibling_and_at_types() {
+        let t = Tree::new("types");
+        // package with explicit types field
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","main":"index.js","types":"index.d.ts"}"#,
+        );
+        t.w("node_modules/pkg/index.js", "module.exports=1");
+        t.w("node_modules/pkg/index.d.ts", "declare const x: number;");
+        let r = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
+        assert_eq!(
+            promotion_attempt(&r),
+            PromotionAttempt::Ready {
+                types: t.root.join("node_modules/pkg/index.d.ts")
+            }
+        );
+
+        // sibling .d.ts only
+        let t2 = Tree::new("types2");
+        t2.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","main":"lib.js"}"#,
+        );
+        t2.w("node_modules/pkg/lib.js", "1");
+        t2.w("node_modules/pkg/lib.d.ts", "declare const y: number;");
+        let r2 = resolve("pkg", &t2.from(), Mode::Require, &[]).unwrap();
+        assert!(matches!(
+            promotion_attempt(&r2),
+            PromotionAttempt::Ready { .. }
+        ));
+
+        // @types fallback
+        let t3 = Tree::new("types3");
+        t3.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","main":"index.js"}"#,
+        );
+        t3.w("node_modules/pkg/index.js", "1");
+        t3.w(
+            "node_modules/@types/pkg/index.d.ts",
+            "declare const z: number;",
+        );
+        let r3 = resolve("pkg", &t3.from(), Mode::Require, &[]).unwrap();
+        let at_types = promotion_attempt(&r3);
+        assert!(
+            matches!(&at_types, PromotionAttempt::Ready { types } if types.ends_with("@types/pkg/index.d.ts")),
+            "{at_types:?}"
+        );
+
+        // coverage report renders all three states
+        let cov = coverage_report(&["pkg", "missing-pkg"], &t3.from(), Mode::Require, &[]);
+        let text = render_coverage(&cov);
+        assert!(text.contains("promotion=ready"), "{text}");
+        assert!(text.contains("ERROR"), "{text}");
     }
 }

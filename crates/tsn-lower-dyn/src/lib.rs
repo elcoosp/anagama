@@ -5,7 +5,7 @@
 //! NOT full ES semantics: no prototypes, getters, closures, `this`, or
 //! JSON (explicit errors, never silent wrong answers).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tsn_interp::Value;
@@ -27,6 +27,8 @@ pub enum ByteInst {
     Jump(u32),
     JumpIfFalse(u32),
     Call { func: u32, argc: u32 },
+    MakeClosure { func: u32, ncaptures: u32 },
+    CallValue { argc: u32 },
     Return,
     Print { argc: u32 },
     ArrayNew { len: u32 },
@@ -63,6 +65,8 @@ impl DynModule {
 struct Lower {
     fn_index: HashMap<String, u32>,
     shapes: Vec<Vec<String>>,
+    templates: Rc<RefCell<Vec<DynFn>>>,
+    next_template: Rc<Cell<u32>>,
     code: Vec<ByteInst>,
     locals: Vec<String>,
     loops: Vec<LoopCtx>,
@@ -122,8 +126,19 @@ impl Lower {
                 self.emit(ByteInst::ConstBool(*b));
             }
             Expr::Ident(n) => {
-                let i = self.local(n);
-                self.emit(ByteInst::LoadLocal(i));
+                if self.locals.iter().any(|x| x == n) {
+                    let i = self.local(n);
+                    self.emit(ByteInst::LoadLocal(i));
+                } else if let Some(idx) = self.fn_index.get(n).copied() {
+                    // Top-level function referenced as a value.
+                    self.emit(ByteInst::MakeClosure {
+                        func: idx,
+                        ncaptures: 0,
+                    });
+                } else {
+                    let i = self.local(n);
+                    self.emit(ByteInst::LoadLocal(i));
+                }
             }
             Expr::BinOp(op, a, b) => {
                 self.expr(a);
@@ -166,6 +181,16 @@ impl Lower {
                     }
                 }
                 if let Expr::Ident(name) = &**callee {
+                    if self.locals.iter().any(|x| x == name) {
+                        self.expr(callee);
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::CallValue {
+                            argc: args.len() as u32,
+                        });
+                        return;
+                    }
                     if let Some(idx) = self.fn_index.get(name).copied() {
                         for a in args {
                             self.expr(a);
@@ -181,9 +206,14 @@ impl Lower {
                     self.emit(ByteInst::ConstVoid);
                     return;
                 }
-                self.errors
-                    .push("D0 skeleton: method/indirect calls unsupported".into());
-                self.emit(ByteInst::ConstVoid);
+                // Generic callee expression: evaluate to a function value, call it.
+                self.expr(callee);
+                for a in args {
+                    self.expr(a);
+                }
+                self.emit(ByteInst::CallValue {
+                    argc: args.len() as u32,
+                });
             }
             Expr::Member(obj, field) => {
                 self.expr(obj);
@@ -218,6 +248,44 @@ impl Lower {
                 }
                 self.emit(ByteInst::ArrayNew {
                     len: es.len() as u32,
+                });
+            }
+            Expr::FnExpr { params, body } => {
+                let captures = free_vars(body, params, &self.fn_index);
+                let template_idx = self.next_template.get();
+                self.next_template.set(template_idx + 1);
+                let mut sub_locals: Vec<String> = params.clone();
+                sub_locals.extend(captures.iter().cloned());
+                Lower::collect_locals(body, &mut sub_locals);
+                let mut sub = Lower {
+                    fn_index: self.fn_index.clone(),
+                    shapes: self.shapes.clone(),
+                    templates: self.templates.clone(),
+                    next_template: self.next_template.clone(),
+                    code: Vec::new(),
+                    locals: sub_locals,
+                    loops: Vec::new(),
+                    errors: Vec::new(),
+                };
+                sub.stmts(body);
+                sub.emit(ByteInst::ConstVoid);
+                sub.emit(ByteInst::Return);
+                self.shapes = sub.shapes.clone();
+                self.errors.extend(sub.errors.iter().cloned());
+                let tmpl = DynFn {
+                    name: format!("__closure_{template_idx}"),
+                    params: params.clone(),
+                    locals: sub.locals.clone(),
+                    code: sub.code,
+                };
+                self.templates.borrow_mut().push(tmpl);
+                for cap in &captures {
+                    let i = self.local(cap);
+                    self.emit(ByteInst::LoadLocal(i));
+                }
+                self.emit(ByteInst::MakeClosure {
+                    func: template_idx,
+                    ncaptures: captures.len() as u32,
                 });
             }
             Expr::TypeCast(inner, _) => self.expr(inner),
@@ -379,6 +447,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let mut errors = Vec::new();
     let mut functions = Vec::new();
     let mut all_shapes: Vec<Vec<String>> = Vec::new();
+    let templates: Rc<RefCell<Vec<DynFn>>> = Rc::new(RefCell::new(Vec::new()));
+    let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
     let mut lower_one = |name: &str,
                          params: Vec<String>,
                          body: &[Stmt],
@@ -389,6 +459,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         let mut lo = Lower {
             fn_index: fn_index.clone(),
             shapes: all_shapes.clone(),
+            templates: templates.clone(),
+            next_template: next_template.clone(),
             code: Vec::new(),
             locals,
             loops: Vec::new(),
@@ -421,6 +493,134 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     } else {
         Err(errors)
     }
+}
+
+fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) -> Vec<String> {
+    let mut bound: Vec<String> = params.to_vec();
+    let mut free: Vec<String> = Vec::new();
+    fn use_name(
+        name: &str,
+        bound: &[String],
+        free: &mut Vec<String>,
+        fn_index: &HashMap<String, u32>,
+    ) {
+        if bound.iter().any(|b| b == name) {
+            return;
+        }
+        if fn_index.contains_key(name) || name == "console" || name == "JSON" {
+            return;
+        }
+        if !free.iter().any(|f| f == name) {
+            free.push(name.to_string());
+        }
+    }
+    fn walk_expr(
+        e: &Expr,
+        bound: &mut Vec<String>,
+        free: &mut Vec<String>,
+        fn_index: &HashMap<String, u32>,
+    ) {
+        match e {
+            Expr::Ident(n) => use_name(n, bound, free, fn_index),
+            Expr::BinOp(_, a, b) => {
+                walk_expr(a, bound, free, fn_index);
+                walk_expr(b, bound, free, fn_index);
+            }
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::TypeCast(a, _) => {
+                walk_expr(a, bound, free, fn_index)
+            }
+            Expr::PostInc(n) => use_name(n, bound, free, fn_index),
+            Expr::Call(c, args) => {
+                walk_expr(c, bound, free, fn_index);
+                for a in args {
+                    walk_expr(a, bound, free, fn_index);
+                }
+            }
+            Expr::Member(o, _) => walk_expr(o, bound, free, fn_index),
+            Expr::Index(o, i) => {
+                walk_expr(o, bound, free, fn_index);
+                walk_expr(i, bound, free, fn_index);
+            }
+            Expr::ObjectLit(fs) => {
+                for (_, v) in fs {
+                    walk_expr(v, bound, free, fn_index);
+                }
+            }
+            Expr::ArrayLit(es) => {
+                for e in es {
+                    walk_expr(e, bound, free, fn_index);
+                }
+            }
+            Expr::Ternary(a, b, c) => {
+                walk_expr(a, bound, free, fn_index);
+                walk_expr(b, bound, free, fn_index);
+                walk_expr(c, bound, free, fn_index);
+            }
+            Expr::FnExpr { params, body } => {
+                let inner = free_vars(body, params, fn_index);
+                for n in inner {
+                    use_name(&n, bound, free, fn_index);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(
+        stmts: &[Stmt],
+        bound: &mut Vec<String>,
+        free: &mut Vec<String>,
+        fn_index: &HashMap<String, u32>,
+    ) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl { name, init, .. } => {
+                    walk_expr(init, bound, free, fn_index);
+                    if !bound.contains(name) {
+                        bound.push(name.clone());
+                    }
+                }
+                StmtKind::Assign { target, value } => {
+                    walk_expr(value, bound, free, fn_index);
+                    match target {
+                        Expr::Ident(n) => use_name(n, bound, free, fn_index),
+                        Expr::Member(o, _) => walk_expr(o, bound, free, fn_index),
+                        Expr::Index(o, i) => {
+                            walk_expr(o, bound, free, fn_index);
+                            walk_expr(i, bound, free, fn_index);
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::ExprStmt(e) | StmtKind::Return(Some(e)) => {
+                    walk_expr(e, bound, free, fn_index)
+                }
+                StmtKind::If { cond, then, els } => {
+                    walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(then, bound, free, fn_index);
+                    walk_stmts(els, bound, free, fn_index);
+                }
+                StmtKind::While { cond, body } => {
+                    walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(body, bound, free, fn_index);
+                }
+                StmtKind::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                } => {
+                    walk_stmts(std::slice::from_ref(init.as_ref()), bound, free, fn_index);
+                    walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(body, bound, free, fn_index);
+                    walk_stmts(std::slice::from_ref(update.as_ref()), bound, free, fn_index);
+                }
+                StmtKind::Block(ss) => walk_stmts(ss, bound, free, fn_index),
+                _ => {}
+            }
+        }
+    }
+    walk_stmts(body, &mut bound, &mut free, fn_index);
+    free
 }
 
 // ---------------- D0 interpreter ----------------
@@ -546,6 +746,13 @@ impl<'m> DynVm<'m> {
         for (i, a) in args.iter().enumerate() {
             locals[i] = a.clone();
         }
+        self.exec_prepared(f, locals)
+    }
+
+    fn exec_prepared(&mut self, f: &DynFn, mut locals: Vec<Value>) -> Result<Value, String> {
+        if locals.len() < f.locals.len() {
+            locals.resize(f.locals.len(), Value::Void);
+        }
         let mut stack: Vec<Value> = Vec::new();
         let mut pc: usize = 0;
         let mut steps: u64 = 0;
@@ -592,6 +799,38 @@ impl<'m> DynVm<'m> {
                     if !truthy(&v) {
                         pc = t as usize;
                     }
+                }
+                ByteInst::MakeClosure { func, ncaptures } => {
+                    let mut caps = Vec::new();
+                    for _ in 0..ncaptures {
+                        caps.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    caps.reverse();
+                    stack.push(Value::Fn(Rc::new(tsn_interp::ClosureVal {
+                        func,
+                        captures: caps,
+                    })));
+                }
+                ByteInst::CallValue { argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self.module.functions[cl.func as usize].clone();
+                    let mut locals2: Vec<Value> = argv.clone();
+                    locals2.extend(cl.captures.iter().cloned());
+                    if self.depth > 4096 {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2);
+                    self.depth -= 1;
+                    stack.push(r?);
                 }
                 ByteInst::Call { func, argc } => {
                     let mut argv = Vec::new();

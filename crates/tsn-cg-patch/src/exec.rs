@@ -62,6 +62,10 @@ impl ExecBuf {
     pub fn addr(&self) -> usize {
         self.ptr as usize
     }
+    #[allow(dead_code)]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
     pub fn write(&self, bytes: &[u8]) {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr as *mut u8, bytes.len());

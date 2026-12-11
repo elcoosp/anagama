@@ -5,11 +5,21 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use tsn_tir::{BinOp, CmpOp, Inst, Module, Op, Terminator, Ty};
 
+/// A closure value (D0 dynamic tier; the sealed T0 never produces these).
+/// `func` indexes the DynModule function table (template body);
+/// captures are by-value snapshots taken at creation time.
+#[derive(Debug, Clone)]
+pub struct ClosureVal {
+    pub func: u32,
+    pub captures: Vec<Value>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     Num(f64),
     Bool(bool),
     Str(String),
+    Fn(Rc<ClosureVal>),
     Obj {
         shape: u32,
         fields: Rc<RefCell<Vec<Value>>>,
@@ -30,6 +40,7 @@ impl Value {
             }
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => s.clone(),
+            Value::Fn(_) => "function".into(),
             Value::Obj { .. } => "[object Object]".into(),
             Value::Arr(a) => a
                 .borrow()
@@ -45,6 +56,7 @@ impl Value {
             Value::Num(_) => "number",
             Value::Bool(_) => "boolean",
             Value::Str(_) => "string",
+            Value::Fn(_) => "function",
             Value::Obj { .. } | Value::Arr(_) => "object",
             Value::Void => "undefined",
         }

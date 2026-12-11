@@ -4,26 +4,9 @@
 
 use crate::exec::ExecBuf;
 use std::collections::HashMap;
-use std::sync::Mutex;
 
-static HOSTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-
-/// Register a host function address by name (e.g. "tsn_print_num").
-/// The driver registers tsn-cg-clif host fns before a patch compile.
-pub fn register_host(name: &str, addr: usize) {
-    HOSTS
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(name.to_string(), addr);
-}
 fn host_addr(name: &str) -> Result<usize, String> {
-    HOSTS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(name).copied())
-        .ok_or_else(|| format!("no host fn registered: {name}"))
+    crate::host_addr(name)
 }
 use tsn_cg::{CompiledFn, Scalar};
 use tsn_lir::{Inst, LTerm, LTy, LirFunction, LirModule, op};

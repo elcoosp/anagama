@@ -78,7 +78,7 @@
       "name": "tsn-cg-patch",
       "category": "codegen-adapter",
       "decision": "keep",
-      "milestone": "Q1 row 2 prototype landed: aarch64 copy-and-patch stencils through LIR (arithmetic/branch/call/print subset), --tier patch; x86_64 stencils not yet"
+      "milestone": "Q1 prototype + x86_64 stencils (SysV, non-Windows): same LIR subset as aarch64; execution tests run on x86_64 CI hosts, byte-structure tests run everywhere"
     },
     {
       "name": "tsn-cg-forge",

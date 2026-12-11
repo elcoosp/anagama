@@ -8,18 +8,37 @@
 //! Supported subset (explicit `Err` otherwise): arithmetic consts/cmp/cvt,
 //! internal calls, branches, return, COPY. Hosts: aarch64 only (prototype).
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", not(windows))))]
 mod exec;
 #[cfg(target_arch = "aarch64")]
 mod stencil;
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+mod stencil_x86;
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tsn_cg::{Backend, CompiledFn};
 use tsn_lir::LirModule;
 
-#[cfg(target_arch = "aarch64")]
-pub use stencil::register_host;
-#[cfg(not(target_arch = "aarch64"))]
-pub fn register_host(_name: &str, _addr: usize) {}
+static HOSTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// Register a host function address by name (e.g. "tsn_print_num").
+pub fn register_host(name: &str, addr: usize) {
+    HOSTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(name.to_string(), addr);
+}
+
+pub(crate) fn host_addr(name: &str) -> Result<usize, String> {
+    HOSTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(name).copied())
+        .ok_or_else(|| format!("no host fn registered: {name}"))
+}
 
 pub struct PatchBackend;
 
@@ -32,10 +51,14 @@ impl Backend for PatchBackend {
         {
             crate::stencil::compile(module)
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(target_arch = "x86_64", not(any(windows, target_arch = "aarch64"))))]
+        {
+            crate::stencil_x86::compile(module)
+        }
+        #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", not(windows)))))]
         {
             let _ = module;
-            Err("copy-and-patch stencil backend supports aarch64 hosts only (prototype)".into())
+            Err("copy-and-patch stencil backend supports aarch64 and x86_64 (non-Windows) hosts only (prototype)".into())
         }
     }
 }

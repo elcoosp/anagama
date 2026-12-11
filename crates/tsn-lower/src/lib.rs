@@ -327,6 +327,7 @@ impl<'a> FnLower<'a> {
                 self.resolve(&t)
             }
             Expr::Ternary(_, a, _) => self.infer(env, a),
+            Expr::FnExpr { .. } => Ty::Any,
         }
     }
 
@@ -371,6 +372,9 @@ impl<'a> FnLower<'a> {
                 Ok(old)
             }
             Expr::BinOp(op, a, b) => self.lower_binop(env, *op, a, b),
+            Expr::FnExpr { .. } => {
+                Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
+            }
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
             Expr::Call(callee, args) => self.lower_call(env, callee, args),
             Expr::Member(obj, field) => {

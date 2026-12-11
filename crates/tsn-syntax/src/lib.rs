@@ -97,6 +97,12 @@ pub enum Expr {
     TypeCast(Box<Expr>, TyExpr),
     /// Ternary `c ? a : b`
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// Function expression / arrow: params (names only) + body statements.
+    /// Concise arrow bodies become a synthetic single Return.
+    FnExpr {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -773,6 +779,36 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Box::new(convert_expr(ctx, &c.consequent)?),
             Box::new(convert_expr(ctx, &c.alternate)?),
         )),
+        Expression::FunctionExpression(f) => {
+            let params = fn_param_names(ctx, &f.params);
+            let body = match &f.body {
+                Some(b) => b
+                    .statements
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect(),
+                None => Vec::new(),
+            };
+            Some(Expr::FnExpr { params, body })
+        }
+        Expression::ArrowFunctionExpression(a) => {
+            let params = fn_param_names(ctx, &a.params);
+            let body = match &a.body {
+                ArrowFunctionBody::FunctionBody(b) => b
+                    .statements
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect(),
+                concise => match convert_concise(ctx, concise) {
+                    Some(e) => vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(e)),
+                    }],
+                    None => Vec::new(),
+                },
+            };
+            Some(Expr::FnExpr { params, body })
+        }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
         other => {
             ctx.err(format!("unsupported expression at span {:?}", other.span()));
@@ -992,6 +1028,59 @@ pub(crate) fn convert_array_element(
         }
         other => {
             ctx.err(format!("unsupported array element {other:?}"));
+            None
+        }
+    }
+}
+
+pub(crate) fn fn_param_names(ctx: &mut Ctx, params: &FormalParameters<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &params.items {
+        match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
+            _ => {
+                ctx.err("unsupported parameter pattern in function expression");
+                out.push("exparam".into());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Option<Expr> {
+    match body {
+        ArrowFunctionBody::FunctionBody(_) => None,
+        ArrowFunctionBody::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        ArrowFunctionBody::StringLiteral(s) => {
+            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
+        }
+        ArrowFunctionBody::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        ArrowFunctionBody::Identifier(i) => Some(Expr::Ident(i.name.to_string())),
+        ArrowFunctionBody::BinaryExpression(b) => Some(Expr::BinOp(
+            binop_kind(b.operator)?,
+            Box::new(convert_expr(ctx, &b.left)?),
+            Box::new(convert_expr(ctx, &b.right)?),
+        )),
+        ArrowFunctionBody::CallExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let mut args = Vec::new();
+            for a in &c.arguments {
+                args.push(convert_argument(ctx, a)?);
+            }
+            Some(Expr::Call(Box::new(callee), args))
+        }
+        ArrowFunctionBody::StaticMemberExpression(m) => Some(Expr::Member(
+            Box::new(convert_expr(ctx, &m.object)?),
+            m.property.name.to_string(),
+        )),
+        ArrowFunctionBody::ConditionalExpression(c) => Some(Expr::Ternary(
+            Box::new(convert_expr(ctx, &c.test)?),
+            Box::new(convert_expr(ctx, &c.consequent)?),
+            Box::new(convert_expr(ctx, &c.alternate)?),
+        )),
+        ArrowFunctionBody::ParenthesizedExpression(pp) => convert_expr(ctx, &pp.expression),
+        other => {
+            ctx.err(format!("unsupported concise arrow body {other:?}"));
             None
         }
     }
