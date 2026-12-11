@@ -265,27 +265,52 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let host_pool_off = total + pool.len() * 8 + str_pool.len();
     let mut host_pool: Vec<u8> = Vec::new();
     let mut host_offsets: HashMap<String, usize> = HashMap::new();
-    let uses_host = module
+    // Hosts this module actually calls must be registered; embedding a
+    // null call target for a needed host would segfault at run time.
+    let mut needed: std::collections::HashSet<&'static str> = Default::default();
+    for inst in module
         .functions
         .iter()
         .flat_map(|f| f.blocks.iter())
         .flat_map(|b| b.insts.iter())
-        .any(|i| {
-            matches!(
-                i.op,
-                op::PRINT_NUM
-                    | op::PRINT_BOOL
-                    | op::PRINT_STR
-                    | op::ALLOC_ARR
-                    | op::ALLOC_OBJ
-                    | op::REM_F
-            )
-        });
+    {
+        match inst.op {
+            op::PRINT_NUM => {
+                needed.insert("tsn_print_num");
+            }
+            op::PRINT_BOOL => {
+                needed.insert("tsn_print_bool");
+            }
+            op::PRINT_STR => {
+                needed.insert("tsn_print_str");
+            }
+            op::ALLOC_ARR => {
+                needed.insert("tsn_alloc_arr");
+            }
+            op::ALLOC_OBJ => {
+                needed.insert("tsn_alloc_obj");
+            }
+            op::REM_F => {
+                needed.insert("tsn_rem_f");
+            }
+            op::HOST_CALL => {
+                if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
+                    needed.insert(k.host_name());
+                }
+            }
+            op::HOST_IO => {
+                if let Some(n) = tsn_host::host_name(inst.aux as u8) {
+                    needed.insert(n);
+                }
+            }
+            _ => {}
+        }
+    }
     for name in host_names {
-        let addr = if uses_host {
-            crate::host_addr(name).unwrap_or(0)
+        let addr = if needed.contains(name) {
+            crate::host_addr(name)?
         } else {
-            0
+            crate::host_addr(name).unwrap_or(0)
         };
         host_offsets.insert(name.to_string(), host_pool.len());
         host_pool.extend_from_slice(&(addr as i64).to_le_bytes());

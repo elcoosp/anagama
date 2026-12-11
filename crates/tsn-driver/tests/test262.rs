@@ -87,6 +87,18 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { const a: boolean = true; const b: boolean = false; if (a && !b) { return 9; } return 0; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "object-in-array",
+        ts: "export type P = {x: number, y: number};\nexport function calc(): number { const a: P[] = [{x: 1, y: 20}, {x: 3, y: 4}]; return a[0].y + a[1].x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-concat-len",
+        ts: "export function calc(): number { const s: string = \"ab\" + \"cd\"; return s.length; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-length",
+        ts: "export function calc(): number { const s: string = \"route\"; return s.length; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "post-inc",
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },

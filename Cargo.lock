@@ -2419,6 +2419,7 @@ dependencies = [
  "serde",
  "tsn-cg",
  "tsn-cg-clif",
+ "tsn-cg-patch",
  "tsn-host",
  "tsn-interp",
  "tsn-lir",

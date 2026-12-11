@@ -14,3 +14,4 @@ tsn-interp = { path = "../tsn-interp" }
 [dev-dependencies]
 tsn-cg = { path = "../tsn-cg" }
 tsn-cg-clif = { path = "../tsn-cg-clif" }
+tsn-cg-patch = { path = "../tsn-cg-patch" }

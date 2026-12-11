@@ -533,6 +533,63 @@ mod tests {
         );
     }
 
+    // The clif-host print capture is process-global; serialize the tests
+    // that use it so parallel runs cannot steal each other's output.
+    static PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn print_lock() -> std::sync::MutexGuard<'static, ()> {
+        PRINT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register_stencil_hosts() {
+        use tsn_cg_clif::host as h;
+        for (name, addr) in [
+            ("tsn_print_num", h::tsn_print_num as *const () as usize),
+            ("tsn_print_bool", h::tsn_print_bool as *const () as usize),
+            ("tsn_print_str", h::tsn_print_str as *const () as usize),
+            ("tsn_alloc_arr", h::tsn_alloc_arr as *const () as usize),
+            ("tsn_alloc_obj", h::tsn_alloc_obj as *const () as usize),
+            ("tsn_rem_f", h::tsn_rem_f as *const () as usize),
+        ] {
+            tsn_cg_patch::register_host(name, addr);
+        }
+    }
+
+    #[test]
+    fn d1_on_stencil() {
+        use tsn_cg::Backend as _;
+        register_stencil_hosts();
+        // Numeric kernel via copy-and-patch stencils.
+        let out = tsn_syntax::parse_source(
+            "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        assert_eq!(
+            c.call("fib", &[tsn_cg::Scalar::F64(20.0)]).unwrap(),
+            tsn_cg::Scalar::F64(6765.0)
+        );
+    }
+
+    #[test]
+    fn d1_prints_on_stencil() {
+        use tsn_cg::Backend as _;
+        register_stencil_hosts();
+        // String/bool print slice via stencil host calls (same capture sink).
+        let out = tsn_syntax::parse_source(
+            "function f() { let s = \"hi\"; console.log(s); console.log(true); console.log(6 * 7); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "hi\ntrue\n42\n");
+    }
+
     #[test]
     fn d1_prints_string_and_bool() {
         use tsn_cg::Backend as _;
@@ -546,6 +603,7 @@ mod tests {
         tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
         // Cranelift executes the PRINT_STR/PRINT_BOOL slice; capture host
         // prints and compare byte-for-byte with the D0 oracle lines.
+        let _guard = print_lock();
         let captured = tsn_cg_clif::host::capture_prints();
         let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
         let _ = cc.call("f", &[]);

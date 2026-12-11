@@ -1,6 +1,6 @@
 ---
-milestone: D0 closure-template fix + D1 Cranelift capture (double-call fix) + wasm artifact via driver
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke]
+milestone: test262 21/21 + LIR ArrayGet elem typing + D1 on stencil + DynVm hardening
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -381,17 +381,45 @@ here), self-host gate, wasm memory/strings subset.
     default; one cosmetic unused-dependency manifest warning when the
     feature is on, since only tests use it).
 
+## Batch K rows landed this session
+
+49. **test262 typed CASES expansion**: 21/21 vs Node+T0+Clif (added
+    object-in-array, string-concat-len, string-length). The
+    object-in-array case exposed an LIR typing bug: ArrayGet hardcoded
+    LOAD_ARR as F64, which the Cranelift verifier rejects for object
+    elements. Fixed by tracking per-array element types at ArrayNew in
+    LIR lowering (params/slots default F64 — recorded limit). A
+    nested-array-literal case was tried and dropped: TIR lowering
+    reports it unsupported (explicit error, no silent wrong answer).
+50. **D1 on stencil backend**: D1 fib and the string/bool print slice
+    execute on copy-and-patch stencils (host functions registered as the
+    driver does; print capture byte-equal). This exposed a stencil bug:
+    unregistered needed hosts silently embedded a null call target
+    (segfault). Both stencil backends now compute the needed-host set
+    from the module's ops and fail compilation with
+    "no host fn registered: X" for needed-but-unregistered hosts;
+    unused pool slots may remain 0.
+51. **DynVm index-hardening audit**: LoadLocal/StoreLocal OOB indices
+    and excess call arguments in hand-built DynModules are now coded
+    Errs / JS-like truncation instead of panics (regression tests with
+    hand-built modules). Interp's remaining shape indexing is on
+    validated TIR (pipeline validates before T0 runs) — recorded, not
+    changed.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D1 on stencil backend**: execute D1 fib + string print through the
-   copy-and-patch stencil backend (host print registration), differential
-   vs D0/Node, same as the Cranelift slice.
-2. **test262 skeleton CASES expansion (T0/Clif)**: add verified cases to
-   the typed CASES list (string length/concat chains, nested arrays,
-   object-in-array fields) — the harness self-checks vs Node, T0, Clif.
-3. **DynVm/interp index-hardening audit**: grep-driven sweep converting
-   remaining direct indexing panics on malformed bytecode/LIR into
-   coded Errs, with one regression test per site found.
+1. **D1 on wasm backend**: execute the D1 numeric fib + string print
+   slice through the tsn-cg-patch wasm emitter under wasmtime
+   (locals-array ALLOC_ARR/LOAD_ARR/STORE_ARR already supported),
+   differential vs D0/Node outputs.
+2. **Array elem-typing through params**: extend the arr_elem tracking
+   so arrays passed as function parameters keep their element type
+   (TIR param types), closing the recorded LIR ArrayGet F64-default gap
+   for object-element parameter arrays; add a test262 case.
+3. **RefVm index-hardening**: RefVm (tsn-lir) trusts validated LIR;
+   add a debug-checked validation pass listing assumed invariants
+   (consts/strings/arg_pool bounds) or coded Errs at its direct
+   indexing sites, whichever the audit shows is smaller.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -418,6 +446,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch K landed (continuation "until everything implemented"):
+  typed test262 skeleton at 21/21 (LIR ArrayGet element typing fixed
+  en route); D1 executes on Cranelift, RefVm, and copy-and-patch
+  stencils (stencil unregistered-host segfault replaced with a compile
+  error); DynVm OOB local indices are coded Errs.
 
 - 2026-12-11 Batch J landed (continuation "until everything implemented"):
   D0 test262 skeleton grew to 14 cases vs Node; two real bugs found and

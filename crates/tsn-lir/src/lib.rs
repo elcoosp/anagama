@@ -388,6 +388,11 @@ fn lower_function(
     em.set_fn_index(fn_index.clone());
     let mut idmap: HashMap<u32, u32> = HashMap::new();
     let mut tymap: HashMap<u32, LTy> = HashMap::new();
+    // Element type per array lid, recorded at ArrayNew from the first
+    // element value's type so ArrayGet can emit a correctly-typed
+    // LOAD_ARR (Ptr for object/string elements, F64 for numeric).
+    // Arrays arriving via params/slots have no entry and default to F64.
+    let mut arr_elem: HashMap<u32, LTy> = HashMap::new();
     for (i, (_, t)) in f.params.iter().enumerate() {
         idmap.insert(i as u32, i as u32);
         tymap.insert(i as u32, map_ty(t));
@@ -420,7 +425,7 @@ fn lower_function(
             tymap.insert(lid, map_ty(ty));
         }
         for inst in &b.insts {
-            lower_inst(&mut em, m, inst, &mut idmap, &mut tymap)?;
+            lower_inst(&mut em, m, inst, &mut idmap, &mut tymap, &mut arr_elem)?;
         }
         // terminator
         let term = match &b.term {
@@ -458,6 +463,7 @@ fn lower_inst(
     inst: &tsn_tir::Inst,
     idmap: &mut HashMap<u32, u32>,
     tymap: &mut HashMap<u32, LTy>,
+    arr_elem: &mut HashMap<u32, LTy>,
 ) -> Result<(), String> {
     let dst_lid = |em: &mut LirEmitter,
                    idmap: &mut HashMap<u32, u32>,
@@ -683,6 +689,12 @@ fn lower_inst(
         }
         T::ArrayNew { values } => {
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            if let Some(first) = values.first()
+                && let Some(&lv) = idmap.get(first)
+            {
+                let et = tymap.get(&lv).copied().unwrap_or(LTy::F64);
+                arr_elem.insert(d, et);
+            }
             em.emit(Inst::new(
                 op::ALLOC_ARR,
                 LTy::Ptr,
@@ -710,8 +722,9 @@ fn lower_inst(
         }
         T::ArrayGet { arr, idx } => {
             let (la, li) = (a(idmap, *arr), a(idmap, *idx));
-            let d = dst_lid(em, idmap, tymap, LTy::F64);
-            em.emit(Inst::new(op::LOAD_ARR, LTy::F64, d, la, li, 0, 0, 0));
+            let et = arr_elem.get(&la).copied().unwrap_or(LTy::F64);
+            let d = dst_lid(em, idmap, tymap, et);
+            em.emit(Inst::new(op::LOAD_ARR, et, d, la, li, 0, 0, 0));
         }
         T::ArraySet { arr, idx, val } => {
             let (la, li, lv) = (a(idmap, *arr), a(idmap, *idx), a(idmap, *val));

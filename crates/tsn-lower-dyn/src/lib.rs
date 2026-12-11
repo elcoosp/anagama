@@ -883,7 +883,11 @@ impl<'m> DynVm<'m> {
     fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
         let mut locals: Vec<Value> = vec![Value::Void; f.locals.len()];
         for (i, a) in args.iter().enumerate() {
-            locals[i] = a.clone();
+            // Extra arguments beyond the declared locals are ignored
+            // (JS-like); never index past the locals vec.
+            if i < locals.len() {
+                locals[i] = a.clone();
+            }
         }
         self.exec_prepared(f, locals)
     }
@@ -908,10 +912,19 @@ impl<'m> DynVm<'m> {
                 ByteInst::ConstBool(b) => stack.push(Value::Bool(b)),
                 ByteInst::ConstStr(s) => stack.push(Value::Str(s)),
                 ByteInst::ConstVoid => stack.push(Value::Void),
-                ByteInst::LoadLocal(i) => stack.push(locals[i as usize].clone()),
+                ByteInst::LoadLocal(i) => {
+                    let v = locals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 local index out of bounds")?;
+                    stack.push(v);
+                }
                 ByteInst::StoreLocal(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    locals[i as usize] = v;
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    *slot = v;
                 }
                 ByteInst::Dup => {
                     let v = stack.last().cloned().ok_or("D0 stack underflow")?;
@@ -1193,6 +1206,57 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+    #[test]
+    fn d0_oob_local_is_err_not_panic() {
+        // Hand-built malformed module: LoadLocal past the locals vec must
+        // surface as a coded Err, not a panic (index-hardening audit).
+        let m = DynModule {
+            functions: vec![DynFn {
+                name: "main".into(),
+                params: vec![],
+                locals: vec![],
+                code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
+            }],
+            shapes: vec![],
+        };
+        let mut vm = DynVm::new(&m);
+        let err = vm.call("main", &[]).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        let m = DynModule {
+            functions: vec![DynFn {
+                name: "main".into(),
+                params: vec!["x".into()],
+                locals: vec!["x".into()],
+                code: vec![
+                    ByteInst::ConstNum(1.0),
+                    ByteInst::StoreLocal(2),
+                    ByteInst::Return,
+                ],
+            }],
+            shapes: vec![],
+        };
+        let mut vm = DynVm::new(&m);
+        let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // Excess call arguments are ignored (JS-like), not a panic.
+        let m = DynModule {
+            functions: vec![DynFn {
+                name: "main".into(),
+                params: vec!["x".into()],
+                locals: vec!["x".into()],
+                code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
+            }],
+            shapes: vec![],
+        };
+        let mut vm = DynVm::new(&m);
+        let v = vm
+            .call("main", &[Value::Num(7.0), Value::Num(8.0), Value::Num(9.0)])
+            .unwrap();
+        assert!(matches!(v, Value::Num(x) if x == 7.0), "{v:?}");
+    }
+
     #[test]
     fn d0_fib_and_loops() {
         let (_, lines) = run(

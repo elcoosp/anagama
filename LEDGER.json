@@ -434,6 +434,36 @@
       "value": "tsn build --wasm hello artifact executes under wasmtime from driver tests: hello, kiln\\n42",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/differential.rs wasm_artifact_executes_under_wasmtime (--features wasm-e2e)"
+    },
+    {
+      "name": "typed_cases_21",
+      "value": "test262 skeleton typed CASES 21/21 vs Node+T0+Clif (added object-in-array, string-concat-len, string-length)",
+      "unit": "count",
+      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+    },
+    {
+      "name": "lir_arrayget_elem_ty",
+      "value": "LIR ArrayGet emits Ptr-typed LOAD_ARR for object-element arrays (was hardcoded F64, Clif verifier rejected)",
+      "unit": "bool",
+      "source": "crates/tsn-lir/src/lib.rs arr_elem tracking; test262 object-in-array case"
+    },
+    {
+      "name": "d1_on_stencil",
+      "value": "D1 fib(20)=6765 and string/bool prints (hi/true/42) execute on copy-and-patch stencil backend, capture byte-equal",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_on_stencil + d1_prints_on_stencil"
+    },
+    {
+      "name": "stencil_needed_host_err",
+      "value": "Stencil compile errors (not null-call segfault) when a host the module calls is unregistered; unused pool hosts may stay 0",
+      "unit": "bool",
+      "source": "crates/tsn-cg-patch/src/stencil.rs + stencil_x86.rs needed-host scan"
+    },
+    {
+      "name": "dynvm_index_hardening",
+      "value": "D0 LoadLocal/StoreLocal OOB and excess call args are coded Errs/ignored, never panics (hand-built module tests)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/lib.rs d0_oob_local_is_err_not_panic"
     }
   ],
   "perf": {
