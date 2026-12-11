@@ -289,6 +289,24 @@
       "value": "typed+t0+clif+patch+d0 all produce 19 for abs/sqrt/imul probe",
       "unit": "value",
       "source": "test:crates/tsn-driver/tests/test262.rs math-intrinsics + d0-math; manual patch tier run"
+    },
+    {
+      "name": "gc_barrier_bench",
+      "value": "11.6ns/op median (1000 alloc+barrier in 11.64us) vs 0.73ns leak push",
+      "unit": "us per 1000 ops (median)",
+      "source": "bench:crates/tsn-gc/benches/gc.rs alloc_and_barrier vs leak_baseline"
+    },
+    {
+      "name": "host_sim_determinism",
+      "value": "same seed byte-identical outputs/clock; cap denial errors",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_host_sim_determinism + tsn_host tests"
+    },
+    {
+      "name": "dev_patch_differential",
+      "value": "patched session == fresh v2 session on fa/fb",
+      "unit": "bool",
+      "source": "test:crates/tsn-dev/src/lib.rs patch_matches_fresh_compile"
     }
   ],
   "perf": {

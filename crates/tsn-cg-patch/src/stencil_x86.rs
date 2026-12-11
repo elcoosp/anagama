@@ -150,6 +150,11 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             n
         }
         op::PRINT_NUM => 8 + 10 + 3 + 2,
+        op::HOST_IO => match inst.aux as u8 {
+            tsn_host::HOST_READ_FILE => 7 + 10 + 3 + 2 + 7,
+            tsn_host::HOST_RANDOM => 10 + 3 + 2 + 8,
+            _ => 10 + 3 + 2 + 7,
+        },
         op::HOST_CALL => {
             let kind =
                 tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
@@ -253,6 +258,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_math_min",
         "tsn_math_max",
         "tsn_math_imul",
+        "tsn_now_ms",
+        "tsn_random_f64",
+        "tsn_read_file",
     ];
     let host_pool_off = total + pool.len() * 8 + str_pool.len();
     let mut host_pool: Vec<u8> = Vec::new();
@@ -606,6 +614,20 @@ fn emit_inst(
                     LTy::F64 => put!(&store_xmm(0, dst)),
                     _ => put!(&store_reg(0, dst)),
                 }
+            }
+        }
+        op::HOST_IO => {
+            let name = tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
+            if inst.aux as u8 == tsn_host::HOST_READ_FILE {
+                put!(&load_reg(7, f.arg_pool[inst.imm as usize]));
+            }
+            let addr = base + host_pool_off + host_offsets[name];
+            put!(&movabs_rax(addr as u64));
+            put!(&[0x48, 0x8B, 0x00]);
+            put!(&CALL_RAX);
+            match inst.ty() {
+                LTy::F64 => put!(&store_xmm(0, dst)),
+                _ => put!(&store_reg(0, dst)),
             }
         }
         op::HOST_CALL => {

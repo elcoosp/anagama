@@ -295,3 +295,37 @@ fn d0_subset_vs_node() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d0_host_sim_determinism() {
+    let src = "const a = random();\nconst b = random();\nconst t1 = nowMs();\nconst t2 = nowMs();\nconst txt = readTextFile(\"/data/msg.txt\");\nconsole.log(t2 - t1);\nconsole.log(txt);\nconsole.log(a === b);\n";
+    let run = |seed: u64| -> Vec<String> {
+        let outcome = tsn_syntax::parse_source(src);
+        let m = tsn_lower_dyn::lower_dyn(&outcome.module).unwrap();
+        let host = tsn_host::SimHost::new(seed).with_file("/data/msg.txt", "hello-sim");
+        let mut vm = tsn_lower_dyn::DynVm::new(&m).with_host(Box::new(host));
+        vm.call("main", &[]).unwrap();
+        vm.output.clone()
+    };
+    let r1 = run(7);
+    let r2 = run(7);
+    assert_eq!(r1, r2, "same seed must replay byte-identically");
+    assert_eq!(
+        r1[0], "1",
+        "virtual clock steps by 1ms per nowMs call: {r1:?}"
+    );
+    assert_eq!(r1[1], "hello-sim");
+    assert_eq!(r1[2], "false", "distinct random draws");
+
+    // Capability denial surfaces as a D0 error, not a silent empty read.
+    let outcome =
+        tsn_syntax::parse_source("const t = readTextFile(\"/etc/passwd\");\nconsole.log(t);\n");
+    let m = tsn_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let host = tsn_host::SimHost::new(1)
+        .with_file("/etc/passwd", "x")
+        .deny_all();
+    let mut vm = tsn_lower_dyn::DynVm::new(&m).with_host(Box::new(host));
+    let err = vm.call("main", &[]).unwrap_err();
+    assert!(err.contains("capability denied"), "{err}");
+    let _ = tsn_host::SimHost::new(0); // keep trait in scope for Host methods above
+}

@@ -80,6 +80,7 @@ pub mod op {
     pub const JSON_PARSE: u8 = 100;
     pub const JSON_DECODE_INTO: u8 = 101;
     pub const HOST_CALL: u8 = 102;
+    pub const HOST_IO: u8 = 103;
     pub const NOP: u8 = 110;
 }
 
@@ -761,6 +762,32 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
         }
+        T::HostCall { kind, args } => {
+            let start = em.arg_pool.len() as i64;
+            let largs: Vec<u32> = args
+                .iter()
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|tid| a(idmap, **tid))
+                .collect();
+            em.arg_pool.extend(largs.iter().copied());
+            let rty = if *kind == tsn_host::HOST_READ_FILE {
+                LTy::Ptr
+            } else {
+                LTy::F64
+            };
+            let d = dst_lid(em, idmap, tymap, rty);
+            em.emit(Inst::new(
+                op::HOST_IO,
+                rty,
+                d,
+                0,
+                0,
+                largs.len() as u32,
+                start,
+                *kind as u32,
+            ));
+        }
         T::Intrinsic { kind, args } => {
             let start = em.arg_pool.len() as i64;
             let largs: Vec<u32> = args.iter().map(|t| a(idmap, *t)).collect();
@@ -919,7 +946,7 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                             v
                         }
                     }
-                    op::HOST_CALL => {
+                    op::HOST_CALL | op::HOST_IO => {
                         let start = inst.imm as usize;
                         let cnt = inst.c as usize;
                         if start + cnt > f.arg_pool.len() {
@@ -1000,6 +1027,7 @@ pub enum HeapObj {
 
 pub struct RefVm<'m> {
     pub module: &'m LirModule,
+    host: Option<Box<dyn tsn_host::Host>>,
     pub heap: hashbrown::HashMap<i64, HeapObj, foldhash::fast::RandomState>,
     next_heap: i64,
     pub output: Vec<String>,
@@ -1023,7 +1051,13 @@ impl<'m> RefVm<'m> {
             output: Vec::new(),
             line: String::new(),
             depth: 0,
+            host: None,
         }
+    }
+
+    pub fn with_host(mut self, host: Box<dyn tsn_host::Host>) -> Self {
+        self.host = Some(host);
+        self
     }
     fn alloc(&mut self, o: HeapObj) -> i64 {
         let id = self.next_heap;
@@ -1275,6 +1309,28 @@ impl<'m> RefVm<'m> {
                 }
                 let r = self.call(&self.module.functions[idx].name.clone(), &argv)?;
                 set(vals, inst, r);
+            }
+            op::HOST_IO => {
+                let start = inst.imm as usize;
+                let read_path = if inst.aux as u8 == tsn_host::HOST_READ_FILE {
+                    Some(self.str_of(get(vals, f.arg_pool[start])))
+                } else {
+                    None
+                };
+                let host = self
+                    .host
+                    .as_mut()
+                    .ok_or("no host bound (capability unavailable)")?;
+                let v = match inst.aux as u8 {
+                    tsn_host::HOST_NOW_MS => fbits(host.now_ms() as f64),
+                    tsn_host::HOST_RANDOM => fbits(host.random_f64()),
+                    tsn_host::HOST_READ_FILE => {
+                        let text = host.read_file(read_path.as_deref().unwrap())?;
+                        self.alloc(HeapObj::Str(text))
+                    }
+                    _ => return Err("bad host io kind".into()),
+                };
+                set(vals, inst, v);
             }
             op::HOST_CALL => {
                 let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)

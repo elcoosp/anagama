@@ -60,13 +60,39 @@ pub fn run_t0(
     entry: &str,
     args: &[tsn_interp::Value],
 ) -> Result<(tsn_interp::Value, Vec<String>), String> {
-    let mut vm = tsn_interp::Vm::new(&p.tir);
+    run_t0_with_host(p, entry, args, None)
+}
+
+pub fn run_t0_with_host(
+    p: &Pipeline,
+    entry: &str,
+    args: &[tsn_interp::Value],
+    host: Option<Box<dyn tsn_host::Host>>,
+) -> Result<(tsn_interp::Value, Vec<String>), String> {
+    let vm = tsn_interp::Vm::new(&p.tir);
+    let mut vm = match host {
+        Some(h) => vm.with_host(h),
+        None => vm,
+    };
     let v = vm.call(entry, args)?;
     Ok((v, vm.output))
 }
 
 pub fn run_lir_ref(p: &Pipeline, entry: &str, args: &[i64]) -> Result<(i64, Vec<String>), String> {
-    let mut vm = tsn_lir::RefVm::new(&p.lir);
+    run_lir_ref_with_host(p, entry, args, None)
+}
+
+pub fn run_lir_ref_with_host(
+    p: &Pipeline,
+    entry: &str,
+    args: &[i64],
+    host: Option<Box<dyn tsn_host::Host>>,
+) -> Result<(i64, Vec<String>), String> {
+    let vm = tsn_lir::RefVm::new(&p.lir);
+    let mut vm = match host {
+        Some(h) => vm.with_host(h),
+        None => vm,
+    };
     let v = vm.call(entry, args)?;
     let mut lines = std::mem::take(&mut vm.output);
     if !vm.line_is_empty() {

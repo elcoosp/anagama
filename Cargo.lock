@@ -1719,6 +1719,7 @@ dependencies = [
  "memchr",
  "target-lexicon",
  "tsn-cg",
+ "tsn-host",
  "tsn-interp",
  "tsn-lir",
  "tsn-lower",
@@ -1734,6 +1735,7 @@ dependencies = [
  "divan",
  "tsn-cg",
  "tsn-cg-clif",
+ "tsn-host",
  "tsn-lir",
  "tsn-lower",
  "tsn-std",
@@ -1767,6 +1769,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsn-dev"
+version = "0.1.0"
+dependencies = [
+ "tsn-cg",
+ "tsn-cg-clif",
+ "tsn-driver",
+ "tsn-lir",
+]
+
+[[package]]
 name = "tsn-driver"
 version = "0.1.0"
 dependencies = [
@@ -1777,6 +1789,7 @@ dependencies = [
  "tsn-cg-clif",
  "tsn-cg-patch",
  "tsn-claims",
+ "tsn-host",
  "tsn-interp",
  "tsn-lir",
  "tsn-lower",
@@ -1790,9 +1803,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsn-gc"
+version = "0.1.0"
+dependencies = [
+ "divan",
+]
+
+[[package]]
+name = "tsn-host"
+version = "0.1.0"
+
+[[package]]
 name = "tsn-interp"
 version = "0.1.0"
 dependencies = [
+ "tsn-host",
  "tsn-lower",
  "tsn-std",
  "tsn-syntax",
@@ -1818,6 +1843,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "memchr",
  "serde",
+ "tsn-host",
  "tsn-interp",
  "tsn-lower",
  "tsn-repr",
@@ -1831,6 +1857,7 @@ dependencies = [
 name = "tsn-lower"
 version = "0.1.0"
 dependencies = [
+ "tsn-host",
  "tsn-seal",
  "tsn-std",
  "tsn-syntax",
@@ -1843,6 +1870,7 @@ name = "tsn-lower-dyn"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tsn-host",
  "tsn-interp",
  "tsn-std",
  "tsn-syntax",

@@ -136,6 +136,11 @@ pub enum Op {
         kind: u8,
         args: Vec<u32>,
     },
+    /// Host capability call (kind code per tsn_host::HOST_* constants).
+    HostCall {
+        kind: u8,
+        args: Vec<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -362,6 +367,6 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::Guard { value, .. } => out.push(*value),
         Op::JsonParse { src, .. } => out.push(*src),
         Op::JsonDecodeInto { src, dst, .. } => out.extend([*src, *dst]),
-        Op::Intrinsic { args, .. } => out.extend(args.iter().copied()),
+        Op::Intrinsic { args, .. } | Op::HostCall { args, .. } => out.extend(args.iter().copied()),
     }
 }

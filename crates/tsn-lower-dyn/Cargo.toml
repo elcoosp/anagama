@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+tsn-host = { path = "../tsn-host" }
 tsn-std = { path = "../tsn-std" }
 serde = { version = "=1.0.230", features = ["derive"] }
 tsn-syntax = { path = "../tsn-syntax" }

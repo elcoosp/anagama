@@ -54,6 +54,9 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ),
     ("tsn_rem_f", &[LTy::F64, LTy::F64], LTy::F64),
     ("tsn_math_abs", &[LTy::F64], LTy::F64),
+    ("tsn_now_ms", &[], LTy::I64),
+    ("tsn_random_f64", &[], LTy::F64),
+    ("tsn_read_file", &[LTy::Ptr], LTy::Ptr),
     ("tsn_math_floor", &[LTy::F64], LTy::F64),
     ("tsn_math_ceil", &[LTy::F64], LTy::F64),
     ("tsn_math_sqrt", &[LTy::F64], LTy::F64),
@@ -88,6 +91,9 @@ fn host_ptr(name: &str) -> usize {
         "tsn_rem_f" => host::tsn_rem_f as *const () as usize,
         "tsn_json_decode_into" => host::tsn_json_decode_into as *const () as usize,
         "tsn_math_abs" => host::tsn_math_abs as *const () as usize,
+        "tsn_now_ms" => host::tsn_now_ms as *const () as usize,
+        "tsn_random_f64" => host::tsn_random_f64 as *const () as usize,
+        "tsn_read_file" => host::tsn_read_file as *const () as usize,
         "tsn_math_floor" => host::tsn_math_floor as *const () as usize,
         "tsn_math_ceil" => host::tsn_math_ceil as *const () as usize,
         "tsn_math_sqrt" => host::tsn_math_sqrt as *const () as usize,
@@ -526,6 +532,17 @@ fn emit_inst<M: ClifModule>(
                 let v = builder.inst_results(r)[0];
                 def!(v, cty(inst.ty()));
             }
+        }
+        op::HOST_IO => {
+            let name = tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
+            let start = inst.imm as usize;
+            let args: Vec<V> = f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .map(|id| builder.use_var(varmap[id]))
+                .collect();
+            let r = host_call!(name, &args);
+            let v = builder.inst_results(r)[0];
+            def!(v, cty(inst.ty()));
         }
         op::HOST_CALL => {
             let kind =

@@ -1,6 +1,6 @@
 ---
-milestone: tsn-repr + tsn-store v0 + tsn-std core
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics]
+milestone: tsn-host v0 + tsn-gc spike + tsn-dev sketch
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -216,16 +216,34 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     rustc-as-driver. hello binary: **513,304 bytes** (ADR-24 ≤500KB target:
     recorded slight overage, includes Rust std via shim main).
 
+## Rows landed (Batch B, pre-pin block above superseded)
+
+22. **tsn-repr formalization**: stratum-M `abi_of` single authority (tsn-lir
+    delegates), lattice join, int-demand interval analysis, W reporting only.
+23. **tsn-store v0**: chained-id CAS + two-level manifest; `tsn build` no-op
+    fast path (`store hit`, skips object emit).
+24. **tsn-std core**: Math intrinsics single eval table across all tiers.
+
+## Batch C rows landed this session
+
+25. **tsn-host v0**: `Host` trait + RealHost (cap table) + deterministic
+    SimHost; wired as HostCall/HOST_IO/ByteInst::HostIo across T0 (print
+    migrates when bound), RefVm, Cranelift host fns, both stencils, D0.
+26. **tsn-gc spike**: sticky-mark precise GC, remembered-set barrier,
+    young/old + tenuring. Barrier bench 11.6µs/1000 ops vs 0.73µs leak.
+    Not yet wired into T0/D0 heaps.
+27. **tsn-dev sketch**: DevSession generation indirection with per-function
+    patch routing; patched==fresh differential green.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **tsn-repr formalization** (§8 Q5 seed): extract the stratum-M ABI
-   authority from tsn-lower into its own evidenced module (repr lattice +
-   int-demand intervals), with the differential M-only vs M+W gate stub.
-2. **tsn-store v0**: function-granular chained-id CAS on disk + early-cutoff
-   keys (ADR-12), wired into `tsn build` no-op path measurement.
-3. **tsn-std core**: hot builtins as TIR intrinsics (string len/concat
-   already host-level; add Math.* + array length/push semantics parity
-   suite vs Node).
+1. **tsn-rt core**: unified object model — caged u32 refs over a byte arena,
+   layout descriptors, string interning; T0 objects migrate behind it in a
+   differential-tested slice.
+2. **tsn-dyn spike**: DynamicRealm trait + rquickjs evaluation spike
+   (conformance-oracle candidate) behind feature flag; go/no-go recorded.
+3. **Aegraph production pass**: promote tsn-opt spike to a whole-module
+   LIR-opt in driver `--opt` with bench-corpus before/after medians.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.

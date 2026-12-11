@@ -83,6 +83,7 @@ pub struct Vm<'m> {
     module: &'m Module,
     pub output: Vec<String>,
     depth: usize,
+    host: Option<Box<dyn tsn_host::Host>>,
 }
 
 impl<'m> Vm<'m> {
@@ -91,7 +92,13 @@ impl<'m> Vm<'m> {
             module,
             output: Vec::new(),
             depth: 0,
+            host: None,
         }
+    }
+
+    pub fn with_host(mut self, host: Box<dyn tsn_host::Host>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
@@ -358,6 +365,24 @@ impl<'m> Vm<'m> {
                 drop(b);
                 set(obj, vals);
             }
+            Op::HostCall { kind, args } => {
+                let host = self
+                    .host
+                    .as_mut()
+                    .ok_or("no host bound (capability unavailable)")?;
+                let v = match *kind {
+                    tsn_host::HOST_NOW_MS => Value::Num(host.now_ms() as f64),
+                    tsn_host::HOST_RANDOM => Value::Num(host.random_f64()),
+                    tsn_host::HOST_READ_FILE => {
+                        let Value::Str(p) = &vals[args[0] as usize] else {
+                            return Err("readTextFile path must be string".into());
+                        };
+                        Value::Str(host.read_file(p)?)
+                    }
+                    _ => return Err("bad host call kind".into()),
+                };
+                set(v, vals);
+            }
             Op::Intrinsic { kind, args } => {
                 let k = tsn_std::IntrinsicKind::from_code(*kind).ok_or("bad intrinsic kind")?;
                 let mut argv = Vec::new();
@@ -378,7 +403,12 @@ impl<'m> Vm<'m> {
                 let s = vals[*value as usize].to_display();
                 if *newline {
                     partial.push_str(&s);
-                    self.output.push(std::mem::take(partial));
+                    let line = std::mem::take(partial);
+                    if let Some(h) = self.host.as_mut() {
+                        h.print(&line);
+                    } else {
+                        self.output.push(line);
+                    }
                 } else {
                     if !partial.is_empty() {
                         partial.push(' ');

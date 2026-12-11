@@ -159,6 +159,13 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
                 tsn_std::IntrinsicKind::from_code(inst.aux as u8).ok_or("bad intrinsic kind")?;
             kind.arity() + 5
         }
+        op::HOST_IO => {
+            if inst.aux as u8 == tsn_host::HOST_READ_FILE {
+                6
+            } else {
+                5
+            }
+        }
         op::CONST_FN => 3,
         op::CALL_INDIRECT => inst.c as usize + 2 + if inst.dst == u32::MAX { 0 } else { 1 },
         op::CONST_STR => 3,
@@ -269,6 +276,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_math_min",
         "tsn_math_max",
         "tsn_math_imul",
+        "tsn_now_ms",
+        "tsn_random_f64",
+        "tsn_read_file",
     ];
     let mut host_pool: Vec<u8> = Vec::new();
     let mut host_offsets: HashMap<String, usize> = HashMap::new();
@@ -287,6 +297,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
                     | op::ALLOC_OBJ
                     | op::REM_F
                     | op::HOST_CALL
+                    | op::HOST_IO
             )
         });
     for name in host_names {
@@ -558,6 +569,22 @@ fn emit_inst(
             push(words, cur, adrp(16, pc, addr));
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
             push(words, cur, str_x(16, X19, slot(dst)));
+        }
+        op::HOST_IO => {
+            let name = tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
+            if inst.aux as u8 == tsn_host::HOST_READ_FILE {
+                load_val(words, cur, LTy::I64, 0, f.arg_pool[inst.imm as usize]);
+            }
+            let addr = base + host_pool_off + host_offsets[name];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            match inst.ty() {
+                LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                _ => push(words, cur, str_x(0, X19, slot(dst))),
+            }
         }
         op::HOST_CALL => {
             let kind =

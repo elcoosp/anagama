@@ -30,6 +30,7 @@ pub enum ByteInst {
     MakeClosure { func: u32, ncaptures: u32 },
     CallValue { argc: u32 },
     Intrinsic(u8),
+    HostIo(u8),
     SetupTry { catch_pc: u32 },
     EndTry,
     Throw,
@@ -192,6 +193,24 @@ impl Lower {
                         self.errors
                             .push("D0 skeleton: JSON.parse unsupported (use sealed tier)".into());
                         self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                }
+                if let Expr::Ident(name) = &**callee
+                    && !self.locals.iter().any(|x| x == name)
+                    && !self.fn_index.contains_key(name)
+                {
+                    let hk = match name.as_str() {
+                        "nowMs" => Some(tsn_host::HOST_NOW_MS),
+                        "random" => Some(tsn_host::HOST_RANDOM),
+                        "readTextFile" => Some(tsn_host::HOST_READ_FILE),
+                        _ => None,
+                    };
+                    if let Some(kind) = hk {
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::HostIo(kind));
                         return;
                     }
                 }
@@ -687,6 +706,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
 
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
+    host: Option<Box<dyn tsn_host::Host>>,
     pub output: Vec<String>,
     depth: usize,
     /// Runtime shape table (cloned from the module; FieldSet may append
@@ -809,8 +829,14 @@ impl<'m> DynVm<'m> {
             module,
             output: Vec::new(),
             depth: 0,
+            host: None,
             shapes: RefCell::new(module.shapes.clone()),
         }
+    }
+
+    pub fn with_host(mut self, host: Box<dyn tsn_host::Host>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     fn shape_names(&self, shape: u32) -> Vec<String> {
@@ -902,6 +928,27 @@ impl<'m> DynVm<'m> {
                     if !truthy(&v) {
                         pc = t as usize;
                     }
+                }
+                ByteInst::HostIo(kind) => {
+                    let host = self
+                        .host
+                        .as_mut()
+                        .ok_or("no host bound (capability unavailable)")?;
+                    let v = match kind {
+                        tsn_host::HOST_NOW_MS => Value::Num(host.now_ms() as f64),
+                        tsn_host::HOST_RANDOM => Value::Num(host.random_f64()),
+                        tsn_host::HOST_READ_FILE => {
+                            let p = stack.pop().ok_or("D0 stack underflow")?;
+                            let Value::Str(path) = &p else {
+                                return Err(DynFlow::Error(
+                                    "readTextFile path must be string".into(),
+                                ));
+                            };
+                            Value::Str(host.read_file(path)?)
+                        }
+                        _ => return Err(DynFlow::Error("bad host io kind".into())),
+                    };
+                    stack.push(v);
                 }
                 ByteInst::Intrinsic(code) => {
                     let kind =

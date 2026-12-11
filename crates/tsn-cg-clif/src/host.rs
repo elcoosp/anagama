@@ -405,3 +405,33 @@ pub extern "C" fn tsn_math_max(a: f64, b: f64) -> f64 {
 pub extern "C" fn tsn_math_imul(a: f64, b: f64) -> f64 {
     tsn_std::eval(tsn_std::IntrinsicKind::Imul, &[a, b])
 }
+
+fn real_host() -> &'static std::sync::Mutex<tsn_host::RealHost> {
+    static H: std::sync::OnceLock<std::sync::Mutex<tsn_host::RealHost>> =
+        std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::Mutex::new(tsn_host::RealHost::allow_all()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_now_ms() -> i64 {
+    use tsn_host::Host as _;
+    real_host().lock().unwrap().now_ms()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_random_f64() -> f64 {
+    use tsn_host::Host as _;
+    real_host().lock().unwrap().random_f64()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_read_file(ptr: i64) -> i64 {
+    use tsn_host::Host as _;
+    let bytes = unsafe { str_bytes(ptr) };
+    let path = String::from_utf8_lossy(&bytes).into_owned();
+    match real_host().lock().unwrap().read_file(&path) {
+        Ok(text) => alloc_str_bytes(text.as_bytes()),
+        Err(e) => {
+            eprintln!("host read_file failed: {e}");
+            std::process::exit(3);
+        }
+    }
+}

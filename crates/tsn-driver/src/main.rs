@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use tsn_driver::{compile_clif, compile_source, run_lir_ref, run_t0};
+use tsn_driver::{compile_clif, compile_source, run_t0};
 
 fn usage() -> ! {
     eprintln!(
@@ -40,7 +40,8 @@ fn main() -> ExitCode {
         }
         return match tsn_lower_dyn::lower_dyn(&outcome.module) {
             Ok(m) => {
-                let mut vm = tsn_lower_dyn::DynVm::new(&m);
+                let mut vm = tsn_lower_dyn::DynVm::new(&m)
+                    .with_host(Box::new(tsn_host::RealHost::allow_all()));
                 match vm.call("main", &[]) {
                     Ok(_) => {
                         for l in &vm.output {
@@ -93,14 +94,24 @@ fn main() -> ExitCode {
             let res: Result<(), String> = (|| {
                 match tier.as_str() {
                     "t0" => {
-                        let (_, lines) = run_t0(&pipeline, "main", &[])?;
+                        let (_, lines) = tsn_driver::run_t0_with_host(
+                            &pipeline,
+                            "main",
+                            &[],
+                            Some(Box::new(tsn_host::RealHost::allow_all())),
+                        )?;
                         for l in lines {
                             println!("{l}");
                         }
                         Ok(())
                     }
                     "lir" => {
-                        let (_, lines) = run_lir_ref(&pipeline, "main", &[])?;
+                        let (_, lines) = tsn_driver::run_lir_ref_with_host(
+                            &pipeline,
+                            "main",
+                            &[],
+                            Some(Box::new(tsn_host::RealHost::allow_all())),
+                        )?;
                         for l in lines {
                             println!("{l}");
                         }
@@ -163,6 +174,18 @@ fn main() -> ExitCode {
                         tsn_cg_patch::register_host(
                             "tsn_math_imul",
                             tsn_cg_clif::host::tsn_math_imul as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_now_ms",
+                            tsn_cg_clif::host::tsn_now_ms as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_random_f64",
+                            tsn_cg_clif::host::tsn_random_f64 as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_read_file",
+                            tsn_cg_clif::host::tsn_read_file as *const () as usize,
                         );
                         let backend = tsn_cg_patch::PatchBackend;
                         let mut c = tsn_cg::Backend::compile(&backend, &pipeline.lir)?;

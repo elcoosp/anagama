@@ -685,6 +685,29 @@ impl<'a> FnLower<'a> {
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }
         if let Expr::Ident(name) = callee {
+            if !self.sigs.contains_key(name) {
+                let host_kind = match name.as_str() {
+                    "nowMs" => Some(tsn_host::HOST_NOW_MS),
+                    "random" => Some(tsn_host::HOST_RANDOM),
+                    "readTextFile" => Some(tsn_host::HOST_READ_FILE),
+                    _ => None,
+                };
+                if let Some(kind) = host_kind {
+                    let expect = if kind == tsn_host::HOST_READ_FILE {
+                        1
+                    } else {
+                        0
+                    };
+                    if args.len() != expect {
+                        return Err(format!("{name} expects {expect} args"));
+                    }
+                    let mut vals = Vec::new();
+                    for a in args {
+                        vals.push(self.lower_expr(env, a, Some(&Ty::Str))?);
+                    }
+                    return Ok(self.emit(Op::HostCall { kind, args: vals }, true));
+                }
+            }
             if name == "decodeInto" && !self.sigs.contains_key(name) && args.len() == 2 {
                 let oty = self.infer(env, &args[1]);
                 let Ty::Obj(sid) = oty else {

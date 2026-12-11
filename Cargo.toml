@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tsn-syntax", "crates/tsn-types", "crates/tsn-seal", "crates/tsn-tir", "crates/tsn-lower", "crates/tsn-interp", "crates/tsn-lir", "crates/tsn-cg", "crates/tsn-cg-clif", "crates/tsn-db", "crates/tsn-claims", "crates/tsn-driver", "crates/tsn-opt", "crates/tsn-cg-patch", "crates/tsn-link", "crates/tsn-lower-dyn", "crates/tsn-npm", "crates/tsn-repr", "crates/tsn-store", "crates/tsn-std"]
+members = ["crates/tsn-syntax", "crates/tsn-types", "crates/tsn-seal", "crates/tsn-tir", "crates/tsn-lower", "crates/tsn-interp", "crates/tsn-lir", "crates/tsn-cg", "crates/tsn-cg-clif", "crates/tsn-db", "crates/tsn-claims", "crates/tsn-driver", "crates/tsn-opt", "crates/tsn-cg-patch", "crates/tsn-link", "crates/tsn-lower-dyn", "crates/tsn-npm", "crates/tsn-repr", "crates/tsn-store", "crates/tsn-std", "crates/tsn-host", "crates/tsn-gc", "crates/tsn-dev"]
 
 [profile.dev]
 opt-level = 1

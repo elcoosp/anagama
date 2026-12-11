@@ -101,8 +101,8 @@
     {
       "name": "tsn-dev",
       "category": "product",
-      "decision": "defer",
-      "milestone": "deferred: live patching Q3; no directory yet"
+      "decision": "keep",
+      "milestone": "ADR-32 sketch: DevSession indirection over compiled generations, per-fn patch routing, patched==fresh differential"
     },
     {
       "name": "tsn-rt",
@@ -113,8 +113,8 @@
     {
       "name": "tsn-gc",
       "category": "runtime-core",
-      "decision": "defer",
-      "milestone": "deferred: Q4 MMTk spike; explicitly NOT built in M1; no directory yet"
+      "decision": "keep",
+      "milestone": "Q4 spike prototype landed early: sticky-mark precise GC, remembered-set barrier, young/old tenuring; not yet wired into T0/D0 heaps"
     },
     {
       "name": "tsn-std",
@@ -125,8 +125,8 @@
     {
       "name": "tsn-host",
       "category": "runtime-core",
-      "decision": "defer",
-      "milestone": "deferred: capability layer; no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 v0: Host trait (time/random/fs/print), RealHost + deterministic SimHost, cap table; wired into T0/LIR/Cranelift/D0 HostCall/HOST_IO"
     },
     {
       "name": "tsn-dyn",
