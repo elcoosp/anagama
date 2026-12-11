@@ -152,7 +152,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::COPY => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
         op::STORE_ARR | op::LOAD_ARR => 7,
-        op::LOAD_SLOT | op::STORE_SLOT => 3,
+        op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::HOST_CALL => {
@@ -705,6 +705,12 @@ fn emit_inst(
             push(words, cur, add_x(0, 0, 1));
             push(words, cur, add_imm(0, 0, 8));
             push(words, cur, str_x(2, 0, 0));
+        }
+        op::ARR_LEN => {
+            // Array header slot 0 holds the length (host alloc layout).
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, ldr_x(0, 0, 0));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::LOAD_ARR => {
             load_val(words, cur, LTy::I64, 0, inst.a);

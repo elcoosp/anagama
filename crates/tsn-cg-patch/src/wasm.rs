@@ -828,6 +828,20 @@ impl<'m> Emitter<'m> {
                 ]);
                 set_dst!();
             }
+            op::ARR_LEN => {
+                let memarg = MemArg {
+                    offset: 0,
+                    align: 3,
+                    target: MemArgTarget::Memory(0),
+                    ordering: None,
+                };
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::I64Load(memarg),
+                ]);
+                set_dst!();
+            }
             op::LOAD_SLOT => {
                 let memarg = MemArg {
                     offset: (inst.aux as u64) * 8,

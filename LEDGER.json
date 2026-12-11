@@ -554,6 +554,30 @@
       "value": "tsn build --wasm typed concat program executes under wasmtime from driver tests: calc=42, prints 42/abcd",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/differential.rs wasm_build_concat_executes_under_wasmtime"
+    },
+    {
+      "name": "d1_string_concat_eq",
+      "value": "D1 string concat + ===/!== verified vs D0 on RefVm/Cranelift/stencil/wasm (abcd/true/true/a)",
+      "unit": "bool",
+      "source": "tests: d1_string_concat_eq (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_array_len_slice",
+      "value": "D1 ArrayNew(uniform elems)+ArrayLen verified on RefVm/Cranelift/stencil/wasm; ArrayGet = explicit Err (no bounds discipline)",
+      "unit": "bool",
+      "source": "tests: d1_array_len_slice + d1_rejects_array_indexing (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "arr_len_backends",
+      "value": "ARR_LEN implemented on aarch64 stencil, x86_64 stencil (cross-checked), wasm emitter (executed)",
+      "unit": "bool",
+      "source": "crates/tsn-cg-patch/src/stencil.rs, stencil_x86.rs, wasm.rs"
+    },
+    {
+      "name": "d0_string_methods_unsupported",
+      "value": "D0 member method calls on strings (toUpperCase probed) are explicit Errs ('field access on non-object'); no D0 string-method cases added",
+      "unit": "bool",
+      "source": "probe 2026-12-11 via test262 harness (case removed after probe)"
     }
   ],
   "perf": {

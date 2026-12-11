@@ -355,6 +355,58 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_str_concat",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, a: i32, b: i32| -> i32 {
+                    let read = |caller: &mut wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&*caller);
+                        let len = i64::from_le_bytes(
+                            data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                        ) as usize;
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned()
+                    };
+                    let text = format!("{}{}", read(&mut caller, a), read(&mut caller, b));
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + text.len() as u32;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let mut buf = (text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_str_eq",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, a: i32, b: i32| -> i32 {
+                    let read = |caller: &mut wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&*caller);
+                        let len = i64::from_le_bytes(
+                            data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                        ) as usize;
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned()
+                    };
+                    (read(&mut caller, a) == read(&mut caller, b)) as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_str_char_at",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32, idx: i64| -> i32 {
                     let text = {
@@ -405,6 +457,13 @@ fn d1_executes_on_wasm() {
                         mem.grow(&mut caller, 1).expect("grow memory");
                     }
                     caller.data_mut().bump += need;
+                    // Length header at [ptr] (wasm array layout contract).
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    mem.write(&mut caller, ptr as usize, &(n as i64).to_le_bytes())
+                        .unwrap();
                     ptr as i32
                 },
             )
@@ -445,6 +504,23 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "r\nundefined\n");
+
+    // String concat/eq slice on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const s = \"ab\" + \"cd\"; console.log(s); console.log(s === \"abcd\"); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "abcd\ntrue\n");
+
+    // ArrayNew/ArrayLen slice on wasm (ALLOC_ARR + ARR_LEN memory ops).
+    let (bytes, printed) =
+        d1_wasm("function f() { const a = [10, 20, 30]; console.log(a.length); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "3\n");
 }
 
 #[test]

@@ -166,6 +166,11 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::PRINT_BOOL | op::PRINT_STR => 7 + 10 + 3 + 2,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
+        op::ARR_LEN => {
+            put!(&load_reg(0, inst.a)); // rax = array ptr
+            put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax] (header len slot)
+            put!(&store_reg(0, dst));
+        }
         op::LOAD_ARR => match inst.ty() {
             LTy::F64 => 7 + 7 + 4 + 3 + 4 + 4 + 8,
             _ => 7 + 7 + 4 + 3 + 4 + 3 + 7,
@@ -175,6 +180,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             LTy::F64 => 7 + 8 + 8,
             _ => 7 + 7 + 7,
         },
+        op::ARR_LEN => 7 + 3 + 7,
         op::STORE_SLOT => 7 + 7 + 8,
         other => {
             return Err(format!(
