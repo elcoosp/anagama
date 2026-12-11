@@ -312,6 +312,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "const s = \"route\";\nconsole.log(s[0]);\nconsole.log(s[4]);\n",
     ),
     (
+        "d0-string-methods",
+        "const s = \"  Route  \";\nconsole.log(s.trim().toLowerCase());\nconsole.log(s.trim().includes(\"out\"));\nconsole.log(s.slice(2, 6));\nconsole.log(s.toUpperCase().trim());\n",
+    ),
+    (
+        "d0-string-slice-neg",
+        "const s = \"route\";\nconsole.log(s.slice(-2));\nconsole.log(s.slice(0, -1));\nconsole.log(s.slice(9).length);\n",
+    ),
+    (
+        "d0-object-method-samename",
+        "const o = {trim: function () { return \"obj\"; }};\nconsole.log(o.trim());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

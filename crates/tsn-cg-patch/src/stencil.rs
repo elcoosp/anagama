@@ -49,6 +49,15 @@ fn add_x(rd: u32, rn: u32, rm: u32) -> u32 {
 fn sub_x(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCB00_0000 | (rm << 16) | (rn << 5) | rd
 }
+fn and_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8A00_0000 | (rm << 16) | (rn << 5) | rd
+}
+fn orr_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xAA00_0000 | (rm << 16) | (rn << 5) | rd
+}
+fn eor_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCA00_0000 | (rm << 16) | (rn << 5) | rd
+}
 fn mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
     // MADD rd, rn, rm, xzr
     0x9B00_0000 | (rm << 16) | (31 << 10) | (rn << 5) | rd
@@ -147,7 +156,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
             }
         }
         op::CMP_I => 5,
-        op::ADD_I | op::SUB_I | op::MUL_I => 4,
+        op::ADD_I | op::SUB_I | op::MUL_I | op::AND_I | op::OR_I | op::XOR_I => 4,
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
@@ -567,12 +576,15 @@ fn emit_inst(
             push(words, cur, cset_x(0, cond_code(inst.aux)));
             push(words, cur, str_x(0, X19, slot(dst)));
         }
-        op::ADD_I | op::SUB_I | op::MUL_I => {
+        op::ADD_I | op::SUB_I | op::MUL_I | op::AND_I | op::OR_I | op::XOR_I => {
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);
             let w = match inst.op {
                 op::ADD_I => add_x(0, 0, 1),
                 op::SUB_I => sub_x(0, 0, 1),
+                op::AND_I => and_x(0, 0, 1),
+                op::OR_I => orr_x(0, 0, 1),
+                op::XOR_I => eor_x(0, 0, 1),
                 _ => mul_x(0, 0, 1),
             };
             push(words, cur, w);
@@ -1032,6 +1044,21 @@ mod tests {
         assert_eq!(
             c.call("s", &[Scalar::F64(10.0)]).unwrap(),
             Scalar::F64(90.0)
+        );
+    }
+    #[test]
+    fn bitwise_stencil() {
+        let m = lir(
+            "export function f(x: number): number { return (x & 12) | (x ^ 3); }\nexport function g(x: number): number { return (x & 12) ^ (x | 3); }\n",
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("f", &[Scalar::F64(10.0)]).unwrap(),
+            Scalar::F64(((10i64 & 12) | (10i64 ^ 3)) as f64)
+        );
+        assert_eq!(
+            c.call("g", &[Scalar::F64(-7.0)]).unwrap(),
+            Scalar::F64(((-7i64 & 12) ^ (-7i64 | 3)) as f64)
         );
     }
     #[test]

@@ -273,8 +273,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             BinOpKind::Eq | BinOpKind::Ne => {
                                 let e = lo.fresh(op::STR_EQ, LTy::I64, x, y, 0, 0, 0);
                                 let e = if *binop == BinOpKind::Ne {
-                                    // 1 - eq (SUB_I is stencil-supported;
-                                    // XOR_I is not on stencils yet).
+                                    // 1 - eq.
                                     let one = lo.const_i(1);
                                     lo.fresh(op::SUB_I, LTy::I64, one, e, 0, 0, 0)
                                 } else {
@@ -855,6 +854,16 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "3\n0\n");
+    }
+
+    #[test]
+    fn d1_rejects_str_methods() {
+        // ByteInst::StrCall is D0-only; D1 lowering must Err explicitly.
+        let out = tsn_syntax::parse_source(
+            "function f() { const s = \"Route\"; return s.toLowerCase(); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

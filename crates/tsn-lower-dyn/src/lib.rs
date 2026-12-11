@@ -28,21 +28,44 @@ pub enum ByteInst {
     Not,
     Jump(u32),
     JumpIfFalse(u32),
-    Call { func: u32, argc: u32 },
-    MakeClosure { func: u32, ncaptures: u32 },
-    CallValue { argc: u32 },
+    Call {
+        func: u32,
+        argc: u32,
+    },
+    MakeClosure {
+        func: u32,
+        ncaptures: u32,
+    },
+    CallValue {
+        argc: u32,
+    },
     Intrinsic(u8),
     HostIo(u8),
-    SetupTry { catch_pc: u32 },
+    SetupTry {
+        catch_pc: u32,
+    },
     EndTry,
     Throw,
     Return,
-    Print { argc: u32 },
-    ArrayNew { len: u32 },
+    Print {
+        argc: u32,
+    },
+    ArrayNew {
+        len: u32,
+    },
     ArrayGet,
     ArraySet,
     ArrayLen,
-    ObjectNew { shape: u32 },
+    /// Direct string-method call on a receiver (toUpperCase, toLowerCase,
+    /// trim, includes, slice). Receiver is below the args on the stack.
+    /// Object receivers fall back to calling the same-named field.
+    StrCall {
+        method: String,
+        argc: u32,
+    },
+    ObjectNew {
+        shape: u32,
+    },
     FieldGet(String),
     FieldSet(String),
 }
@@ -189,6 +212,20 @@ impl Lower {
                             self.expr(a);
                         }
                         self.emit(ByteInst::Intrinsic(kind.code()));
+                        return;
+                    }
+                    if matches!(
+                        m.as_str(),
+                        "toUpperCase" | "toLowerCase" | "trim" | "includes" | "slice"
+                    ) {
+                        self.expr(obj);
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::StrCall {
+                            method: m.clone(),
+                            argc: args.len() as u32,
+                        });
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
@@ -743,6 +780,74 @@ fn as_num(v: &Value) -> Result<f64, String> {
     }
 }
 
+/// Direct-call string methods (ByteInst::StrCall on a Str receiver).
+/// JS semantics for the ASCII/common cases; arity/type errors are Errs.
+fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, String> {
+    let arity = |want: std::ops::RangeInclusive<usize>| -> Result<(), String> {
+        if want.contains(&args.len()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "D0 string method {method} bad arity {}",
+                args.len()
+            ))
+        }
+    };
+    let arg_str = |i: usize| -> Result<String, String> {
+        match &args[i] {
+            Value::Str(v) => Ok(v.clone()),
+            other => Err(format!(
+                "D0 string method {method} arg must be string, got {}",
+                other.kind_name()
+            )),
+        }
+    };
+    let arg_num = |i: usize| -> Result<f64, String> { as_num(&args[i]) };
+    Ok(match method {
+        "toUpperCase" => {
+            arity(0..=0)?;
+            Value::Str(s.to_uppercase())
+        }
+        "toLowerCase" => {
+            arity(0..=0)?;
+            Value::Str(s.to_lowercase())
+        }
+        "trim" => {
+            arity(0..=0)?;
+            Value::Str(s.trim().to_string())
+        }
+        "includes" => {
+            arity(1..=1)?;
+            Value::Bool(s.contains(&arg_str(0)?))
+        }
+        "slice" => {
+            arity(1..=2)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let norm = |mut v: f64| -> usize {
+                if v.is_nan() {
+                    v = 0.0;
+                }
+                let v = v.trunc() as i64;
+                let v = if v < 0 { len + v } else { v };
+                v.clamp(0, len) as usize
+            };
+            let start = norm(arg_num(0)?);
+            let end = if args.len() > 1 {
+                norm(arg_num(1)?)
+            } else {
+                len as usize
+            };
+            if start >= end {
+                Value::Str(String::new())
+            } else {
+                Value::Str(chars[start..end].iter().collect())
+            }
+        }
+        other => return Err(format!("D0 unsupported string method {other}")),
+    })
+}
+
 fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
     use BinOpKind as B;
     let cmp = |r: bool| Value::Bool(r);
@@ -1118,6 +1223,65 @@ impl<'m> DynVm<'m> {
                         _ => return Err("D0 length on non-array/string".into()),
                     };
                     stack.push(Value::Num(n));
+                }
+                ByteInst::StrCall { method, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    match &recv {
+                        Value::Str(s) => {
+                            stack.push(str_method_value(s, &method, &argv)?);
+                        }
+                        Value::Obj { shape, fields } => {
+                            // Object fallback: same-named field holding a
+                            // closure is called (detached/other receivers
+                            // are not string-method calls).
+                            let names = self.shape_names(shape.get());
+                            let idx = names
+                                .iter()
+                                .position(|n| n.as_str() == method.as_str())
+                                .ok_or_else(|| format!("D0 object has no method {method}"))?;
+                            let fv = fields
+                                .borrow()
+                                .get(idx)
+                                .cloned()
+                                .ok_or("D0 method field missing")?;
+                            let Value::Fn(cl) = &fv else {
+                                return Err("D0 method field is not a function".into());
+                            };
+                            let tmpl = self
+                                .module
+                                .functions
+                                .get(cl.func as usize)
+                                .ok_or_else(|| {
+                                    format!("D0 closure func index {} out of range", cl.func)
+                                })?
+                                .clone();
+                            let mut locals2: Vec<Value> = argv.clone();
+                            locals2.extend(cl.captures.iter().cloned());
+                            if self.depth > 4096 {
+                                return Err("D0 call depth exceeded".into());
+                            }
+                            self.depth += 1;
+                            let r = self.exec_prepared(&tmpl, locals2);
+                            self.depth -= 1;
+                            match r {
+                                Ok(v) => stack.push(v),
+                                Err(DynFlow::Throw(v)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                format!("D0 string method {method} on non-string value").into()
+                            );
+                        }
+                    }
                 }
                 ByteInst::ObjectNew { shape } => {
                     let n = self

@@ -578,6 +578,24 @@
       "value": "D0 member method calls on strings (toUpperCase probed) are explicit Errs ('field access on non-object'); no D0 string-method cases added",
       "unit": "bool",
       "source": "probe 2026-12-11 via test262 harness (case removed after probe)"
+    },
+    {
+      "name": "stencil_bitwise",
+      "value": "AND_I/OR_I/XOR_I execute on aarch64 stencil (incl. negative operands) and wasm/wasmtime; x86_64 mirror cross-checked",
+      "unit": "bool",
+      "source": "tests: stencil.rs bitwise_stencil, wasm.rs bitwise_under_wasmtime"
+    },
+    {
+      "name": "d0_str_methods",
+      "value": "D0 String.prototype direct calls toUpperCase/toLowerCase/trim/includes/slice match Node (18 D0 cases); same-named object closure fields still dispatch via fallback",
+      "unit": "bool",
+      "source": "tests:crates/tsn-driver/tests/test262.rs d0-string-methods, d0-string-slice-neg, d0-object-method-samename"
+    },
+    {
+      "name": "guard_bounds_no_go",
+      "value": "NO-GO: LIR GUARD is a fatal type guard (Clif exits process, stencil unsupported) and cannot express yield-undefined; bounds-checked ArrayGet needs a checked-get op + undefined representation (ADR-level)",
+      "unit": "bool",
+      "source": "crates/tsn-cg-clif/src/host.rs tsn_guard_check exit(3); stencil has no GUARD arm; STATUS Batch R"
     }
   ],
   "perf": {

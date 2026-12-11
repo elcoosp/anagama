@@ -666,11 +666,14 @@ impl<'m> Emitter<'m> {
                 insts.extend([Instruction::I64ExtendI32U]);
                 set_dst!();
             }
-            op::ADD_I | op::SUB_I | op::MUL_I => {
+            op::ADD_I | op::SUB_I | op::MUL_I | op::AND_I | op::OR_I | op::XOR_I => {
                 insts.extend([get!(inst.a), get!(inst.b)]);
                 insts.extend([match inst.op {
                     op::ADD_I => Instruction::I64Add,
                     op::SUB_I => Instruction::I64Sub,
+                    op::AND_I => Instruction::I64And,
+                    op::OR_I => Instruction::I64Or,
+                    op::XOR_I => Instruction::I64Xor,
                     _ => Instruction::I64Mul,
                 }]);
                 set_dst!();
@@ -1541,5 +1544,35 @@ mod wasm_witness_tests {
             .get_typed_func::<(), f64>(&mut store, "bench_existential")
             .unwrap();
         assert_eq!(existential.call(&mut store, ()).unwrap(), 180000.0);
+    }
+}
+
+#[cfg(all(test, feature = "wasm-e2e"))]
+mod wasm_bitwise_tests {
+    #[test]
+    fn bitwise_under_wasmtime() {
+        let src = "export function f(x: number): number { return (x & 12) | (x ^ 3); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance = wasmtime::Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let f = instance
+            .get_typed_func::<f64, f64>(&mut store, "f")
+            .unwrap();
+        assert_eq!(
+            f.call(&mut store, 10.0).unwrap(),
+            ((10i64 & 12) | (10i64 ^ 3)) as f64
+        );
+        assert_eq!(
+            f.call(&mut store, -7.0).unwrap(),
+            (((-7i64 & 12) | (-7i64 ^ 3)) as f64)
+        );
     }
 }
