@@ -1,6 +1,6 @@
 ---
-milestone: D0 skeleton + per-function sections + CALL_INDIRECT witness dispatch
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch]
+milestone: tsn-npm resolver v0 + D0 broaden + wasm32-wasi check
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -165,14 +165,31 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     benches: table clif 357.8µs / patch 211.8µs / existential clif 619.5µs /
     direct baseline 121.2µs per 20k iterations (shapes differ; LEDGER).
 
+## Rows landed this session
+
+13. **tsn-npm resolver v0** (new crate): bare/relative/#imports resolution,
+    `exports` exact+conditional+pattern with encapsulation errors, legacy
+    `main`, extension probing (Require only), .mjs/.cjs/package-type format
+    detection, condition ordering via preserve_order. 5 fixture test groups
+    green. No network, no .d.ts discovery (promotion is Q8).
+14. **D0 broaden**: dynamic shape transitions (shared-shape append + void
+    padding; aliases and divergent adds match Node), string indexing.
+    Closures explicitly **deferred** with rationale in
+    `docs/test262-d0-decision.md`. D0-vs-Node now 12/12 cases.
+15. **wasm32-wasi check**: 15/17 crates `cargo check --target wasm32-wasip1`
+    OK (rustc 1.100.1). Excluded by design: tsn-cg-clif (JIT/mmap native-only)
+    and tsn-driver (depends on it). tsn-cg-patch cfg-gating fixed en route.
+    No CI job added for this (apparatus needs approval — see requests).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **tsn-npm resolver v0** (§8 Q2): exports/conditions + CJS↔ESM resolution
-   over a fixture node_modules tree, Node-resolution-suite-shaped tests.
-2. **D0 broaden**: shape transitions (dynamic field addition), closures
-   decision, and more test262-skeleton cases through D0.
-3. **wasm32-wasi compile check** (ADR-27 secondary wedge): sealed subset
-   builds for wasm32-wasi; record what breaks (JIT tiers excluded).
+1. **D0 closures**: function values + captured environments in D0 (decision
+   design in docs/test262-d0-decision.md), differential vs Node.
+2. **tsn-npm .d.ts discovery + promotion attempt logging** (§8 Q8 early):
+   `@types`/`types` field lookup recorded in coverage output (no promotion
+   execution yet — D-tier still skeleton).
+3. **Stencils on x86_64** (tsn-cg-patch): x86_64 stencil templates for the
+   same LIR subset; CI matrix hosts are x86_64 Linux/Windows.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -199,6 +216,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 resolver/D0-broaden/wasm rows landed (continuation session):
+  tsn-npm resolver v0 (5 fixture groups); D0 shape transitions + string
+  indexing (12/12 vs Node), closures deferred by recorded decision;
+  wasm32-wasip1 check 15/17 crates OK (JIT tiers excluded). Approval request
+  (not added): a non-blocking wasm-check CI job.
 - 2026-12-11 D0/per-function/CALL_INDIRECT rows landed (continuation session):
   tsn-lower-dyn D0 skeleton (`--tier d0`, 8/8 vs Node); per-function object
   sections + symbol diff; CALL_INDIRECT/CONST_FN across RefVm/Cranelift/

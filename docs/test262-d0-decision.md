@@ -31,3 +31,20 @@ the doing-list; **full official test262 vendoring leaves it** (subset
 harness only until D0 exists). NOT-DOING's "no dynamic D-tier this
 session" (M1) is lifted only for the D0 skeleton row, not for D1, GC,
 or the npm resolver.
+
+## Update 2026-12-11 (D0 broaden row): shape transitions in, closures deferred
+
+- **Shape transitions: implemented** (skeleton model). FieldSet on an unknown
+  field appends it to the object's shared shape definition and pads the
+  object's fields with void; aliases observe the new field through the
+  shared shape table, and missing reads yield undefined — matching Node on
+  the divergent-add cases in the harness. Divergence from real hidden-class
+  transitions (shape identity is not preserved) is documented in
+  `tsn-lower-dyn`.
+- **Closures: DEFERRED** (decision, not oversight). Function values need
+  environment capture in the D0 value model and interact with the shape
+  system; ADR-17's defunctionalization is the sealed-tier answer and D1
+  will need closure conversion regardless. D0 cases needing closures are
+  excluded from the skeleton corpus explicitly. Revisit after D0 broadening
+  (next rows) with a create-closure/call-indirect design.
+- String indexing (`s[i]`, `s.length`) implemented in D0.

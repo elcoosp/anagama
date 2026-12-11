@@ -161,8 +161,8 @@
     {
       "name": "tsn-npm",
       "category": "compiler-core",
-      "decision": "defer",
-      "milestone": "deferred: resolver v0 Q2, promotion Q8 (NOT-DOING this session); no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 resolver v0 landed: exports/imports/main, conditions, patterns, encapsulation, format detection (no network, no .d.ts discovery yet)"
     }
   ]
 }

@@ -16,7 +16,10 @@ mod stencil;
 use tsn_cg::{Backend, CompiledFn};
 use tsn_lir::LirModule;
 
+#[cfg(target_arch = "aarch64")]
 pub use stencil::register_host;
+#[cfg(not(target_arch = "aarch64"))]
+pub fn register_host(_name: &str, _addr: usize) {}
 
 pub struct PatchBackend;
 

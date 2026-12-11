@@ -429,6 +429,9 @@ pub struct DynVm<'m> {
     pub module: &'m DynModule,
     pub output: Vec<String>,
     depth: usize,
+    /// Runtime shape table (cloned from the module; FieldSet may append
+    /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
+    shapes: RefCell<Vec<Vec<String>>>,
 }
 
 fn truthy(v: &Value) -> bool {
@@ -511,7 +514,16 @@ impl<'m> DynVm<'m> {
             module,
             output: Vec::new(),
             depth: 0,
+            shapes: RefCell::new(module.shapes.clone()),
         }
+    }
+
+    fn shape_names(&self, shape: u32) -> Vec<String> {
+        self.shapes
+            .borrow()
+            .get(shape as usize)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
@@ -618,6 +630,16 @@ impl<'m> DynVm<'m> {
                 ByteInst::ArrayGet => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Value::Str(s) = &arr {
+                        let i = as_num(&idx)? as usize;
+                        let ch = s
+                            .chars()
+                            .nth(i)
+                            .map(|c| Value::Str(c.to_string()))
+                            .unwrap_or(Value::Void);
+                        stack.push(ch);
+                        continue;
+                    }
                     let Value::Arr(a) = &arr else {
                         return Err("D0 index on non-array".into());
                     };
@@ -669,16 +691,13 @@ impl<'m> DynVm<'m> {
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field access on non-object".into());
                     };
-                    let shape_names = self
-                        .module
-                        .shapes
-                        .get(*shape as usize)
-                        .ok_or("D0 bad shape")?;
-                    let idx = shape_names
-                        .iter()
-                        .position(|n| n == &name)
-                        .ok_or_else(|| format!("D0 no field {name}"))?;
-                    stack.push(fields.borrow().get(idx).cloned().unwrap_or(Value::Void));
+                    let names = self.shape_names(*shape);
+                    match names.iter().position(|n| n == &name) {
+                        Some(idx) => {
+                            stack.push(fields.borrow().get(idx).cloned().unwrap_or(Value::Void))
+                        }
+                        None => stack.push(Value::Void), // JS: missing property reads undefined
+                    }
                 }
                 ByteInst::FieldSet(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
@@ -686,15 +705,23 @@ impl<'m> DynVm<'m> {
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field set on non-object".into());
                     };
-                    let shape_names = self
-                        .module
-                        .shapes
-                        .get(*shape as usize)
-                        .ok_or("D0 bad shape")?;
-                    let idx = shape_names.iter().position(|n| n == &name).ok_or_else(|| {
-                        format!("D0 dynamic shape addition unsupported in skeleton: {name}")
-                    })?;
-                    fields.borrow_mut()[idx] = val;
+                    let mut shapes = self.shapes.borrow_mut();
+                    let names = shapes.get_mut(*shape as usize).ok_or("D0 bad shape")?;
+                    let idx = match names.iter().position(|n| n == &name) {
+                        Some(i) => i,
+                        None => {
+                            // Shape transition (skeleton model): append the field
+                            // to the shared shape definition; pad this object's
+                            // fields with Void up to the new slot.
+                            names.push(name.clone());
+                            names.len() - 1
+                        }
+                    };
+                    let mut b = fields.borrow_mut();
+                    while b.len() <= idx {
+                        b.push(Value::Void);
+                    }
+                    b[idx] = val;
                 }
             }
         }

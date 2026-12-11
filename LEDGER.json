@@ -211,6 +211,24 @@
       "value": 121.2,
       "unit": "us median (2 direct calls/iter baseline)",
       "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_direct_clif"
+    },
+    {
+      "name": "npm_resolver_cases",
+      "value": "5/5 fixture groups pass (main, exports cond, pattern+#imports, walk-up, custom cond)",
+      "unit": "test groups",
+      "source": "test:crates/tsn-npm/src/lib.rs (5 tests)"
+    },
+    {
+      "name": "d0_broadened_cases",
+      "value": "12/12 D0-vs-Node cases (incl. shape transitions, divergent adds, string index)",
+      "unit": "cases",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
+    },
+    {
+      "name": "wasm32_wasip1_check",
+      "value": "15/17 workspace crates cargo-check OK; tsn-cg-clif + tsn-driver excluded (JIT/native-only)",
+      "unit": "crates",
+      "source": "manual:docs/wasm-check recorded in STATUS (rustup target wasm32-wasip1, rustc 1.100.1)"
     }
   ],
   "perf": {
