@@ -356,6 +356,24 @@
       "value": "envelope 27 entries; 25 keep w/ dirs+members; 2 defer (tsn-cg-forge, tsn-cg-llvm) no dirs; release check+tests green",
       "unit": "audit",
       "source": "manual:STATUS.md final audit section (scripted check this session)"
+    },
+    {
+      "name": "d1_numeric_cranelift",
+      "value": "fib(20)=6765 via D1->LIR->Cranelift; RefVm matches D0",
+      "unit": "value",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_on_cranelift + d1_fib_and_loops"
+    },
+    {
+      "name": "wasm_fib_wasmtime",
+      "value": "fib(20)=6765 under wasmtime (wasm-e2e feature)",
+      "unit": "value",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs fib_executes_under_wasmtime"
+    },
+    {
+      "name": "wasm_hello_objects_readfile",
+      "value": "hello+objects+read_file run under wasmtime with harness imports",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs hello_and_objects_under_wasmtime"
     }
   ],
   "perf": {

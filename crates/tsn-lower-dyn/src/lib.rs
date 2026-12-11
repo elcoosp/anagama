@@ -5,6 +5,8 @@
 //! NOT full ES semantics: no prototypes, getters, closures, `this`, or
 //! JSON (explicit errors, never silent wrong answers).
 
+pub mod d1;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;

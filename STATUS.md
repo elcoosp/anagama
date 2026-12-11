@@ -1,6 +1,6 @@
 ---
 milestone: tsn-cg-wasm emitter + gc-into-RtHeap + full-repo verification
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification]
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -296,14 +296,29 @@ boxed AOT, dynamic shape-add in D0 already in but full ES semantics not,
 test262 official suite, top-1000 npm, PGO/BOLT, Verus proofs (no toolchain
 here), self-host gate, wasm memory/strings subset.
 
+## Batch G rows landed this session
+
+37. **T0 default-to-rt flip**: `Vm::new` now enables RtHeap-backed objects
+    by default (`without_rt()` opt-out); differential suite stays 200/200,
+    test262/D0 suites green.
+38. **tsn-cg-wasm breadth**: memory section + string data segments,
+    CONST_STR/PRINT_STR, ALLOC_OBJ/ARR + LOAD/STORE slot/arr via linear
+    memory, HOST_IO read_file. hello + objects + read_file execute under
+    wasmtime (`wasm-e2e` feature harness with bump allocator over exported
+    memory). Subset limits explicit (JSON still unsupported in wasm v0).
+39. **D1 boxed AOT v0** (tsn-lower-dyn::d1): DynModule numeric subset ->
+    LIR (locals array, SSA stack simulation, leader-block reconstruction)
+    -> Cranelift/RefVm. fib(20)=6765 both paths; strings/objects/prints/
+    try are explicit Errs (documented subset).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **T0 default-to-rt flip**: make RtHeap the default interp object store
-   (plain mode becomes the fallback), differential must stay 200/200.
-2. **tsn-cg-wasm breadth**: memory+strings subset (CONST_STR/PRINT_STR via
-   wasm memory + data segments), witness-table calls under wasmtime.
-3. **D1 boxed AOT v0**: untyped numeric subset through LIR boxed ABI
-   (tagged i64 values) to Cranelift, differential vs D0+Node.
+1. **wasm witness/table execution**: funcref tables in the wasm emitter
+   (ALLOC_ARR of funcrefs + CALL_INDIRECT) under wasmtime.
+2. **GcHeap into interp rt-mode**: route rt allocations through tsn-gc
+   slots with root sets at call boundaries (replace dead-flag sweep).
+3. **Release binary smoke**: `cargo build --release` workspace + native
+   hello binary from release driver; record sizes vs ADR-24 tiers.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -329,6 +344,13 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch G landed (continuation "until everything implemented"):
+  T0 defaults to RtHeap objects (differential stays 200/200); wasm emitter
+  gained memory/strings/allocs/read_file executed under wasmtime; D1 boxed
+  AOT v0 lowers D0 numeric bytecode to LIR (Cranelift-verified fib).
+  Stencil/wasm bring-up bugs fixed en route: FNEG Rm-field encoding,
+  CondBranch inversion, function-frame End + fallthrough typing.
 
 - 2026-12-11 Batch F landed (continuation "until everything implemented"):
   tsn-cg-wasm emitter v0 executing under wasmtime (fib=6765, feature-gated

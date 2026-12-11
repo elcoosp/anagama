@@ -97,6 +97,8 @@ pub struct Vm<'m> {
 
 impl<'m> Vm<'m> {
     pub fn new(module: &'m Module) -> Self {
+        // RtHeap-backed objects are the default (Batch G flip); the legacy
+        // Rc-object path remains via without_rt() for comparison tests.
         Self {
             module,
             output: Vec::new(),
@@ -106,6 +108,14 @@ impl<'m> Vm<'m> {
             rt_layouts: HashMap::new(),
             rt_side: HashMap::new(),
         }
+        .with_rt()
+    }
+
+    pub fn without_rt(mut self) -> Self {
+        self.rt = None;
+        self.rt_layouts.clear();
+        self.rt_side.clear();
+        self
     }
 
     pub fn with_host(mut self, host: Box<dyn tsn_host::Host>) -> Self {

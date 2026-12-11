@@ -1,0 +1,391 @@
+//! D1 boxed AOT v0 (ADR-50 seed): DynModule bytecode (numeric subset) ->
+//! LIR, for execution on the existing Cranelift/stencil/RefVm backends.
+//!
+//! Representation: every D0 value in the subset is an f64 (bools as
+//! 1.0/0.0). Locals live in an allocated array (LIR AllocArr + LoadArr/
+//! StoreArr), so blocks need no parameters. Unsupported bytecode
+//! (strings, objects, arrays-as-values, prints, host IO, closures, try)
+//! is an explicit Err — D1 v0 is numeric-only by design.
+
+use crate::{ByteInst, DynFn, DynModule};
+use std::collections::HashMap;
+use tsn_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
+use tsn_syntax::BinOpKind;
+
+struct FnLower {
+    consts: Vec<f64>,
+    pool: Vec<u32>,
+    blocks: Vec<LBlock>,
+    cur_block: usize,
+    next_id: u32,
+    locals_arr: u32,
+    stack: Vec<u32>,
+}
+
+impl FnLower {
+    fn alloc(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+    fn emit(&mut self, inst: LInst) -> u32 {
+        let d = inst.dst;
+        self.blocks[self.cur_block].insts.push(inst);
+        if d != u32::MAX { d } else { u32::MAX }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fresh(&mut self, opcode: u8, ty: LTy, a: u32, b: u32, c: u32, imm: i64, aux: u32) -> u32 {
+        let d = self.alloc();
+        self.emit(LInst::new(opcode, ty, d, a, b, c, imm, aux));
+        d
+    }
+    fn const_f(&mut self, v: f64) -> u32 {
+        let idx = self.consts.len() as i64;
+        self.consts.push(v);
+        self.fresh(op::CONST_NUM, LTy::F64, 0, 0, 0, idx, 0)
+    }
+    fn const_i(&mut self, v: i64) -> u32 {
+        self.fresh(op::CONST_INT, LTy::I64, 0, 0, 0, v, 0)
+    }
+    fn load_local(&mut self, idx: u32) -> u32 {
+        let ia = self.const_i(idx as i64);
+        self.fresh(op::LOAD_ARR, LTy::F64, self.locals_arr, ia, 0, 0, 0)
+    }
+    fn store_local(&mut self, idx: u32, val: u32) {
+        let ia = self.const_i(idx as i64);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            self.locals_arr,
+            ia,
+            val,
+            0,
+            0,
+        ));
+    }
+    fn pop(&mut self) -> Result<u32, String> {
+        self.stack
+            .pop()
+            .ok_or_else(|| "D1 stack underflow (malformed bytecode)".to_string())
+    }
+    fn push(&mut self, v: u32) {
+        self.stack.push(v);
+    }
+}
+
+pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
+    let mut functions = Vec::new();
+    for f in &m.functions {
+        functions.push(lower_fn(m, f)?);
+    }
+    Ok(LirModule {
+        shapes: vec![LShape {
+            name: "d1-locals".into(),
+            fields: vec![],
+        }],
+        functions,
+    })
+}
+
+fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
+    // leaders: 0, jump targets, instructions after terminators
+    let mut leaders: Vec<usize> = vec![0];
+    for (i, inst) in f.code.iter().enumerate() {
+        match inst {
+            ByteInst::Jump(t) | ByteInst::JumpIfFalse(t) => {
+                leaders.push(*t as usize);
+                if i + 1 < f.code.len() {
+                    leaders.push(i + 1);
+                }
+            }
+            ByteInst::Return if i + 1 < f.code.len() => {
+                leaders.push(i + 1);
+            }
+            _ => {}
+        }
+    }
+    leaders.sort_unstable();
+    leaders.dedup();
+    let block_of: HashMap<usize, usize> =
+        leaders.iter().enumerate().map(|(i, pc)| (*pc, i)).collect();
+    let mut lo = FnLower {
+        consts: Vec::new(),
+        pool: Vec::new(),
+        blocks: Vec::new(),
+        cur_block: 0,
+        next_id: f.params.len() as u32,
+        locals_arr: 0,
+        stack: Vec::new(),
+    };
+    // entry block: allocate locals array + store params
+    lo.blocks.push(LBlock {
+        param_tys: vec![],
+        param_ids: vec![],
+        insts: Vec::new(),
+        term: LTerm::Return(None),
+    });
+    let nlocals = f.locals.len().max(f.params.len()) as u32;
+    lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals);
+    for (i, _) in f.params.iter().enumerate() {
+        lo.store_local(i as u32, i as u32);
+    }
+    // first leader block
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new(); // (leader_pc, block_idx, end_pc_exclusive)
+    for (bi, leader) in leaders.iter().enumerate() {
+        let end = leaders.get(bi + 1).copied().unwrap_or(f.code.len());
+        ranges.push((*leader, bi, end));
+    }
+    // entry pseudo-block branches to first leader
+    lo.blocks[0].term = LTerm::Branch {
+        block: 1,
+        args: vec![],
+    };
+    for (_, bi, _) in &ranges {
+        lo.blocks.push(LBlock {
+            param_tys: vec![],
+            param_ids: vec![],
+            insts: Vec::new(),
+            term: LTerm::Return(None),
+        });
+        let _ = bi;
+    }
+    for (leader_pc, bi, end_pc) in &ranges {
+        lo.cur_block = bi + 1;
+        lo.stack.clear();
+        let mut pc = *leader_pc;
+        let mut terminated = false;
+        while pc < *end_pc {
+            let inst = &f.code[pc];
+            pc += 1;
+            match inst {
+                ByteInst::ConstNum(n) => {
+                    let v = lo.const_f(*n);
+                    lo.push(v);
+                }
+                ByteInst::ConstVoid => {
+                    let v = lo.const_f(0.0);
+                    lo.push(v);
+                }
+                ByteInst::ConstBool(b) => {
+                    let v = lo.const_f(if *b { 1.0 } else { 0.0 });
+                    lo.push(v);
+                }
+                ByteInst::LoadLocal(i) => {
+                    let v = lo.load_local(*i);
+                    lo.push(v);
+                }
+                ByteInst::StoreLocal(i) => {
+                    let v = lo.pop()?;
+                    lo.store_local(*i, v);
+                }
+                ByteInst::Dup => {
+                    let v = *lo.stack.last().ok_or("D1 dup on empty stack")?;
+                    lo.push(v);
+                }
+                ByteInst::Pop => {
+                    lo.pop()?;
+                }
+                ByteInst::BinOp(op) => {
+                    let y = lo.pop()?;
+                    let x = lo.pop()?;
+                    let v = emit_binop(&mut lo, *op, x, y)?;
+                    lo.push(v);
+                }
+                ByteInst::Neg => {
+                    let x = lo.pop()?;
+                    let v = lo.fresh(op::NEG_F, LTy::F64, x, 0, 0, 0, 0);
+                    lo.push(v);
+                }
+                ByteInst::Not => {
+                    let x = lo.pop()?;
+                    let zero = lo.const_f(0.0);
+                    let v = lo.fresh(op::CMP_F, LTy::I64, x, zero, 0, 0, 1);
+                    let v = lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0);
+                    lo.push(v);
+                }
+                ByteInst::Jump(t) => {
+                    lo.blocks[lo.cur_block].term = LTerm::Branch {
+                        block: *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1,
+                        args: vec![],
+                    };
+                    terminated = true;
+                }
+                ByteInst::JumpIfFalse(t) => {
+                    let c = lo.pop()?;
+                    let zero = lo.const_f(0.0);
+                    let cond = lo.fresh(op::CMP_F, LTy::I64, c, zero, 0, 0, 1);
+                    let then_b = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                    let else_b = lo.cur_block + 1;
+                    lo.blocks[lo.cur_block].term = LTerm::CondBranch {
+                        cond,
+                        then_block: else_b,
+                        then_args: vec![],
+                        else_block: then_b,
+                        else_args: vec![],
+                    };
+                    terminated = true;
+                }
+                ByteInst::Call { func, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..*argc {
+                        argv.push(lo.pop()?);
+                    }
+                    argv.reverse();
+                    let start = lo.pool.len() as i64;
+                    lo.pool.extend(argv.iter().copied());
+                    let v = lo.fresh(op::CALL, LTy::F64, 0, 0, *argc, start, *func);
+                    lo.push(v);
+                }
+                ByteInst::Return => {
+                    let v = lo.pop().unwrap_or_else(|_| lo.const_f(0.0));
+                    // D1 numeric subset: return f64 (void becomes 0.0)
+                    lo.blocks[lo.cur_block].term = LTerm::Return(Some(v));
+                    terminated = true;
+                }
+                other => {
+                    return Err(format!(
+                        "D1 v0 unsupported bytecode in {}: {other:?}",
+                        f.name
+                    ));
+                }
+            }
+        }
+        if !terminated {
+            // fallthrough to next leader block
+            let next_b = lo.cur_block + 1;
+            if next_b < lo.blocks.len() {
+                lo.blocks[lo.cur_block].term = LTerm::Branch {
+                    block: next_b,
+                    args: vec![],
+                };
+            }
+        }
+    }
+    Ok(LirFunction {
+        name: f.name.clone(),
+        params: vec![LTy::F64; f.params.len()],
+        ret: LTy::F64,
+        blocks: lo.blocks,
+        consts: lo.consts,
+        strings: Vec::new(),
+        arg_pool: lo.pool,
+        value_count: lo.next_id,
+    })
+}
+
+fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, String> {
+    use BinOpKind as B;
+    Ok(match op {
+        B::Add => lo.fresh(op::ADD_F, LTy::F64, x, y, 0, 0, 0),
+        B::Sub => lo.fresh(op::SUB_F, LTy::F64, x, y, 0, 0, 0),
+        B::Mul => lo.fresh(op::MUL_F, LTy::F64, x, y, 0, 0, 0),
+        B::Div => lo.fresh(op::DIV_F, LTy::F64, x, y, 0, 0, 0),
+        B::Rem => lo.fresh(op::REM_F, LTy::F64, x, y, 0, 0, 0),
+        B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr => {
+            let xi = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
+            let yi = lo.fresh(op::TO_INT_F, LTy::I64, y, 0, 0, 0, 0);
+            let opcode = match op {
+                B::BitOr => op::OR_I,
+                B::BitAnd => op::AND_I,
+                B::BitXor => op::XOR_I,
+                B::Shl => op::SHL_I,
+                B::Shr => op::SHR_I,
+                _ => op::USHR_I,
+            };
+            let t = lo.fresh(opcode, LTy::I64, xi, yi, 0, 0, 0);
+            lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0)
+        }
+        B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge => {
+            let code = match op {
+                B::Eq => 0,
+                B::Ne => 1,
+                B::Lt => 2,
+                B::Le => 3,
+                B::Gt => 4,
+                _ => 5,
+            };
+            let t = lo.fresh(op::CMP_F, LTy::I64, x, y, 0, 0, code);
+            lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d1_run(src: &str, entry: &str, args: &[f64]) -> f64 {
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        // D0 oracle
+        let mut vm = crate::DynVm::new(&dynm);
+        let d0 = vm
+            .call(
+                entry,
+                &args
+                    .iter()
+                    .map(|a| tsn_interp::Value::Num(*a))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        let bits = vm2
+            .call(
+                entry,
+                &args.iter().map(|a| a.to_bits() as i64).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let d1 = f64::from_bits(bits as u64);
+        let d0n = match d0 {
+            tsn_interp::Value::Num(n) => n,
+            other => panic!("unexpected D0 result {other:?}"),
+        };
+        assert_eq!(d0n, d1);
+        d1
+    }
+
+    #[test]
+    fn d1_fib_and_loops() {
+        assert_eq!(
+            d1_run(
+                "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n",
+                "fib",
+                &[20.0]
+            ),
+            6765.0
+        );
+        assert_eq!(
+            d1_run(
+                "function s(n) { let t = 0; for (let i = 0; i < n; i++) { t = t + i * 2; } return t; }\n",
+                "s",
+                &[10.0]
+            ),
+            90.0
+        );
+    }
+
+    #[test]
+    fn d1_on_cranelift() {
+        use tsn_cg::Backend as _;
+        let out = tsn_syntax::parse_source(
+            "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut c = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        assert_eq!(
+            c.call("fib", &[tsn_cg::Scalar::F64(20.0)]).unwrap(),
+            tsn_cg::Scalar::F64(6765.0)
+        );
+    }
+
+    #[test]
+    fn d1_rejects_strings() {
+        let out = tsn_syntax::parse_source("function f() { return \"x\"; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+}

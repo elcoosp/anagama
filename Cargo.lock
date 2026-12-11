@@ -2416,8 +2416,11 @@ name = "tsn-lower-dyn"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tsn-cg",
+ "tsn-cg-clif",
  "tsn-host",
  "tsn-interp",
+ "tsn-lir",
  "tsn-std",
  "tsn-syntax",
 ]
