@@ -392,6 +392,24 @@
       "value": "513304 bytes unstripped; 376912 bytes shipped (opt-level=3 strip=symbols via native_link)",
       "unit": "bytes",
       "source": "native_link rustc args in crates/tsn-driver/src/main.rs; measured 2026-12-11 macOS arm64 (ADR-24 full-runtime tier <=500KB)"
+    },
+    {
+      "name": "wasm_existential_wasmtime",
+      "value": "bench_existential=180000 under wasmtime (i64 fnptr index through object slot + call_indirect; harness grows memory)",
+      "unit": "value",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs witness_table_under_wasmtime"
+    },
+    {
+      "name": "d1_string_print_slice",
+      "value": "D0/D1/RefVm print parity: let s=\"hi\"; console.log(s/true/42) -> [hi,true,42]; string numeric use and string return are explicit Errs",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_prints_string_and_bool + d1_rejects_string_numeric_use"
+    },
+    {
+      "name": "tsn_build_wasm_artifact",
+      "value": "tsn build --wasm hello.ts -> hello.wasm 259 bytes, valid \\0asm module (Node WebAssembly.Module accepts; imports tsn.tsn_print_num/tsn.tsn_print_str)",
+      "unit": "bytes",
+      "source": "test:crates/tsn-driver/tests/differential.rs wasm_artifact_hello"
     }
   ],
   "perf": {

@@ -1,25 +1,41 @@
 //! D1 boxed AOT v0 (ADR-50 seed): DynModule bytecode (numeric subset) ->
 //! LIR, for execution on the existing Cranelift/stencil/RefVm backends.
 //!
-//! Representation: every D0 value in the subset is an f64 (bools as
-//! 1.0/0.0). Locals live in an allocated array (LIR AllocArr + LoadArr/
-//! StoreArr), so blocks need no parameters. Unsupported bytecode
-//! (strings, objects, arrays-as-values, prints, host IO, closures, try)
-//! is an explicit Err — D1 v0 is numeric-only by design.
+//! Representation: numeric D0 values are f64 (bools as 1.0/0.0, tracked
+//! as a compile-time kind so `console.log(true)` prints via PRINT_BOOL).
+//! Locals live in an allocated array (LIR AllocArr + LoadArr/StoreArr),
+//! so blocks need no parameters.
+//!
+//! String slice: ConstStr -> LIR CONST_STR (Ptr), and a string-kind value
+//! may only flow Dup/Pop/StoreLocal/LoadLocal -> Print (PRINT_STR).
+//! Any other use of a string-kind value (binop, call argument, return,
+//! branch condition) is an explicit Err, never a silent reinterpretation.
+//! Multi-arg prints and string returns remain Errs. Unsupported bytecode
+//! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 
 use crate::{ByteInst, DynFn, DynModule};
 use std::collections::HashMap;
 use tsn_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
 use tsn_syntax::BinOpKind;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Num,
+    Bool,
+    Str,
+}
+
 struct FnLower {
     consts: Vec<f64>,
+    strings: Vec<String>,
     pool: Vec<u32>,
     blocks: Vec<LBlock>,
     cur_block: usize,
     next_id: u32,
     locals_arr: u32,
     stack: Vec<u32>,
+    kinds: Vec<Kind>,
+    local_kinds: HashMap<u32, Kind>,
 }
 
 impl FnLower {
@@ -47,9 +63,14 @@ impl FnLower {
     fn const_i(&mut self, v: i64) -> u32 {
         self.fresh(op::CONST_INT, LTy::I64, 0, 0, 0, v, 0)
     }
-    fn load_local(&mut self, idx: u32) -> u32 {
+    fn load_local_typed(&mut self, idx: u32, ty: LTy) -> u32 {
         let ia = self.const_i(idx as i64);
-        self.fresh(op::LOAD_ARR, LTy::F64, self.locals_arr, ia, 0, 0, 0)
+        self.fresh(op::LOAD_ARR, ty, self.locals_arr, ia, 0, 0, 0)
+    }
+    fn const_str(&mut self, s: &str) -> u32 {
+        let idx = self.strings.len() as u32;
+        self.strings.push(s.to_string());
+        self.fresh(op::CONST_STR, LTy::Ptr, 0, 0, 0, 0, idx)
     }
     fn store_local(&mut self, idx: u32, val: u32) {
         let ia = self.const_i(idx as i64);
@@ -65,12 +86,29 @@ impl FnLower {
         ));
     }
     fn pop(&mut self) -> Result<u32, String> {
-        self.stack
+        Ok(self.pop_k()?.0)
+    }
+    fn pop_k(&mut self) -> Result<(u32, Kind), String> {
+        let v = self
+            .stack
             .pop()
-            .ok_or_else(|| "D1 stack underflow (malformed bytecode)".to_string())
+            .ok_or_else(|| "D1 stack underflow (malformed bytecode)".to_string())?;
+        let k = self.kinds.pop().unwrap_or(Kind::Num);
+        Ok((v, k))
     }
     fn push(&mut self, v: u32) {
+        self.push_k(v, Kind::Num);
+    }
+    fn push_k(&mut self, v: u32, k: Kind) {
         self.stack.push(v);
+        self.kinds.push(k);
+    }
+    fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
+        if k == Kind::Str {
+            Err(format!("D1 v0: string value used as {what} unsupported"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -111,12 +149,15 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         leaders.iter().enumerate().map(|(i, pc)| (*pc, i)).collect();
     let mut lo = FnLower {
         consts: Vec::new(),
+        strings: Vec::new(),
         pool: Vec::new(),
         blocks: Vec::new(),
         cur_block: 0,
         next_id: f.params.len() as u32,
         locals_arr: 0,
         stack: Vec::new(),
+        kinds: Vec::new(),
+        local_kinds: HashMap::new(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -153,6 +194,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
     for (leader_pc, bi, end_pc) in &ranges {
         lo.cur_block = bi + 1;
         lo.stack.clear();
+        lo.kinds.clear();
         let mut pc = *leader_pc;
         let mut terminated = false;
         while pc < *end_pc {
@@ -169,40 +211,61 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::ConstBool(b) => {
                     let v = lo.const_f(if *b { 1.0 } else { 0.0 });
-                    lo.push(v);
+                    lo.push_k(v, Kind::Bool);
+                }
+                ByteInst::ConstStr(s) => {
+                    let v = lo.const_str(s);
+                    lo.push_k(v, Kind::Str);
                 }
                 ByteInst::LoadLocal(i) => {
-                    let v = lo.load_local(*i);
-                    lo.push(v);
+                    let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
+                    let ty = if k == Kind::Str { LTy::Ptr } else { LTy::F64 };
+                    let v = lo.load_local_typed(*i, ty);
+                    lo.push_k(v, k);
                 }
                 ByteInst::StoreLocal(i) => {
-                    let v = lo.pop()?;
+                    let (v, k) = lo.pop_k()?;
+                    lo.local_kinds.insert(*i, k);
                     lo.store_local(*i, v);
                 }
                 ByteInst::Dup => {
                     let v = *lo.stack.last().ok_or("D1 dup on empty stack")?;
-                    lo.push(v);
+                    let k = lo.kinds.last().copied().unwrap_or(Kind::Num);
+                    lo.push_k(v, k);
                 }
                 ByteInst::Pop => {
                     lo.pop()?;
                 }
-                ByteInst::BinOp(op) => {
-                    let y = lo.pop()?;
-                    let x = lo.pop()?;
-                    let v = emit_binop(&mut lo, *op, x, y)?;
-                    lo.push(v);
+                ByteInst::BinOp(binop) => {
+                    let (y, ky) = lo.pop_k()?;
+                    let (x, kx) = lo.pop_k()?;
+                    lo.no_str("binop operand", kx)?;
+                    lo.no_str("binop operand", ky)?;
+                    let v = emit_binop(&mut lo, *binop, x, y)?;
+                    let rk = match binop {
+                        BinOpKind::Eq
+                        | BinOpKind::Ne
+                        | BinOpKind::Lt
+                        | BinOpKind::Le
+                        | BinOpKind::Gt
+                        | BinOpKind::Ge => Kind::Bool,
+                        _ => Kind::Num,
+                    };
+                    lo.push_k(v, rk);
                 }
                 ByteInst::Neg => {
-                    let x = lo.pop()?;
+                    let (x, kx) = lo.pop_k()?;
+                    lo.no_str("neg operand", kx)?;
                     let v = lo.fresh(op::NEG_F, LTy::F64, x, 0, 0, 0, 0);
                     lo.push(v);
                 }
                 ByteInst::Not => {
-                    let x = lo.pop()?;
+                    let (x, kx) = lo.pop_k()?;
+                    lo.no_str("not operand", kx)?;
                     let zero = lo.const_f(0.0);
                     let v = lo.fresh(op::CMP_F, LTy::I64, x, zero, 0, 0, 1);
                     let v = lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0);
-                    lo.push(v);
+                    lo.push_k(v, Kind::Bool);
                 }
                 ByteInst::Jump(t) => {
                     lo.blocks[lo.cur_block].term = LTerm::Branch {
@@ -212,7 +275,8 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     terminated = true;
                 }
                 ByteInst::JumpIfFalse(t) => {
-                    let c = lo.pop()?;
+                    let (c, kc) = lo.pop_k()?;
+                    lo.no_str("branch condition", kc)?;
                     let zero = lo.const_f(0.0);
                     let cond = lo.fresh(op::CMP_F, LTy::I64, c, zero, 0, 0, 1);
                     let then_b = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
@@ -229,7 +293,9 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 ByteInst::Call { func, argc } => {
                     let mut argv = Vec::new();
                     for _ in 0..*argc {
-                        argv.push(lo.pop()?);
+                        let (a, ka) = lo.pop_k()?;
+                        lo.no_str("call argument", ka)?;
+                        argv.push(a);
                     }
                     argv.reverse();
                     let start = lo.pool.len() as i64;
@@ -237,8 +303,93 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     let v = lo.fresh(op::CALL, LTy::F64, 0, 0, *argc, start, *func);
                     lo.push(v);
                 }
+                ByteInst::Print { argc } => {
+                    match *argc {
+                        0 => {
+                            let v = lo.const_str("");
+                            lo.emit(LInst::new(
+                                op::PRINT_STR,
+                                LTy::Void,
+                                u32::MAX,
+                                v,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ));
+                        }
+                        1 => {
+                            let (v, k) = lo.pop_k()?;
+                            match k {
+                                Kind::Str => {
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        v,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
+                                Kind::Num => {
+                                    lo.emit(LInst::new(
+                                        op::PRINT_NUM,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        v,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
+                                Kind::Bool => {
+                                    let iv = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                                    lo.emit(LInst::new(
+                                        op::PRINT_BOOL,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        iv,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: multi-arg print (argc={argc}) unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    }
+                    // Console.log line terminator, as in TIR lowering:
+                    // RefVm flushes its line buffer on a "\n" PRINT_STR and
+                    // native hosts write the raw string.
+                    let nl = lo.const_str("\n");
+                    lo.emit(LInst::new(
+                        op::PRINT_STR,
+                        LTy::Void,
+                        u32::MAX,
+                        nl,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ));
+                }
                 ByteInst::Return => {
-                    let v = lo.pop().unwrap_or_else(|_| lo.const_f(0.0));
+                    let v = match lo.pop_k() {
+                        Ok((_v, Kind::Str)) => {
+                            return Err(format!("D1 v0: string return unsupported in {}", f.name));
+                        }
+                        Ok((v, _)) => v,
+                        Err(_) => lo.const_f(0.0),
+                    };
                     // D1 numeric subset: return f64 (void becomes 0.0)
                     lo.blocks[lo.cur_block].term = LTerm::Return(Some(v));
                     terminated = true;
@@ -268,7 +419,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         ret: LTy::F64,
         blocks: lo.blocks,
         consts: lo.consts,
-        strings: Vec::new(),
+        strings: lo.strings,
         arg_pool: lo.pool,
         value_count: lo.next_id,
     })
@@ -380,6 +531,36 @@ mod tests {
             c.call("fib", &[tsn_cg::Scalar::F64(20.0)]).unwrap(),
             tsn_cg::Scalar::F64(6765.0)
         );
+    }
+
+    #[test]
+    fn d1_prints_string_and_bool() {
+        use tsn_cg::Backend as _;
+        // D0 oracle output for the same source.
+        let src = "function f() { let s = \"hi\"; console.log(s); console.log(true); console.log(6 * 7); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        // Cranelift can compile the PRINT_STR/PRINT_BOOL slice.
+        tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(
+            got,
+            vec!["hi".to_string(), "true".to_string(), "42".to_string()]
+        );
+    }
+
+    #[test]
+    fn d1_rejects_string_numeric_use() {
+        let out = tsn_syntax::parse_source("function f() { return \"x\" + 1; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

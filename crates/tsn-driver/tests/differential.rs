@@ -201,3 +201,28 @@ fn native_link_hello() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello, kiln\n42\n");
     let _ = std::fs::remove_dir_all(&outdir);
 }
+
+#[test]
+fn wasm_artifact_hello() {
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));
+    let outdir = std::env::temp_dir().join(format!("tsn-wasm-test-{}", std::process::id()));
+    let out = Command::new(bin)
+        .args(["build", &file, "--out", outdir.to_str().unwrap(), "--wasm"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --wasm: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(outdir.join("hello.wasm")).unwrap();
+    assert!(
+        bytes.len() > 100,
+        "wasm artifact too small: {} bytes",
+        bytes.len()
+    );
+    assert_eq!(&bytes[..4], b"\0asm", "wasm magic");
+    assert_eq!(&bytes[4..8], [1, 0, 0, 0], "wasm version");
+    let _ = std::fs::remove_dir_all(&outdir);
+}

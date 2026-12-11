@@ -1235,10 +1235,7 @@ mod wasm_witness_tests {
 
     #[test]
     fn witness_table_under_wasmtime() {
-        let mut m = tsn_lir::witness_demo::witness_module();
-        // bench_existential stores funcrefs in object slots: unsupported in
-        // wasm v0 (explicit Err) — exclude it from this module instance.
-        m.functions.retain(|f| f.name != "bench_existential");
+        let m = tsn_lir::witness_demo::witness_module();
         let bytes = super::compile_wasm(&m).unwrap();
         let engine = wasmtime::Engine::default();
         let module = wasmtime::Module::new(&engine, &bytes).unwrap();
@@ -1279,8 +1276,19 @@ mod wasm_witness_tests {
                             "tsn",
                             name.as_str(),
                             |mut caller: wasmtime::Caller<'_, Harness>, n: i32| -> i32 {
+                                let need = (n as u32) * 8 + 8;
                                 let ptr = caller.data().bump;
-                                caller.data_mut().bump += (n as u32) * 8 + 8;
+                                // Grow exported memory on demand (a real
+                                // allocator would); bench_existential
+                                // allocates one object per iteration.
+                                let mem = caller
+                                    .get_export("memory")
+                                    .and_then(|e| e.into_memory())
+                                    .expect("exported memory");
+                                while ptr + need > mem.data_size(&caller) as u32 {
+                                    mem.grow(&mut caller, 1).expect("grow memory");
+                                }
+                                caller.data_mut().bump += need;
                                 ptr as i32
                             },
                         )
@@ -1352,5 +1360,11 @@ mod wasm_witness_tests {
             .get_typed_func::<(), f64>(&mut store, "bench_direct")
             .unwrap();
         assert_eq!(direct.call(&mut store, ()).unwrap(), 420000.0);
+        // Existential: fnptr (i64 table index) round-trips through an object
+        // slot in linear memory, then dispatches via call_indirect.
+        let existential = instance
+            .get_typed_func::<(), f64>(&mut store, "bench_existential")
+            .unwrap();
+        assert_eq!(existential.call(&mut store, ()).unwrap(), 180000.0);
     }
 }

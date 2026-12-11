@@ -3,7 +3,7 @@ use tsn_driver::{compile_clif, compile_source, run_t0};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tsn run <file.ts> [--tier t0|lir|clif|both]\n  tsn build <file.ts> [--out dir]\n  tsn explain <file.ts>"
+        "usage:\n  tsn run <file.ts> [--tier t0|lir|clif|both]\n  tsn build <file.ts> [--out dir] [--native|--wasm]\n  tsn explain <file.ts>"
     );
     std::process::exit(2)
 }
@@ -289,6 +289,22 @@ fn main() -> ExitCode {
                     Ok(size) => println!("native binary: {outdir}/{stem} ({size} bytes)"),
                     Err(e) => {
                         eprintln!("tsn build --native: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if args.iter().any(|a| a == "--wasm") {
+                match tsn_cg_patch::compile_wasm(&pipeline.lir) {
+                    Ok(bytes) => {
+                        let path = format!("{outdir}/{stem}.wasm");
+                        if let Err(e) = std::fs::write(&path, &bytes) {
+                            eprintln!("tsn build --wasm: write {path}: {e}");
+                            return ExitCode::from(1);
+                        }
+                        println!("wasm module: {path} ({} bytes)", bytes.len());
+                    }
+                    Err(e) => {
+                        eprintln!("tsn build --wasm: {e}");
                         return ExitCode::from(1);
                     }
                 }

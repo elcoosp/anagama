@@ -1,6 +1,6 @@
 ---
-milestone: wasm witness tables + GcHeap into interp rt-mode + release smoke/native size tier
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke]
+milestone: wasm existential + D1 string-print slice + tsn build --wasm artifact
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -335,17 +335,40 @@ here), self-host gate, wasm memory/strings subset.
     verified: "hello, kiln\n42"). The hello-no-runtime <=50 KB stub tier
     is not yet separable (host shim always linked) — recorded, not claimed.
 
+## Batch I rows landed this session
+
+43. **wasm existential slots**: bench_existential executes under wasmtime
+    (=180000): the witness fnptr is an i64 table index that round-trips
+    through an object slot in linear memory and dispatches via
+    call_indirect. Storing a raw funcref (CONST_FN value) into a slot
+    remains an explicit Err. The test harness bump allocator now grows
+    exported memory on demand (existential allocates per iteration).
+44. **D1 breadth slice (strings/bools print)**: compile-time kind tracking
+    (Num/Bool/Str) in tsn-lower-dyn::d1. ConstStr -> LIR CONST_STR; a
+    string-kind value may only flow through locals to PRINT_STR (kind-
+    typed LOAD_ARR), numeric/bool prints via PRINT_NUM/PRINT_BOOL, each
+    followed by the "\n" PRINT_STR terminator. String-as-operand,
+    string call arguments, multi-arg prints, and string returns are
+    explicit Errs. D0/D1 print parity verified on RefVm; Cranelift
+    compiles the slice (PRINT_STR/PRINT_BOOL host lowering pre-exists).
+45. **tsn build --wasm artifact**: `tsn build <file> --wasm` writes
+    {stem}.wasm via tsn-cg-patch::compile_wasm (unsupported ops surface
+    as build errors, exit 1). hello.ts -> 259-byte module, magic/version
+    asserted in differential tests; Node's WebAssembly.Module accepts it
+    (imports: tsn.tsn_print_num, tsn.tsn_print_str).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **wasm existential slots**: typed funcref storage for STORE_SLOT/
-   LOAD_SLOT of CONST_FN-sourced values (bench_existential under
-   wasmtime), or an explicit typed-ref table representation.
-2. **D1 breadth slice**: D1 lowering for strings/objects subset already
-   in D0 (const str, print) via LIR strings + host print, differential
-   vs D0+Node; closure/try remain explicit Errs until designed.
-3. **tsn build wasm artifact**: `tsn build --wasm` emitting a .wasm file
-   via the cg-patch emitter (host imports declared, no wasmtime needed
-   to produce the artifact), smoke-executed under wasmtime in tests.
+1. **test262 skeleton expansion (D0)**: add D0 differential cases for
+   string methods/concat, object shape transitions, try/catch values,
+   closures capturing locals — each vs Node, only where D0 already
+   claims support; unsupported constructs stay out (no silent skips).
+2. **D1 execution capture for prints**: route Cranelift PRINT_STR/
+   PRINT_BOOL host output through a capturable host in the d1 test so
+   the Clif path (not just RefVm) is output-verified for the slice.
+3. **wasm artifact execution smoke in driver tests**: run the
+   `tsn build --wasm` hello artifact under wasmtime (feature-gated dev
+   dependency in tsn-driver tests) asserting "hello, kiln\n42".
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -372,6 +395,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch I landed (continuation "until everything implemented"):
+  existential dispatch executes under wasmtime (i64 fnptr index via object
+  slot); D1 gained a sound string/bool print slice (kind-tracked, misuse
+  is explicit Err); `tsn build --wasm` emits validated .wasm artifacts.
 
 - 2026-12-11 Batch H landed (continuation "until everything implemented"):
   wasm funcref witness tables execute under wasmtime (call_indirect on
