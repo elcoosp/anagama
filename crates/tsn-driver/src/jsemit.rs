@@ -1,0 +1,192 @@
+//! Plain-JS emit from the tsn-syntax AST (ADR-48 seed): type erasure for the
+//! sealed subset. Guarded boundaries (`as` casts, incl. JSON schema casts)
+//! are REFUSED by the caller — dropping them would change semantics.
+
+use tsn_syntax::{BinOpKind, Expr, Stmt, StmtKind, SyntaxModule};
+
+fn num(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn op_str(op: BinOpKind) -> &'static str {
+    match op {
+        BinOpKind::Add => "+",
+        BinOpKind::Sub => "-",
+        BinOpKind::Mul => "*",
+        BinOpKind::Div => "/",
+        BinOpKind::Rem => "%",
+        BinOpKind::BitOr => "|",
+        BinOpKind::BitAnd => "&",
+        BinOpKind::BitXor => "^",
+        BinOpKind::Shl => "<<",
+        BinOpKind::Shr => ">>",
+        BinOpKind::UShr => ">>>",
+        BinOpKind::Eq => "===",
+        BinOpKind::Ne => "!==",
+        BinOpKind::Lt => "<",
+        BinOpKind::Le => "<=",
+        BinOpKind::Gt => ">",
+        BinOpKind::Ge => ">=",
+    }
+}
+
+pub fn emit_expr(e: &Expr) -> String {
+    match e {
+        Expr::Num(n) => num(*n),
+        Expr::Str(s) => format!("{s:?}"),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Ident(n) => n.clone(),
+        Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
+        Expr::UnaryNeg(x) => format!("(-{})", emit_expr(x)),
+        Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
+        Expr::PostInc(n) => format!("{n}++"),
+        Expr::Call(c, args) => {
+            let args: Vec<String> = args.iter().map(emit_expr).collect();
+            format!("{}({})", emit_expr(c), args.join(", "))
+        }
+        Expr::Member(o, m) => format!("{}.{m}", emit_expr(o)),
+        Expr::Index(o, i) => format!("{}[{}]", emit_expr(o), emit_expr(i)),
+        Expr::ObjectLit(fields) => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", emit_expr(v)))
+                .collect();
+            format!("{{{}}}", fs.join(", "))
+        }
+        Expr::ArrayLit(es) => {
+            let xs: Vec<String> = es.iter().map(emit_expr).collect();
+            format!("[{}]", xs.join(", "))
+        }
+        Expr::TypeCast(inner, _) => emit_expr(inner),
+        Expr::Ternary(c, a, b) => {
+            format!("({} ? {} : {})", emit_expr(c), emit_expr(a), emit_expr(b))
+        }
+    }
+}
+
+pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
+    let pad = "  ".repeat(indent);
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { name, init, .. } => {
+                out.push_str(&format!("{pad}let {name} = {};\n", emit_expr(init)))
+            }
+            StmtKind::Assign { target, value } => out.push_str(&format!(
+                "{pad}{} = {};\n",
+                emit_expr(target),
+                emit_expr(value)
+            )),
+            StmtKind::ExprStmt(e) => out.push_str(&format!("{pad}{};\n", emit_expr(e))),
+            StmtKind::Return(v) => match v {
+                Some(e) => out.push_str(&format!("{pad}return {};\n", emit_expr(e))),
+                None => out.push_str(&format!("{pad}return;\n")),
+            },
+            StmtKind::If { cond, then, els } => {
+                out.push_str(&format!("{pad}if ({}) {{\n", emit_expr(cond)));
+                emit_stmts(then, indent + 1, out);
+                if els.is_empty() {
+                    out.push_str(&format!("{pad}}}\n"));
+                } else {
+                    out.push_str(&format!("{pad}}} else {{\n"));
+                    emit_stmts(els, indent + 1, out);
+                    out.push_str(&format!("{pad}}}\n"));
+                }
+            }
+            StmtKind::While { cond, body } => {
+                out.push_str(&format!("{pad}while ({}) {{\n", emit_expr(cond)));
+                emit_stmts(body, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                let init_s = match &init.kind {
+                    StmtKind::VarDecl { name, init: e, .. } => {
+                        format!("let {name} = {}", emit_expr(e))
+                    }
+                    StmtKind::ExprStmt(e) => emit_expr(e),
+                    _ => String::new(),
+                };
+                let upd_s = match &update.kind {
+                    StmtKind::ExprStmt(e) => emit_expr(e),
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "{pad}for ({init_s}; {}; {upd_s}) {{\n",
+                    emit_expr(cond)
+                ));
+                emit_stmts(body, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            StmtKind::Block(ss) => {
+                out.push_str(&format!("{pad}{{\n"));
+                emit_stmts(ss, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            StmtKind::Break => out.push_str(&format!("{pad}break;\n")),
+            StmtKind::Continue => out.push_str(&format!("{pad}continue;\n")),
+        }
+    }
+}
+
+/// Whether the module contains any `as` cast (adapter refuses these: dropping
+/// a cast would silently drop its runtime guard).
+pub fn contains_type_cast(m: &SyntaxModule) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match e {
+            Expr::TypeCast(_, _) => true,
+            Expr::BinOp(_, a, b) | Expr::Index(a, b) => expr(a) || expr(b),
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) => expr(a),
+            Expr::Call(c, args) => expr(c) || args.iter().any(expr),
+            Expr::Member(o, _) => expr(o),
+            Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),
+            Expr::ArrayLit(es) => es.iter().any(expr),
+            Expr::Ternary(a, b, c) => expr(a) || expr(b) || expr(c),
+            Expr::PostInc(_) => false,
+            _ => false,
+        }
+    }
+    fn stmt(s: &Stmt) -> bool {
+        match &s.kind {
+            StmtKind::VarDecl { init, .. } => expr(init),
+            StmtKind::Assign { value, .. } => expr(value),
+            StmtKind::ExprStmt(e) => expr(e),
+            StmtKind::Return(Some(e)) => expr(e),
+            StmtKind::If { cond, then, els } => {
+                expr(cond) || then.iter().any(stmt) || els.iter().any(stmt)
+            }
+            StmtKind::While { cond, body } => expr(cond) || body.iter().any(stmt),
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => stmt(init) || expr(cond) || stmt(update) || body.iter().any(stmt),
+            StmtKind::Block(ss) => ss.iter().any(stmt),
+            _ => false,
+        }
+    }
+    m.functions.iter().flat_map(|f| f.body.iter()).any(stmt) || m.toplevel.iter().any(stmt)
+}
+
+pub fn emit_module(m: &SyntaxModule) -> String {
+    let mut out = String::from("\"use strict\";\n");
+    for f in &m.functions {
+        if f.exported {
+            out.push_str("export ");
+        }
+        let params: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+        out.push_str(&format!("function {}({}) {{\n", f.name, params.join(", ")));
+        emit_stmts(&f.body, 1, &mut out);
+        out.push_str("}\n");
+    }
+    emit_stmts(&m.toplevel, 0, &mut out);
+    out
+}

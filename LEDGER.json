@@ -29,7 +29,8 @@
     "memchr": "2.8.4",
     "target-lexicon": "0.13.6",
     "cranelift-egraph": "0.91.1",
-    "cranelift-entity": "0.91.1"
+    "cranelift-entity": "0.91.1",
+    "object": "0.40.0"
   },
   "tsgo": {
     "version": "7.0.2",
@@ -132,6 +133,24 @@
       "value": "preserved (RefVm + Cranelift)",
       "unit": "bool",
       "source": "test:crates/tsn-opt/src/lib.rs aegraph_preserves_fib_semantics / aegraph_output_runs_on_cranelift"
+    },
+    {
+      "name": "section_diff_body_edit",
+      "value": "exactly 1 section changed (__text), 0 symbol delta",
+      "unit": "sections",
+      "source": "test:crates/tsn-link/src/lib.rs diff_body_edit_changes_only_code_section"
+    },
+    {
+      "name": "oxide_seam_js_emit_node_verified",
+      "value": true,
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/src/oxide_seam.rs compiles_fib_to_js (node runs emitted JS, prints 55)"
+    },
+    {
+      "name": "forge_ir_spike",
+      "value": "NO-GO deferred (artifact unavailable; crates.io forge-ir is unrelated OpenAPI IR)",
+      "unit": "decision",
+      "source": "manual:docs/forge-ir-spike.md"
     }
   ],
   "perf": {
@@ -173,6 +192,11 @@
       "aegraph_spike": "GO for pure-run LIR optimization (CSE + IEEE-sound identities + const folding via analysis). Measured on duplicate-expr program: 13->13 insts at tiny size (renames replace copies), 49->48 on nbody example via tsn run --opt; correctness by RefVm+Cranelift equivalence tests. NO float reassociation and NO x+0.0 folding (signed-zero unsound) \u2014 recorded as the spike's main negative result.",
       "stencil": "copy-and-patch compile 4.4us median vs Cranelift 55.1us for fib module (~12.6x faster load compile, aarch64, subset only). Stencil runtime not yet benched vs Cranelift steady state.",
       "dispatch": "TS-level models behind same LIR: direct 134.9us (2 dispatches/iter), witness-id 29.1us (1/iter), inline-existential 638.7us (1/iter + per-iter inline alloc). Iteration work differs \u2014 do not read as pure dispatch overhead ratio. True indirect-call witness awaits CALL_INDIRECT LIR op (follow-up)."
+    },
+    "q1_rows_456": {
+      "forge_ir": "NO-GO/deferred with evidence (docs/forge-ir-spike.md); Cranelift remains release backend",
+      "section_diff": "per-function sections still missing (whole-module __text today) \u2014 recorded requirement in docs/peregrine-section-diff.md",
+      "oxide_seam": "drift D-1..D-4 recorded in docs/oxide-seam-verification.md; tsn adapter landed (tsn-driver::oxide_seam), oxide-side thin adapter is oxide-repo work"
     }
   },
   "compile_time": {

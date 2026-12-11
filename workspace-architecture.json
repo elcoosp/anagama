@@ -84,7 +84,7 @@
       "name": "tsn-cg-forge",
       "category": "codegen-adapter",
       "decision": "defer",
-      "milestone": "deferred: Forge-IR feature candidate, ADR-11 gate; no directory yet"
+      "milestone": "deferred: Q1 spike NO-GO/deferred \u2014 Forge artifact unavailable in-environment (docs/forge-ir-spike.md); ADR-11 gate not triggered; no directory yet"
     },
     {
       "name": "tsn-cg-llvm",
@@ -95,8 +95,8 @@
     {
       "name": "tsn-link",
       "category": "compiler-core",
-      "decision": "defer",
-      "milestone": "deferred: object writer/libwild/peregrine after Q1; no directory yet"
+      "decision": "keep",
+      "milestone": "Q1 row 2 prototype: section-diff API over Mach-O/ELF objects (tsn-link crate) vs peregrine clone-and-patch; full linker deferred"
     },
     {
       "name": "tsn-dev",

@@ -1,6 +1,6 @@
 ---
-milestone: Q1 rows 1-3 (spikes)
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench]
+milestone: Q1 rows 4-6 (Forge spike, section-diff prototype, oxide seam)
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -105,15 +105,37 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
    True indirect-call witness dispatch awaits a CALL_INDIRECT LIR op (follow-up,
    not built this session).
 
-## Next 3 contiguous Q1 rows (pre-pinned, not started)
+## Q1 rows 4-6 landed this session
 
-1. **Forge-IR adaptability spike** (spec §8 Q1): assess whether LIR lowers to
-   Forge-IR shapes without a second IR; go/no-go for the release-candidate backend.
-2. **peregrine section-diff API design** (spec §8 Q1): design doc + minimal
-   prototype of compiler-supplied section diff for incremental relink (ADR-12);
-   no linker shipped yet.
-3. **oxide seam spec verification** (spec §8 Q1/§12): verify `NativeCompiler` seam
-   against the actual oxide repo (`docs/spec-v0.2-draft.md`); record drift.
+4. **Forge-IR spike: NO-GO/deferred with evidence** (`docs/forge-ir-spike.md`).
+   The spec's Forge backend is not available in-environment (crates.io
+   `forge-ir` is an unrelated OpenAPI IR; no local Forge repo). No lookalike
+   IR created (ADR-46); `tsn-cg-forge` stays deferred. Cranelift remains the
+   release backend; stencil-vs-Cranelift compile numbers are the bar recorded
+   for any future re-run.
+5. **Peregrine section-diff prototype (`tsn-link`)**: `section_diff` /
+   `changed_tiles` over real Mach-O objects emitted by our backend
+   (one-function edit ⇒ exactly one changed section, no symbol delta).
+   Design doc `docs/peregrine-section-diff.md`; per-function sections are the
+   recorded next requirement (today: whole-module `__text`).
+6. **Oxide seam verification + tsn adapter**: verified against oxide's landed
+   `NativeCompiler` (string-in/out, health fixtures, CAS `native:{id}@{ver}`)
+   — 4 drift items recorded in `docs/oxide-seam-verification.md` (framework
+   spellings, CAS digest shape, Dom/Ssr-only generate targets, no
+   `native-server` feature in oxide). Landed tsn-side:
+   `tsn-driver::oxide_seam::TsnNativeServer` with real AST→JS type-erasure
+   emit (Node-verified), guarded-boundary refusal, honest health probe.
+
+## Next 3 contiguous rows (pre-pinned, not started)
+
+1. **Public wedge** (§8 Q1): schema-directed JSON decode into a sealed layout
+   with a discharged `no-alloc` certificate for a handler-shaped function,
+   plus a blind-authored benchmark row in LEDGER.
+2. **TypeOracle go/no-go spike** (§8 Q1): tsrs in-process vs tsgo subprocess —
+   check tsrs availability/maturity; decision recorded with evidence.
+3. **test262 skeleton + D0 decision** (§8 Q2): test262 subset harness wiring
+   and the D0 bytecode-interpreter skeleton go/no-go (dynamic tier remains
+   NOT-DOING until this row explicitly lifts it).
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -140,6 +162,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-11 Q1 rows 4-6 landed (continuation session): Forge spike NO-GO
+  deferred with evidence (no artifact in-environment; no fake crate);
+  tsn-link section-diff prototype on real Mach-O objects (caught and fixed a
+  parallel-test temp-file race in the process); oxide seam verified against
+  the real oxide repo (4 drift items) with a working tsn-side adapter and
+  Node-verified JS emit. New crate: tsn-link (15 keep / 12 defer now).
 - 2026-12-11 Q1 rows 1-3 landed (continuation session, approved by "continue"):
   tsn-opt aegraph spike + `tsn --opt`, tsn-cg-patch aarch64 stencil prototype +
   `tsn run --tier patch`, dispatch-variant benches. New crates: tsn-opt,

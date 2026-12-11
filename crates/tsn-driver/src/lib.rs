@@ -1,5 +1,8 @@
 //! `tsn-driver`: build/run pipeline for the M1 vertical slice.
 
+pub mod jsemit;
+pub mod oxide_seam;
+
 use tsn_cg::{Backend as _, Scalar};
 
 pub struct Pipeline {
