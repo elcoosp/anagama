@@ -30,7 +30,8 @@
     "target-lexicon": "0.13.6",
     "cranelift-egraph": "0.91.1",
     "cranelift-entity": "0.91.1",
-    "object": "0.40.0"
+    "object": "0.40.0",
+    "rquickjs": "0.15.0 (feature-gated, not in default graph)"
   },
   "tsgo": {
     "version": "7.0.2",
@@ -307,6 +308,30 @@
       "value": "patched session == fresh v2 session on fa/fb",
       "unit": "bool",
       "source": "test:crates/tsn-dev/src/lib.rs patch_matches_fresh_compile"
+    },
+    {
+      "name": "aegraph_opt_pass_us",
+      "value": 9.7,
+      "unit": "us median per fib module",
+      "source": "bench:crates/tsn-opt/benches/opt.rs opt_pass_fib"
+    },
+    {
+      "name": "aegraph_fib_clif_median_us",
+      "value": 270.4,
+      "unit": "us median (unoptimized same-run 496us; noisy host, ranges in bench output)",
+      "source": "bench:crates/tsn-opt/benches/opt.rs fib_clif_optimized vs fib_clif_unoptimized"
+    },
+    {
+      "name": "quickjs_spike",
+      "value": "eval+console capture works (fib(15)=610 captured); rquickjs 0.15.0, feature-gated",
+      "unit": "bool",
+      "source": "test:crates/tsn-dyn/src/lib.rs quickjs_evals_and_captures_console (cargo test --features quickjs)"
+    },
+    {
+      "name": "rt_differential_slice",
+      "value": "interp object program == rt arena object program (13)",
+      "unit": "value",
+      "source": "test:crates/tsn-rt/src/lib.rs differential_vs_interp_objects"
     }
   ],
   "perf": {

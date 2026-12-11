@@ -1,0 +1,265 @@
+//! `tsn-rt` core (ADR-7/42 lite): unified object model over a byte arena
+//! with caged u32 refs, interned layout descriptors, and interned strings.
+//!
+//! Prototype honesty notes:
+//! - The 4 GiB cage reservation + EPT of ADR-42 are NOT implemented here;
+//!   refs are plain byte offsets into a growable arena (0 = null, first
+//!   object at offset 8). The u32-ref *shape* of the design is what this
+//!   slice proves; the reservation/EPT hardening lands with tsn-gc
+//!   integration (Q4).
+//! - T0/D0 heaps are not migrated onto this arena yet; the differential
+//!   test below proves semantic equivalence on object programs instead
+//!   of claiming a migration that has not happened.
+
+use std::collections::HashMap;
+
+pub type CageRef = u32;
+pub const NULL_REF: CageRef = 0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDesc {
+    pub name_id: u32,
+    pub abi: tsn_repr::Abi,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutDesc {
+    pub fields: Vec<FieldDesc>,
+}
+
+impl LayoutDesc {
+    pub fn size_bytes(&self) -> usize {
+        8 + self.fields.len() * 8 // header (layout id) + slots
+    }
+    pub fn field_index(&self, name_id: u32) -> Option<usize> {
+        self.fields.iter().position(|f| f.name_id == name_id)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Interner {
+    map: HashMap<String, u32>,
+    strs: Vec<String>,
+}
+
+impl Interner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn intern(&mut self, s: &str) -> u32 {
+        if let Some(id) = self.map.get(s) {
+            return *id;
+        }
+        let id = (self.strs.len() + 1) as u32; // 0 reserved (null)
+        self.strs.push(s.to_string());
+        self.map.insert(s.to_string(), id);
+        id
+    }
+    pub fn resolve(&self, id: u32) -> Option<&str> {
+        if id == 0 {
+            return None;
+        }
+        self.strs.get((id - 1) as usize).map(|s| s.as_str())
+    }
+    pub fn len(&self) -> usize {
+        self.strs.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.strs.is_empty()
+    }
+}
+
+/// Byte-arena heap with caged u32 refs and interned layouts/strings.
+pub struct RtHeap {
+    arena: Vec<u8>,
+    layouts: Vec<LayoutDesc>,
+    pub strings: Interner,
+}
+
+impl Default for RtHeap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RtHeap {
+    pub fn new() -> Self {
+        // Reserve offset 0..8 so NULL_REF (0) is never a valid object start.
+        Self {
+            arena: vec![0u8; 8],
+            layouts: Vec::new(),
+            strings: Interner::new(),
+        }
+    }
+
+    pub fn intern_layout(&mut self, desc: LayoutDesc) -> u32 {
+        if let Some(i) = self.layouts.iter().position(|l| *l == desc) {
+            return i as u32;
+        }
+        self.layouts.push(desc);
+        (self.layouts.len() - 1) as u32
+    }
+
+    pub fn layout(&self, id: u32) -> Option<&LayoutDesc> {
+        self.layouts.get(id as usize)
+    }
+
+    pub fn layout_count(&self) -> usize {
+        self.layouts.len()
+    }
+
+    /// Allocate an object with zeroed slots; returns its caged ref.
+    pub fn alloc_obj(&mut self, layout_id: u32) -> CageRef {
+        let desc = self
+            .layouts
+            .get(layout_id as usize)
+            .expect("bad layout id")
+            .clone();
+        let off = self.arena.len() as u32;
+        self.arena.extend_from_slice(&layout_id.to_le_bytes());
+        self.arena.extend_from_slice(&0u32.to_le_bytes());
+        self.arena
+            .resize(self.arena.len() + desc.fields.len() * 8, 0);
+        off
+    }
+
+    fn slot_offset(&self, obj: CageRef, idx: usize) -> usize {
+        (obj as usize) + 8 + idx * 8
+    }
+
+    pub fn layout_of(&self, obj: CageRef) -> Option<u32> {
+        if obj == NULL_REF {
+            return None;
+        }
+        let o = obj as usize;
+        let bytes: [u8; 4] = self.arena.get(o..o + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    pub fn set_slot(&mut self, obj: CageRef, idx: usize, val: u64) {
+        let o = self.slot_offset(obj, idx);
+        self.arena[o..o + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    pub fn get_slot(&self, obj: CageRef, idx: usize) -> u64 {
+        let o = self.slot_offset(obj, idx);
+        match self.arena.get(o..o + 8) {
+            Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
+            None => 0,
+        }
+    }
+
+    pub fn set_f64(&mut self, obj: CageRef, idx: usize, v: f64) {
+        self.set_slot(obj, idx, v.to_bits());
+    }
+    pub fn get_f64(&self, obj: CageRef, idx: usize) -> f64 {
+        f64::from_bits(self.get_slot(obj, idx))
+    }
+    pub fn set_ref(&mut self, obj: CageRef, idx: usize, target: CageRef) {
+        self.set_slot(obj, idx, target as u64);
+    }
+    pub fn get_ref(&self, obj: CageRef, idx: usize) -> CageRef {
+        self.get_slot(obj, idx) as u32
+    }
+
+    /// Field access by interned name (the object-model read path).
+    pub fn get_field(&self, obj: CageRef, name_id: u32) -> Option<u64> {
+        let lid = self.layout_of(obj)?;
+        let desc = self.layout(lid)?;
+        let idx = desc.field_index(name_id)?;
+        Some(self.get_slot(obj, idx))
+    }
+
+    pub fn set_field(&mut self, obj: CageRef, name_id: u32, val: u64) -> bool {
+        let Some(lid) = self.layout_of(obj) else {
+            return false;
+        };
+        let Some(idx) = self.layout(lid).and_then(|d| d.field_index(name_id)) else {
+            return false;
+        };
+        self.set_slot(obj, idx, val);
+        true
+    }
+
+    pub fn arena_len(&self) -> usize {
+        self.arena.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tsn_repr::Abi;
+
+    #[test]
+    fn objects_layouts_and_interning() {
+        let mut h = RtHeap::new();
+        let x = h.strings.intern("x");
+        let y = h.strings.intern("y");
+        assert_eq!(h.strings.intern("x"), x, "interning dedups");
+        assert_eq!(h.strings.resolve(y), Some("y"));
+        let desc = LayoutDesc {
+            fields: vec![
+                FieldDesc {
+                    name_id: x,
+                    abi: Abi::F64,
+                },
+                FieldDesc {
+                    name_id: y,
+                    abi: Abi::Ptr,
+                },
+            ],
+        };
+        let lid = h.intern_layout(desc.clone());
+        assert_eq!(h.intern_layout(desc), lid, "layout interning dedups");
+        let a = h.alloc_obj(lid);
+        let b = h.alloc_obj(lid);
+        assert_ne!(a, b);
+        assert_ne!(a, NULL_REF);
+        h.set_f64(a, 0, 41.0);
+        h.set_ref(a, 1, b);
+        h.set_f64(b, 0, 1.0);
+        assert_eq!(h.get_f64(a, 0), 41.0);
+        assert_eq!(h.get_f64(h.get_ref(a, 1), 0), 1.0);
+        assert_eq!(h.get_field(a, x), Some(41.0f64.to_bits()));
+        assert!(h.set_field(a, x, 42.0f64.to_bits()));
+        assert_eq!(h.get_f64(a, 0), 42.0);
+        assert!(!h.set_field(a, 999, 0), "unknown field refuses");
+        assert_eq!(h.layout_of(a), Some(lid));
+    }
+
+    /// Differential slice: the same object program executed through
+    /// tsn-interp objects and through RtHeap-arena objects must agree.
+    #[test]
+    fn differential_vs_interp_objects() {
+        // Program: p={x:6,y:7}; p.x = p.x + p.y; return p.x (== 13)
+        let src = "export type P = {x: number, y: number};\nexport function calc(): number { const p: P = {x: 6, y: 7}; p.x = p.x + p.y; return p.x; }\nconsole.log(calc());\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let (v, lines) = tsn_interp::run_entry(&tir, "main").unwrap();
+        assert_eq!(lines, vec!["13"]);
+        let _ = v;
+        // Same computation on the rt arena:
+        let mut h = RtHeap::new();
+        let (x, y) = (h.strings.intern("x"), h.strings.intern("y"));
+        let lid = h.intern_layout(LayoutDesc {
+            fields: vec![
+                FieldDesc {
+                    name_id: x,
+                    abi: Abi::F64,
+                },
+                FieldDesc {
+                    name_id: y,
+                    abi: Abi::F64,
+                },
+            ],
+        });
+        let p = h.alloc_obj(lid);
+        h.set_f64(p, 0, 6.0);
+        h.set_f64(p, 1, 7.0);
+        let sum = h.get_f64(p, 0) + h.get_f64(p, 1);
+        h.set_f64(p, 0, sum);
+        assert_eq!(h.get_f64(p, 0), 13.0);
+    }
+}

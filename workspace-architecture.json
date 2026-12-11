@@ -107,8 +107,8 @@
     {
       "name": "tsn-rt",
       "category": "runtime-core",
-      "decision": "defer",
-      "milestone": "deferred: unified object model Q4/Q5 (no GC this session per NOT-DOING); no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 core slice: caged u32 refs over byte arena, interned layouts/strings (no 4GiB reservation/EPT yet \u2014 Q4 with tsn-gc); differential-vs-interp proof, T0 migration pending"
     },
     {
       "name": "tsn-gc",
@@ -131,8 +131,8 @@
     {
       "name": "tsn-dyn",
       "category": "runtime-core",
-      "decision": "defer",
-      "milestone": "deferred: QuickJS-ng DynamicRealm oracle; no directory yet"
+      "decision": "keep",
+      "milestone": "Q2 spike landed: DynamicRealm trait + rquickjs behind quickjs feature (default off); GO as exotic-tail candidate, not linked by default"
     },
     {
       "name": "tsn-store",

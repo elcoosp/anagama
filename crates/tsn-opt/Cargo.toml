@@ -15,3 +15,9 @@ tsn-lower = { path = "../tsn-lower" }
 
 tsn-cg = { path = "../tsn-cg" }
 tsn-cg-clif = { path = "../tsn-cg-clif" }
+tsn-driver = { path = "../tsn-driver" }
+divan = "=0.1.21"
+
+[[bench]]
+name = "opt"
+harness = false

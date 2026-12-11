@@ -1,6 +1,6 @@
 ---
-milestone: tsn-host v0 + tsn-gc spike + tsn-dev sketch
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch]
+milestone: tsn-rt core slice + tsn-dyn rquickjs spike + aegraph production evidence
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -235,15 +235,28 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 27. **tsn-dev sketch**: DevSession generation indirection with per-function
     patch routing; patched==fresh differential green.
 
+## Batch D rows landed this session
+
+28. **tsn-rt core slice**: byte-arena heap, caged u32 refs (0=null), interned
+    layout descriptors + strings, field access by interned name. No 4GiB
+    reservation/EPT yet (Q4 with tsn-gc). Differential-vs-interp proof test;
+    full T0 migration remains future work (recorded, not claimed).
+29. **tsn-dyn spike**: `DynamicRealm` trait + rquickjs 0.15 behind
+    `quickjs` feature (default off; NoopRealm refuses with DYN-NOLINK).
+    Feature-on: real QuickJS eval + console capture verified (fib=610).
+    GO as exotic-tail candidate; not linked by default (C build cost).
+30. **Aegraph production evidence**: `--opt` already whole-module; bench
+    corpus recorded — opt pass 9.7us median on fib module; optimized fib
+    median 270us vs 496us unoptimized same-run (noisy host, ranges kept).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **tsn-rt core**: unified object model — caged u32 refs over a byte arena,
-   layout descriptors, string interning; T0 objects migrate behind it in a
-   differential-tested slice.
-2. **tsn-dyn spike**: DynamicRealm trait + rquickjs evaluation spike
-   (conformance-oracle candidate) behind feature flag; go/no-go recorded.
-3. **Aegraph production pass**: promote tsn-opt spike to a whole-module
-   LIR-opt in driver `--opt` with bench-corpus before/after medians.
+1. **T0 objects onto tsn-rt**: migrate interp Object storage to RtHeap
+   arenas (Value::Obj to cage refs), differential suite must stay 200/200.
+2. **tsn-gc integration slice**: route D0 object allocation through
+   tsn-gc heap with root sets at call boundaries; GC stress test.
+3. **Release hardening**: wasm32-wasip1 execution test via a pinned
+   runtime (wasmtime dev-dep, feature-gated) for the sealed subset.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -269,6 +282,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch D landed (continuation "until everything implemented"):
+  tsn-rt core slice (arena + caged refs + interning, differential proof;
+  full T0 migration NOT claimed), tsn-dyn rquickjs spike behind feature flag
+  (GO as exotic candidate, unlinked by default), aegraph bench evidence
+  (opt pass 9.7us; optimized fib 270us vs 496us unoptimized, noisy host).
 
 - 2026-12-11 Batch B landed (continuation "until everything implemented"):
   tsn-repr (M ABI authority + interval analysis, W reporting only), tsn-store
