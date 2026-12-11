@@ -2337,6 +2337,7 @@ dependencies = [
  "tsn-syntax",
  "tsn-tir",
  "tsn-types",
+ "wasmtime",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 ---
-milestone: wasm existential + D1 string-print slice + tsn build --wasm artifact
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact]
+milestone: D0 closure-template fix + D1 Cranelift capture (double-call fix) + wasm artifact via driver
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
@@ -357,18 +357,41 @@ here), self-host gate, wasm memory/strings subset.
     asserted in differential tests; Node's WebAssembly.Module accepts it
     (imports: tsn.tsn_print_num, tsn.tsn_print_str).
 
+## Batch J rows landed this session
+
+46. **test262 skeleton expansion (D0)**: six new D0-vs-Node cases
+    (try/catch throw value, shape transition adding a field, string
+    ===/length, nested objects, arrays of objects, closure capture).
+    The closure case exposed a real bug: closure templates collected
+    during lowering were never appended to DynModule.functions, so
+    MakeClosure.func pointed out of bounds (panic). Fixed by appending
+    templates sorted by reserved index; Call/CallValue func indexing now
+    returns Err instead of panicking on OOB.
+47. **D1 Cranelift print execution**: tsn-cg-clif host gained an opt-in
+    print-capture sink (default stdout unchanged); the D1 test now runs
+    the Clif path and asserts byte-equal output with D0/RefVm. This
+    exposed a second real bug: ClifBackend's ([], F64) call arm invoked
+    the target twice, doubling side effects for zero-arg F64-returning
+    functions (all D1 functions). Fixed to a single invocation; stencil
+    backends audited clean.
+48. **wasm artifact execution in driver tests**: `cargo test -p
+    tsn-driver --features wasm-e2e` executes the `tsn build --wasm`
+    hello artifact under wasmtime and asserts "hello, kiln\n42"
+    (wasmtime =51.0.1 as an optional tsn-driver dependency, off by
+    default; one cosmetic unused-dependency manifest warning when the
+    feature is on, since only tests use it).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **test262 skeleton expansion (D0)**: add D0 differential cases for
-   string methods/concat, object shape transitions, try/catch values,
-   closures capturing locals — each vs Node, only where D0 already
-   claims support; unsupported constructs stay out (no silent skips).
-2. **D1 execution capture for prints**: route Cranelift PRINT_STR/
-   PRINT_BOOL host output through a capturable host in the d1 test so
-   the Clif path (not just RefVm) is output-verified for the slice.
-3. **wasm artifact execution smoke in driver tests**: run the
-   `tsn build --wasm` hello artifact under wasmtime (feature-gated dev
-   dependency in tsn-driver tests) asserting "hello, kiln\n42".
+1. **D1 on stencil backend**: execute D1 fib + string print through the
+   copy-and-patch stencil backend (host print registration), differential
+   vs D0/Node, same as the Cranelift slice.
+2. **test262 skeleton CASES expansion (T0/Clif)**: add verified cases to
+   the typed CASES list (string length/concat chains, nested arrays,
+   object-in-array fields) — the harness self-checks vs Node, T0, Clif.
+3. **DynVm/interp index-hardening audit**: grep-driven sweep converting
+   remaining direct indexing panics on malformed bytecode/LIR into
+   coded Errs, with one regression test per site found.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -395,6 +418,13 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-11 Batch J landed (continuation "until everything implemented"):
+  D0 test262 skeleton grew to 14 cases vs Node; two real bugs found and
+  fixed en route (closure templates never appended to the module;
+  Cranelift ([],F64) call arm double-invocation). D1 prints now verified
+  byte-equal on Cranelift via a host capture sink; driver tests execute
+  --wasm artifacts under wasmtime behind the wasm-e2e feature.
 
 - 2026-12-11 Batch I landed (continuation "until everything implemented"):
   existential dispatch executes under wasmtime (i64 fnptr index via object

@@ -2,6 +2,32 @@
 //! allocations are leaked for the process lifetime — honest bump-only model.
 
 use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+
+/// Optional print capture for tests: when set, tsn_print_* append to the
+/// buffer instead of stdout. Default (None) preserves stdout behavior.
+static PRINT_CAPTURE: Mutex<Option<Arc<Mutex<String>>>> = Mutex::new(None);
+
+pub fn capture_prints() -> Arc<Mutex<String>> {
+    let buf = Arc::new(Mutex::new(String::new()));
+    *PRINT_CAPTURE.lock().unwrap() = Some(buf.clone());
+    buf
+}
+
+pub fn stop_capture() {
+    *PRINT_CAPTURE.lock().unwrap() = None;
+}
+
+fn emit_print(text: &str) {
+    let cap = PRINT_CAPTURE.lock().unwrap().clone();
+    match cap {
+        Some(buf) => buf.lock().unwrap().push_str(text),
+        None => {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
 
 pub fn alloc_str_bytes(bytes: &[u8]) -> i64 {
     let mut v: Vec<u8> = Vec::with_capacity(8 + bytes.len());
@@ -68,28 +94,25 @@ pub extern "C" fn tsn_str_eq(a: i64, b: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_print_num(v: f64) {
-    print!("{}", tsn_lir::fmt_num(v));
-    let _ = std::io::stdout().flush();
+    emit_print(&tsn_lir::fmt_num(v));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_print_str(ptr: i64) {
     let bytes = unsafe { str_bytes(ptr) };
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(&bytes);
-    let _ = out.flush();
+    // String payloads are host-owned byte strings; emit as lossy text,
+    // matching how the T0/RefVm tiers render them.
+    emit_print(&String::from_utf8_lossy(&bytes));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_print_bool(v: i64) {
-    print!("{}", if v != 0 { "true" } else { "false" });
-    let _ = std::io::stdout().flush();
+    emit_print(if v != 0 { "true" } else { "false" });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_print_obj(_ptr: i64) {
-    print!("[object Object]");
-    let _ = std::io::stdout().flush();
+    emit_print("[object Object]");
 }
 
 #[unsafe(no_mangle)]

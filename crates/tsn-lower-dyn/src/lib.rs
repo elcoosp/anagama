@@ -72,7 +72,7 @@ impl DynModule {
 struct Lower {
     fn_index: HashMap<String, u32>,
     shapes: Vec<Vec<String>>,
-    templates: Rc<RefCell<Vec<DynFn>>>,
+    templates: Rc<RefCell<Vec<(u32, DynFn)>>>,
     next_template: Rc<Cell<u32>>,
     code: Vec<ByteInst>,
     locals: Vec<String>,
@@ -315,7 +315,7 @@ impl Lower {
                     locals: sub.locals.clone(),
                     code: sub.code,
                 };
-                self.templates.borrow_mut().push(tmpl);
+                self.templates.borrow_mut().push((template_idx, tmpl));
                 for cap in &captures {
                     let i = self.local(cap);
                     self.emit(ByteInst::LoadLocal(i));
@@ -527,7 +527,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let mut errors = Vec::new();
     let mut functions = Vec::new();
     let mut all_shapes: Vec<Vec<String>> = Vec::new();
-    let templates: Rc<RefCell<Vec<DynFn>>> = Rc::new(RefCell::new(Vec::new()));
+    let templates: Rc<RefCell<Vec<(u32, DynFn)>>> = Rc::new(RefCell::new(Vec::new()));
     let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
     let mut lower_one = |name: &str,
                          params: Vec<String>,
@@ -565,6 +565,15 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     }
     if !module.toplevel.is_empty() {
         functions.push(lower_one("main", vec![], &module.toplevel, &fn_index));
+    }
+    // Closure templates reserve indices starting at fn_index.len() (the
+    // position right after the named functions + main); append them in
+    // index order so MakeClosure.func resolves. (Push order differs for
+    // closures nested inside closures, hence the sort.)
+    {
+        let mut tmpls: Vec<(u32, DynFn)> = templates.borrow_mut().drain(..).collect();
+        tmpls.sort_by_key(|(i, _)| *i);
+        functions.extend(tmpls.into_iter().map(|(_, f)| f));
     }
     if errors.is_empty() {
         Ok(DynModule {
@@ -993,7 +1002,12 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
-                    let tmpl = self.module.functions[cl.func as usize].clone();
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
                     let mut locals2: Vec<Value> = argv.clone();
                     locals2.extend(cl.captures.iter().cloned());
                     if self.depth > 4096 {
@@ -1014,7 +1028,12 @@ impl<'m> DynVm<'m> {
                         argv.push(stack.pop().ok_or("D0 stack underflow")?);
                     }
                     argv.reverse();
-                    let callee = self.module.functions[func as usize].clone();
+                    let callee = self
+                        .module
+                        .functions
+                        .get(func as usize)
+                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?
+                        .clone();
                     match self.call_dyn(&callee.name.clone(), &argv) {
                         Ok(v) => stack.push(v),
                         Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,

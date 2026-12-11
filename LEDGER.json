@@ -410,6 +410,30 @@
       "value": "tsn build --wasm hello.ts -> hello.wasm 259 bytes, valid \\0asm module (Node WebAssembly.Module accepts; imports tsn.tsn_print_num/tsn.tsn_print_str)",
       "unit": "bytes",
       "source": "test:crates/tsn-driver/tests/differential.rs wasm_artifact_hello"
+    },
+    {
+      "name": "d0_closure_templates",
+      "value": "D0 nested-function closures execute vs Node (make(41)() == 42); templates appended in index order; OOB func indices are Errs not panics",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node (d0-closure-capture)"
+    },
+    {
+      "name": "cranelift_call_single_invocation",
+      "value": "ClifBackend ([],F64) call arm invoked fn exactly once (was twice: side effects doubled)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_prints_string_and_bool (captured Cranelift output byte-equal once)"
+    },
+    {
+      "name": "d1_cranelift_print_capture",
+      "value": "Cranelift D1 prints captured via host capture sink: hi\\ntrue\\n42\\n byte-equal to D0/RefVm",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_prints_string_and_bool; crates/tsn-cg-clif/src/host.rs capture_prints"
+    },
+    {
+      "name": "wasm_artifact_wasmtime_driver",
+      "value": "tsn build --wasm hello artifact executes under wasmtime from driver tests: hello, kiln\\n42",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs wasm_artifact_executes_under_wasmtime (--features wasm-e2e)"
     }
   ],
   "perf": {

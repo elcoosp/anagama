@@ -252,6 +252,30 @@ const D0_CASES: &[(&str, &str)] = &[
         "const x = 7;\nconsole.log(x > 3 ? x * 2 : x);\nconsole.log(x > 3 && x < 10);\n",
     ),
     (
+        "d0-try-catch",
+        "let x = 0;\ntry { throw 41; } catch (e) { x = e + 1; }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-shape-transition",
+        "const o = {x: 1};\no.y = 42;\nconsole.log(o.x + o.y);\nconsole.log(o.y);\n",
+    ),
+    (
+        "d0-string-eq-len",
+        "const s = \"route\";\nconsole.log(s === \"route\");\nconsole.log(s.length);\n",
+    ),
+    (
+        "d0-nested-object",
+        "const o = {p: {q: 42}};\nconsole.log(o.p.q);\n",
+    ),
+    (
+        "d0-array-of-objects",
+        "const a = [{v: 1}, {v: 2}];\nconsole.log(a[0].v + a[1].v);\n",
+    ),
+    (
+        "d0-closure-capture",
+        "function make(n) { return function () { return n + 1; }; }\nconst f = make(41);\nconsole.log(f());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

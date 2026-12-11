@@ -544,8 +544,17 @@ mod tests {
         d0.call("f", &[]).unwrap();
         let lir = lower_dyn_to_lir(&dynm).unwrap();
         tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
-        // Cranelift can compile the PRINT_STR/PRINT_BOOL slice.
-        tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        // Cranelift executes the PRINT_STR/PRINT_BOOL slice; capture host
+        // prints and compare byte-for-byte with the D0 oracle lines.
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "hi\ntrue\n42\n",
+            "Cranelift D1 print output"
+        );
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();

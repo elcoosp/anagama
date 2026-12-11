@@ -653,7 +653,8 @@ impl CompiledFn for ClifCompiled {
         let out: i64 = match (ptys.as_slice(), ret) {
             ([], LTy::F64) => {
                 let f: extern "C" fn() -> f64 = unsafe { std::mem::transmute(ptr) };
-                f();
+                // Exactly one invocation: functions may have side effects
+                // (prints, host IO) that must not run twice.
                 f().to_bits() as i64
             }
             ([], LTy::I64) | ([], LTy::Ptr) => {

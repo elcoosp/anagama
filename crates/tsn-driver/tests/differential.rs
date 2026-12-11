@@ -226,3 +226,66 @@ fn wasm_artifact_hello() {
     assert_eq!(&bytes[4..8], [1, 0, 0, 0], "wasm version");
     let _ = std::fs::remove_dir_all(&outdir);
 }
+
+#[cfg(feature = "wasm-e2e")]
+#[test]
+fn wasm_artifact_executes_under_wasmtime() {
+    use std::sync::{Arc, Mutex};
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));
+    let outdir = std::env::temp_dir().join(format!("tsn-wasm-exec-{}", std::process::id()));
+    let out = Command::new(bin)
+        .args(["build", &file, "--out", outdir.to_str().unwrap(), "--wasm"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(outdir.join("hello.wasm")).unwrap();
+    let _ = std::fs::remove_dir_all(&outdir);
+
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+    let printed: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let mut linker = wasmtime::Linker::new(&engine);
+    {
+        let p = printed.clone();
+        linker
+            .func_wrap("tsn", "tsn_print_num", move |x: f64| {
+                p.lock().unwrap().push_str(&tsn_lir::fmt_num(x));
+            })
+            .unwrap();
+    }
+    {
+        let p = printed.clone();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_print_str",
+                move |mut caller: wasmtime::Caller<'_, Arc<Mutex<String>>>, ptr: i32| {
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let data = mem.data(&caller);
+                    let len = i64::from_le_bytes(
+                        data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                    ) as usize;
+                    let s =
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned();
+                    p.lock().unwrap().push_str(&s);
+                },
+            )
+            .unwrap();
+    }
+    let mut store = wasmtime::Store::new(&engine, printed.clone());
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let main = instance
+        .get_typed_func::<(), ()>(&mut store, "main")
+        .unwrap();
+    main.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "hello, kiln\n42\n");
+}

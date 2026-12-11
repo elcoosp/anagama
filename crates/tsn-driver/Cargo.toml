@@ -21,10 +21,15 @@ tsn-lower-dyn = { path = "../tsn-lower-dyn" }
 tsn-store = { path = "../tsn-store" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157" }
+# Test-only (wasm-e2e feature): execute --wasm artifacts under wasmtime.
+wasmtime = { version = "=51.0.1", optional = true }
 
 [[bin]]
 name = "tsn"
 path = "src/main.rs"
+
+[features]
+wasm-e2e = ["dep:wasmtime"]
 
 [dev-dependencies]
 divan = "=0.1.21"
