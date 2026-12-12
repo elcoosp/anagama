@@ -4271,6 +4271,33 @@ mod tests {
             }
         });
         assert_eq!(lines, vec!["5000"]);
+        // Just under the 20000 limit succeeds; beyond it Errs.
+        let out = tsn_syntax::parse_source(
+            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(15000));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let lines: Vec<String> = on_big_stack(&m, |mut vm| {
+            let r = vm.call("main", &[]);
+            let out = vm.output.clone();
+            match r {
+                Ok(_) => out,
+                Err(e) => vec![format!("ERR {e}")],
+            }
+        });
+        assert_eq!(lines, vec!["15000"]);
+        let out = tsn_syntax::parse_source(
+            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(25000));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let lines: Vec<String> = on_big_stack(&m, |mut vm| {
+            let r = vm.call("main", &[]);
+            let out = vm.output.clone();
+            match r {
+                Ok(_) => out,
+                Err(e) => vec![format!("ERR {e}")],
+            }
+        });
+        assert_eq!(lines, vec!["ERR D0 call depth exceeded"]);
     }
 
     #[test]

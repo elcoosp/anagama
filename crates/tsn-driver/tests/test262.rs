@@ -330,6 +330,23 @@ fn ledger_claims_well_formed() {
 }
 
 #[test]
+fn sealed_operand_kind_errs() {
+    // Non-numeric operands where the sealed subset has no
+    // coercion: explicit Errs instead of verifier-invalid LIR
+    // (Batch ES). Any stays allowed as the dynamic fallback.
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { return Math.floor(\"3\"); }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "Math.floor(Str) must Err");
+    let r =
+        compile_source("export function f(): number { return 1 * \"2\"; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "mixed-type arithmetic must Err");
+    let r = compile_source("export function f(): number { return 1 - true; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "bool arithmetic must Err");
+}
+
+#[test]
 fn sealed_optional_ternary_nogo() {
     // `c ? o : null` joins Obj with Null: LIR typing cannot represent
     // the union (F64 vs Ptr/i64 slots) and a non-null static type would

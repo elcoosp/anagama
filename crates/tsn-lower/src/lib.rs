@@ -730,6 +730,35 @@ impl<'a> FnLower<'a> {
             let y = self.lower_expr(env, b, Some(&Ty::Str))?;
             return Ok(self.emit(Op::StrConcat(x, y), true));
         }
+        // Representation-class check (Batch ES): mixing LIR classes
+        // (e.g. f64 with i64) produces verifier-invalid code. The
+        // sealed subset has no coercions, so require matching classes,
+        // and numbers for arithmetic/relational ops.
+        let concrete = |t: &Ty| !matches!(t, Ty::Any | Ty::Union(_));
+        if ta != tb && concrete(&ta) && concrete(&tb) {
+            return Err(format!(
+                "mixed-type operands ({ta:?} vs {tb:?}) unsupported in sealed tier"
+            ));
+        }
+        let numish = |t: &Ty| matches!(t, Ty::Num | Ty::Any);
+        if matches!(
+            op,
+            BinOpKind::Add
+                | BinOpKind::Sub
+                | BinOpKind::Mul
+                | BinOpKind::Div
+                | BinOpKind::Rem
+                | BinOpKind::Pow
+                | BinOpKind::Lt
+                | BinOpKind::Le
+                | BinOpKind::Gt
+                | BinOpKind::Ge
+        ) && !(numish(&ta) && numish(&tb))
+        {
+            return Err(format!(
+                "arithmetic/relational on non-number operands ({ta:?}, {tb:?}) unsupported in sealed tier"
+            ));
+        }
         let x = self.lower_expr(env, a, Some(&Ty::Num))?;
         let y = self.lower_expr(env, b, Some(&Ty::Num))?;
         let bop = match op {
@@ -870,6 +899,13 @@ impl<'a> FnLower<'a> {
                 }
                 let mut vals = Vec::new();
                 for a in args {
+                    // No coercion in the sealed subset: a non-numeric
+                    // arg would place i64/ptr bits in an f64 host-call
+                    // slot (verifier-invalid LIR, Batch ES).
+                    let t = self.infer(env, a);
+                    if t != Ty::Num {
+                        return Err(format!("Math.{m} expects number args, got {t:?}"));
+                    }
                     vals.push(self.lower_expr(env, a, Some(&Ty::Num))?);
                 }
                 return Ok(self.emit(

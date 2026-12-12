@@ -2876,6 +2876,24 @@
       "value": "Driver wasm case: array of objects whole print ([object Object],[object Object]) through the CLI-shaped harness",
       "unit": "bool",
       "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+    },
+    {
+      "name": "sealed_operand_kind_errs",
+      "value": "Sealed mixed concrete operand types (Num vs Str/Bool) Err explicitly instead of emitting verifier-invalid LIR; Math.* non-number args Err; Any stays allowed as dynamic fallback",
+      "unit": "bool",
+      "source": "test:sealed_operand_kind_errs (test262); probes m1/m2/m3"
+    },
+    {
+      "name": "d1_chained_oob_guard",
+      "value": "a[9].x on Obj array traps via GUARD in RefVm (Err, never garbage); in-range string field prints",
+      "unit": "bool",
+      "source": "test:d1_chained_get_oob_guard_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "d0_big_stack_depth_bounds",
+      "value": "on_big_stack depth bounds: f(15000) prints 15000, f(25000) Errs 'D0 call depth exceeded' (limit 20000)",
+      "unit": "bool",
+      "source": "test:d0_big_stack_deep_recursion (tsn-lower-dyn)"
     }
   ],
   "perf": {

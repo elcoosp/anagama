@@ -3245,6 +3245,27 @@ mod tests {
     }
 
     #[test]
+    fn d1_chained_get_oob_guard_err() {
+        // a[i].x with i out of range: the GUARD on the (null) elem
+        // pointer traps in RefVm instead of reading garbage.
+        let src = "function f() { const a = [{x: \"s\"}]; console.log(a[9].x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        let e = vm.call("f", &[]).unwrap_err();
+        assert!(e.contains("guard failed"), "got: {e}");
+        // In-range read of a string field is a plain Ptr load.
+        let src = "function f() { const a = [{x: \"s\"}]; console.log(a[0].x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["s"]);
+    }
+
+    #[test]
     fn d1_union_local_err() {
         // Reassigning one local with different kinds is a union
         // local: explicit Err (was a silent pointer-bits-as-number
