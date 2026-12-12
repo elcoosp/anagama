@@ -2906,6 +2906,24 @@
       "value": "Number cast (GUARD aux 0) on wasm is identity with no guard import; executes (42) through the driver harness",
       "unit": "bool",
       "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+    },
+    {
+      "name": "d1_arridx_field_store",
+      "value": "a[0].x = 5 through a checked get lowers (GUARD elem + STORE_SLOT) and reads back 5 on D0/RefVm; OOB traps via GUARD",
+      "unit": "bool",
+      "source": "test:d1_arridx_field_store_and_obj_index (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_computed_obj_access_err",
+      "value": "Computed object access o[\"inner\"] Errs explicitly in D1 (string index operand unsupported; dot access is FieldGet)",
+      "unit": "bool",
+      "source": "test:d1_arridx_field_store_and_obj_index (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_mixed_bool_obj_ternary_err",
+      "value": "Sealed Obj/Bool ternary branches Err explicitly (no tagged union); D1 counterpart is a leader-merge kind mismatch",
+      "unit": "bool",
+      "source": "test:sealed_mixed_bool_obj_ternary_err (test262)"
     }
   ],
   "perf": {

@@ -2341,6 +2341,69 @@ fn lower_fn_full(
                         }
                         continue;
                     }
+                    if kobj == Kind::ArrIdx {
+                        // Field store through a checked get (Batch EU):
+                        // GUARD the elem pointer (traps when OOB), then
+                        // STORE_SLOT into the static shape.
+                        let (_, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&obj)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let Kind::Obj { shape } = ek else {
+                            return Err(format!(
+                                "D1 v0: field store on checked-get kind {ek:?} unsupported in {}",
+                                f.name
+                            ));
+                        };
+                        let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                        let guarded = lo.fresh(op::GUARD, LTy::Ptr, elem_p, 0, 0, 0, 3);
+                        let names = lo
+                            .dyn_shapes
+                            .get(shape as usize)
+                            .ok_or("D1 internal: FieldSet bad shape")?;
+                        let Some(slot) = names.iter().position(|n| &fname == n) else {
+                            return Err(format!(
+                                "D1 v0: store field {fname} not in static shape {shape} in {}",
+                                f.name
+                            ));
+                        };
+                        let fk = *lo
+                            .obj_kinds
+                            .get(&shape)
+                            .and_then(|ks| ks.get(slot))
+                            .ok_or("D1 internal: FieldSet without recorded kinds")?;
+                        let val_id = if kval == fk || (fk == Kind::Str && kval == Kind::IdxStr) {
+                            val
+                        } else if fk == Kind::Num && kval == Kind::ArrIdx {
+                            lo.materialize_arridx(val, &f.name)?
+                        } else {
+                            return Err(format!(
+                                "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {}",
+                                f.name
+                            ));
+                        };
+                        lo.emit(LInst::new(
+                            op::STORE_SLOT,
+                            LTy::Void,
+                            u32::MAX,
+                            guarded,
+                            val_id,
+                            0,
+                            0,
+                            slot as u32,
+                        ));
+                        if keep_old {
+                            lo.push_k(old_v, kold);
+                        } else if dup_val {
+                            let vk = if kval == Kind::ArrIdx {
+                                Kind::Num
+                            } else {
+                                kval
+                            };
+                            lo.push_k(val_id, vk);
+                        }
+                        continue;
+                    }
                     let Kind::Obj { shape } = kobj else {
                         return Err(format!(
                             "D1 v0: field store on kind {kobj:?} unsupported in {}",
@@ -3245,6 +3308,29 @@ mod tests {
     }
 
     #[test]
+    fn d1_arridx_field_store_and_obj_index() {
+        // a[0].x = 5 now lowers (guarded STORE_SLOT) and reads back.
+        let src = "function f() { const a = [{x: 1}]; a[0].x = 5; console.log(a[0].x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["5"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        // Computed object access o["k"] stays an explicit Err in D1
+        // (no dynamic field lookup; dot access is FieldGet).
+        let out = tsn_syntax::parse_source(
+            "function f() { const o = {inner: 1}; return o[\"inner\"]; }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("index operand"), "got: {e}");
+    }
+
+    #[test]
     fn d1_mixed_phi_and_arridx_store_errs() {
         let err_of = |src: &str| -> String {
             let out = tsn_syntax::parse_source(src);
@@ -3257,12 +3343,13 @@ mod tests {
 ",
         );
         assert!(e.contains("kind mismatch"), "got: {e}");
-        // Field store through a checked get: explicit Err.
+        // Field store through a checked get now lowers (Batch EU);
+        // a kind-mismatched store through it still Errs.
         let e = err_of(
-            "function f() { const a = [{x: 1}]; a[0].x = 5; return a[0].x; }
+            "function f() { const a = [{x: 1}]; a[0].x = \"s\"; return 0; }
 ",
         );
-        assert!(e.contains("field store on kind ArrIdx"), "got: {e}");
+        assert!(e.contains("field store kind mismatch"), "got: {e}");
     }
 
     #[test]

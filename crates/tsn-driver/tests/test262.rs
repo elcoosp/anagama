@@ -330,6 +330,17 @@ fn ledger_claims_well_formed() {
 }
 
 #[test]
+fn sealed_mixed_bool_obj_ternary_err() {
+    // Obj vs Bool branches: no tagged union, explicit Err
+    // (Batch EU; the D1 counterpart is a leader-merge Err).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(c: boolean): number { const x = c ? {a: 1} : true; return 0; }\nconsole.log(f(true));\n",
+    );
+    assert!(r.is_err(), "mixed Obj/Bool ternary must Err");
+}
+
+#[test]
 fn sealed_operand_kind_errs() {
     // Non-numeric operands where the sealed subset has no
     // coercion: explicit Errs instead of verifier-invalid LIR
