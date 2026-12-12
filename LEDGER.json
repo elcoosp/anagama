@@ -2450,6 +2450,18 @@
       "value": "Sealed break/continue outside loops Err explicitly",
       "unit": "bool",
       "source": "test:sealed_loop_control_errs (tsn-driver test262)"
+    },
+    {
+      "name": "sealed_binop_json_err_pins",
+      "value": "Sealed explicit Errs pinned: string+number, JSON.parse cast to non-object, decodeInto non-object dest, Object.is on union operand, unsupported assignment target",
+      "unit": "bool",
+      "source": "test:sealed_binop_and_json_errs (tsn-driver test262)"
+    },
+    {
+      "name": "tsn_lower_err_surface_complete",
+      "value": "tsn-lower lower_expr Err surface fully pinned: every return-Err site in the audited regions (506-1046) has a negative pin test",
+      "unit": "bool",
+      "source": "audit 2026-12-12; STATUS Batch DS row 339"
     }
   ],
   "perf": {

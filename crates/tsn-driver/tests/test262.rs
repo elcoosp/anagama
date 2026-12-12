@@ -364,6 +364,34 @@ fn sealed_loop_control_errs() {
 }
 
 #[test]
+fn sealed_binop_and_json_errs() {
+    // String+non-string, JSON.parse cast to a non-object type,
+    // and decodeInto into a non-object destination are all
+    // explicit sealed Errs (tsn-lower surface, Batch DS).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const s: string = \"a\" + 1; return s.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "string + number must Err in sealed tier");
+    let r = compile_source(
+        "export function f(): number { const x = JSON.parse(\"{\\\"a\\\":1}\") as number; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "JSON.parse cast to non-object must Err");
+    let r = compile_source(
+        "export function f(): number { const x: number = 0; decodeInto(\"{\\\"a\\\":1}\", x); return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "decodeInto non-object destination must Err");
+    let r = compile_source(
+        "export type U = number | string;\nexport function f(x: U): number { return Object.is(x, 1) ? 1 : 0; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "Object.is on union operand must Err");
+    let r = compile_source(
+        "export function g(): number { return 1; }\nexport function f(): number { g() = 2; return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "unsupported assignment target must Err");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).
