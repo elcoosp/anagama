@@ -432,6 +432,10 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         return None;
     }
     let node_id = ctx.id();
+    // Register the top-level name in the module scope (identity
+    // unless redeclared) so nested same-name declarations shadow
+    // it instead of resolving to this function.
+    ctx.declare(&name);
     ctx.push_scope();
     let mut params = Vec::new();
     for p in &f.params.items {

@@ -460,6 +460,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "let v = \"outer\";\nfor (const v of [1, 2]) { console.log(v); }\nconsole.log(v);\n",
     ),
     (
+        "d0-shadow-assign",
+        "let x = 1;\n{ let x = 2; x = x + 10; console.log(x); }\nconsole.log(x);\n{ let x = 5; x++; console.log(x); }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-nested-fn-shadow",
+        "function f(x) { return x + 1; }\nfunction outer() {\n  function f(x) { return x < 2 ? x : f(x - 1) + 1; }\n  return f(20);\n}\nconsole.log(outer());\nconsole.log(f(1));\n",
+    ),
+    (
+        "d0-arrow-param-shadow",
+        "let x = 5;\nconst g = (x) => x + 1;\nconsole.log(g(41));\nconsole.log(x);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

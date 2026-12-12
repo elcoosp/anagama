@@ -1370,6 +1370,24 @@
       "value": "for-of loop variable shadowing an outer let matches Node (1,2 then outer restored)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-forof-shadow"
+    },
+    {
+      "name": "shadow_assign_postinc",
+      "value": "assignment and ++ on shadowed locals write the inner binding only vs Node (12, outer 1; postinc 6, outer 1)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-shadow-assign"
+    },
+    {
+      "name": "nested_fn_name_shadow",
+      "value": "nested FnDecl named as a top-level function shadows it (recursive calls use inner, outer restored after); required registering top-level fn names in module scope at convert_function",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-fn-shadow"
+    },
+    {
+      "name": "arrow_param_shadow",
+      "value": "concise-arrow param shadowing an outer let matches Node (42 inner, 5 outer)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-arrow-param-shadow"
     }
   ],
   "perf": {
