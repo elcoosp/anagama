@@ -1529,7 +1529,25 @@
     },
     {
       "name": "default_later_param_pin",
-      "value": "PINNED DIVERGENCE: default referencing a later param reads Void slot (prints undefined) vs Node TDZ ReferenceError",
+      "value": "RESOLVED in Batch BS: later/self-param defaults emit TdzThrow on the default path",
+      "unit": "bool",
+      "source": "test:d0_default_later_param_pin (tsn-lower-dyn)"
+    },
+    {
+      "name": "multi_spread_calls",
+      "value": "multiple spreads per call via segment-counts encoding (CallSpread/CallValueSpread counts vectors) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-multi"
+    },
+    {
+      "name": "console_log_spread",
+      "value": "console.log spread via PrintSpread vs Node; other method/host spreads remain explicit lowering errors",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-multi"
+    },
+    {
+      "name": "default_param_tdz",
+      "value": "default referencing self/later param emits TdzThrow on the default path (Node ReferenceError class); resolved from BR pin",
       "unit": "bool",
       "source": "test:d0_default_later_param_pin (tsn-lower-dyn)"
     }

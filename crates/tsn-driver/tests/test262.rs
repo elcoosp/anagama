@@ -547,6 +547,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [1, ...[2, 3], 4];\nconsole.log(a[0] + a[1] + a[2] + a[3] + a.length);\nconst xs = [5, 6];\nconst b = [0, ...xs, 7];\nconsole.log(b[1] + b[2] + b[3] + b.length);\n",
     ),
     (
+        "d0-spread-multi",
+        "function cat5(a, b, c, d, e) { return a + b + c + d + e; }\nconst xs = [1, 2];\nconst ys = [3];\nconsole.log(cat5(...xs, ...ys, 4, 5));\nconsole.log(...[1, 2, 3]);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

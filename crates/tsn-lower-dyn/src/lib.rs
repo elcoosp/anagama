@@ -39,17 +39,23 @@ pub enum ByteInst {
     CallValue {
         argc: u32,
     },
-    /// Direct call with one spread: stack = before..., arr, after...
+    /// Direct call with spreads: stack = seg0, arr1, seg1, ..., arrk,
+    /// segk where counts[i] = len(seg_i) (len = spreads+1).
     CallSpread {
         func: u32,
-        before: u32,
-        after: u32,
+        counts: Vec<u32>,
     },
-    /// Value call with one spread (callee below the arg block).
+    /// Value call with spreads (callee below the arg block).
     CallValueSpread {
-        before: u32,
-        after: u32,
+        counts: Vec<u32>,
     },
+    /// console.log with spreads (same stack layout as CallSpread).
+    PrintSpread {
+        counts: Vec<u32>,
+    },
+    /// TDZ read of a later/self parameter from a default (Node
+    /// ReferenceError class).
+    TdzThrow,
     Intrinsic(u8),
     HostIo(u8),
     SetupTry {
@@ -226,8 +232,10 @@ impl Lower {
         }
     }
     /// Default-parameter prologue: for each param with a default,
-    /// if the slot is still undefined, evaluate and store.
-    fn emit_defaults(&mut self, defaults: &[Option<Expr>]) {
+    /// if the slot is still undefined, evaluate and store. A default
+    /// referencing itself or a later param is a TDZ error (Node
+    /// ReferenceError): emit TdzThrow on that path instead.
+    fn emit_defaults(&mut self, defaults: &[Option<Expr>], param_names: &[String]) {
         for (i, d) in defaults.iter().enumerate() {
             if let Some(e) = d {
                 self.emit(ByteInst::LoadLocal(i as u32));
@@ -235,8 +243,24 @@ impl Lower {
                 let j = self.emit(ByteInst::Jump(u32::MAX));
                 let def_start = self.code.len() as u32;
                 self.code[jf] = ByteInst::JumpIfUndefined(def_start);
-                self.expr(e);
-                self.emit(ByteInst::StoreLocal(i as u32));
+                let probe = Stmt {
+                    id: 0,
+                    kind: StmtKind::ExprStmt(e.clone()),
+                };
+                let free = free_vars(
+                    &[probe],
+                    &param_names[..i.min(param_names.len())],
+                    &self.fn_index,
+                );
+                let tdz = free
+                    .iter()
+                    .any(|n| param_names[i.min(param_names.len())..].contains(n));
+                if tdz {
+                    self.emit(ByteInst::TdzThrow);
+                } else {
+                    self.expr(e);
+                    self.emit(ByteInst::StoreLocal(i as u32));
+                }
                 let end = self.code.len() as u32;
                 self.code[j] = ByteInst::Jump(end);
             }
@@ -278,7 +302,7 @@ impl Lower {
             errors: Vec::new(),
             try_depth: 0,
         };
-        sub.emit_defaults(defaults);
+        sub.emit_defaults(defaults, params);
         sub.stmts(body);
         sub.emit(ByteInst::ConstVoid);
         sub.emit(ByteInst::Return);
@@ -312,7 +336,7 @@ impl Lower {
         captures
     }
 
-    fn emit_spread_args(&mut self, args: &[Expr], _pos: usize) {
+    fn emit_spread_args(&mut self, args: &[Expr]) {
         for a in args {
             match a {
                 Expr::Spread(inner) => self.expr(inner),
@@ -372,30 +396,53 @@ impl Lower {
                 self.emit(ByteInst::StoreLocal(i));
             }
             Expr::Call(callee, args) => {
-                let spread_pos = args.iter().position(|a| matches!(a, Expr::Spread(_)));
-                let n_spread = args.iter().filter(|a| matches!(a, Expr::Spread(_))).count();
-                if n_spread > 1 {
-                    self.errors
-                        .push("D0: multiple spreads in one call unsupported".into());
-                    self.emit(ByteInst::ConstVoid);
-                    return;
-                }
+                // Segment counts around spreads (None = no spread).
+                let spread_counts: Option<Vec<u32>> = {
+                    let mut counts = Vec::new();
+                    let mut cur = 0u32;
+                    let mut any = false;
+                    for a in args.iter() {
+                        if matches!(a, Expr::Spread(_)) {
+                            any = true;
+                            counts.push(cur);
+                            cur = 0;
+                        } else {
+                            cur += 1;
+                        }
+                    }
+                    if any {
+                        counts.push(cur);
+                        Some(counts)
+                    } else {
+                        None
+                    }
+                };
                 if let Expr::Member(obj, m) = &**callee {
-                    if spread_pos.is_some() {
-                        self.errors.push(
-                            "D0: spread in method/special calls unsupported (plain calls only)"
-                                .into(),
-                        );
+                    if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::PrintSpread {
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::Print {
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
                         self.emit(ByteInst::ConstVoid);
                         return;
                     }
-                    if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
-                        for a in args {
-                            self.expr(a);
-                        }
-                        self.emit(ByteInst::Print {
-                            argc: args.len() as u32,
-                        });
+                    if spread_counts.is_some() {
+                        self.errors.push(
+                            "D0: spread in method/special calls unsupported (plain calls + console.log only)"
+                                .into(),
+                        );
                         self.emit(ByteInst::ConstVoid);
                         return;
                     }
@@ -460,7 +507,7 @@ impl Lower {
                         "readTextFile" => Some(tsn_host::HOST_READ_FILE),
                         _ => None,
                     };
-                    if spread_pos.is_some() {
+                    if spread_counts.is_some() {
                         self.errors
                             .push("D0: spread in host/String calls unsupported".into());
                         self.emit(ByteInst::ConstVoid);
@@ -488,12 +535,11 @@ impl Lower {
                 if let Expr::Ident(name) = &**callee {
                     if self.locals.iter().any(|x| x == name) {
                         self.expr(callee);
-                        match spread_pos {
-                            Some(p) => {
-                                self.emit_spread_args(args, p);
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
                                 self.emit(ByteInst::CallValueSpread {
-                                    before: p as u32,
-                                    after: (args.len() - p - 1) as u32,
+                                    counts: counts.clone(),
                                 });
                             }
                             None => {
@@ -508,13 +554,12 @@ impl Lower {
                         return;
                     }
                     if let Some(idx) = self.fn_index.get(name).copied() {
-                        match spread_pos {
-                            Some(p) => {
-                                self.emit_spread_args(args, p);
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
                                 self.emit(ByteInst::CallSpread {
                                     func: idx,
-                                    before: p as u32,
-                                    after: (args.len() - p - 1) as u32,
+                                    counts: counts.clone(),
                                 });
                             }
                             None => {
@@ -536,12 +581,11 @@ impl Lower {
                 }
                 // Generic callee expression: evaluate to a function value, call it.
                 self.expr(callee);
-                match spread_pos {
-                    Some(p) => {
-                        self.emit_spread_args(args, p);
+                match &spread_counts {
+                    Some(counts) => {
+                        self.emit_spread_args(args);
                         self.emit(ByteInst::CallValueSpread {
-                            before: p as u32,
-                            after: (args.len() - p - 1) as u32,
+                            counts: counts.clone(),
                         });
                     }
                     None => {
@@ -1067,7 +1111,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             errors: Vec::new(),
             try_depth: 0,
         };
-        lo.emit_defaults(&defaults);
+        lo.emit_defaults(&defaults, &params.clone());
         lo.stmts(body);
         all_shapes = lo.shapes.clone();
         errors.extend(lo.errors.iter().cloned());
@@ -1420,26 +1464,28 @@ fn truthy(v: &Value) -> bool {
 
 /// Pop after-args, the spread array/string, and before-args;
 /// return the flattened argv in order.
-fn expand_spread(stack: &mut Vec<Value>, before: u32, after: u32) -> Result<Vec<Value>, String> {
-    let mut tail = Vec::new();
-    for _ in 0..after {
-        tail.push(stack.pop().ok_or("D0 stack underflow")?);
+fn expand_spread_counts(stack: &mut Vec<Value>, counts: &[u32]) -> Result<Vec<Value>, String> {
+    // Pop segments/arrays from the top in reverse order.
+    let mut parts_rev: Vec<Vec<Value>> = Vec::new();
+    for (idx, seg_n) in counts.iter().enumerate().rev() {
+        let mut seg = Vec::new();
+        for _ in 0..*seg_n {
+            seg.push(stack.pop().ok_or("D0 stack underflow")?);
+        }
+        seg.reverse();
+        parts_rev.push(seg);
+        if idx > 0 {
+            let arr = stack.pop().ok_or("D0 stack underflow")?;
+            let elems: Vec<Value> = match &arr {
+                Value::Arr(a) => a.borrow().clone(),
+                Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                _ => return Err("D0 spread of non-iterable".into()),
+            };
+            parts_rev.push(elems);
+        }
     }
-    tail.reverse();
-    let arr = stack.pop().ok_or("D0 stack underflow")?;
-    let mut elems: Vec<Value> = match &arr {
-        Value::Arr(a) => a.borrow().clone(),
-        Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
-        _ => return Err("D0 spread of non-iterable".into()),
-    };
-    let mut head = Vec::new();
-    for _ in 0..before {
-        head.push(stack.pop().ok_or("D0 stack underflow")?);
-    }
-    head.reverse();
-    head.append(&mut elems);
-    head.extend(tail);
-    Ok(head)
+    parts_rev.reverse();
+    Ok(parts_rev.concat())
 }
 
 fn as_num(v: &Value) -> Result<f64, String> {
@@ -2052,12 +2098,8 @@ impl<'m> DynVm<'m> {
                         return Err("D0 BindCapture target is non-function".into());
                     }
                 }
-                ByteInst::CallSpread {
-                    func,
-                    before,
-                    after,
-                } => {
-                    let argv = expand_spread(&mut stack, before, after)?;
+                ByteInst::CallSpread { func, counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
                     let callee = self
                         .module
                         .functions
@@ -2070,8 +2112,8 @@ impl<'m> DynVm<'m> {
                         Err(e) => return Err(e),
                     }
                 }
-                ByteInst::CallValueSpread { before, after } => {
-                    let argv = expand_spread(&mut stack, before, after)?;
+                ByteInst::CallValueSpread { counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
@@ -2160,6 +2202,18 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::Return => {
                     return Ok(stack.pop().unwrap_or(Value::Void));
+                }
+                ByteInst::PrintSpread { counts } => {
+                    let vals = expand_spread_counts(&mut stack, &counts)?;
+                    self.output.push(
+                        vals.iter()
+                            .map(|v| v.to_display())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                ByteInst::TdzThrow => {
+                    return Err("ReferenceError: cannot access before initialization (TDZ)".into());
                 }
                 ByteInst::Print { argc } => {
                     let mut vals = Vec::new();
