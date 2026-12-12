@@ -1596,13 +1596,15 @@ mod tests {
 
     #[test]
     fn new_string_boxed_unsupported() {
-        // `new String(...)` (boxed primitives) has no converter arm:
-        // explicit unsupported-expression error, never silent.
+        // `new String(...)` converts as a generic NewExpression
+        // (Batch CB constructors); String is not a user constructor
+        // in D0, so it Errs at runtime (pinned in tsn-lower-dyn).
+        // The conversion itself must not error.
         let out = parse_source(
             "export function f(): number { const s = new String(\"x\"); return 0; }\n",
         );
         assert!(
-            out.errors.iter().any(|e| e.contains("unsupported")),
+            !out.errors.iter().any(|e| e.contains("unsupported")),
             "{:?}",
             out.errors
         );

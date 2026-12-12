@@ -1691,9 +1691,9 @@
     },
     {
       "name": "boxed_string_pin",
-      "value": "new String(...) is an explicit unsupported-expression parse error (no NewExpression arm anywhere); pinned",
+      "value": "new String(...) converts as generic NewExpression (Batch CB); runtime Errs in D0 (String is not a user constructor) \u2014 pin updated",
       "unit": "bool",
-      "source": "test:tests::new_string_boxed_unsupported (tsn-syntax)"
+      "source": "tests: tests::new_string_boxed_unsupported (tsn-syntax, conversion ok), new_string_runtime_errs (tsn-lower-dyn)"
     },
     {
       "name": "user_constructors_d0",
