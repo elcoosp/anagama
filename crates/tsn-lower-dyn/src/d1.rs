@@ -2297,6 +2297,15 @@ mod tests {
             ("tsn_num_to_str", h::tsn_num_to_str as *const () as usize),
             ("tsn_bool_to_str", h::tsn_bool_to_str as *const () as usize),
             ("tsn_print_arr", h::tsn_print_arr as *const () as usize),
+            ("tsn_guard_check", h::tsn_guard_check as *const () as usize),
+            (
+                "tsn_json_parse_shape",
+                tsn_cg_clif::tsn_json_parse_shape as *const () as usize,
+            ),
+            (
+                "tsn_json_decode_into_shape",
+                tsn_cg_clif::tsn_json_decode_into_shape as *const () as usize,
+            ),
         ] {
             tsn_cg_patch::register_host(name, addr);
         }

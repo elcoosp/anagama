@@ -195,6 +195,18 @@ fn main() -> ExitCode {
                             tsn_cg_clif::host::tsn_typeof_arridx as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_guard_check",
+                            tsn_cg_clif::host::tsn_guard_check as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_json_parse_shape",
+                            tsn_cg_clif::tsn_json_parse_shape as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
+                            "tsn_json_decode_into_shape",
+                            tsn_cg_clif::tsn_json_decode_into_shape as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_print_phibool",
                             tsn_cg_clif::host::tsn_print_phibool as *const () as usize,
                         );

@@ -7,6 +7,9 @@ edition = "2024"
 wasm-e2e = ["dep:wasmtime"]
 
 [dependencies]
+# Stencil JSON/GUARD hosts (tsn_json_*_shape, registry) live in the clif
+# host runtime; stencil compile populates the shared JSON registry.
+tsn-cg-clif = { path = "../tsn-cg-clif" }
 tsn-host = { path = "../tsn-host" }
 tsn-std = { path = "../tsn-std" }
 tsn-cg = { path = "../tsn-cg" }
@@ -21,7 +24,6 @@ wasmtime = { version = "=51.0.1", optional = true }
 tsn-syntax = { path = "../tsn-syntax" }
 tsn-types = { path = "../tsn-types" }
 tsn-lower = { path = "../tsn-lower" }
-tsn-cg-clif = { path = "../tsn-cg-clif" }
 divan = "=0.1.21"
 
 [[bench]]

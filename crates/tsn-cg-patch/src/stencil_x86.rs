@@ -121,6 +121,13 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
         op::NOT_I => 7 + 3 + 7,
+        op::GUARD => {
+            if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                7 + 5 + 10 + 3 + 2 + 7
+            } else {
+                7 + 7
+            }
+        }
         op::SHL_I | op::SHR_I | op::USHR_I => 7 + 7 + 3 + 7,
         op::MUL_I => 7 + 8 + 7,
         op::TO_INT_F => 8 + 5 + 7,
@@ -155,6 +162,8 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         }
         op::PRINT_NUM => 8 + 10 + 3 + 2,
         op::PRINT_PHIBOOL => 7 + 8 + 10 + 3 + 2,
+        op::JSON_PARSE => 7 + 5 + 5 + 10 + 3 + 2 + 7,
+        op::JSON_DECODE_INTO => 7 + 7 + 5 + 5 + 10 + 3 + 2 + 7,
         op::HOST_IO => match inst.aux as u8 {
             tsn_host::HOST_READ_FILE => 7 + 10 + 3 + 2 + 7,
             tsn_host::HOST_RANDOM => 10 + 3 + 2 + 8,
@@ -210,6 +219,8 @@ fn frame_size(value_count: u32) -> u32 {
 
 pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     tsn_cg::validate_safety(module).map_err(|e| format!("{e:?}"))?;
+    // JSON shape hosts read field names/types from the registry.
+    tsn_cg_clif::register_json_registry(module);
     // Pass 1: sizes + pools.
     let mut layouts: Vec<FnLayout> = Vec::new();
     let mut total = 0usize;
@@ -266,6 +277,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let host_names = [
         "tsn_print_num",
         "tsn_print_phibool",
+        "tsn_guard_check",
+        "tsn_json_parse_shape",
+        "tsn_json_decode_into_shape",
         "tsn_print_bool",
         "tsn_print_obj",
         "tsn_print_arr",
@@ -315,6 +329,17 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::PRINT_PHIBOOL => {
                 needed.insert("tsn_print_phibool");
+            }
+            op::GUARD => {
+                if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                    needed.insert("tsn_guard_check");
+                }
+            }
+            op::JSON_PARSE => {
+                needed.insert("tsn_json_parse_shape");
+            }
+            op::JSON_DECODE_INTO => {
+                needed.insert("tsn_json_decode_into_shape");
             }
             op::PRINT_BOOL => {
                 needed.insert("tsn_print_bool");
@@ -841,6 +866,44 @@ fn emit_inst(
             put!(&load_xmm(0, inst.b)); // xmm0 = elem
             host_call!("tsn_print_phibool");
         }
+        op::GUARD => {
+            if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                put!(&load_reg(7, inst.a));
+                put!(&[0xBE]); // mov esi, imm32 (kind code)
+                out[*cur..*cur + 4].copy_from_slice(&inst.aux.to_le_bytes());
+                *cur += 4;
+                host_call!("tsn_guard_check");
+                put!(&store_reg(0, dst));
+            } else {
+                put!(&load_reg(0, inst.a));
+                put!(&store_reg(0, dst));
+            }
+        }
+        op::JSON_PARSE => {
+            put!(&load_reg(7, inst.a)); // rdi = src
+            put!(&[0xBE]); // mov esi, shape idx
+            out[*cur..*cur + 4].copy_from_slice(&inst.aux.to_le_bytes());
+            *cur += 4;
+            put!(&[0xBA]); // mov edx, field count
+            let n = module.shapes[inst.aux as usize].fields.len() as u32;
+            out[*cur..*cur + 4].copy_from_slice(&n.to_le_bytes());
+            *cur += 4;
+            host_call!("tsn_json_parse_shape");
+            put!(&store_reg(0, dst));
+        }
+        op::JSON_DECODE_INTO => {
+            put!(&load_reg(7, inst.a)); // rdi = src
+            put!(&load_reg(6, inst.b)); // rsi = dst
+            put!(&[0xBA]); // mov edx, shape idx
+            out[*cur..*cur + 4].copy_from_slice(&inst.aux.to_le_bytes());
+            *cur += 4;
+            put!(&[0xB9]); // mov ecx, field count
+            let n = module.shapes[inst.aux as usize].fields.len() as u32;
+            out[*cur..*cur + 4].copy_from_slice(&n.to_le_bytes());
+            *cur += 4;
+            host_call!("tsn_json_decode_into_shape");
+            put!(&store_reg(0, dst));
+        }
         op::PRINT_NUM => {
             put!(&load_xmm(0, inst.a));
             host_call!("tsn_print_num");
@@ -1137,6 +1200,41 @@ mod tests {
                 || bytes.windows(2).any(|w| w == [0xFF, 0xD0]),
             "call rax present"
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn json_exec_x86() {
+        for (name, addr) in [
+            (
+                "tsn_json_parse_shape",
+                tsn_cg_clif::tsn_json_parse_shape as *const () as usize,
+            ),
+            (
+                "tsn_json_decode_into_shape",
+                tsn_cg_clif::tsn_json_decode_into_shape as *const () as usize,
+            ),
+            (
+                "tsn_guard_check",
+                tsn_cg_clif::host::tsn_guard_check as *const () as usize,
+            ),
+            (
+                "tsn_alloc_obj",
+                tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+            ),
+            (
+                "tsn_alloc_arr",
+                tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+            ),
+        ] {
+            crate::register_host(name, addr);
+        }
+        let m = lir(
+            "export type Rec = {a: number, b: number, name: string};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\nexport function g(): number { const o: Rec = {a: 0, b: 0, name: \"\"}; decodeInto(\"{\\\"a\\\":10,\\\"b\\\":20,\\\"name\\\":\\\"yo\\\"}\", o); return o.a + o.b; }\n",
+        );
+        let mut c = compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(3.0));
+        assert_eq!(c.call("g", &[]).unwrap(), Scalar::F64(30.0));
     }
 
     #[cfg(target_arch = "x86_64")]

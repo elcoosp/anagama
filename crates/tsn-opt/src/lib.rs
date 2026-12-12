@@ -745,6 +745,10 @@ pub fn optimize_module(m: &LirModule) -> (LirModule, OptStats) {
             // NOP with dst=fresh — see fix in optimize_run (inputs map to original ids).
             nf.consts = consts;
             nf.value_count = next_id;
+            // Drop NOP placeholders (unmapped aegraph kinds): their
+            // dst slots stay zero-initialized in every backend,
+            // exactly as executing a NOP would leave them.
+            out.retain(|inst| inst.op != op::NOP);
             total.insts_after += out.len();
             block.insts = out;
         }

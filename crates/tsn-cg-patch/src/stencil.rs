@@ -184,6 +184,8 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
         op::PRINT_PHIBOOL => 6,
+        op::JSON_PARSE => 8,
+        op::JSON_DECODE_INTO => 9,
         op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
@@ -211,6 +213,13 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
             let callee_nargs = f.arg_pool.len(); // upper bound refined by caller via module; use c+3 fixed below
             let _ = callee_nargs;
             inst.c as usize + 3 + if inst.dst == u32::MAX { 0 } else { 1 }
+        }
+        op::GUARD => {
+            if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                7
+            } else {
+                2
+            }
         }
         other => return Err(format!("stencil unsupported op {other} in fn {}", f.name)),
     })
@@ -245,6 +254,8 @@ fn frame_size(value_count: u32) -> Result<u32, String> {
 
 pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     tsn_cg::validate_safety(module).map_err(|e| format!("{e:?}"))?;
+    // JSON shape hosts read field names/types from the registry.
+    tsn_cg_clif::register_json_registry(module);
     // Pass 1: layouts.
     let mut layouts: Vec<FnLayout> = Vec::new();
     let mut total_words = 0usize;
@@ -303,6 +314,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let host_names = [
         "tsn_print_num",
         "tsn_print_phibool",
+        "tsn_guard_check",
+        "tsn_json_parse_shape",
+        "tsn_json_decode_into_shape",
         "tsn_print_bool",
         "tsn_print_obj",
         "tsn_print_arr",
@@ -351,6 +365,17 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::PRINT_PHIBOOL => {
                 needed.insert("tsn_print_phibool");
+            }
+            op::GUARD => {
+                if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                    needed.insert("tsn_guard_check");
+                }
+            }
+            op::JSON_PARSE => {
+                needed.insert("tsn_json_parse_shape");
+            }
+            op::JSON_DECODE_INTO => {
+                needed.insert("tsn_json_decode_into_shape");
             }
             op::PRINT_BOOL => {
                 needed.insert("tsn_print_bool");
@@ -755,6 +780,55 @@ fn emit_inst(
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
+        }
+        op::GUARD => {
+            if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                load_val(words, cur, LTy::I64, 0, inst.a);
+                push(words, cur, movz_x(1, inst.aux, 0));
+                let addr = base + host_pool_off + host_offsets["tsn_guard_check"];
+                let pc = at(cur);
+                push(words, cur, adrp(16, pc, addr));
+                push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+                push(words, cur, ldr_x(16, 16, 0));
+                push(words, cur, blr_xn(16));
+                push(words, cur, str_x(0, X19, slot(dst)));
+            } else {
+                load_val(words, cur, inst.ty(), 0, inst.a);
+                push(words, cur, str_x(0, X19, slot(dst)));
+            }
+        }
+        op::JSON_PARSE => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, movz_x(1, inst.aux, 0));
+            push(
+                words,
+                cur,
+                movz_x(2, module.shapes[inst.aux as usize].fields.len() as u32, 0),
+            );
+            let addr = base + host_pool_off + host_offsets["tsn_json_parse_shape"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::JSON_DECODE_INTO => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            push(words, cur, movz_x(2, inst.aux, 0));
+            push(
+                words,
+                cur,
+                movz_x(3, module.shapes[inst.aux as usize].fields.len() as u32, 0),
+            );
+            let addr = base + host_pool_off + host_offsets["tsn_json_decode_into_shape"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::PRINT_PHIBOOL => {
             load_val(words, cur, LTy::I64, 0, inst.a);
@@ -1217,6 +1291,10 @@ mod tests {
     use super::*;
     use crate::{PatchBackend, compile_time_us};
     use tsn_cg::Backend as _;
+    // Shape-bearing stencil tests share the process-global JSON shape
+    // registry (keyed by module-local shape index): serialize
+    // compile+call so a parallel compile cannot swap shapes mid-call.
+    static SHAPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn lir(src: &str) -> LirModule {
         let out = tsn_syntax::parse_source(src);
         let resolved = tsn_types::from_syntax(&out.module, "test");
@@ -1286,6 +1364,36 @@ mod tests {
         assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(42.0));
     }
     #[test]
+    fn json_stencil() {
+        let _guard = SHAPE_LOCK.lock().unwrap();
+        // JSON_PARSE / JSON_DECODE_INTO on stencils via shape hosts.
+        for name in [
+            "tsn_json_parse_shape",
+            "tsn_json_decode_into_shape",
+            "tsn_guard_check",
+            "tsn_alloc_obj",
+            "tsn_alloc_arr",
+        ] {
+            let addr = match name {
+                "tsn_json_parse_shape" => tsn_cg_clif::tsn_json_parse_shape as *const () as usize,
+                "tsn_json_decode_into_shape" => {
+                    tsn_cg_clif::tsn_json_decode_into_shape as *const () as usize
+                }
+                "tsn_alloc_obj" => tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+                "tsn_alloc_arr" => tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+                _ => tsn_cg_clif::host::tsn_guard_check as *const () as usize,
+            };
+            crate::register_host(name, addr);
+        }
+        let m = lir(
+            "export type Rec = {a: number, b: number, name: string};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\nexport function g(): number { const o: Rec = {a: 0, b: 0, name: \"\"}; decodeInto(\"{\\\"a\\\":10,\\\"b\\\":20,\\\"name\\\":\\\"yo\\\"}\", o); return o.a + o.b; }\nexport function h(): number { const o: Rec = {a: 0, b: 7, name: \"\"}; decodeInto(\"{\\\"a\\\":5}\", o); return o.a + o.b; }\n",
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(3.0));
+        assert_eq!(c.call("g", &[]).unwrap(), Scalar::F64(30.0));
+        assert_eq!(c.call("h", &[]).unwrap(), Scalar::F64(12.0));
+    }
+    #[test]
     fn hello_stencil() {
         crate::register_host(
             "tsn_print_num",
@@ -1334,6 +1442,7 @@ mod tests {
     }
     #[test]
     fn print_obj_stencil() {
+        let _guard = SHAPE_LOCK.lock().unwrap();
         // console.log(object) must lower to PRINT_OBJ (tir_ty tracking in
         // tsn-lir) and dispatch to tsn_print_obj on the stencil backend.
         crate::register_host(
@@ -1354,6 +1463,7 @@ mod tests {
     }
     #[test]
     fn witness_demo_on_stencil() {
+        let _guard = SHAPE_LOCK.lock().unwrap();
         crate::register_host(
             "tsn_print_num",
             tsn_cg_clif::host::tsn_print_num as *const () as usize,

@@ -131,9 +131,20 @@ fn host_ptr(name: &str) -> usize {
     }
 }
 
+fn shape_names_types(shape_idx: i64, n: i64) -> (Vec<i64>, Vec<i64>) {
+    let (mut names, mut types) = json_registry::get(shape_idx as u32).unwrap_or_default();
+    // Defensive: a stale/foreign registry entry (shared process-global
+    // registry across backends) must never yield short slices — the
+    // decoders read exactly n entries. Pad with empty-name/number.
+    let n = n.max(0) as usize;
+    names.resize(n, host::make_string(""));
+    types.resize(n, 0);
+    (names, types)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_json_decode_into_shape(src: i64, obj: i64, shape_idx: i64, n: i64) -> i64 {
-    let (names, types) = json_registry::get(shape_idx as u32).unwrap_or_default();
+    let (names, types) = shape_names_types(shape_idx, n);
     let names_ptr = Box::leak(names.into_boxed_slice()).as_mut_ptr() as i64;
     let types_ptr = Box::leak(types.into_boxed_slice()).as_mut_ptr() as i64;
     host::tsn_json_decode_into(src, obj, names_ptr, types_ptr, n)
@@ -141,7 +152,7 @@ pub extern "C" fn tsn_json_decode_into_shape(src: i64, obj: i64, shape_idx: i64,
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_json_parse_shape(src: i64, shape_idx: i64, n: i64) -> i64 {
-    let (names, types) = json_registry::get(shape_idx as u32).unwrap_or_default();
+    let (names, types) = shape_names_types(shape_idx, n);
     let names_ptr = Box::leak(names.into_boxed_slice()).as_mut_ptr() as i64;
     let types_ptr = Box::leak(types.into_boxed_slice()).as_mut_ptr() as i64;
     host::tsn_json_parse(src, names_ptr, types_ptr, n)
@@ -820,6 +831,32 @@ impl CompiledFn for ClifCompiled {
     }
 }
 
+/// Populate the JSON shape registry from a module's shapes. Shared by
+/// every backend that calls the tsn_json_*_shape hosts (clif + stencils);
+/// wasm instead embeds tables as data segments.
+pub fn register_json_registry(lir: &LirModule) {
+    let mut reg = HashMap::new();
+    for (si, shape) in lir.shapes.iter().enumerate() {
+        let names: Vec<i64> = shape
+            .fields
+            .iter()
+            .map(|(n, _)| host::make_string(n))
+            .collect();
+        let types: Vec<i64> = shape
+            .fields
+            .iter()
+            .map(|(_, t)| match t {
+                LTy::F64 => 0,
+                LTy::Ptr => 1,
+                LTy::I64 => 2,
+                LTy::Void => 0,
+            })
+            .collect();
+        reg.insert(si as u32, (names, types));
+    }
+    json_registry::extend(reg);
+}
+
 pub struct ClifBackend;
 
 impl Backend for ClifBackend {
@@ -828,27 +865,7 @@ impl Backend for ClifBackend {
     }
     fn compile(&self, lir: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         tsn_cg::validate_safety(lir).map_err(|e| format!("{e:?}"))?;
-        // Populate JSON shape registry for the host fn.
-        let mut reg = HashMap::new();
-        for (si, shape) in lir.shapes.iter().enumerate() {
-            let names: Vec<i64> = shape
-                .fields
-                .iter()
-                .map(|(n, _)| host::make_string(n))
-                .collect();
-            let types: Vec<i64> = shape
-                .fields
-                .iter()
-                .map(|(_, t)| match t {
-                    LTy::F64 => 0,
-                    LTy::Ptr => 1,
-                    LTy::I64 => 2,
-                    LTy::Void => 0,
-                })
-                .collect();
-            reg.insert(si as u32, (names, types));
-        }
-        json_registry::set(reg);
+        register_json_registry(lir);
         let mut builder = JITBuilder::new(cranelift_module::default_libcall_names())
             .map_err(|e| e.to_string())?;
         for (name, _, _) in HOSTS {

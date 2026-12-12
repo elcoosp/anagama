@@ -31,6 +31,7 @@ pub fn register_host(name: &str, addr: usize) {
         .insert(name.to_string(), addr);
 }
 
+#[allow(dead_code)] // unused on targets with no stencil backend (e.g. windows)
 pub(crate) fn host_addr(name: &str) -> Result<usize, String> {
     HOSTS
         .lock()
