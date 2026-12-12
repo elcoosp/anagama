@@ -4060,6 +4060,20 @@ mod tests {
     }
 
     #[test]
+    fn d0_default_later_param_pin() {
+        // PINNED DIVERGENCE: a default referencing a LATER param
+        // reads its Void slot in D0 (prints "undefined" for a);
+        // Node throws ReferenceError (TDZ). Defaults convert after
+        // all params are declared, so the name resolves locally.
+        let src = "function f(a = b, b = 2) { console.log(a); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["undefined"]);
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

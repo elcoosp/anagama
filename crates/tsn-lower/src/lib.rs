@@ -327,6 +327,7 @@ impl<'a> FnLower<'a> {
                 self.resolve(&t)
             }
             Expr::Ternary(_, a, _) => self.infer(env, a),
+            Expr::Spread(_) => Ty::Any,
             Expr::FnExpr { .. } => Ty::Any,
         }
     }
@@ -372,6 +373,9 @@ impl<'a> FnLower<'a> {
                 Ok(old)
             }
             Expr::BinOp(op, a, b) => self.lower_binop(env, *op, a, b),
+            Expr::Spread(_) => {
+                Err("spread expressions unsupported in sealed tier (D0 only)".into())
+            }
             Expr::FnExpr { .. } => {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
             }

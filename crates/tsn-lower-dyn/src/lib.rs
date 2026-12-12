@@ -39,6 +39,17 @@ pub enum ByteInst {
     CallValue {
         argc: u32,
     },
+    /// Direct call with one spread: stack = before..., arr, after...
+    CallSpread {
+        func: u32,
+        before: u32,
+        after: u32,
+    },
+    /// Value call with one spread (callee below the arg block).
+    CallValueSpread {
+        before: u32,
+        after: u32,
+    },
     Intrinsic(u8),
     HostIo(u8),
     SetupTry {
@@ -301,6 +312,14 @@ impl Lower {
         captures
     }
 
+    fn emit_spread_args(&mut self, args: &[Expr], _pos: usize) {
+        for a in args {
+            match a {
+                Expr::Spread(inner) => self.expr(inner),
+                other => self.expr(other),
+            }
+        }
+    }
     fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Num(n) => {
@@ -353,7 +372,23 @@ impl Lower {
                 self.emit(ByteInst::StoreLocal(i));
             }
             Expr::Call(callee, args) => {
+                let spread_pos = args.iter().position(|a| matches!(a, Expr::Spread(_)));
+                let n_spread = args.iter().filter(|a| matches!(a, Expr::Spread(_))).count();
+                if n_spread > 1 {
+                    self.errors
+                        .push("D0: multiple spreads in one call unsupported".into());
+                    self.emit(ByteInst::ConstVoid);
+                    return;
+                }
                 if let Expr::Member(obj, m) = &**callee {
+                    if spread_pos.is_some() {
+                        self.errors.push(
+                            "D0: spread in method/special calls unsupported (plain calls only)"
+                                .into(),
+                        );
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
                     if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
                         for a in args {
                             self.expr(a);
@@ -425,6 +460,12 @@ impl Lower {
                         "readTextFile" => Some(tsn_host::HOST_READ_FILE),
                         _ => None,
                     };
+                    if spread_pos.is_some() {
+                        self.errors
+                            .push("D0: spread in host/String calls unsupported".into());
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
                     if let Some(kind) = hk {
                         for a in args {
                             self.expr(a);
@@ -447,22 +488,45 @@ impl Lower {
                 if let Expr::Ident(name) = &**callee {
                     if self.locals.iter().any(|x| x == name) {
                         self.expr(callee);
-                        for a in args {
-                            self.expr(a);
+                        match spread_pos {
+                            Some(p) => {
+                                self.emit_spread_args(args, p);
+                                self.emit(ByteInst::CallValueSpread {
+                                    before: p as u32,
+                                    after: (args.len() - p - 1) as u32,
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::CallValue {
+                                    argc: args.len() as u32,
+                                });
+                            }
                         }
-                        self.emit(ByteInst::CallValue {
-                            argc: args.len() as u32,
-                        });
                         return;
                     }
                     if let Some(idx) = self.fn_index.get(name).copied() {
-                        for a in args {
-                            self.expr(a);
+                        match spread_pos {
+                            Some(p) => {
+                                self.emit_spread_args(args, p);
+                                self.emit(ByteInst::CallSpread {
+                                    func: idx,
+                                    before: p as u32,
+                                    after: (args.len() - p - 1) as u32,
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::Call {
+                                    func: idx,
+                                    argc: args.len() as u32,
+                                });
+                            }
                         }
-                        self.emit(ByteInst::Call {
-                            func: idx,
-                            argc: args.len() as u32,
-                        });
                         return;
                     }
                     self.errors
@@ -472,12 +536,23 @@ impl Lower {
                 }
                 // Generic callee expression: evaluate to a function value, call it.
                 self.expr(callee);
-                for a in args {
-                    self.expr(a);
+                match spread_pos {
+                    Some(p) => {
+                        self.emit_spread_args(args, p);
+                        self.emit(ByteInst::CallValueSpread {
+                            before: p as u32,
+                            after: (args.len() - p - 1) as u32,
+                        });
+                    }
+                    None => {
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::CallValue {
+                            argc: args.len() as u32,
+                        });
+                    }
                 }
-                self.emit(ByteInst::CallValue {
-                    argc: args.len() as u32,
-                });
             }
             Expr::Member(obj, field) => {
                 self.expr(obj);
@@ -513,6 +588,11 @@ impl Lower {
                 self.emit(ByteInst::ArrayNew {
                     len: es.len() as u32,
                 });
+            }
+            Expr::Spread(_) => {
+                self.errors
+                    .push("D0: spread outside call arguments unsupported".into());
+                self.emit(ByteInst::ConstVoid);
             }
             Expr::FnExpr {
                 params,
@@ -1107,6 +1187,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(b, bound, free, fn_index);
                 walk_expr(c, bound, free, fn_index);
             }
+            Expr::Spread(e) => walk_expr(e, bound, free, fn_index),
             Expr::FnExpr { params, body, .. } => {
                 let inner = free_vars(body, params, fn_index);
                 for n in inner {
@@ -1210,6 +1291,7 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
     }
     fn walk_expr(e: &Expr, acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
         match e {
+            Expr::Spread(e) => walk_expr(e, acc, fn_index),
             Expr::FnExpr { params, body, .. } => {
                 let f = free_vars(body, params, fn_index);
                 add(acc, &f);
@@ -1334,6 +1416,30 @@ fn truthy(v: &Value) -> bool {
         Value::Void => false,
         _ => true,
     }
+}
+
+/// Pop after-args, the spread array/string, and before-args;
+/// return the flattened argv in order.
+fn expand_spread(stack: &mut Vec<Value>, before: u32, after: u32) -> Result<Vec<Value>, String> {
+    let mut tail = Vec::new();
+    for _ in 0..after {
+        tail.push(stack.pop().ok_or("D0 stack underflow")?);
+    }
+    tail.reverse();
+    let arr = stack.pop().ok_or("D0 stack underflow")?;
+    let mut elems: Vec<Value> = match &arr {
+        Value::Arr(a) => a.borrow().clone(),
+        Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+        _ => return Err("D0 spread of non-iterable".into()),
+    };
+    let mut head = Vec::new();
+    for _ in 0..before {
+        head.push(stack.pop().ok_or("D0 stack underflow")?);
+    }
+    head.reverse();
+    head.append(&mut elems);
+    head.extend(tail);
+    Ok(head)
 }
 
 fn as_num(v: &Value) -> Result<f64, String> {
@@ -1944,6 +2050,57 @@ impl<'m> DynVm<'m> {
                         *slot = v;
                     } else {
                         return Err("D0 BindCapture target is non-function".into());
+                    }
+                }
+                ByteInst::CallSpread {
+                    func,
+                    before,
+                    after,
+                } => {
+                    let argv = expand_spread(&mut stack, before, after)?;
+                    let callee = self
+                        .module
+                        .functions
+                        .get(func as usize)
+                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?
+                        .clone();
+                    match self.call_dyn(&callee.name.clone(), &argv) {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::CallValueSpread { before, after } => {
+                    let argv = expand_spread(&mut stack, before, after)?;
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+                        locals2[i] = a.clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > 4096 {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
                     }
                 }
                 ByteInst::CallValue { argc } => {

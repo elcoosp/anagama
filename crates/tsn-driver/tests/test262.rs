@@ -539,6 +539,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function f(x = 10, y = x + 1) { return x + y; }\nconsole.log(f());\nconsole.log(f(1));\nconsole.log(f(1, 2));\nconsole.log(f(undefined, 5));\n",
     ),
     (
+        "d0-spread-dynamic",
+        "function add3(a, b, c) { return a + b + c; }\nconst xs = [1, 2];\nconsole.log(add3(0, ...xs));\nconsole.log(add3(...xs, 3));\nconst s = \"ab\";\nfunction cat3(a, b, c) { return a + b + c; }\nconsole.log(cat3(...s, \"!\"));\n",
+    ),
+    (
+        "d0-array-spread",
+        "const a = [1, ...[2, 3], 4];\nconsole.log(a[0] + a[1] + a[2] + a[3] + a.length);\nconst xs = [5, 6];\nconst b = [0, ...xs, 7];\nconsole.log(b[1] + b[2] + b[3] + b.length);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

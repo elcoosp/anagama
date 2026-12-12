@@ -44,6 +44,7 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::UnaryNeg(x) => format!("(-{})", emit_expr(x)),
         Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
         Expr::PostInc(n) => format!("{n}++"),
+        Expr::Spread(inner) => format!("...{}", emit_expr(inner)),
         Expr::Call(c, args) => {
             let args: Vec<String> = args.iter().map(emit_expr).collect();
             format!("{}({})", emit_expr(c), args.join(", "))

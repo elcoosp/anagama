@@ -89,6 +89,9 @@ pub enum Expr {
     /// `x++` / `++x` desugared by lower as update statement value.
     PostInc(String),
     Call(Box<Expr>, Vec<Expr>),
+    /// Spread element inside a call argument list (dynamic spreads;
+    /// static array-literal spreads expand at conversion).
+    Spread(Box<Expr>),
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     ObjectLit(Vec<(String, Expr)>),
@@ -1259,11 +1262,43 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::ObjectLit(fields))
         }
         Expression::ArrayExpression(a) => {
-            let mut elems = Vec::new();
+            // Static spreads inline; dynamic spreads desugar to
+            // ArrayLit.concat chains (D0 ArrCall concat semantics).
+            let mut acc: Option<Expr> = None;
+            let mut seg: Vec<Expr> = Vec::new();
             for el in &a.elements {
-                elems.push(convert_array_element(ctx, el)?);
+                if let ArrayExpressionElement::SpreadElement(s) = el {
+                    let inner = convert_expr(ctx, &s.argument)?;
+                    match inner {
+                        Expr::ArrayLit(elems) => seg.extend(elems),
+                        dyn_e => {
+                            let base = acc
+                                .take()
+                                .unwrap_or_else(|| Expr::ArrayLit(std::mem::take(&mut seg)));
+                            let seg_arr = Expr::ArrayLit(std::mem::take(&mut seg));
+                            acc = Some(Expr::Call(
+                                Box::new(Expr::Member(Box::new(base), "concat".to_string())),
+                                vec![dyn_e, seg_arr],
+                            ));
+                        }
+                    }
+                } else {
+                    seg.push(convert_array_element(ctx, el)?);
+                }
             }
-            Some(Expr::ArrayLit(elems))
+            match acc {
+                None => Some(Expr::ArrayLit(seg)),
+                Some(base) => {
+                    if seg.is_empty() {
+                        Some(base)
+                    } else {
+                        Some(Expr::Call(
+                            Box::new(Expr::Member(Box::new(base), "concat".to_string())),
+                            vec![Expr::ArrayLit(seg)],
+                        ))
+                    }
+                }
+            }
         }
         Expression::TSAsExpression(a) => {
             let inner = convert_expr(ctx, &a.expression)?;
@@ -1343,15 +1378,11 @@ fn convert_call_args(ctx: &mut Ctx, args: &[Argument<'_>]) -> Option<Vec<Expr>> 
     for a in args {
         match a {
             Argument::SpreadElement(s) => {
-                // Static spread only: f(...[1, 2]) expands inline.
-                // Dynamic spreads (unknown length here) stay explicit
-                // errors — a runtime variadic call op is future work.
+                // Static spread f(...[1, 2]) expands inline; dynamic
+                // spreads become Expr::Spread (runtime CallSpread).
                 match convert_expr(ctx, &s.argument)? {
                     Expr::ArrayLit(elems) => out.extend(elems),
-                    _ => {
-                        ctx.err("spread of non-array-literal unsupported in subset");
-                        return None;
-                    }
+                    other => out.push(Expr::Spread(Box::new(other))),
                 }
             }
             other => out.push(convert_expr(ctx, other.as_expression()?)?),
