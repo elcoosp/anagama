@@ -4031,6 +4031,16 @@ mod tests {
     }
 
     #[test]
+    fn d1_rest_param_err() {
+        // Rest locals are Num-kind in D1 (params are Num-only);
+        // .length/indexing on them is an explicit Err (pinned).
+        let src = "function f(...rest) { return rest.length; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

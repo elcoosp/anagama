@@ -1478,6 +1478,24 @@
       "value": "arguments is an unmapped snapshot (module/strict semantics): arguments[0]=99 does not write param a \u2014 matches Node .mjs",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-unmapped"
+    },
+    {
+      "name": "rest_capture_cells",
+      "value": "rest parameter captured by nested closure is a live cell (xs[1]=20) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-rest-capture"
+    },
+    {
+      "name": "d1_rest_err_pin",
+      "value": "rest params are explicit D1 Errs (Num-kind params; Arr param kind recorded NO-GO consistent with Batch AZ param-kind analysis)",
+      "unit": "bool",
+      "source": "test:d1_rest_param_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "frame_layout_audit",
+      "value": "all exec_prepared callers (exec + 3 closure sites) use argv-slice fills; no argv++captures layout assumptions remain (grep-clean)",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-lower-dyn/src/lib.rs"
     }
   ],
   "perf": {
