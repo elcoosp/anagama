@@ -1357,6 +1357,33 @@ fn patch_tier_guard_executes() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "7\ntrue\n");
 }
 
+#[test]
+fn patch_tier_guard_failure_exits_3() {
+    // Sealed cast of null through the CLI patch tier: the aux-3
+    // GUARD host exits the process with code 3 (fatal-exit guard
+    // contract). Pinned via subprocess (in-process exit would
+    // kill the test runner).
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-patch-guardfail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "export type P = {x: number};\nconst o: P | null = null;\nconst p = o as P;\nconsole.log(p.x);\n",
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "patch"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("guard failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_json_decode_into_executes() {

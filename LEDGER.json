@@ -2288,6 +2288,24 @@
       "value": "x86_64 stencil GUARD/JSON tests execute in existing CI matrix (ubuntu-latest = x86_64 Linux, cargo test --workspace); no CI apparatus change needed",
       "unit": "bool",
       "source": ".github/workflows/ci.yml matrix job; STATUS Batch DI row 308"
+    },
+    {
+      "name": "patch_guard_failure_exit3",
+      "value": "Null cast through CLI patch tier hits aux-3 GUARD host: process exits 3 with guard-failed stderr (subprocess-pinned)",
+      "unit": "bool",
+      "source": "test:patch_tier_guard_failure_exits_3 (tsn-driver differential)"
+    },
+    {
+      "name": "d1_jsonparse_nogo",
+      "value": "NO-GO recorded: D1 JSON.parse needs an Obj kind + FieldGet lowering + static shape schema for registry hosts; dynamic JSON keys are schema-free. D1 Errs explicitly (unsupported bytecode JsonParse); D0 executes",
+      "unit": "bool",
+      "source": "probe 2026-12-12 (tier d1 exit1 explicit Err, tier d0 prints 3); STATUS Batch DJ row 309"
+    },
+    {
+      "name": "driver_registry_serialize_nogo",
+      "value": "NO-GO: serializing registry in driver unnecessary (one module per process); SHAPE_LOCK remains test-only (see Batch DG hash-key NO-GO)",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch DJ row 311"
     }
   ],
   "perf": {
