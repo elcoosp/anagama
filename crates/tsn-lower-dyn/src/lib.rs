@@ -21,6 +21,9 @@ pub enum ByteInst {
     ConstVoid,
     LoadLocal(u32),
     StoreLocal(u32),
+    /// Declaration store (VarDecl/ForIn key/catch param/FnDecl):
+    /// initializes a TDZ slot without the TDZ-write check.
+    StoreLocalDecl(u32),
     Dup,
     Pop,
     BinOp(BinOpKind),
@@ -818,7 +821,7 @@ impl Lower {
             {
                 let captures = self.closure_expr(params, body, *rest, defaults, Some(name));
                 let i = self.local(name);
-                self.emit(ByteInst::StoreLocal(i));
+                self.emit(ByteInst::StoreLocalDecl(i));
                 hoisted.push((name.clone(), i, captures));
             }
         }
@@ -847,7 +850,7 @@ impl Lower {
                     self.emit(ByteInst::StoreGlobal(gi));
                 } else {
                     let i = self.local(name);
-                    self.emit(ByteInst::StoreLocal(i));
+                    self.emit(ByteInst::StoreLocalDecl(i));
                 }
             }
             StmtKind::FnDecl { .. } => {
@@ -866,7 +869,7 @@ impl Lower {
                 {
                     let captures = self.closure_expr(params, body, *rest, defaults, Some(name));
                     let i = self.local(name);
-                    self.emit(ByteInst::StoreLocal(i));
+                    self.emit(ByteInst::StoreLocalDecl(i));
                     if let Some(cap) = captures.iter().position(|c| c == name) {
                         self.emit(ByteInst::BindCapture {
                             target: i,
@@ -1017,10 +1020,10 @@ impl Lower {
                 let idx_name = format!("__forin_idx_{uid}");
                 self.expr(coll);
                 let ci = self.local(&coll_name);
-                self.emit(ByteInst::StoreLocal(ci));
+                self.emit(ByteInst::StoreLocalDecl(ci));
                 self.emit(ByteInst::ConstNum(0.0));
                 let ii = self.local(&idx_name);
-                self.emit(ByteInst::StoreLocal(ii));
+                self.emit(ByteInst::StoreLocalDecl(ii));
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
@@ -1042,7 +1045,7 @@ impl Lower {
                 if self.cell_names.contains(name) {
                     self.emit(ByteInst::ReboxLocal(vi));
                 }
-                self.emit(ByteInst::StoreLocal(vi));
+                self.emit(ByteInst::StoreLocalDecl(vi));
                 self.stmts(body);
                 let cont_target = self.code.len();
                 self.emit(ByteInst::LoadLocal(ii));
@@ -1111,7 +1114,7 @@ impl Lower {
                 };
                 if let Some(pname) = param {
                     let i = self.local(pname);
-                    self.emit(ByteInst::StoreLocal(i));
+                    self.emit(ByteInst::StoreLocalDecl(i));
                 } else {
                     self.emit(ByteInst::Pop);
                 }
@@ -1907,13 +1910,33 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
 }
 
 fn dyn_eq(a: &Value, b: &Value) -> bool {
-    // Strict equality for scalar values (indexOf); aggregate/reference
-    // equality is outside the D0 array-method slice.
+    // Strict equality incl. reference identity for aggregates (indexOf).
     match (a, b) {
         (Value::Num(x), Value::Num(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Void, Value::Void) => true,
+        (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
+        (
+            Value::Obj {
+                shape: s1,
+                fields: f1,
+            },
+            Value::Obj {
+                shape: s2,
+                fields: f2,
+            },
+        ) => Rc::ptr_eq(s1, s2) && Rc::ptr_eq(f1, f2),
+        (
+            Value::ObjRt {
+                heap: h1, rref: r1, ..
+            },
+            Value::ObjRt {
+                heap: h2, rref: r2, ..
+            },
+        ) => Rc::ptr_eq(h1, h2) && r1 == r2,
+        (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
+        (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -1947,6 +1970,27 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
                 (Value::Str(a), Value::Str(b)) => a == b,
                 (Value::Bool(a), Value::Bool(b)) => a == b,
                 (Value::Void, Value::Void) => true,
+                (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
+                (
+                    Value::Obj {
+                        shape: s1,
+                        fields: f1,
+                    },
+                    Value::Obj {
+                        shape: s2,
+                        fields: f2,
+                    },
+                ) => Rc::ptr_eq(s1, s2) && Rc::ptr_eq(f1, f2),
+                (
+                    Value::ObjRt {
+                        heap: h1, rref: r1, ..
+                    },
+                    Value::ObjRt {
+                        heap: h2, rref: r2, ..
+                    },
+                ) => Rc::ptr_eq(h1, h2) && r1 == r2,
+                (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
+                (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
                 _ => false,
             };
             cmp(if op == B::Eq { eq } else { !eq })
@@ -2248,11 +2292,39 @@ impl<'m> DynVm<'m> {
                     };
                     *slot = Value::Cell(Rc::new(RefCell::new(cur)));
                 }
+                ByteInst::StoreLocalDecl(i) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
+                        if let Value::Cell(c) = slot {
+                            *c.borrow_mut() = v;
+                        } else {
+                            *slot = v;
+                        }
+                    } else {
+                        *slot = v;
+                    }
+                }
                 ByteInst::StoreLocal(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let slot = locals
                         .get_mut(i as usize)
                         .ok_or("D0 local index out of bounds")?;
+                    if (i as usize) >= f.params.len() {
+                        let cur_tdz = match &*slot {
+                            Value::Cell(c) => matches!(&*c.borrow(), Value::Tdz),
+                            Value::Tdz => true,
+                            _ => false,
+                        };
+                        if cur_tdz {
+                            return Err(
+                                "ReferenceError: cannot assign before initialization (TDZ write)"
+                                    .into(),
+                            );
+                        }
+                    }
                     if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
                         if let Value::Cell(c) = slot {
                             *c.borrow_mut() = v;

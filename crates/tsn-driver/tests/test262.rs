@@ -583,6 +583,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function g(a, b) { return a + b; }\nfunction f() { return g(...arguments); }\nconsole.log(f(3, 4));\n",
     ),
     (
+        "d0-reference-identity",
+        "function f() { return arguments === arguments; }\nconsole.log(f());\nconst a = [1];\nconsole.log(a === a);\nconsole.log(a === [1]);\nconst o = {x: 1};\nconsole.log(o === o);\nconsole.log(o !== o);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

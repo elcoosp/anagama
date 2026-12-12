@@ -1640,6 +1640,24 @@
       "value": "spread of the arguments object iterates its elements vs Node (g(...arguments)=7)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-arguments"
+    },
+    {
+      "name": "tdz_writes",
+      "value": "assignment to a TDZ slot Errs (StoreLocal checks current contents; declaration stores via StoreLocalDecl exempt) vs Node ReferenceError class",
+      "unit": "bool",
+      "source": "test:tdz_write_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "reference_equality",
+      "value": "strict equality uses reference identity for Arr/Obj/ObjRt/Fn/Cell (arguments===arguments true, distinct literals false) vs Node; indexOf shares the semantics",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-reference-identity"
+    },
+    {
+      "name": "d1_tdz_nogo",
+      "value": "NO-GO recorded: D1 TDZ needs sentinel init + per-load guards with declared-order tracking across blocks in the stream lowering; divergence pinned (prints 0)",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch BY row 207"
     }
   ],
   "perf": {

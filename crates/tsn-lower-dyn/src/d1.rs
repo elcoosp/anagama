@@ -656,7 +656,7 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     }
                     lo.push_k(v, k);
                 }
-                ByteInst::StoreLocal(i) => {
+                ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) => {
                     let (v, k) = lo.pop_k()?;
                     if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
                         // Persist the checked-get pair into fresh temp
@@ -4136,6 +4136,18 @@ mod tests {
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         assert_eq!(vm2.output, vec!["0"]);
+    }
+
+    #[test]
+    fn tdz_write_errs() {
+        // Assignment to a let before its declaration executes is a
+        // TDZ write (Node ReferenceError); declaration stores are
+        // exempt via StoreLocalDecl.
+        let src = "function f() { x = 5; let x = 6; return x; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err(), "TDZ write must Err");
     }
 
     #[test]
