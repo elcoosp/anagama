@@ -4782,7 +4782,6 @@ mod tests {
 
     #[test]
     fn d1_object_is_null_arridx() {
-        use tsn_cg::Backend as _;
         let src = "function f() { const a = [10]; console.log(Object.is(a[0], null)); console.log(Object.is(a[9], null)); console.log(Object.is(null, a[0])); }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
