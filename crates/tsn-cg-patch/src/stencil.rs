@@ -1394,6 +1394,33 @@ mod tests {
         assert_eq!(c.call("h", &[]).unwrap(), Scalar::F64(12.0));
     }
     #[test]
+    fn guard_stencil() {
+        let _guard = SHAPE_LOCK.lock().unwrap();
+        crate::register_host(
+            "tsn_guard_check",
+            tsn_cg_clif::host::tsn_guard_check as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_alloc_obj",
+            tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+        );
+        let m = lir(
+            "export type P = {x: number};\nexport function f(): number { const o: P = {x: 7}; const p = o as P; return p.x; }\n",
+        );
+        // The cast must emit an aux-3 (object) GUARD in LIR.
+        assert!(
+            m.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.op == tsn_lir::op::GUARD && i.aux == 3),
+            "expected aux-3 GUARD in LIR: {}",
+            m.to_text()
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(7.0));
+    }
+    #[test]
     fn hello_stencil() {
         crate::register_host(
             "tsn_print_num",

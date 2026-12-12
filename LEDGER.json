@@ -2228,6 +2228,24 @@
       "value": "JSON shape registry merges per-shape across compiles (stencil multi-module processes); shape hosts pad short entries defensively (no OOB reads)",
       "unit": "bool",
       "source": "crates/tsn-cg-clif/src/json_registry.rs extend, shape_names_types"
+    },
+    {
+      "name": "stencil_guard_exec",
+      "value": "Sealed `as` cast aux-3 GUARD executes on aarch64 stencil (f()=7) via tsn_guard_check; GUARD presence asserted in LIR",
+      "unit": "bool",
+      "source": "test:guard_stencil (tsn-cg-patch)"
+    },
+    {
+      "name": "patch_tier_json_driver",
+      "value": "CLI --tier patch executes sealed JSON program end-to-end (3/30/12) via subprocess",
+      "unit": "bool",
+      "source": "test:patch_tier_json_executes (tsn-driver differential)"
+    },
+    {
+      "name": "json_registry_hash_keys_nogo",
+      "value": "NO-GO/deferred: contents-hash registry keys would change LIR aux shape-index semantics across clif/stencils/wasm for a test-only lock benefit; production compiles one module per process",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch DG row 301"
     }
   ],
   "perf": {

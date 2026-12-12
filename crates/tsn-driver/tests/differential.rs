@@ -1295,6 +1295,31 @@ fn wasm_build_concat_executes_under_wasmtime() {
     assert_eq!(printed.lock().unwrap().as_str(), "42\nabcd\n");
 }
 
+#[test]
+fn patch_tier_json_executes() {
+    // Sealed JSON program through the CLI patch (stencil) tier:
+    // JSON_PARSE + JSON_DECODE_INTO host calls via registered hosts.
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-patch-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "export type Rec = {a: number, b: number, name: string};\nexport function summ(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b; }\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\nexport function g(): number { const o: Rec = {a: 0, b: 0, name: \"\"}; return summ(\"{\\\"a\\\":10,\\\"b\\\":20,\\\"name\\\":\\\"yo\\\"}\", o); }\nexport function h(): number { const o: Rec = {a: 0, b: 7, name: \"\"}; return summ(\"{\\\"a\\\":5}\", o); }\nconsole.log(f());\nconsole.log(g());\nconsole.log(h());\n",
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "patch"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run --tier patch: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n30\n12\n");
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_json_decode_into_executes() {
