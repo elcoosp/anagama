@@ -147,6 +147,7 @@ impl<'m> Emitter<'m> {
                     match inst.op {
                         op::PRINT_NUM => needed.push("tsn_print_num".into()),
                         op::PRINT_BOOL => needed.push("tsn_print_bool".into()),
+                        op::PRINT_OBJ => needed.push("tsn_print_obj".into()),
                         op::HOST_CALL => {
                             let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)
                                 .ok_or("bad intrinsic kind")?;
@@ -187,6 +188,7 @@ impl<'m> Emitter<'m> {
             let (params, results): (Vec<ValType>, Vec<ValType>) = match name.as_str() {
                 "tsn_print_num" => (vec![ValType::F64], vec![]),
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
+                "tsn_print_obj" => (vec![ValType::I32], vec![]),
                 "tsn_now_ms" => (vec![], vec![ValType::I64]),
                 "tsn_random_f64" => (vec![], vec![ValType::F64]),
                 "tsn_print_str" => (vec![ValType::I32], vec![]),
@@ -691,6 +693,15 @@ impl<'m> Emitter<'m> {
                 }]);
                 set_dst!();
             }
+            op::SHL_I | op::SHR_I | op::USHR_I => {
+                insts.extend([get!(inst.a), get!(inst.b)]);
+                insts.extend([match inst.op {
+                    op::SHL_I => Instruction::I64Shl,
+                    op::SHR_I => Instruction::I64ShrS,
+                    _ => Instruction::I64ShrU,
+                }]);
+                set_dst!();
+            }
             op::TO_INT_F => {
                 insts.extend([get!(inst.a), Instruction::I64TruncF64S]);
                 set_dst!();
@@ -757,6 +768,14 @@ impl<'m> Emitter<'m> {
                 if inst.dst != u32::MAX {
                     set_dst!();
                 }
+            }
+            op::NOP => {}
+            op::PRINT_OBJ => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::Call(self.import_map["tsn_print_obj"]),
+                ]);
             }
             op::PRINT_NUM => {
                 insts.extend([
@@ -1706,5 +1725,97 @@ mod wasm_bitwise_tests {
             f.call(&mut store, -7.0).unwrap(),
             (((-7i64 & 12) | (-7i64 ^ 3)) as f64)
         );
+    }
+
+    #[test]
+    fn shifts_and_math_under_wasmtime() {
+        // Shifts (SHL_I/SHR_I/USHR_I) + HOST_CALL math import.
+        let src = "export function g(x: number): number { return (x << 2) | (x >> 1); }\nexport function h(x: number): number { return x >>> 28; }\nexport function m(x: number): number { return Math.abs(x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap("tsn", "tsn_math_abs", |x: f64| {
+                tsn_std::eval(tsn_std::IntrinsicKind::Abs, &[x])
+            })
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let g = instance
+            .get_typed_func::<f64, f64>(&mut store, "g")
+            .unwrap();
+        // LIR shift semantics are i64 shifts of the truncated operand.
+        assert_eq!(
+            g.call(&mut store, 10.0).unwrap(),
+            ((10i64.wrapping_shl(2)) | (10i64.wrapping_shr(1))) as f64
+        );
+        assert_eq!(
+            g.call(&mut store, -7.0).unwrap(),
+            (((-7i64).wrapping_shl(2)) | ((-7i64).wrapping_shr(1))) as f64
+        );
+        let h = instance
+            .get_typed_func::<f64, f64>(&mut store, "h")
+            .unwrap();
+        assert_eq!(
+            h.call(&mut store, -7.0).unwrap(),
+            (((-7i64) as u64 >> 28) as i64) as f64
+        );
+        let m = instance
+            .get_typed_func::<f64, f64>(&mut store, "m")
+            .unwrap();
+        assert_eq!(m.call(&mut store, -42.0).unwrap(), 42.0);
+    }
+
+    #[test]
+    fn print_obj_under_wasmtime() {
+        let src = "export type P = {x: number};\nconst o: P = {x: 1};\nconsole.log(o);\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap("tsn", "tsn_alloc_obj", |_n: i32| -> i32 { 8192 })
+            .unwrap();
+        let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let p2 = printed.clone();
+        linker
+            .func_wrap("tsn", "tsn_print_obj", move |_ptr: i32| {
+                p2.lock().unwrap().push_str("[object Object]");
+            })
+            .unwrap();
+        let p3 = printed.clone();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_print_str",
+                move |mut caller: wasmtime::Caller<'_, ()>, ptr: i32| {
+                    let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+                    let data = mem.data(&caller);
+                    let len = i64::from_le_bytes(
+                        data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                    ) as usize;
+                    let s =
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned();
+                    p3.lock().unwrap().push_str(&s);
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let main = instance
+            .get_typed_func::<(), ()>(&mut store, "main")
+            .unwrap();
+        main.call(&mut store, ()).unwrap();
+        assert!(printed.lock().unwrap().contains("[object Object]"));
     }
 }

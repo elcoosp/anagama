@@ -163,7 +163,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
                 _ => 8 + 8 + 10 + 3 + 2 + 8,
             }
         }
-        op::PRINT_BOOL | op::PRINT_STR => 7 + 10 + 3 + 2,
+        op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 7 + 10 + 3 + 2,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 7 + 10 + 3 + 2 + 7,
         op::STR_INCLUDES => 7 + 7 + 10 + 3 + 2 + 7,
@@ -257,6 +257,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let host_names = [
         "tsn_print_num",
         "tsn_print_bool",
+        "tsn_print_obj",
         "tsn_print_str",
         "tsn_alloc_arr",
         "tsn_alloc_obj",
@@ -301,6 +302,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::PRINT_STR => {
                 needed.insert("tsn_print_str");
+            }
+            op::PRINT_OBJ => {
+                needed.insert("tsn_print_obj");
             }
             op::ALLOC_ARR => {
                 needed.insert("tsn_alloc_arr");
@@ -756,12 +760,12 @@ fn emit_inst(
             put!(&load_xmm(0, inst.a));
             host_call!("tsn_print_num");
         }
-        op::PRINT_BOOL | op::PRINT_STR => {
+        op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => {
             put!(&load_reg(7, inst.a)); // rdi = arg
-            let host = if inst.op == op::PRINT_STR {
-                "tsn_print_str"
-            } else {
-                "tsn_print_bool"
+            let host = match inst.op {
+                op::PRINT_STR => "tsn_print_str",
+                op::PRINT_OBJ => "tsn_print_obj",
+                _ => "tsn_print_bool",
             };
             host_call!(host);
         }

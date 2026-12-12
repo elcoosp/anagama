@@ -340,6 +340,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const s = \"route\";\nconsole.log(s.charAt(0));\nconsole.log(s.charAt(99).length);\nconsole.log(s.substring(3, 1));\nconsole.log(s.substring(0 - 2, 3));\nconsole.log(s.replace(\"ut\", \"XX\"));\nconsole.log(s.replace(\"zz\", \"q\"));\n",
     ),
     (
+        "d0-array-concat-flat",
+        "const a = [1, 2];\nconst b = a.concat([30, 40], 50);\nconsole.log(b.length);\nconsole.log(b[3]);\nconsole.log(b[4]);\nconst c = [[1, 2], [3], 4].flat();\nconsole.log(c.length);\nconsole.log(c.join(\"-\"));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

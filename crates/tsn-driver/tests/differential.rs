@@ -674,6 +674,15 @@ fn d1_executes_on_wasm() {
         printed.lock().unwrap().as_str(),
         "10\n20\n30\nundefined\nundefined\n"
     );
+
+    // Checked-get condition (ArrIdx at JumpIfFalse) on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [0, 20]; if (a[0]) { console.log(\"a0t\"); } else { console.log(\"a0f\"); } if (a[9]) { console.log(\"a9t\"); } else { console.log(\"a9f\"); } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "a0f\na9f\n");
 }
 
 #[test]

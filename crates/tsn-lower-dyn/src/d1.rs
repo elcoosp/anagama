@@ -390,16 +390,53 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::JumpIfFalse(t) => {
                     let (c, kc) = lo.pop_k()?;
-                    lo.no_str("branch condition", kc)?;
-                    let zero = lo.const_f(0.0);
-                    let cond = lo.fresh(op::CMP_F, LTy::I64, c, zero, 0, 0, 1);
+                    // ArrIdx condition (Batch V): truthy = in-range AND
+                    // element truthy (0/""/false are falsy; OOB undefined
+                    // is falsy). Computed branchlessly from the flag/elem
+                    // temp slots the checked get already wrote.
+                    let cond = if kc == Kind::ArrIdx {
+                        let (flag_slot, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&c)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let zero_i = lo.const_i(0);
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        let is_undef = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
+                        let elem_falsy = if matches!(ek, Kind::Str | Kind::IdxStr) {
+                            let p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                            let len = lo.fresh(op::ARR_LEN, LTy::I64, p, 0, 0, 0, 0);
+                            lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0)
+                        } else {
+                            let e = lo.load_local_typed(elem_slot, LTy::F64);
+                            let z = lo.const_f(0.0);
+                            lo.fresh(op::CMP_F, LTy::I64, e, z, 0, 0, 0)
+                        };
+                        // cond = falsy (1 when the branch should be taken);
+                        // swap targets below instead of inverting, because
+                        // Clif icmp results are i8 and cannot feed a further
+                        // i64 CMP_I (verifier type mismatch).
+                        let falsy = lo.fresh(op::OR_I, LTy::I64, is_undef, elem_falsy, 0, 0, 0);
+                        (falsy, true)
+                    } else {
+                        lo.no_str("branch condition", kc)?;
+                        let zero = lo.const_f(0.0);
+                        (lo.fresh(op::CMP_F, LTy::I64, c, zero, 0, 0, 1), false)
+                    };
+                    let (cond, invert) = cond;
                     let then_b = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
-                    let else_b = lo.cur_block + 1;
+                    // Fallthrough is the resume leader (checked-get splits
+                    // may have moved cur_block past the leader blocks).
+                    let else_b = lo.resume.unwrap_or(lo.cur_block + 1);
+                    let (then_block, else_block) = if invert {
+                        (then_b, else_b)
+                    } else {
+                        (else_b, then_b)
+                    };
                     lo.blocks[lo.cur_block].term = LTerm::CondBranch {
                         cond,
-                        then_block: else_b,
+                        then_block,
                         then_args: vec![],
-                        else_block: then_b,
+                        else_block,
                         else_args: vec![],
                     };
                     terminated = true;
@@ -1345,6 +1382,42 @@ mod tests {
         assert_eq!(
             captured.lock().unwrap().as_str(),
             "10\n20\n30\nundefined\nundefined\n"
+        );
+    }
+
+    #[test]
+    fn d1_checked_get_condition() {
+        use tsn_cg::Backend as _;
+        // ArrIdx at JumpIfFalse: 0/undefined/"" are falsy, in-range
+        // truthy elements take the then-branch.
+        let src = "function f() { const a = [0, 20]; const s = [\"\", \"x\"]; if (a[0]) { console.log(\"a0t\"); } else { console.log(\"a0f\"); } if (a[1]) { console.log(\"a1t\"); } if (a[9]) { console.log(\"a9t\"); } else { console.log(\"a9f\"); } if (s[0]) { console.log(\"s0t\"); } else { console.log(\"s0f\"); } if (s[1]) { console.log(\"s1t\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["a0f", "a1t", "a9f", "s0f", "s1t"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "a0f\na1t\na9f\ns0f\ns1t\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "a0f\na1t\na9f\ns0f\ns1t\n"
         );
     }
 

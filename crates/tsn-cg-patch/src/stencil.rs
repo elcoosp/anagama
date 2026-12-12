@@ -162,7 +162,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
         op::STORE_ARR | op::LOAD_ARR => 7,
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
-        op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => 5,
+        op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
         op::STR_INCLUDES => 7,
@@ -278,6 +278,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let host_names = [
         "tsn_print_num",
         "tsn_print_bool",
+        "tsn_print_obj",
         "tsn_print_str",
         "tsn_alloc_arr",
         "tsn_alloc_obj",
@@ -321,6 +322,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::PRINT_STR => {
                 needed.insert("tsn_print_str");
+            }
+            op::PRINT_OBJ => {
+                needed.insert("tsn_print_obj");
             }
             op::ALLOC_ARR => {
                 needed.insert("tsn_alloc_arr");
@@ -672,10 +676,11 @@ fn emit_inst(
             push(words, cur, blr_xn(16));
             push(words, cur, str_d(0, X19, slot(dst)));
         }
-        op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR => {
+        op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => {
             let host = match inst.op {
                 op::PRINT_NUM => "tsn_print_num",
                 op::PRINT_STR => "tsn_print_str",
+                op::PRINT_OBJ => "tsn_print_obj",
                 _ => "tsn_print_bool",
             };
             if inst.op == op::PRINT_NUM {
@@ -1153,6 +1158,26 @@ mod tests {
             tsn_cg_clif::host::tsn_print_bool as *const () as usize,
         );
         let m = lir("console.log(\"hi\");\nconsole.log(42);\n");
+        let mut c = PatchBackend.compile(&m).unwrap();
+        c.call("main", &[]).unwrap();
+    }
+    #[test]
+    fn print_obj_stencil() {
+        // console.log(object) must lower to PRINT_OBJ (tir_ty tracking in
+        // tsn-lir) and dispatch to tsn_print_obj on the stencil backend.
+        crate::register_host(
+            "tsn_print_obj",
+            tsn_cg_clif::host::tsn_print_obj as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_str",
+            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_alloc_obj",
+            tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+        );
+        let m = lir("export type P = {x: number};\nconst o: P = {x: 1};\nconsole.log(o);\n");
         let mut c = PatchBackend.compile(&m).unwrap();
         c.call("main", &[]).unwrap();
     }

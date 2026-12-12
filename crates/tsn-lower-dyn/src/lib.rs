@@ -221,7 +221,10 @@ impl Lower {
                         self.emit(ByteInst::Intrinsic(kind.code()));
                         return;
                     }
-                    if matches!(m.as_str(), "push" | "pop" | "join" | "indexOf") {
+                    if matches!(
+                        m.as_str(),
+                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat"
+                    ) {
                         self.expr(obj);
                         for a in args {
                             self.expr(a);
@@ -860,6 +863,38 @@ fn arr_method_value(
                 Some(i) => i as f64,
                 None => -1.0,
             }))
+        }
+        "concat" => {
+            let mut out: Vec<Value> = a.borrow().clone();
+            for arg in args {
+                match arg {
+                    Value::Arr(other) => out.extend(other.borrow().iter().cloned()),
+                    v => out.push(v.clone()),
+                }
+            }
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(out))))
+        }
+        "flat" => {
+            if args.len() > 1 {
+                return Err("D0 array flat bad arity".into());
+            }
+            let depth = match args.first() {
+                None => 1i64,
+                Some(v) => as_num(v)? as i64,
+            };
+            fn flatten_into(out: &mut Vec<Value>, elems: &[Value], depth: i64) {
+                for v in elems {
+                    match v {
+                        Value::Arr(inner) if depth > 0 => {
+                            flatten_into(out, &inner.borrow().clone(), depth - 1)
+                        }
+                        _ => out.push(v.clone()),
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            flatten_into(&mut out, &a.borrow().clone(), depth);
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(out))))
         }
         other => Err(format!("D0 unsupported array method {other}")),
     }

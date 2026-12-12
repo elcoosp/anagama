@@ -650,6 +650,30 @@
       "value": "LOAD_SLOT/STORE_SLOT scale aux*8 via memarg offset (verified by code inspection + field-2 readback regression = 62)",
       "unit": "bool",
       "source": "test:crates/tsn-cg-patch/src/wasm.rs object_field2_under_wasmtime; crates/tsn-cg-patch/src/wasm.rs LOAD_SLOT/STORE_SLOT arms"
+    },
+    {
+      "name": "d1_checked_get_condition",
+      "value": "ArrIdx at JumpIfFalse: undefined/0/\"\" falsy branchless via flag+elem slots; verified RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d0_array_concat_flat",
+      "value": "D0 concat (array spread + scalar append) and flat (depth-aware) match Node (23 D0 cases)",
+      "unit": "count",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-concat-flat"
+    },
+    {
+      "name": "wasm_op_coverage_sweep",
+      "value": "Wasm emitter supports all LIR ops except JSON_PARSE/JSON_DECODE_INTO (explicit Err); SHL/SHR/USHR_I, PRINT_OBJ, NOP implemented this batch with executed tests",
+      "unit": "bool",
+      "source": "tests: shifts_and_math_under_wasmtime, print_obj_under_wasmtime (tsn-cg-patch)"
+    },
+    {
+      "name": "print_obj_tir_ty_fix",
+      "value": "console.log(object) lowers to PRINT_OBJ (was PRINT_STR garbage on CG tiers) via tir_ty tracking in LIR lowering; stencil PRINT_OBJ executed + x86_64 cross-checked",
+      "unit": "bool",
+      "source": "tests: print_obj_under_wasmtime (wasm), print_obj_stencil (aarch64 stencil)"
     }
   ],
   "perf": {

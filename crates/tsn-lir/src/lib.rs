@@ -412,9 +412,14 @@ fn lower_function(
     // object/string elements, F64 for numeric). Arrays arriving via
     // untyped slots have no entry and default to F64.
     let mut arr_chains: HashMap<u32, Vec<LTy>> = HashMap::new();
+    // TIR type per value lid (parallel to tymap's LTy): PRINT lowering
+    // needs Str-vs-Obj discrimination that LTy::Ptr conflates. Seeded at
+    // params/block-params and at producing ops in lower_inst.
+    let mut tir_ty: HashMap<u32, tsn_tir::Ty> = HashMap::new();
     for (i, (_, t)) in f.params.iter().enumerate() {
         idmap.insert(i as u32, i as u32);
         tymap.insert(i as u32, map_ty(t));
+        tir_ty.insert(i as u32, t.clone());
         if let tsn_tir::Ty::Arr(_) = t {
             arr_chains.insert(i as u32, ty_chain(t));
         }
@@ -445,12 +450,21 @@ fn lower_function(
             };
             idmap.insert(*tid, lid);
             tymap.insert(lid, map_ty(ty));
+            tir_ty.insert(lid, ty.clone());
             if let tsn_tir::Ty::Arr(_) = ty {
                 arr_chains.insert(lid, ty_chain(ty));
             }
         }
         for inst in &b.insts {
-            lower_inst(&mut em, m, inst, &mut idmap, &mut tymap, &mut arr_chains)?;
+            lower_inst(
+                &mut em,
+                m,
+                inst,
+                &mut idmap,
+                &mut tymap,
+                &mut arr_chains,
+                &mut tir_ty,
+            )?;
         }
         // terminator
         let term = match &b.term {
@@ -489,6 +503,7 @@ fn lower_inst(
     idmap: &mut HashMap<u32, u32>,
     tymap: &mut HashMap<u32, LTy>,
     arr_chains: &mut HashMap<u32, Vec<LTy>>,
+    tir_ty: &mut HashMap<u32, tsn_tir::Ty>,
 ) -> Result<(), String> {
     let dst_lid = |em: &mut LirEmitter,
                    idmap: &mut HashMap<u32, u32>,
@@ -535,6 +550,9 @@ fn lower_inst(
             }
             let idx = em.strings.iter().position(|x| x == s).unwrap() as u32;
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            if d != NO_DST {
+                tir_ty.insert(d, tsn_tir::Ty::Str);
+            }
             em.emit(Inst::new(op::CONST_STR, LTy::Ptr, d, 0, 0, 0, 0, idx));
         }
         T::BinOp(bop, x, y) => {
@@ -542,6 +560,12 @@ fn lower_inst(
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let xt = tymap.get(&lx).copied().unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, xt);
+            if d != NO_DST
+                && (tir_ty.get(&lx) == Some(&tsn_tir::Ty::Str)
+                    || tir_ty.get(&ly) == Some(&tsn_tir::Ty::Str))
+            {
+                tir_ty.insert(d, tsn_tir::Ty::Str);
+            }
             let opcode = match (bop, xt) {
                 (B::Add, LTy::F64) => op::ADD_F,
                 (B::Sub, LTy::F64) => op::SUB_F,
@@ -643,6 +667,11 @@ fn lower_inst(
             let lv = a(idmap, *value);
             let vt = tymap.get(&lv).copied().unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, vt);
+            if d != NO_DST
+                && let Some(ty) = tir_ty.get(&lv).cloned()
+            {
+                tir_ty.insert(d, ty);
+            }
             let aux = guard_kind_code(kind);
             em.emit(Inst::new(op::GUARD, vt, d, lv, 0, 0, 0, aux));
         }
@@ -656,6 +685,9 @@ fn lower_inst(
             let ret_ty = m.function(func).map(|f| map_ty(&f.ret)).unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, ret_ty);
             if let Some(ret) = m.function(func).map(|f| f.ret.clone()) {
+                if d != NO_DST {
+                    tir_ty.insert(d, ret.clone());
+                }
                 let ch = ty_chain(&ret);
                 if !ch.is_empty() {
                     arr_chains.insert(d, ch);
@@ -675,6 +707,11 @@ fn lower_inst(
                 .map(|(_, t)| t.clone());
             let fty = field_ty.as_ref().map(map_ty).unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, fty);
+            if d != NO_DST
+                && let Some(ft) = &field_ty
+            {
+                tir_ty.insert(d, ft.clone());
+            }
             if let Some(ft) = &field_ty {
                 let ch = ty_chain(ft);
                 if !ch.is_empty() {
@@ -700,6 +737,9 @@ fn lower_inst(
         }
         T::ObjectNew { shape, values } => {
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            if d != NO_DST {
+                tir_ty.insert(d, tsn_tir::Ty::Obj(*shape));
+            }
             em.emit(Inst::new(
                 op::ALLOC_OBJ,
                 LTy::Ptr,
@@ -735,6 +775,10 @@ fn lower_inst(
                     chain.extend(inner.iter().copied());
                 }
                 arr_chains.insert(d, chain);
+                if d != NO_DST {
+                    let elem_ty = tir_ty.get(&lv).cloned().unwrap_or(tsn_tir::Ty::Any);
+                    tir_ty.insert(d, tsn_tir::Ty::Arr(Box::new(elem_ty)));
+                }
             }
             em.emit(Inst::new(
                 op::ALLOC_ARR,
@@ -766,6 +810,13 @@ fn lower_inst(
             let chain = arr_chains.get(&la).cloned().unwrap_or_default();
             let et = chain.first().copied().unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, et);
+            if d != NO_DST {
+                let elem_ty = match tir_ty.get(&la) {
+                    Some(tsn_tir::Ty::Arr(e)) => (**e).clone(),
+                    _ => tsn_tir::Ty::Any,
+                };
+                tir_ty.insert(d, elem_ty);
+            }
             if chain.len() > 1 {
                 arr_chains.insert(d, chain[1..].to_vec());
             }
@@ -879,21 +930,27 @@ fn lower_inst(
         T::JsonParse { shape, src } => {
             let ls = a(idmap, *src);
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            if d != NO_DST {
+                tir_ty.insert(d, tsn_tir::Ty::Obj(*shape));
+            }
             em.emit(Inst::new(op::JSON_PARSE, LTy::Ptr, d, ls, 0, 0, 0, *shape));
         }
         T::Print { value, newline } => {
             let lv = a(idmap, *value);
             let vt = tymap.get(&lv).copied().unwrap_or(LTy::F64);
-            let opcode = match vt {
-                LTy::F64 => op::PRINT_NUM,
-                LTy::I64 => op::PRINT_BOOL,
-                LTy::Ptr => {
-                    // Could be string or object: ref interp distinguishes;
-                    // CG uses PRINT_STR only for strings — object prints via PRINT_OBJ
-                    // decided by TIR type of the printed value: approximate with Str.
-                    op::PRINT_STR
+            let opcode = if matches!(tir_ty.get(&lv), Some(tsn_tir::Ty::Obj(_))) {
+                // Object values print via PRINT_OBJ on every backend
+                // (PRINT_STR on an object pointer is garbage on CG tiers).
+                op::PRINT_OBJ
+            } else {
+                match vt {
+                    LTy::F64 => op::PRINT_NUM,
+                    LTy::I64 => op::PRINT_BOOL,
+                    // Strings (and, as a recorded approximation, arrays:
+                    // JS array display has no LIR op yet).
+                    LTy::Ptr => op::PRINT_STR,
+                    LTy::Void => op::PRINT_NUM,
                 }
-                LTy::Void => op::PRINT_NUM,
             };
             em.emit(Inst::new(opcode, LTy::Void, NO_DST, lv, 0, 0, 0, 0));
             if *newline {
