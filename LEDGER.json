@@ -1052,6 +1052,24 @@
       "value": "All 8 Ternary construction sites audited: ConditionalExpression order correct x4, ternary_and correct, Or sites fixed in AP",
       "unit": "bool",
       "source": "crates/tsn-syntax/src/lib.rs audit 2026-12-12"
+    },
+    {
+      "name": "d1_checked_get_break",
+      "value": "break exits from checked-get loop bodies verified on all backends vs D0 (10/20/30)",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_break (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_strcall_phi_str",
+      "value": "StrCall + .length on phi-merged Str results verified (YO/2/empty/0)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_strcall_on_phi_str"
+    },
+    {
+      "name": "temp_usage_and_heavy",
+      "value": "150 && merges consume 150/1024 temp slots (1 phi slot per merge); representative programs <=10",
+      "unit": "slots",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
     }
   ],
   "perf": {

@@ -797,6 +797,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "43\nR\n");
 
+    // Break from inside a checked-get loop on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20, 30]; let i = 0; while (true) { let v = a[i]; if (!v) { break; } console.log(v); i = i + 1; } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "10\n20\n30\n");
+
     // IdxStr condition + && string result on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const s = \"route\"; if (s[0]) { console.log(\"t0\"); } if (s[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } const r = s && \"yo\"; console.log(r); }\n",

@@ -1025,16 +1025,30 @@ toolchain here), self-host gate.
     4 sites, ternary_and correct, clone_boolish is identity. Added
     D0 `&&` value-semantics case (0&&5, 2&&5, ""&&5, "x"&&5).
 
+## Batch AR rows landed this session
+
+114. **Breaks from split blocks**: `while (true)` with break inside a
+    checked-get body (cond via Not-materialized ArrIdx) exits cleanly
+    on all backends — phi/resume bookkeeping survives break targets
+    out of split regions (10/20/30 verified vs D0).
+115. **StrCall/length on phi-merged Str**: `r = s && t` results feed
+    toUpperCase() and .length correctly on all backends (YO/2/""/0).
+116. **Phi reserve accounting**: &&-heavy program (150 merges) uses
+    exactly 150/1024 temp slots (1 per merge); representative
+    programs use <=10. Reserve is not pressed by current shapes.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D1 while(true) with break on checked gets**: break exits from
-   split blocks (Jump targets out of in/oob branches) — verify
-   resume/phi bookkeeping with a break-heavy loop case.
-2. **StrCall on phi-merged Str results**: `s && t` then `.length` /
-   method calls on the merged Str local (One-slot phi values are
-   plain Ptr SSA — verify end-to-end).
-3. **Reserve accounting for phi slots**: measure phi slot usage on
-   &&-heavy programs; raise reserve only if measured need appears.
+1. **D1 for-of over checked arrays**: for-of lowering in D0 uses
+   index+length internally — verify checked gets inside for-of
+   bodies on all backends (or record the lowering shape gap).
+2. **PhiBool at BinOpEq via truthiness kind**: `b === true` where b
+   is a stored PhiBool local — evaluate materializing truthiness
+   as a plain Bool local at StoreLocal time (flag&&elem at store)
+   instead of pair persistence, or record NO-GO.
+3. **Wasm locals-array size guard**: TEMP_RESERVE 1024 slots makes
+   every D1 frame >=8KiB; measure fib(25) wasm bump growth and
+   record, or shrink reserve when usage report shows headroom.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1061,6 +1075,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AR landed (continuation "until everything implemented"):
+  breaks exit cleanly from checked-get split regions; StrCall/length
+  work on phi-merged strings; &&-heavy programs measured at 150/1024
+  temp slots (1 per merge).
 
 - 2026-12-12 Batch AQ landed (continuation "until everything implemented"):
   IdxStr+Str merges in loop heads and loop-carried char locals work on

@@ -3142,6 +3142,12 @@ mod tests {
     fn d1_temp_usage_report() {
         // Reserve accounting (Batch AN): report temp consumption for
         // representative programs; all must fit TEMP_RESERVE (1024).
+        // &&-heavy program: one phi slot per merged condition.
+        let mut heavy = String::from("function f() { let i = 1; ");
+        for _ in 0..150 {
+            heavy.push_str("let b = i < 2 && i >= 0; ");
+        }
+        heavy.push_str("}\n");
         let progs: &[(&str, &str)] = &[
             (
                 "fib",
@@ -3159,6 +3165,7 @@ mod tests {
                 "nested_print",
                 "function f() { const a = [[[[1, 2]]]]; console.log(a); }\n",
             ),
+            ("and_heavy", &heavy),
         ];
         for (name, src) in progs {
             let out = tsn_syntax::parse_source(src);
@@ -3369,6 +3376,70 @@ mod tests {
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_checked_get_break() {
+        use tsn_cg::Backend as _;
+        // break exits from inside checked-get regions: splits in the
+        // body, break from a nested if, phi/resume bookkeeping intact.
+        let src = "function f() { const a = [10, 20, 30]; let i = 0; while (true) { let v = a[i]; if (!v) { break; } console.log(v); i = i + 1; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["10", "20", "30"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n30\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n30\n");
+    }
+
+    #[test]
+    fn d1_strcall_on_phi_str() {
+        use tsn_cg::Backend as _;
+        // StrCall + length on a phi-merged Str result (One slots).
+        let src = "function f() { const s = \"hi\"; const t = \"yo\"; const r = s && t; console.log(r.toUpperCase()); console.log(r.length); const e = \"\"; const q = e && t; console.log(q.toUpperCase()); console.log(q.length); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        assert_eq!(vm2.output, vec!["YO", "2", "", "0"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "YO\n2\n\n0\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "YO\n2\n\n0\n");
     }
 
     #[test]
