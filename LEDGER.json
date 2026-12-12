@@ -1070,6 +1070,18 @@
       "value": "150 && merges consume 150/1024 temp slots (1 phi slot per merge); representative programs <=10",
       "unit": "slots",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
+    },
+    {
+      "name": "for_of_desugar",
+      "value": "for-of desugars in tsn-syntax to index loop (temp coll/idx locals); D0/D1/T0 all execute it (was dropped with unsupported-statement error)",
+      "unit": "bool",
+      "source": "crates/tsn-syntax/src/lib.rs ForOfStatement arm; tests d1_for_of_checked + wasm case"
+    },
+    {
+      "name": "d1_for_of_checked",
+      "value": "for-of over numeric arrays prints elements on RefVm/Cranelift/stencil/wasm (10/20/30)",
+      "unit": "bool",
+      "source": "tests: d1_for_of_checked (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
     }
   ],
   "perf": {

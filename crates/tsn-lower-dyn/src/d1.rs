@@ -3443,6 +3443,48 @@ mod tests {
     }
 
     #[test]
+    fn d1_for_of_checked() {
+        use tsn_cg::Backend as _;
+        // for-of desugars in tsn-syntax to an index loop (Batch AS):
+        // D0 executes it, D1 lowers the resulting checked gets.
+        let src =
+            "function f() { const a = [10, 20, 30]; for (const v of a) { console.log(v); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let hard: Vec<&String> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{hard:?}");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["10", "20", "30"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let r = cc.call("f", &[]);
+        assert!(r.is_ok(), "clif for-of call: {r:?}");
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n30\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let r2 = c.call("f", &[]);
+        assert!(r2.is_ok(), "stencil for-of call: {r2:?}");
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n30\n");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

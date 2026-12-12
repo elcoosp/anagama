@@ -1037,18 +1037,30 @@ toolchain here), self-host gate.
     exactly 150/1024 temp slots (1 per merge); representative
     programs use <=10. Reserve is not pressed by current shapes.
 
+## Batch AS rows landed this session
+
+114. **for-of implemented**: tsn-syntax now desugars ForOfStatement
+    (binding-declaration left only; for-await-of and pattern targets
+    are explicit errors) to an index loop over a temp collection
+    local. Previously the statement was dropped with an
+    "unsupported statement" parse error — silently in D0 tests that
+    did not check errors. D1 checked gets inside the loop body work
+    on all backends (10/20/30 verified vs D0).
+115. **PhiBool-at-Eq remains NO-GO** (from Batch AN analysis,
+    re-confirmed): merged && results lose operand identity, so
+    `=== true` cannot be soundly materialized from flag/elem alone.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D1 for-of over checked arrays**: for-of lowering in D0 uses
-   index+length internally — verify checked gets inside for-of
-   bodies on all backends (or record the lowering shape gap).
-2. **PhiBool at BinOpEq via truthiness kind**: `b === true` where b
-   is a stored PhiBool local — evaluate materializing truthiness
-   as a plain Bool local at StoreLocal time (flag&&elem at store)
-   instead of pair persistence, or record NO-GO.
-3. **Wasm locals-array size guard**: TEMP_RESERVE 1024 slots makes
-   every D1 frame >=8KiB; measure fib(25) wasm bump growth and
-   record, or shrink reserve when usage report shows headroom.
+1. **for-of over strings**: `for (const c of s)` iterates chars —
+   desugar binds Index on Str (ArrayLen on Str works); D1 body with
+   IdxStr values + checked conditions.
+2. **for-in over arrays**: keys are indices as strings in JS —
+   evaluate desugar to index loop with Str index binding, or record
+   NO-GO (D1 has no int->string index materialization op).
+3. **Desugar audit completeness**: sweep remaining tsn-syntax
+   unsupported-statement sites (span errors) and list which JS
+   statement forms still drop silently vs error explicitly.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1075,6 +1087,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AS landed (continuation "until everything implemented"):
+  for-of implemented in tsn-syntax (index-loop desugar; was silently
+  dropped with a parse error); D1 for-of bodies verified on all
+  backends. PhiBool===true remains recorded NO-GO.
 
 - 2026-12-12 Batch AR landed (continuation "until everything implemented"):
   breaks exit cleanly from checked-get split regions; StrCall/length

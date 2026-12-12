@@ -618,6 +618,84 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 body: stmt_as_block(ctx, &forst.body),
             }
         }
+        Statement::ForOfStatement(f) => {
+            if f.r#await {
+                ctx.err("for-await-of unsupported in subset");
+                return None;
+            }
+            let name = match &f.left {
+                ForStatementLeft::VariableDeclaration(v) => {
+                    let d = v.declarations.first()?;
+                    match &d.id {
+                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                        _ => {
+                            ctx.err("unsupported for-of binding pattern");
+                            return None;
+                        }
+                    }
+                }
+                _ => {
+                    ctx.err("unsupported for-of left (only a binding declaration)");
+                    return None;
+                }
+            };
+            // Desugar to an index loop over a temp collection local:
+            // for (const v of coll) body
+            //   => for (let $coll = coll, $idx = 0; $idx < $coll.length; $idx++)
+            //        { const v = $coll[$idx]; body }
+            let coll_expr = convert_expr(ctx, &f.right)?;
+            let uid = ctx.id();
+            let idx_name = format!("__forof_idx_{uid}");
+            let coll_name = format!("__forof_coll_{uid}");
+            let mut body: Vec<Stmt> = vec![Stmt {
+                id: ctx.id(),
+                kind: StmtKind::VarDecl {
+                    name,
+                    ty: None,
+                    init: Expr::Index(
+                        Box::new(Expr::Ident(coll_name.clone())),
+                        Box::new(Expr::Ident(idx_name.clone())),
+                    ),
+                },
+            }];
+            body.extend(stmt_as_block(ctx, &f.body));
+            StmtKind::For {
+                init: Box::new(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(vec![
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: coll_name.clone(),
+                                ty: None,
+                                init: coll_expr,
+                            },
+                        },
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: idx_name.clone(),
+                                ty: None,
+                                init: Expr::Num(0.0),
+                            },
+                        },
+                    ]),
+                }),
+                cond: Expr::BinOp(
+                    BinOpKind::Lt,
+                    Box::new(Expr::Ident(idx_name.clone())),
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident(coll_name.clone())),
+                        "length".to_string(),
+                    )),
+                ),
+                update: Box::new(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(Expr::PostInc(idx_name)),
+                }),
+                body,
+            }
+        }
         Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
         Statement::TryStatement(tr) => {
             if tr.finalizer.is_some() {
