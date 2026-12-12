@@ -168,6 +168,10 @@ impl Lower {
                 if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
+                } else if n == "undefined" {
+                    // JS global `undefined` binding: reads as undefined
+                    // (ConstVoid) unless shadowed by a declared local.
+                    self.emit(ByteInst::ConstVoid);
                 } else if let Some(idx) = self.fn_index.get(n).copied() {
                     // Top-level function referenced as a value.
                     self.emit(ByteInst::MakeClosure {

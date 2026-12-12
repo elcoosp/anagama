@@ -752,6 +752,24 @@
       "value": "JSON parse field agreement Clif vs wasm incl. bool field (13) and missing field -> 0 slot (1)",
       "unit": "bool",
       "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif"
+    },
+    {
+      "name": "d1_depth3_arrays",
+      "value": "D1 depth-3 arrays (ArrArrArr*): whole/nested prints, checked gets, truthy conditions; depth 4 Err; verified RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_print_depth3 (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_arridx_eq_bridge",
+      "value": "ArrIdx Eq/Ne vs undefined/numbers/strings (flag+elem arithmetic, branchless) matches D0 on all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_checked_get_eq"
+    },
+    {
+      "name": "json_string_field_differential",
+      "value": "JSON string field contents agree Clif vs wasm (name==\"hi\" -> 1 on both)",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif (f3)"
     }
   ],
   "perf": {

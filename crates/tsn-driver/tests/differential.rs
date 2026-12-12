@@ -770,6 +770,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "10,20,30\n30\n");
 
+    // Depth-3 nested arrays on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [[[1, 2], [3]], [[4]]]; console.log(a); console.log(a[1]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "1,2,3,4\n4\n");
+
     // Nested checked-get condition + method-result elements on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [[1], []]; if (a[0]) { console.log(\"t0\"); } if (a[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } const s = \"route\"; const b = [s[0], s.toUpperCase()]; console.log(b); }\n",
@@ -778,6 +787,15 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "t0\nf9\nr,ROUTE\n");
+
+    // ArrIdx Eq/Ne bridge on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [0, 20]; console.log(a[0] === undefined); console.log(a[9] === undefined); console.log(a[1] === 20); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "false\ntrue\ntrue\n");
 }
 
 #[test]
