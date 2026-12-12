@@ -622,6 +622,24 @@ impl<'a> FnLower<'a> {
                 let a_null = ta == Ty::Null;
                 let b_null = tb == Ty::Null;
                 if a_null || b_null {
+                    // Homogeneous object unions vs null: runtime PtrEq
+                    // against the null operand (Ptr 0) discriminates.
+                    let homog = |t: &Ty| match t {
+                        Ty::Union(ms) => ms
+                            .iter()
+                            .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null)),
+                        _ => false,
+                    };
+                    if homog(&ta) || homog(&tb) {
+                        let x = self.lower_expr(env, a, None)?;
+                        let y = self.lower_expr(env, b, None)?;
+                        let eq = self.emit(Op::PtrEq(x, y), true);
+                        return Ok(if op == BinOpKind::Eq {
+                            eq
+                        } else {
+                            self.emit(Op::Not(eq), true)
+                        });
+                    }
                     if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
                         return Err("null comparison on union unsupported in sealed tier".into());
                     }

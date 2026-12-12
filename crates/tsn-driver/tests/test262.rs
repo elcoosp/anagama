@@ -127,6 +127,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let r: number = 0; if (Object.is(0 / 0, 0 / 0)) { r = r + 1; } if (Object.is(0, -0)) { r = r + 10; } if (Object.is(0, 0)) { r = r + 100; } return r; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "union-null-eq-typed",
+        ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; const p: U = {x: 1}; return (o === null ? 1 : 0) + (p === null ? 10 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "typeof-union-obj-typed",
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; return typeof o === \"object\" ? 1 : 0; }\nconsole.log(calc());\n",
     },

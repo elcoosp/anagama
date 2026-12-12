@@ -956,6 +956,26 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                 ByteInst::ObjectIs => {
                     let (b, kb) = lo.pop_k()?;
                     let (a, ka) = lo.pop_k()?;
+                    // ArrIdx(Str) vs Str: STR_EQ guarded by the get flag
+                    // (OOB is undefined, never equal to a string).
+                    if (ka == Kind::ArrIdx && matches!(kb, Kind::Str | Kind::IdxStr))
+                        || (kb == Kind::ArrIdx && matches!(ka, Kind::Str | Kind::IdxStr))
+                    {
+                        let (av, bv) = if ka == Kind::ArrIdx { (a, b) } else { (b, a) };
+                        let (flag_slot, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&av)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        if matches!(ek, Kind::Str | Kind::IdxStr) {
+                            let elem_ptr = lo.load_local_typed(elem_slot, LTy::Ptr);
+                            let eq = lo.fresh(op::STR_EQ, LTy::I64, elem_ptr, bv, 0, 0, 0);
+                            let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                            let both = lo.fresh(op::AND_I, LTy::I64, flag, eq, 0, 0, 0);
+                            let r = lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0);
+                            lo.push_k(r, Kind::Bool);
+                            continue;
+                        }
+                    }
                     // ArrIdx operands materialize to elem-or-NaN first
                     // (numeric elems only; Batch CX).
                     let mut arridx_flag_a: Option<u32> = None;
@@ -4728,6 +4748,27 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "true\nfalse\nfalse\nfalse\n"
         );
+    }
+
+    #[test]
+    fn d1_object_is_str_arridx() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const a = [\"x\"]; console.log(Object.is(a[0], \"x\")); console.log(Object.is(a[9], \"x\")); console.log(Object.is(\"x\", a[0])); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["true", "false", "true"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\ntrue\n");
     }
 
     #[test]

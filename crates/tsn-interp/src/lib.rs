@@ -602,6 +602,7 @@ impl<'m> Vm<'m> {
                         },
                     ) => std::rc::Rc::ptr_eq(s1, s2) && std::rc::Rc::ptr_eq(f1, f2),
                     (Value::Arr(a), Value::Arr(b)) => std::rc::Rc::ptr_eq(a, b),
+                    (Value::Null, Value::Null) => true,
                     _ => false,
                 };
                 set(Value::Bool(r), vals);

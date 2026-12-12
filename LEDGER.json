@@ -2072,6 +2072,24 @@
       "value": "NO-GO recorded: PhiBool typeof needs (left,right) origin kinds + runtime select; Err stands (pinned CU)",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch CX row 274"
+    },
+    {
+      "name": "d1_object_is_str_arridx",
+      "value": "D1 Object.is on string checked gets (STR_EQ guarded by get flag) vs Node",
+      "unit": "bool",
+      "source": "test:d1_object_is_str_arridx (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_union_null_eq",
+      "value": "sealed homogeneous Obj/Arr/Null union vs null compares via PtrEq (runtime Ptr 0 discriminant); T0 Null arm restored",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs union-null-eq-typed (35 typed CASES... 38 after additions)"
+    },
+    {
+      "name": "phibool_typeof_nogo2",
+      "value": "PhiBool typeof remains NO-GO: needs (left,right) origin kinds + runtime select; elem-kind slot alone insufficient \u2014 recorded",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch CY row 276"
     }
   ],
   "perf": {
