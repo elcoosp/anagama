@@ -360,6 +360,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const s = \"route\";\nfor (const c of s) { console.log(c); }\n",
     ),
     (
+        "d0-switch",
+        "let x = 2;\nlet r = 0;\nswitch (x) { case 1: r = 10; break; case 2: r = 20; break; default: r = 30; break; }\nconsole.log(r);\nswitch (9) { case 1: r = 1; break; default: r = 99; break; }\nconsole.log(r);\n",
+    ),
+    (
+        "d0-for-in",
+        "const a = [10, 20, 30];\nfor (const k in a) { console.log(k); }\nconsole.log(\"done\");\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

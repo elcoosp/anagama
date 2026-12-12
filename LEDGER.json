@@ -1097,9 +1097,15 @@
     },
     {
       "name": "desugar_audit_table",
-      "value": "Remaining unsupported statements are all explicit ctx.err (for-in, labeled, switch, with, class, nested fn decls); no silent drops remain at statement level",
+      "value": "Remaining unsupported statements are all explicit ctx.err; for-in since Batch AU parses to ForIn (D0 desugar, TIR Err)",
       "unit": "bool",
       "source": "audit 2026-12-12; test tests::for_in_is_explicit_unsupported (tsn-syntax)"
+    },
+    {
+      "name": "for_in_d0_desugar",
+      "value": "for-in parses to StmtKind::ForIn; D0 desugars to index loop with IntToStr keys (0/1 printed); D1 lowering explicit Err; sealed TIR explicit Err",
+      "unit": "bool",
+      "source": "tests: tests::for_in_parses_to_forin_stmt (tsn-syntax), d0-for-in (test262), d1_for_in_rejected (tsn-lower-dyn)"
     }
   ],
   "perf": {

@@ -56,6 +56,8 @@ pub enum ByteInst {
     ArrayGet,
     ArraySet,
     ArrayLen,
+    /// Integer-to-string materialization for for-in key bindings.
+    IntToStr,
     /// Direct string-method call on a receiver (toUpperCase, toLowerCase,
     /// trim, includes, slice). Receiver is below the args on the stack.
     /// Object receivers fall back to calling the same-named field.
@@ -146,6 +148,12 @@ impl Lower {
                 StmtKind::While { body, .. } => Self::collect_locals(body, locals),
                 StmtKind::For { init, body, .. } => {
                     Self::collect_locals(std::slice::from_ref(init.as_ref()), locals);
+                    Self::collect_locals(body, locals);
+                }
+                StmtKind::ForIn { name, body, .. } => {
+                    if !locals.contains(name) {
+                        locals.push(name.clone());
+                    }
                     Self::collect_locals(body, locals);
                 }
                 StmtKind::Block(ss) => Self::collect_locals(ss, locals),
@@ -522,6 +530,52 @@ impl Lower {
                     self.code[c] = ByteInst::Jump(cont_target as u32);
                 }
             }
+            StmtKind::ForIn { name, coll, body } => {
+                // Desugar: $coll = coll; $idx = 0;
+                // for (; $idx < $coll.length; $idx++) { const name = String($idx); body }
+                // (keys are strings in JS; IntToStr materializes them)
+                let uid = self.code.len();
+                let coll_name = format!("__forin_coll_{uid}");
+                let idx_name = format!("__forin_idx_{uid}");
+                self.expr(coll);
+                let ci = self.local(&coll_name);
+                self.emit(ByteInst::StoreLocal(ci));
+                self.emit(ByteInst::ConstNum(0.0));
+                let ii = self.local(&idx_name);
+                self.emit(ByteInst::StoreLocal(ii));
+                let start = self.code.len();
+                self.loops.push(LoopCtx {
+                    start,
+                    try_depth: self.try_depth,
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                self.emit(ByteInst::LoadLocal(ii));
+                self.emit(ByteInst::LoadLocal(ci));
+                self.emit(ByteInst::ArrayLen);
+                self.emit(ByteInst::BinOp(BinOpKind::Lt));
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.emit(ByteInst::LoadLocal(ii));
+                self.emit(ByteInst::IntToStr);
+                let vi = self.local(name);
+                self.emit(ByteInst::StoreLocal(vi));
+                self.stmts(body);
+                let cont_target = self.code.len();
+                self.emit(ByteInst::LoadLocal(ii));
+                self.emit(ByteInst::ConstNum(1.0));
+                self.emit(ByteInst::BinOp(BinOpKind::Add));
+                self.emit(ByteInst::StoreLocal(ii));
+                self.emit(ByteInst::Jump(start as u32));
+                let end = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(end);
+                let ctx = self.loops.pop().unwrap();
+                for b in ctx.breaks {
+                    self.code[b] = ByteInst::Jump(end);
+                }
+                for c in ctx.continues {
+                    self.code[c] = ByteInst::Jump(cont_target as u32);
+                }
+            }
             StmtKind::Block(ss) => self.stmts(ss),
             StmtKind::Throw(e) => {
                 self.expr(e);
@@ -760,6 +814,11 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 }
                 StmtKind::While { cond, body } => {
                     walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(body, bound, free, fn_index);
+                }
+                StmtKind::ForIn { name, coll, body } => {
+                    walk_expr(coll, bound, free, fn_index);
+                    bound.push(name.clone());
                     walk_stmts(body, bound, free, fn_index);
                 }
                 StmtKind::For {
@@ -1422,6 +1481,11 @@ impl<'m> DynVm<'m> {
                         _ => return Err("D0 length on non-array/string".into()),
                     };
                     stack.push(Value::Num(n));
+                }
+                ByteInst::IntToStr => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let n = as_num(&v)?;
+                    stack.push(Value::Str((n.trunc() as i64).to_string()));
                 }
                 ByteInst::StrCall { method, argc } => {
                     let mut argv = Vec::new();

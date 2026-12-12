@@ -1066,17 +1066,28 @@ toolchain here), self-host gate.
     "unsupported statement" parse errors via the catch-all — no
     silent drops remain at statement level (for-in pinned by test).
 
+## Batch AU rows landed this session
+
+117. **for-in implemented (D0)**: StmtKind::ForIn added; tsn-syntax
+    converts ForInStatement (binding declaration or bare identifier
+    targets); tsn-lower-dyn desugars to an index loop binding string
+    keys via new ByteInst::IntToStr (DynVm materializes index strings,
+    JS-exact for array indices). Sealed TIR rejects ForIn explicitly;
+    D1 lowering is an explicit Err (no IntToStr op). Wasm/jsemit
+    round-trips the original for-in form.
+118. **Statement audit reconciled**: Batch AT's "for-in stays explicit
+    parse error" pin is superseded by row 117 (test updated to the
+    ForIn parse assertion; LEDGER claim corrected).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **for-in for arrays**: desugar to index loop binding the index as
-   a NUMBER (documented divergence from JS string keys, or bind via
-   a to-string materialization op if D1 gains one) — evaluate with
-   a D0-only case first (DynVm keys are strings in JS semantics).
-2. **Switch desugar**: if/else chain over === comparisons in
-   tsn-syntax (fallthrough + break complexities evaluated; strict
-   equality only, no fallthrough case or explicit Err).
-3. **Labeled break/continue**: D0 loop-context labels — evaluate
-   cost in lower_dyn's loop stack (named jump targets).
+1. **for-in in D1 via IntToStr op**: add ByteInst::IntToStr's LIR
+   counterpart (host fn tsn_int_to_str across backends) so D1 lowers
+   for-in programs; per-backend tests.
+2. **Switch in typed tier differential**: add a typed switch case to
+   the test262 CASES list (T0/Clif/Node agreement incl. default).
+3. **Labeled break/continue design**: cost the label plumbing in
+   lower_dyn LoopCtx (named targets) — design note first.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1103,6 +1114,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AU landed (continuation "until everything implemented"):
+  for-in parses to StmtKind::ForIn and desugars in D0 to an index loop
+  with IntToStr string keys (TIR/D1 explicit Errs recorded); Batch AT
+  for-in pin superseded and corrected in LEDGER/STATUS.
 
 - 2026-12-12 Batch AT landed (continuation "until everything implemented"):
   for-of over strings works end-to-end (IdxStr per iteration);

@@ -756,6 +756,9 @@ impl<'a> FnLower<'a> {
 
     fn lower_stmt(&mut self, env: &mut Env, s: &Stmt) -> Result<Flow, String> {
         match &s.kind {
+            StmtKind::ForIn { .. } => {
+                Err("for-in unsupported in sealed tier (use D0 or an index loop)".into())
+            }
             StmtKind::VarDecl { name, ty, init } => {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let vty = declared.clone().unwrap_or_else(|| self.infer(env, init));

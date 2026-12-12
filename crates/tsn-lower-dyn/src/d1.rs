@@ -3524,6 +3524,66 @@ mod tests {
     }
 
     #[test]
+    fn d1_switch_desugar() {
+        use tsn_cg::Backend as _;
+        // switch desugars to === if/else chain in tsn-syntax; D1 runs it.
+        let src = "function f() { let r = 0; switch (2) { case 1: r = 10; break; case 2: r = 20; break; default: r = 30; break; } console.log(r); switch (9) { case 1: r = 1; break; default: r = 99; break; } console.log(r); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let hard: Vec<&String> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{hard:?}");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        assert_eq!(vm2.output, vec!["20", "99"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "20\n99\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "20\n99\n");
+        // Fallthrough cases stay explicit parse errors.
+        let out = tsn_syntax::parse_source(
+            "function f() { switch (1) { case 1: console.log(1); case 2: console.log(2); break; } }\n",
+        );
+        assert!(
+            out.errors.iter().any(|e| e.contains("fallthrough")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn d1_for_in_rejected() {
+        // D0 desugars for-in (IntToStr keys); D1 has no IntToStr op, so
+        // lowering a for-in program is an explicit Err (not a silent
+        // skip). The D0 execution itself is covered by test262.
+        let src = "function f() { const a = [10, 20]; for (const k in a) { console.log(k); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["0", "1"]);
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

@@ -133,6 +133,14 @@ pub enum StmtKind {
         update: Box<Stmt>,
         body: Vec<Stmt>,
     },
+    /// `for (const k in coll) body` — binds `name` to each key (string
+    /// index for arrays). Desugared per-tier (D0 lowers to an index
+    /// loop with IntToStr; sealed TIR rejects it explicitly).
+    ForIn {
+        name: String,
+        coll: Box<Expr>,
+        body: Vec<Stmt>,
+    },
     Block(Vec<Stmt>),
     Break,
     Continue,
@@ -696,6 +704,30 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 body,
             }
         }
+        Statement::ForInStatement(f) => {
+            let name = match &f.left {
+                ForStatementLeft::VariableDeclaration(v) => {
+                    let d = v.declarations.first()?;
+                    match &d.id {
+                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                        _ => {
+                            ctx.err("unsupported for-in binding pattern");
+                            return None;
+                        }
+                    }
+                }
+                ForStatementLeft::AssignmentTargetIdentifier(id) => id.name.to_string(),
+                _ => {
+                    ctx.err("unsupported for-in left");
+                    return None;
+                }
+            };
+            StmtKind::ForIn {
+                name,
+                coll: Box::new(convert_expr(ctx, &f.right)?),
+                body: stmt_as_block(ctx, &f.body),
+            }
+        }
         Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
         Statement::TryStatement(tr) => {
             if tr.finalizer.is_some() {
@@ -761,6 +793,72 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 },
             });
             StmtKind::Block(out)
+        }
+        Statement::SwitchStatement(sw) => {
+            // Desugar to a temp discriminant + if/else === chain.
+            // Restricted slice: every case must end in break/return/throw
+            // at top level (no fallthrough); at most one default.
+            let disc_name = format!("__switch_disc_{}", ctx.id());
+            let disc_expr = convert_expr(ctx, &sw.discriminant)?;
+            let mut els: Vec<Stmt> = Vec::new();
+            let mut seen_default = false;
+            for case in sw.cases.iter().rev() {
+                let mut body: Vec<Stmt> = case
+                    .consequent
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect();
+                match body.last().map(|s| &s.kind) {
+                    Some(StmtKind::Break) => {
+                        body.pop();
+                    }
+                    Some(StmtKind::Return(_)) | Some(StmtKind::Throw(_)) => {}
+                    _ => {
+                        ctx.err("switch fallthrough unsupported in subset (cases must end with break/return/throw)");
+                        return None;
+                    }
+                }
+                match &case.test {
+                    None => {
+                        if seen_default {
+                            ctx.err("switch with multiple defaults unsupported");
+                            return None;
+                        }
+                        seen_default = true;
+                        els = body;
+                    }
+                    Some(test) => {
+                        let test_expr = convert_expr(ctx, test)?;
+                        let cond = Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(Expr::Ident(disc_name.clone())),
+                            Box::new(test_expr),
+                        );
+                        els = vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::If {
+                                cond,
+                                then: body,
+                                els,
+                            },
+                        }];
+                    }
+                }
+            }
+            StmtKind::Block(vec![
+                Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        name: disc_name,
+                        ty: None,
+                        init: disc_expr,
+                    },
+                },
+                Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(els),
+                },
+            ])
         }
         Statement::BreakStatement(_) => StmtKind::Break,
         Statement::ContinueStatement(_) => StmtKind::Continue,
@@ -1266,19 +1364,19 @@ pub fn as_assign(_expr: &Expr) -> Option<(Expr, Expr)> {
 mod tests {
     use super::*;
     #[test]
-    fn for_in_is_explicit_unsupported() {
-        // for-in has no desugar in the subset (keys are strings; D1 has
-        // no int->string materialization) — it must surface as a parse
-        // error, never a silently dropped statement.
+    fn for_in_parses_to_forin_stmt() {
+        // for-in parses to StmtKind::ForIn (D0 desugars it to an index
+        // loop with IntToStr keys; sealed TIR rejects it explicitly).
         let out = parse_source(
             "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const k in a) { s = s + 1; } return s; }\n",
         );
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let f = out.module.function("f").unwrap();
         assert!(
-            out.errors
+            f.body
                 .iter()
-                .any(|e| e.contains("unsupported statement")),
-            "{:?}",
-            out.errors
+                .any(|s| matches!(s.kind, StmtKind::ForIn { .. })),
+            "expected a ForIn statement"
         );
         // for-of and do-while desugar cleanly with no errors.
         let out = parse_source(
