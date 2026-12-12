@@ -1289,7 +1289,7 @@
     },
     {
       "name": "scope_divergences_pinned",
-      "value": "PINNED DIVERGENCE (remaining): block shadowing writes outer slot (prints 2 vs Node 1). Loop-variable capture RESOLVED in Batch BF (per-iteration cells)",
+      "value": "RESOLVED in Batch BG: block shadowing matches Node via converter scope-renaming (pin replaced by d0_block_shadow_resolved + test262 d0-block-shadow)",
       "unit": "bool",
       "source": "test:d0_scope_divergences_pinned (tsn-lower-dyn)"
     },
@@ -1313,9 +1313,27 @@
     },
     {
       "name": "scope_renaming_defer",
-      "value": "DEFERRED: scope-aware locals via unique renaming in tsn-syntax converter \u2014 needs scope tracking in converter (bound-name stacks per block/fn) touching VarDecl/params/for/for-in/FnDecl + free_vars/captures across lower-dyn; costed in STATUS, block-shadow pin remains",
+      "value": "RESOLVED in Batch BG row 153 (converter scope stacks implemented); loop-var part was already resolved in BF",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch BF row 152"
+    },
+    {
+      "name": "scope_renaming",
+      "value": "tsn-syntax converter scope stacks rename only shadowed bindings (x__s<N>); block shadowing now matches Node (inner 2, outer 1); non-shadow programs unaffected (identity)",
+      "unit": "bool",
+      "source": "tests: d0-block-shadow (test262), d0_block_shadow_resolved (tsn-lower-dyn)"
+    },
+    {
+      "name": "while_shared_var_cells",
+      "value": "closures capturing while-assigned outer vars stay shared (final value 333) matching Node \u2014 body re-boxing does not affect non-body-declared vars",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-while-shared-var"
+    },
+    {
+      "name": "forin_key_cells",
+      "value": "for-in key captures are per-iteration (fresh cell per key) matching Node (\"ab\")",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-forin-key-cells"
     }
   ],
   "perf": {

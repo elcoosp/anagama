@@ -257,6 +257,11 @@ pub struct ParseOutcome {
 struct Ctx {
     next_id: u32,
     errors: Vec<String>,
+    /// Lexical scopes for shadow-renaming (Batch BG): each scope maps
+    /// original -> unique name; only names shadowing an enclosing
+    /// binding are renamed (`x__s<N>`), everything else is identity.
+    scopes: Vec<Vec<(String, String)>>,
+    scope_seq: u32,
 }
 
 impl Ctx {
@@ -268,6 +273,43 @@ impl Ctx {
     fn err(&mut self, msg: impl Into<String>) {
         self.errors.push(msg.into());
     }
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+    fn resolve(&self, name: &str) -> String {
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, unique)) = scope.iter().find(|(o, _)| o == name) {
+                return unique.clone();
+            }
+        }
+        name.to_string()
+    }
+    /// Declare `name` in the current scope; renames only when an
+    /// enclosing scope already binds the name (shadowing).
+    fn declare(&mut self, name: &str) -> String {
+        if let Some(cur) = self.scopes.last()
+            && let Some((_, unique)) = cur.iter().find(|(o, _)| o == name)
+        {
+            return unique.clone();
+        }
+        let shadowed = self.scopes[..self.scopes.len().saturating_sub(1)]
+            .iter()
+            .any(|s| s.iter().any(|(o, _)| o == name));
+        let unique = if shadowed {
+            let u = format!("{name}__s{}", self.scope_seq);
+            self.scope_seq += 1;
+            u
+        } else {
+            name.to_string()
+        };
+        if let Some(cur) = self.scopes.last_mut() {
+            cur.push((name.to_string(), unique.clone()));
+        }
+        unique
+    }
 }
 
 pub fn parse_source(source: &str) -> ParseOutcome {
@@ -277,6 +319,8 @@ pub fn parse_source(source: &str) -> ParseOutcome {
     let mut ctx = Ctx {
         next_id: 0,
         errors: Vec::new(),
+        scopes: vec![Vec::new()],
+        scope_seq: 0,
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -388,10 +432,11 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         return None;
     }
     let node_id = ctx.id();
+    ctx.push_scope();
     let mut params = Vec::new();
     for p in &f.params.items {
         let pname = match &p.pattern {
-            BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
             _ => {
                 ctx.err(format!("unsupported parameter pattern in {name}"));
                 "exparam".into()
@@ -420,6 +465,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
             "function {name} lacks explicit return type (ADR-30)"
         ));
     }
+    ctx.pop_scope();
     Some(FunctionDecl {
         node_id,
         name,
@@ -491,7 +537,10 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
 }
 
 fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
-    b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect()
+    ctx.push_scope();
+    let out: Vec<Stmt> = b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect();
+    ctx.pop_scope();
+    out
 }
 
 fn stmt_as_block(ctx: &mut Ctx, s: &Statement<'_>) -> Vec<Stmt> {
@@ -514,7 +563,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             if let Expression::AssignmentExpression(a) = &e.expression {
                 let target = match &a.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                        Expr::Ident(id.name.to_string())
+                        Expr::Ident(ctx.resolve(&id.name))
                     }
                     AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
                         Box::new(convert_expr(ctx, &m.object)?),
@@ -574,6 +623,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     return None;
                 }
             };
+            let name = ctx.declare(&name);
             StmtKind::VarDecl { name, ty, init }
         }
         Statement::ReturnStatement(r) => {
@@ -596,6 +646,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             body: stmt_as_block(ctx, &w.body),
         },
         Statement::ForStatement(forst) => {
+            ctx.push_scope();
             let init_s = match &forst.init {
                 Some(ForStatementInit::VariableDeclaration(v)) => {
                     let d = v.declarations.first()?;
@@ -608,6 +659,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         .as_ref()
                         .map(|a| convert_ty(ctx, &a.type_annotation));
                     let init_e = convert_expr(ctx, d.init.as_ref()?)?;
+                    let name = ctx.declare(&name);
                     Stmt {
                         id: ctx.id(),
                         kind: StmtKind::VarDecl {
@@ -636,14 +688,17 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     None => Expr::Num(0.0),
                 }),
             };
+            let cond_e = match &forst.test {
+                Some(e) => convert_expr(ctx, e)?,
+                None => Expr::Bool(true),
+            };
+            let body_s = stmt_as_block(ctx, &forst.body);
+            ctx.pop_scope();
             StmtKind::For {
                 init: Box::new(init_s),
-                cond: match &forst.test {
-                    Some(e) => convert_expr(ctx, e)?,
-                    None => Expr::Bool(true),
-                },
+                cond: cond_e,
                 update: Box::new(update_s),
-                body: stmt_as_block(ctx, &forst.body),
+                body: body_s,
             }
         }
         Statement::ForOfStatement(f) => {
@@ -672,6 +727,8 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             //   => for (let $coll = coll, $idx = 0; $idx < $coll.length; $idx++)
             //        { const v = $coll[$idx]; body }
             let coll_expr = convert_expr(ctx, &f.right)?;
+            ctx.push_scope();
+            let name = ctx.declare(&name);
             let uid = ctx.id();
             let idx_name = format!("__forof_idx_{uid}");
             let coll_name = format!("__forof_coll_{uid}");
@@ -687,6 +744,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 },
             }];
             body.extend(stmt_as_block(ctx, &f.body));
+            ctx.pop_scope();
             StmtKind::For {
                 init: Box::new(Stmt {
                     id: ctx.id(),
@@ -725,27 +783,31 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             }
         }
         Statement::ForInStatement(f) => {
+            ctx.push_scope();
             let name = match &f.left {
                 ForStatementLeft::VariableDeclaration(v) => {
                     let d = v.declarations.first()?;
                     match &d.id {
-                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                        BindingPattern::BindingIdentifier(mi) => ctx.declare(&mi.name),
                         _ => {
                             ctx.err("unsupported for-in binding pattern");
                             return None;
                         }
                     }
                 }
-                ForStatementLeft::AssignmentTargetIdentifier(id) => id.name.to_string(),
+                ForStatementLeft::AssignmentTargetIdentifier(id) => ctx.resolve(&id.name),
                 _ => {
                     ctx.err("unsupported for-in left");
                     return None;
                 }
             };
+            let coll_e = convert_expr(ctx, &f.right)?;
+            let body_s = stmt_as_block(ctx, &f.body);
+            ctx.pop_scope();
             StmtKind::ForIn {
                 name,
-                coll: Box::new(convert_expr(ctx, &f.right)?),
-                body: stmt_as_block(ctx, &f.body),
+                coll: Box::new(coll_e),
+                body: body_s,
             }
         }
         Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
@@ -754,9 +816,10 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ctx.err("try/finally unsupported in M1 subset");
                 return None;
             }
+            ctx.push_scope();
             let param = match &tr.handler {
                 Some(h) => match h.param.as_ref().map(|cp| &cp.pattern) {
-                    Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.to_string()),
+                    Some(BindingPattern::BindingIdentifier(id)) => Some(ctx.declare(&id.name)),
                     Some(_) => {
                         ctx.err("unsupported catch binding pattern");
                         return None;
@@ -769,6 +832,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 Some(h) => convert_block(ctx, &h.body),
                 None => Vec::new(),
             };
+            ctx.pop_scope();
             StmtKind::TryCatch {
                 body: convert_block(ctx, &tr.block),
                 param,
@@ -903,6 +967,8 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ctx.err("generator/async function declarations unsupported in subset");
                 return None;
             }
+            let name = ctx.declare(&name);
+            ctx.push_scope();
             let params = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
@@ -912,6 +978,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .collect(),
                 None => Vec::new(),
             };
+            ctx.pop_scope();
             StmtKind::FnDecl { name, params, body }
         }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
@@ -1013,7 +1080,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::Call(Box::new(tag), args))
         }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        Expression::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
+        Expression::Identifier(id) => Some(Expr::Ident(ctx.resolve(&id.name))),
         Expression::BinaryExpression(b) => {
             let op = binop_kind(b.operator)?;
             let l = convert_expr(ctx, &b.left)?;
@@ -1054,7 +1121,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         Expression::UpdateExpression(u) => {
             let name = match &u.argument {
                 oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    id.name.to_string()
+                    ctx.resolve(&id.name)
                 }
                 _ => {
                     ctx.err("unsupported update target");
@@ -1147,6 +1214,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 ctx.err("generator/async function expressions unsupported in subset");
                 return None;
             }
+            ctx.push_scope();
             let params = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
@@ -1156,6 +1224,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     .collect(),
                 None => Vec::new(),
             };
+            ctx.pop_scope();
             Some(Expr::FnExpr { params, body })
         }
         Expression::ArrowFunctionExpression(a) => {
@@ -1163,6 +1232,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 ctx.err("async arrow functions unsupported in subset");
                 return None;
             }
+            ctx.push_scope();
             let params = fn_param_names(ctx, &a.params);
             let body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => b
@@ -1178,6 +1248,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     None => Vec::new(),
                 },
             };
+            ctx.pop_scope();
             Some(Expr::FnExpr { params, body })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
@@ -1234,7 +1305,7 @@ pub(crate) fn fn_param_names(ctx: &mut Ctx, params: &FormalParameters<'_>) -> Ve
     let mut out = Vec::new();
     for p in &params.items {
         match &p.pattern {
-            BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
+            BindingPattern::BindingIdentifier(id) => out.push(ctx.declare(&id.name)),
             _ => {
                 ctx.err("unsupported parameter pattern in function expression");
                 out.push("exparam".into());
@@ -1252,7 +1323,7 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
             Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
         }
         ArrowFunctionBody::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        ArrowFunctionBody::Identifier(i) => Some(Expr::Ident(i.name.to_string())),
+        ArrowFunctionBody::Identifier(i) => Some(Expr::Ident(ctx.resolve(&i.name))),
         ArrowFunctionBody::BinaryExpression(b) => Some(Expr::BinOp(
             binop_kind(b.operator)?,
             Box::new(convert_expr(ctx, &b.left)?),

@@ -3951,20 +3951,15 @@ mod tests {
     }
 
     #[test]
-    fn d0_scope_divergences_pinned() {
-        // PINNED DIVERGENCES (Batch BE): D0 locals are function-flat.
-        // (1) Block shadowing: inner `let x` writes the outer slot
-        // (Node prints 1), ours prints the inner value after block.
-        let src = "function f() { let x = 1; { let x = 2; } console.log(x); }\n";
+    fn d0_block_shadow_resolved() {
+        // Batch BG: shadow-renaming in tsn-syntax makes block
+        // shadowing match Node (inner let gets a unique slot).
+        let src = "function f() { let x = 1; { let x = 2; console.log(x); } console.log(x); }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("f", &[]).unwrap();
-        assert_eq!(
-            d0.output,
-            vec!["2"],
-            "block-shadow divergence pin (Node: 1)"
-        )
+        assert_eq!(d0.output, vec!["2", "1"]);
     }
 
     #[test]

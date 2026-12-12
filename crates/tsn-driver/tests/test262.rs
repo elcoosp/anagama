@@ -436,6 +436,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    if (i >= 0) {\n      let j = i * 10;\n      function g() { return j; }\n      fs.push(g);\n    }\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-block-shadow",
+        "let x = 1;\n{ let x = 2; console.log(x); }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-while-shared-var",
+        "function outer() {\n  let n = 0;\n  const fs = [];\n  let i = 0;\n  while (i < 3) {\n    n = n + 1;\n    function g() { return n; }\n    fs.push(g);\n    i = i + 1;\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-forin-key-cells",
+        "function outer() {\n  const fs = [];\n  const o = {a: 1, b: 2};\n  for (const k in o) {\n    function g() { return k; }\n    fs.push(g);\n  }\n  return fs[0]() + fs[1]();\n}\nconsole.log(outer());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
