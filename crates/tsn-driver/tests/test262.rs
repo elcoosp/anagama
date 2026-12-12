@@ -579,6 +579,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  function get() { return g; }\n  return get;\n}\nconst h = outer();\nlet g = 5;\nconsole.log(h());\n",
     ),
     (
+        "d0-spread-arguments",
+        "function g(a, b) { return a + b; }\nfunction f() { return g(...arguments); }\nconsole.log(f(3, 4));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

@@ -4116,6 +4116,29 @@ mod tests {
     }
 
     #[test]
+    fn tdz_through_closure_and_d1_pin() {
+        // Closure called before the captured let's declaration
+        // executes: cell contents are Tdz, LoadLocal Errs (Node
+        // ReferenceError class).
+        let src =
+            "function outer() { function get() { return x; } console.log(get()); let x = 5; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("outer", &[]).is_err(), "closure TDZ read must Err");
+        // PINNED DIVERGENCE (D1): no TDZ tracking — reading a let
+        // before its declaration yields the zero-initialized slot
+        // (prints 0) where Node/D0 throw ReferenceError.
+        let src = "function f() { console.log(x); let x = 5; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["0"]);
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

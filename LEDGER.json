@@ -1622,6 +1622,24 @@
       "value": "arguments.foo Errs (FieldGet on array); arguments.length/indexing remain the supported surface",
       "unit": "bool",
       "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "closure_tdz_reads",
+      "value": "closure called before captured let's declaration Errs (cell contents Tdz through LoadLocal unwrap) \u2014 Node ReferenceError class",
+      "unit": "bool",
+      "source": "test:tdz_through_closure_and_d1_pin (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_tdz_divergence",
+      "value": "PINNED DIVERGENCE: D1 has no TDZ tracking (pre-decl read yields 0.0 slot) vs Node/D0 ReferenceError",
+      "unit": "bool",
+      "source": "test:tdz_through_closure_and_d1_pin (tsn-lower-dyn)"
+    },
+    {
+      "name": "spread_arguments",
+      "value": "spread of the arguments object iterates its elements vs Node (g(...arguments)=7)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-arguments"
     }
   ],
   "perf": {
