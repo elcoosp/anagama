@@ -4278,6 +4278,18 @@ mod tests {
     }
 
     #[test]
+    fn json_parse_error_class() {
+        let src = "function f() { return JSON.parse(\"{bad\"); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        let r = d0.call("f", &[]);
+        assert!(r.is_err());
+        let e = format!("{:?}", r.unwrap_err());
+        assert!(e.contains("SyntaxError"), "{e}");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

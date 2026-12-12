@@ -78,6 +78,12 @@ pub enum BinOpKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MemberKey {
+    Field(String),
+    Index(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Num(f64),
     Str(String),
@@ -88,6 +94,11 @@ pub enum Expr {
     UnaryNot(Box<Expr>),
     /// `x++` / `++x` desugared by lower as update statement value.
     PostInc(String),
+    /// `obj.field++` / `obj[idx]++` member post-increment.
+    PostIncMember {
+        obj: Box<Expr>,
+        key: MemberKey,
+    },
     Call(Box<Expr>, Vec<Expr>),
     /// Spread element inside a call argument list (dynamic spreads;
     /// static array-literal spreads expand at conversion).
@@ -1223,20 +1234,34 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         },
         Expression::UpdateExpression(u) => {
-            let name = match &u.argument {
-                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    ctx.resolve(&id.name)
-                }
-                _ => {
-                    ctx.err("unsupported update target");
-                    return None;
-                }
-            };
             if !matches!(u.operator, UpdateOperator::Increment) {
                 ctx.err("only ++ supported in M1 subset");
                 return None;
             }
-            Some(Expr::PostInc(name))
+            match &u.argument {
+                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    Some(Expr::PostInc(ctx.resolve(&id.name)))
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                    let obj = convert_expr(ctx, &m.object)?;
+                    Some(Expr::PostIncMember {
+                        obj: Box::new(obj),
+                        key: MemberKey::Field(m.property.name.to_string()),
+                    })
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                    let obj = convert_expr(ctx, &m.object)?;
+                    let idx = convert_expr(ctx, &m.expression)?;
+                    Some(Expr::PostIncMember {
+                        obj: Box::new(obj),
+                        key: MemberKey::Index(Box::new(idx)),
+                    })
+                }
+                _ => {
+                    ctx.err("unsupported update target");
+                    None
+                }
+            }
         }
         Expression::AssignmentExpression(a) => {
             // Assignments as expressions desugar at statement level in lower via ExprStmt handling;
@@ -1642,14 +1667,14 @@ mod tests {
     }
 
     #[test]
-    fn member_postinc_unsupported() {
-        // a.length++ has no converter arm (PostInc is Ident-only):
-        // explicit unsupported-update-target error.
+    fn member_postinc_converts() {
+        // Member PostInc (a.length++, o.n++, a[i]++) converts to
+        // PostIncMember (Batch CJ); no unsupported-target error.
         let out = parse_source(
             "export function f(): number { const a: number[] = [1]; a.length++; return a.length; }\n",
         );
         assert!(
-            out.errors
+            !out.errors
                 .iter()
                 .any(|e| e.contains("unsupported update target")),
             "{:?}",

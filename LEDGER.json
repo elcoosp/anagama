@@ -1832,6 +1832,24 @@
       "value": "a.length += n resizes vs Node; member PostInc (a.length++) is explicit unsupported-update-target error (pinned)",
       "unit": "bool",
       "source": "tests: d0-length-compound (test262), member_postinc_unsupported (tsn-syntax)"
+    },
+    {
+      "name": "member_postinc",
+      "value": "member PostInc (field/computed/length) in D0 via FieldSetKeep/ArraySetKeep stack ops vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-member-postinc"
+    },
+    {
+      "name": "json_stringify_indent",
+      "value": "JSON.stringify space argument (number capped 10 / string first-10, literal only; replacer null/undefined only) pretty-prints vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-stringify-indent"
+    },
+    {
+      "name": "json_parse_syntaxerr",
+      "value": "malformed JSON.parse input Errs with SyntaxError-class message in D0",
+      "unit": "bool",
+      "source": "test:json_parse_error_class (tsn-lower-dyn)"
     }
   ],
   "perf": {

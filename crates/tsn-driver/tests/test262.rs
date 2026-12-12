@@ -655,6 +655,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [1, 2];\na.length += 1;\nconsole.log(a.length);\nconsole.log(a[2] === undefined);\n",
     ),
     (
+        "d0-member-postinc",
+        "const a = [1, 2];\nconsole.log(a[0]++);\nconsole.log(a[0]);\nconst o = {n: 5};\nconsole.log(o.n++);\nconsole.log(o.n);\na.length++;\nconsole.log(a.length);\n",
+    ),
+    (
+        "d0-stringify-indent",
+        "console.log(JSON.stringify({a: 1, b: [2]}, null, 2));\nconsole.log(JSON.stringify([1], null, \"--\"));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

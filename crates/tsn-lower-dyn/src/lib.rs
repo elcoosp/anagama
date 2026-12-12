@@ -25,6 +25,7 @@ pub enum ByteInst {
     /// initializes a TDZ slot without the TDZ-write check.
     StoreLocalDecl(u32),
     Dup,
+    Dup2,
     Pop,
     BinOp(BinOpKind),
     Neg,
@@ -89,8 +90,11 @@ pub enum ByteInst {
         kind: u8,
         counts: Vec<u32>,
     },
-    /// JSON.stringify pop -> serialized string (or Void at top level).
-    JsonStringify,
+    /// JSON.stringify pop -> serialized string (or Void at top level);
+    /// indent is the per-level unit (empty = compact).
+    JsonStringify {
+        indent: String,
+    },
     /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
     JsonParse,
     SetupTry {
@@ -166,6 +170,8 @@ pub enum ByteInst {
     },
     FieldGet(String),
     FieldSet(String),
+    FieldSetKeep(String),
+    ArraySetKeep,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +487,36 @@ impl Lower {
                 self.expr(x);
                 self.emit(ByteInst::Not);
             }
+            Expr::PostIncMember { obj, key } => {
+                self.expr(obj);
+                match key {
+                    tsn_syntax::MemberKey::Field(f) if f == "length" => {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::MemberLength);
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::ConstNum(1.0));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::FieldSetKeep("length".to_string()));
+                    }
+                    tsn_syntax::MemberKey::Field(f) => {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::FieldGet(f.clone()));
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::ConstNum(1.0));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::FieldSetKeep(f.clone()));
+                    }
+                    tsn_syntax::MemberKey::Index(idx) => {
+                        self.expr(idx);
+                        self.emit(ByteInst::Dup2);
+                        self.emit(ByteInst::ArrayGet);
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::ConstNum(1.0));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::ArraySetKeep);
+                    }
+                }
+            }
             Expr::PostInc(n) => {
                 if self.global_slot(n).is_none() && !self.locals.iter().any(|x| x == n) {
                     self.errors
@@ -628,14 +664,37 @@ impl Lower {
                         return;
                     }
                     if m == "stringify" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
-                        if args.len() != 1 || spread_counts.is_some() {
+                        if args.is_empty() || args.len() > 3 || spread_counts.is_some() {
                             self.errors
                                 .push("D0: JSON.stringify arity/spread unsupported".into());
                             self.emit(ByteInst::ConstVoid);
                             return;
                         }
+                        let replacer_ok = match args.get(1) {
+                            None => true,
+                            Some(Expr::Ident(n)) => n == "null" || n == "undefined",
+                            _ => false,
+                        };
+                        if !replacer_ok {
+                            self.errors
+                                .push("D0: JSON.stringify replacer unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        let indent = match args.get(2) {
+                            None => String::new(),
+                            Some(Expr::Num(n)) => " ".repeat((*n as usize).min(10)),
+                            Some(Expr::Str(s)) => s.chars().take(10).collect(),
+                            Some(Expr::Ident(n)) if n == "undefined" => String::new(),
+                            _ => {
+                                self.errors
+                                    .push("D0: JSON.stringify space must be a literal".into());
+                                self.emit(ByteInst::ConstVoid);
+                                return;
+                            }
+                        };
                         self.expr(&args[0]);
-                        self.emit(ByteInst::JsonStringify);
+                        self.emit(ByteInst::JsonStringify { indent });
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
@@ -1475,6 +1534,12 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(a, bound, free, fn_index)
             }
             Expr::PostInc(n) => use_name(n, bound, free, fn_index),
+            Expr::PostIncMember { obj, key } => {
+                walk_expr(obj, bound, free, fn_index);
+                if let tsn_syntax::MemberKey::Index(idx) = key {
+                    walk_expr(idx, bound, free, fn_index);
+                }
+            }
             Expr::Call(c, args) => {
                 walk_expr(c, bound, free, fn_index);
                 for a in args {
@@ -1647,6 +1712,12 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
     fn walk_expr(e: &Expr, acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
+            Expr::PostIncMember { obj, key } => {
+                walk_expr(obj, acc, fn_index);
+                if let tsn_syntax::MemberKey::Index(idx) = key {
+                    walk_expr(idx, acc, fn_index);
+                }
+            }
             Expr::New(c, args) => {
                 walk_expr(c, acc, fn_index);
                 for a in args {
@@ -2243,14 +2314,14 @@ impl<'m> DynVm<'m> {
         self
     }
 
-    fn json_stringify_top(&self, v: &Value) -> Result<Value, DynFlow> {
-        match self.json_ser(v, 0) {
+    fn json_stringify_top(&self, v: &Value, indent: &str) -> Result<Value, DynFlow> {
+        match self.json_ser(v, 0, indent) {
             Ok(Some(s)) => Ok(Value::Str(s)),
             Ok(None) => Ok(Value::Void),
             Err(e) => Err(DynFlow::Error(e)),
         }
     }
-    fn json_ser(&self, v: &Value, depth: usize) -> Result<Option<String>, String> {
+    fn json_ser(&self, v: &Value, depth: usize, indent: &str) -> Result<Option<String>, String> {
         if depth > 100 {
             return Err("TypeError: converting circular structure to JSON".into());
         }
@@ -2270,11 +2341,22 @@ impl<'m> DynVm<'m> {
                 let mut parts = Vec::new();
                 for e in b.elems.iter() {
                     parts.push(
-                        self.json_ser(e, depth + 1)?
+                        self.json_ser(e, depth + 1, indent)?
                             .unwrap_or_else(|| "null".to_string()),
                     );
                 }
-                Some(format!("[{}]", parts.join(",")))
+                if indent.is_empty() || parts.is_empty() {
+                    Some(format!("[{}]", parts.join(",")))
+                } else {
+                    let inner = indent.repeat(depth + 1);
+                    let outer = indent.repeat(depth);
+                    Some(format!(
+                        "[\n{}{}\n{}]",
+                        inner,
+                        parts.join(&format!("\n{inner}")),
+                        outer
+                    ))
+                }
             }
             Value::Obj { shape, fields } => {
                 let names = self.shape_names(shape.get());
@@ -2282,11 +2364,23 @@ impl<'m> DynVm<'m> {
                 let mut parts = Vec::new();
                 for (i, name) in names.iter().enumerate() {
                     let fv = b.get(i).cloned().unwrap_or(Value::Void);
-                    if let Some(sv) = self.json_ser(&fv, depth + 1)? {
-                        parts.push(format!("{}:{}", json_quote(name), sv));
+                    if let Some(sv) = self.json_ser(&fv, depth + 1, indent)? {
+                        let sep = if indent.is_empty() { ":" } else { ": " };
+                        parts.push(format!("{}{}{}", json_quote(name), sep, sv));
                     }
                 }
-                Some(format!("{{{}}}", parts.join(",")))
+                if indent.is_empty() || parts.is_empty() {
+                    Some(format!("{{{}}}", parts.join(",")))
+                } else {
+                    let inner = indent.repeat(depth + 1);
+                    let outer = indent.repeat(depth);
+                    Some(format!(
+                        "{{\n{}{}\n{}}}",
+                        inner,
+                        parts.join(&format!("\n{inner}")),
+                        outer
+                    ))
+                }
             }
             Value::ObjRt { .. } => None,
         })
@@ -2323,6 +2417,75 @@ impl<'m> DynVm<'m> {
                 }
             }
         }
+    }
+
+    fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        let Value::Arr(a) = arr else {
+            return Err("D0 index-set on non-array".into());
+        };
+        if let Value::Str(name) = idx {
+            if name == "length" {
+                let n = as_num(&val)?;
+                if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                    return Err("RangeError: Invalid array length".into());
+                }
+                a.borrow_mut().elems.resize(n as usize, Value::Void);
+            } else {
+                a.borrow_mut().set_prop(name, val);
+            }
+            return Ok(());
+        }
+        let i = as_num(idx)? as usize;
+        let mut b = a.borrow_mut();
+        if i >= b.elems.len() {
+            return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
+        }
+        b.elems[i] = val;
+        Ok(())
+    }
+    fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
+        if let Value::Arr(a) = obj {
+            if name == "length" {
+                let n = as_num(&val)?;
+                if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                    return Err("RangeError: Invalid array length".into());
+                }
+                a.borrow_mut().elems.resize(n as usize, Value::Void);
+                return Ok(());
+            }
+            a.borrow_mut().set_prop(name, val);
+            return Ok(());
+        }
+        let Value::Obj { shape, fields } = obj else {
+            return Err("D0 field set on non-object".into());
+        };
+        let idx = {
+            let mut shapes = self.shapes.borrow_mut();
+            let cur = shape.get() as usize;
+            let cur_names = shapes.get(cur).cloned().unwrap_or_default();
+            match cur_names.iter().position(|n| n == name) {
+                Some(i) => i,
+                None => {
+                    let mut names = cur_names.clone();
+                    names.push(name.to_string());
+                    let id = match shapes.iter().position(|s| *s == names) {
+                        Some(i) => i as u32,
+                        None => {
+                            shapes.push(names);
+                            (shapes.len() - 1) as u32
+                        }
+                    };
+                    shape.set(id);
+                    shapes[id as usize].len() - 1
+                }
+            }
+        };
+        let mut b = fields.borrow_mut();
+        while b.len() <= idx {
+            b.push(Value::Void);
+        }
+        b[idx] = val;
+        Ok(())
     }
 
     fn shape_names(&self, shape: u32) -> Vec<String> {
@@ -2600,6 +2763,16 @@ impl<'m> DynVm<'m> {
                         *slot = v;
                     }
                 }
+                ByteInst::Dup2 => {
+                    let n = stack.len();
+                    if n < 2 {
+                        return Err("D0 stack underflow".into());
+                    }
+                    let a = stack[n - 2].clone();
+                    let b = stack[n - 1].clone();
+                    stack.push(a);
+                    stack.push(b);
+                }
                 ByteInst::Dup => {
                     let v = stack.last().cloned().ok_or("D0 stack underflow")?;
                     stack.push(v);
@@ -2668,9 +2841,9 @@ impl<'m> DynVm<'m> {
                     }
                     stack.push(Value::Num(tsn_std::eval(kind, &argv)));
                 }
-                ByteInst::JsonStringify => {
+                ByteInst::JsonStringify { indent } => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(self.json_stringify_top(&v)?);
+                    stack.push(self.json_stringify_top(&v, &indent)?);
                 }
                 ByteInst::JsonParse => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -3075,27 +3248,15 @@ impl<'m> DynVm<'m> {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
-                    let Value::Arr(a) = &arr else {
-                        return Err("D0 index-set on non-array".into());
-                    };
-                    if let Value::Str(name) = &idx {
-                        if name == "length" {
-                            let n = as_num(&val)?;
-                            if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
-                                return Err("RangeError: Invalid array length".into());
-                            }
-                            a.borrow_mut().elems.resize(n as usize, Value::Void);
-                        } else {
-                            a.borrow_mut().set_prop(name, val);
-                        }
-                        continue;
-                    }
-                    let i = as_num(&idx)? as usize;
-                    let mut b = a.borrow_mut();
-                    if i >= b.elems.len() {
-                        return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
-                    }
-                    b.elems[i] = val;
+                    self.dyn_array_set(&arr, &idx, val)?;
+                }
+                ByteInst::ArraySetKeep => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let old = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_array_set(&arr, &idx, val)?;
+                    stack.push(old);
                 }
                 ByteInst::ArrayLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -3331,51 +3492,14 @@ impl<'m> DynVm<'m> {
                 ByteInst::FieldSet(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
-                    if let Value::Arr(a) = &obj {
-                        if name == "length" {
-                            let n = as_num(&val)?;
-                            if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
-                                return Err("RangeError: Invalid array length".into());
-                            }
-                            let n = n as usize;
-                            a.borrow_mut().elems.resize(n, Value::Void);
-                            continue;
-                        }
-                        a.borrow_mut().set_prop(&name, val);
-                        continue;
-                    }
-                    let Value::Obj { shape, fields } = &obj else {
-                        return Err("D0 field set on non-object".into());
-                    };
-                    // True transition: find-or-create the extended shape and
-                    // retarget THIS object's shape cell (aliases share the cell
-                    // via Rc, so they observe the transition).
-                    let idx = {
-                        let mut shapes = self.shapes.borrow_mut();
-                        let cur = shape.get() as usize;
-                        let cur_names = shapes.get(cur).cloned().unwrap_or_default();
-                        match cur_names.iter().position(|n| n == &name) {
-                            Some(i) => i,
-                            None => {
-                                let mut names = cur_names.clone();
-                                names.push(name.clone());
-                                let id = match shapes.iter().position(|s| *s == names) {
-                                    Some(i) => i as u32,
-                                    None => {
-                                        shapes.push(names);
-                                        (shapes.len() - 1) as u32
-                                    }
-                                };
-                                shape.set(id);
-                                shapes[id as usize].len() - 1
-                            }
-                        }
-                    };
-                    let mut b = fields.borrow_mut();
-                    while b.len() <= idx {
-                        b.push(Value::Void);
-                    }
-                    b[idx] = val;
+                    self.dyn_field_set(&obj, &name, val)?;
+                }
+                ByteInst::FieldSetKeep(name) => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let old = stack.pop().ok_or("D0 stack underflow")?;
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_field_set(&obj, &name, val)?;
+                    stack.push(old);
                 }
             }
         }

@@ -45,6 +45,10 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
         Expr::PostInc(n) => format!("{n}++"),
         Expr::Spread(inner) => format!("...{}", emit_expr(inner)),
+        Expr::PostIncMember { obj, key } => match key {
+            tsn_syntax::MemberKey::Field(f) => format!("{}.{f}++", emit_expr(obj)),
+            tsn_syntax::MemberKey::Index(i) => format!("{}[{}]++", emit_expr(obj), emit_expr(i)),
+        },
         Expr::New(c, args) => {
             let args: Vec<String> = args.iter().map(emit_expr).collect();
             format!("new {}({})", emit_expr(c), args.join(", "))
