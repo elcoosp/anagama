@@ -927,6 +927,25 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     };
                     lo.push_k(v, rk);
                 }
+                ByteInst::Typeof => {
+                    let (v, k) = lo.pop_k()?;
+                    let s = match k {
+                        Kind::Num => "number",
+                        Kind::Bool => "boolean",
+                        Kind::Str | Kind::IdxStr => "string",
+                        Kind::Arr { .. } => "object",
+                        Kind::Void => "undefined",
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: typeof of kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    };
+                    let r = lo.const_str(s);
+                    lo.push_k(r, Kind::Str);
+                    let _ = v;
+                }
                 ByteInst::Neg => {
                     let (x, kx) = lo.pop_k()?;
                     let x = if kx == Kind::ArrIdx {

@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "typeof-typed",
+        ts: "export function calc(): number { let x: number = 5; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "shift-mask-typed",
         ts: "export function calc(): number { let x: number = 1; x <<= 33; return x; }\nconsole.log(calc());\n",
     },
@@ -713,6 +717,14 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-assign-expr",
         "let x = 1;\nconsole.log(x = 42);\nconsole.log(x);\nconsole.log(x += 8);\nconsole.log(x &&= 7);\nconsole.log(x ||= 9);\nlet y = undefined;\nconsole.log(y ??= 3);\nconst o = {n: 1};\nconsole.log(o.n = 5);\nconsole.log(o.n);\n",
+    ),
+    (
+        "d0-logical-assign-expr",
+        "let a = 0;\nconsole.log(a ||= 5);\nconsole.log(a &&= 7);\nlet b = undefined;\nconsole.log(b ??= 9);\nlet calls = 0;\nconst holder = {n: 0};\nfunction obj() { calls = calls + 1; return holder; }\nconsole.log(obj().n ||= 4);\nconsole.log(calls);\nconsole.log(holder.n);\n",
+    ),
+    (
+        "d0-typeof",
+        "console.log(typeof 1);\nconsole.log(typeof \"s\");\nconsole.log(typeof true);\nconsole.log(typeof undefined);\nconsole.log(typeof null);\nconsole.log(typeof [1]);\nconst o = {};\nconsole.log(typeof o);\nfunction f() {}\nconsole.log(typeof f);\n",
     ),
     (
         "d0-array-assign",

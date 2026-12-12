@@ -70,6 +70,8 @@ pub enum Value {
     /// Uninitialized TDZ slot (globals before their declaration
     /// statement runs; reads Err, capture loads degrade to Void).
     Tdz,
+    /// JS null (distinct from undefined/Void: === and typeof differ).
+    Null,
     Void,
 }
 
@@ -95,6 +97,7 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join(","),
             Value::Void => "undefined".into(),
+            Value::Null => "null".into(),
             Value::Cell(c) => c.borrow().to_display(),
             Value::Tdz => "undefined".into(),
         }
@@ -109,6 +112,7 @@ impl Value {
             Value::Cell(_) => "cell",
             Value::Tdz => "undefined",
             Value::Void => "undefined",
+            Value::Null => "object",
         }
     }
     fn truthy(&self) -> bool {
@@ -116,7 +120,7 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !s.is_empty(),
-            Value::Void => false,
+            Value::Void | Value::Null => false,
             _ => true,
         }
     }

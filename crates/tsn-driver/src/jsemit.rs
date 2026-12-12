@@ -58,6 +58,15 @@ pub fn emit_expr(e: &Expr) -> String {
         }
         Expr::Spread(inner) => format!("...{}", emit_expr(inner)),
         Expr::Delete(inner) => format!("delete {}", emit_expr(inner)),
+        Expr::Typeof(inner) => format!("typeof {}", emit_expr(inner)),
+        Expr::LogicalAssign { target, op, value } => {
+            let sym = match op {
+                tsn_syntax::LogAssignOp::And => "&&=",
+                tsn_syntax::LogAssignOp::Or => "||=",
+                tsn_syntax::LogAssignOp::Nullish => "??=",
+            };
+            format!("{} {sym} {}", emit_expr(target), emit_expr(value))
+        }
         Expr::AssignVal(target, value) => {
             format!("{} = {}", emit_expr(target), emit_expr(value))
         }

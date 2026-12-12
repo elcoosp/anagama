@@ -1928,6 +1928,24 @@
       "value": "assignment expressions (plain, compound, &&=/||=/??=) as values in D0 via Expr::AssignVal; member targets double-evaluate in logical forms (recorded); sealed explicit Err",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-assign-expr"
+    },
+    {
+      "name": "logical_assign_single_eval",
+      "value": "logical assignment expressions (&&=/||=/??=) evaluate targets once (temps for member/index; Swap cleanup for falsy member paths) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-logical-assign-expr"
+    },
+    {
+      "name": "typeof_operator",
+      "value": "typeof in D0 (runtime kind names), D1 (kind-folded constants), sealed (concrete-type folding; Union/Any Err) vs Node",
+      "unit": "bool",
+      "source": "tests: d0-typeof + typeof-typed (test262)"
+    },
+    {
+      "name": "null_distinct",
+      "value": "distinct Value::Null (typeof null=object, null!==undefined, JSON null round-trip); D1 null literal is Err (recorded)",
+      "unit": "bool",
+      "source": "tests: d0-typeof + d0-json-parse (test262)"
     }
   ],
   "perf": {

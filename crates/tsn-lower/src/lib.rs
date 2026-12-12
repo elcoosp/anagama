@@ -331,6 +331,8 @@ impl<'a> FnLower<'a> {
             Expr::IncDecMember { .. } => Ty::Any,
             Expr::Delete(_) => Ty::Bool,
             Expr::AssignVal(..) => Ty::Any,
+            Expr::LogicalAssign { .. } => Ty::Any,
+            Expr::Typeof(_) => Ty::Str,
             Expr::New(_, _) => Ty::Any,
             Expr::FnExpr { .. } => Ty::Any,
         }
@@ -396,6 +398,17 @@ impl<'a> FnLower<'a> {
             Expr::AssignVal(..) => {
                 Err("assignment expressions unsupported in sealed tier (D0 only)".into())
             }
+            Expr::LogicalAssign { .. } => {
+                Err("logical assignment expressions unsupported in sealed tier (D0 only)".into())
+            }
+            Expr::Typeof(inner) => match self.infer(env, inner) {
+                Ty::Num => Ok(self.emit(Op::ConstStr("number".into()), true)),
+                Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
+                Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
+                Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
+                Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
+                other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
+            },
             Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
             Expr::FnExpr { .. } => {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())

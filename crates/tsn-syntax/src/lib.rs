@@ -78,6 +78,13 @@ pub enum BinOpKind {
     Pow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogAssignOp {
+    And,
+    Or,
+    Nullish,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MemberKey {
     Field(String),
@@ -116,6 +123,15 @@ pub enum Expr {
     Delete(Box<Expr>),
     /// Assignment as an expression: target = value (value result).
     AssignVal(Box<Expr>, Box<Expr>),
+    /// Logical assignment as an expression (single-eval lowering):
+    /// target &&= v / target ||= v / target ??= v.
+    LogicalAssign {
+        target: Box<Expr>,
+        op: LogAssignOp,
+        value: Box<Expr>,
+    },
+    /// `typeof expr`.
+    Typeof(Box<Expr>),
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     ObjectLit(Vec<(String, Expr)>),
@@ -1342,6 +1358,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::UnaryExpression(u) => match u.operator {
             UnaryOperator::Delete => Some(Expr::Delete(Box::new(convert_expr(ctx, &u.argument)?))),
+            UnaryOperator::Typeof => Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?))),
             UnaryOperator::UnaryNegation => {
                 Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
             }
@@ -1446,33 +1463,21 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     let combined = Expr::BinOp(op, Box::new(target.clone()), Box::new(value));
                     Some(assign(ctx, target, combined))
                 }
-                AssignmentOperator::LogicalAnd => Some(Expr::Ternary(
-                    Box::new(target.clone()),
-                    Box::new(assign(ctx, target.clone(), value)),
-                    Box::new(target),
-                )),
-                AssignmentOperator::LogicalOr => Some(Expr::Ternary(
-                    Box::new(target.clone()),
-                    Box::new(target.clone()),
-                    Box::new(assign(ctx, target, value)),
-                )),
-                AssignmentOperator::LogicalNullish => Some(Expr::Ternary(
-                    Box::new(Expr::BinOp(
-                        BinOpKind::Eq,
-                        Box::new(target.clone()),
-                        Box::new(Expr::Ident("null".to_string())),
-                    )),
-                    Box::new(assign(ctx, target.clone(), value.clone())),
-                    Box::new(Expr::Ternary(
-                        Box::new(Expr::BinOp(
-                            BinOpKind::Eq,
-                            Box::new(target.clone()),
-                            Box::new(Expr::Ident("undefined".to_string())),
-                        )),
-                        Box::new(assign(ctx, target.clone(), value)),
-                        Box::new(target),
-                    )),
-                )),
+                AssignmentOperator::LogicalAnd => Some(Expr::LogicalAssign {
+                    target: Box::new(target),
+                    op: LogAssignOp::And,
+                    value: Box::new(value),
+                }),
+                AssignmentOperator::LogicalOr => Some(Expr::LogicalAssign {
+                    target: Box::new(target),
+                    op: LogAssignOp::Or,
+                    value: Box::new(value),
+                }),
+                AssignmentOperator::LogicalNullish => Some(Expr::LogicalAssign {
+                    target: Box::new(target),
+                    op: LogAssignOp::Nullish,
+                    value: Box::new(value),
+                }),
             }
         }
         Expression::CallExpression(c) => {

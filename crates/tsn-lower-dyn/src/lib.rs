@@ -19,6 +19,7 @@ pub enum ByteInst {
     ConstBool(bool),
     ConstStr(String),
     ConstVoid,
+    ConstNull,
     LoadLocal(u32),
     StoreLocal(u32),
     /// Declaration store (VarDecl/ForIn key/catch param/FnDecl):
@@ -122,6 +123,12 @@ pub enum ByteInst {
     ToString,
     /// Jump if popped value is undefined (Void) — default-param prologue.
     JumpIfUndefined(u32),
+    /// Jump if popped value is nullish (Void/Tdz) — logical assign.
+    JumpIfNullish(u32),
+    /// Swap top two stack values.
+    Swap,
+    /// Pop value, push JS typeof string.
+    Typeof,
     /// Push the cell itself (for closure capture of a cell local).
     LoadCell(u32),
     LoadGlobal(u32),
@@ -227,6 +234,7 @@ struct Lower {
     /// Names declared in THIS frame (excl. globals): globals resolve
     /// to LoadGlobal only when not frame-declared.
     declared: Vec<String>,
+    tmp_seq: u32,
     loops: Vec<LoopCtx>,
     pending_labels: Vec<String>,
     errors: Vec<String>,
@@ -389,6 +397,7 @@ impl Lower {
             locals: sub_locals.clone(),
             cell_names: sub_cells,
             global_index: self.global_index.clone(),
+            tmp_seq: self.tmp_seq,
             declared: sub_locals
                 .iter()
                 .filter(|n| !self.global_index.contains_key(*n))
@@ -439,6 +448,26 @@ impl Lower {
         captures
     }
 
+    fn emit_load_ident(&mut self, n: &str) {
+        if let Some(gi) = self.global_slot(n) {
+            self.emit(ByteInst::LoadGlobal(gi));
+        } else {
+            let i = self.local(n);
+            self.emit(ByteInst::LoadLocal(i));
+        }
+    }
+    fn emit_store_ident(&mut self, n: &str) {
+        if let Some(gi) = self.global_slot(n) {
+            self.emit(ByteInst::StoreGlobal(gi));
+        } else {
+            if !self.locals.iter().any(|x| x == n) {
+                self.errors
+                    .push(format!("D0: assignment to undeclared name {n} (strict)"));
+            }
+            let i = self.local(n);
+            self.emit(ByteInst::StoreLocal(i));
+        }
+    }
     fn emit_spread_args(&mut self, args: &[Expr]) {
         for a in args {
             match a {
@@ -464,7 +493,9 @@ impl Lower {
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
-                } else if n == "undefined" || n == "null" {
+                } else if n == "null" {
+                    self.emit(ByteInst::ConstNull);
+                } else if n == "undefined" {
                     // JS global `undefined` binding: reads as undefined
                     // (ConstVoid) unless shadowed by a declared local.
                     self.emit(ByteInst::ConstVoid);
@@ -491,6 +522,176 @@ impl Lower {
             Expr::UnaryNot(x) => {
                 self.expr(x);
                 self.emit(ByteInst::Not);
+            }
+            Expr::Typeof(inner) => {
+                self.expr(inner);
+                self.emit(ByteInst::Typeof);
+            }
+            Expr::LogicalAssign { target, op, value } => {
+                use tsn_syntax::LogAssignOp;
+                match &**target {
+                    Expr::Ident(n) => {
+                        self.emit_load_ident(n);
+                        self.emit(ByteInst::Dup);
+                        match op {
+                            LogAssignOp::And => {
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit_store_ident(n);
+                                let end = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(end);
+                            }
+                            LogAssignOp::Or => {
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(store_at);
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit_store_ident(n);
+                                let end = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(end);
+                            }
+                            LogAssignOp::Nullish => {
+                                let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfNullish(store_at);
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit_store_ident(n);
+                                let end = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(end);
+                            }
+                        }
+                    }
+                    Expr::Member(obj, f) => {
+                        let tmp = format!("__logtmp_o_{}", self.tmp_seq);
+                        self.tmp_seq += 1;
+                        self.expr(obj);
+                        let ti = self.local(&tmp);
+                        self.emit(ByteInst::StoreLocalDecl(ti));
+                        self.emit(ByteInst::LoadLocal(ti));
+                        self.emit(ByteInst::Dup);
+                        if f == "length" {
+                            self.emit(ByteInst::MemberLength);
+                        } else {
+                            self.emit(ByteInst::FieldGet(f.clone()));
+                        }
+                        // stack: [obj, cur]
+                        match op {
+                            LogAssignOp::And => {
+                                self.emit(ByteInst::Dup);
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::FieldSetKeep(f.clone()));
+                                let jend = self.emit(ByteInst::Jump(u32::MAX));
+                                let falsy_at = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(falsy_at);
+                                // falsy land: [obj, cur] -> Swap, Pop -> [cur]
+                                self.emit(ByteInst::Swap);
+                                self.emit(ByteInst::Pop);
+                                let end = self.code.len() as u32;
+                                self.code[jend] = ByteInst::Jump(end);
+                            }
+                            LogAssignOp::Or | LogAssignOp::Nullish => {
+                                self.emit(ByteInst::Dup);
+                                let (jf_idx, store_at_placeholder) = match op {
+                                    LogAssignOp::Or => {
+                                        let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                        (jf, true)
+                                    }
+                                    _ => {
+                                        let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                                        (jf, true)
+                                    }
+                                };
+                                let _ = store_at_placeholder;
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                if matches!(op, LogAssignOp::Or) {
+                                    self.code[jf_idx] = ByteInst::JumpIfFalse(store_at);
+                                } else {
+                                    self.code[jf_idx] = ByteInst::JumpIfNullish(store_at);
+                                }
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::FieldSetKeep(f.clone()));
+                                let jend = self.emit(ByteInst::Jump(u32::MAX));
+                                let swap_at = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(swap_at);
+                                self.emit(ByteInst::Swap);
+                                self.emit(ByteInst::Pop);
+                                let end = self.code.len() as u32;
+                                self.code[jend] = ByteInst::Jump(end);
+                            }
+                        }
+                    }
+                    Expr::Index(obj, idx) => {
+                        let tmp_o = format!("__logtmp_o_{}", self.tmp_seq);
+                        self.tmp_seq += 1;
+                        let tmp_i = format!("__logtmp_i_{}", self.tmp_seq);
+                        self.tmp_seq += 1;
+                        self.expr(obj);
+                        let toi = self.local(&tmp_o);
+                        self.emit(ByteInst::StoreLocalDecl(toi));
+                        self.expr(idx);
+                        let tii = self.local(&tmp_i);
+                        self.emit(ByteInst::StoreLocalDecl(tii));
+                        self.emit(ByteInst::LoadLocal(toi));
+                        self.emit(ByteInst::LoadLocal(tii));
+                        self.emit(ByteInst::ArrayGet);
+                        match op {
+                            LogAssignOp::And => {
+                                self.emit(ByteInst::Dup);
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                self.emit(ByteInst::Pop);
+                                self.emit(ByteInst::LoadLocal(toi));
+                                self.emit(ByteInst::LoadLocal(tii));
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::ArraySetKeep);
+                                let end = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(end);
+                            }
+                            LogAssignOp::Or | LogAssignOp::Nullish => {
+                                self.emit(ByteInst::Dup);
+                                let jf = match op {
+                                    LogAssignOp::Or => self.emit(ByteInst::JumpIfFalse(u32::MAX)),
+                                    _ => self.emit(ByteInst::JumpIfNullish(u32::MAX)),
+                                };
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                self.code[jf] = if matches!(op, LogAssignOp::Or) {
+                                    ByteInst::JumpIfFalse(store_at)
+                                } else {
+                                    ByteInst::JumpIfNullish(store_at)
+                                };
+                                self.emit(ByteInst::Pop);
+                                self.emit(ByteInst::LoadLocal(toi));
+                                self.emit(ByteInst::LoadLocal(tii));
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::ArraySetKeep);
+                                let end = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(end);
+                            }
+                        }
+                    }
+                    other => {
+                        let _ = other;
+                        self.errors
+                            .push("D0: logical assignment target unsupported".into());
+                        self.emit(ByteInst::ConstVoid);
+                    }
+                }
             }
             Expr::AssignVal(target, value) => match &**target {
                 Expr::Ident(n) => {
@@ -1527,6 +1728,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             locals,
             cell_names,
             global_index: global_index.clone(),
+            tmp_seq: 0,
             declared,
             loops: Vec::new(),
             pending_labels: Vec::new(),
@@ -1631,6 +1833,11 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             }
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
             Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
+            Expr::Typeof(e) => walk_expr(e, bound, free, fn_index),
+            Expr::LogicalAssign { target, value, .. } => {
+                walk_expr(target, bound, free, fn_index);
+                walk_expr(value, bound, free, fn_index);
+            }
             Expr::AssignVal(t, v) => {
                 walk_expr(t, bound, free, fn_index);
                 walk_expr(v, bound, free, fn_index);
@@ -1814,6 +2021,11 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
             Expr::Delete(e) => walk_expr(e, acc, fn_index),
+            Expr::Typeof(e) => walk_expr(e, acc, fn_index),
+            Expr::LogicalAssign { target, value, .. } => {
+                walk_expr(target, acc, fn_index);
+                walk_expr(value, acc, fn_index);
+            }
             Expr::AssignVal(t, v) => {
                 walk_expr(t, acc, fn_index);
                 walk_expr(v, acc, fn_index);
@@ -2266,6 +2478,7 @@ fn dyn_eq(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Void, Value::Void) => true,
+        (Value::Null, Value::Null) => true,
         (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
         (
             Value::Obj {
@@ -2328,6 +2541,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
                 (Value::Str(a), Value::Str(b)) => a == b,
                 (Value::Bool(a), Value::Bool(b)) => a == b,
                 (Value::Void, Value::Void) => true,
+                (Value::Null, Value::Null) => true,
                 (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
                 (
                     Value::Obj {
@@ -2529,6 +2743,7 @@ impl<'m> DynVm<'m> {
             return Err("TypeError: converting circular structure to JSON".into());
         }
         Ok(match v {
+            Value::Null => Some("null".to_string()),
             Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) => None,
             Value::Num(n) => {
                 if n.is_finite() {
@@ -2607,7 +2822,7 @@ impl<'m> DynVm<'m> {
             Json::Num(n) => Value::Num(*n),
             Json::Bool(b) => Value::Bool(*b),
             Json::Str(s) => Value::Str(s.clone()),
-            Json::Void => Value::Void,
+            Json::Void => Value::Null,
             Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(tsn_interp::ArrVal::new(
                 a.iter().map(|e| self.dyn_json_to_value(e)).collect(),
             )))),
@@ -2904,6 +3119,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::ConstBool(b) => stack.push(Value::Bool(b)),
                 ByteInst::ConstStr(s) => stack.push(Value::Str(s)),
                 ByteInst::ConstVoid => stack.push(Value::Void),
+                ByteInst::ConstNull => stack.push(Value::Null),
                 ByteInst::LoadLocal(i) => {
                     let v = locals
                         .get(i as usize)
@@ -2924,6 +3140,40 @@ impl<'m> DynVm<'m> {
                         );
                     }
                     stack.push(v);
+                }
+                ByteInst::Swap => {
+                    let n = stack.len();
+                    if n < 2 {
+                        return Err("D0 stack underflow".into());
+                    }
+                    stack.swap(n - 2, n - 1);
+                }
+                ByteInst::JumpIfNullish(target) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(v, Value::Void | Value::Tdz | Value::Null) {
+                        pc = target as usize;
+                    }
+                }
+                ByteInst::Typeof => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let s = match &v {
+                        Value::Cell(c) => match &*c.borrow() {
+                            Value::Num(_) => "number",
+                            Value::Bool(_) => "boolean",
+                            Value::Str(_) => "string",
+                            Value::Fn(_) => "function",
+                            Value::Void | Value::Tdz => "undefined",
+                            Value::Null => "object",
+                            _ => "object",
+                        },
+                        Value::Num(_) => "number",
+                        Value::Bool(_) => "boolean",
+                        Value::Str(_) => "string",
+                        Value::Fn(_) => "function",
+                        Value::Void | Value::Tdz => "undefined",
+                        _ => "object",
+                    };
+                    stack.push(Value::Str(s.to_string()));
                 }
                 ByteInst::JumpIfUndefined(target) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
