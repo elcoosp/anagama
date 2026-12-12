@@ -611,25 +611,53 @@ fn lower_inst(
                 (B::Rem, _) => op::REM_F,
                 (B::Pow, _) => op::POW_F,
             };
-            // Bitwise on f64 operands: convert via TO_INT_F first.
-            let (lx, ly) = if matches!(
+            // JS bitwise/shift semantics (Batch EL): operands are
+            // ToInt32'd (ToUint32 for >>>), results are int32.
+            // i64-domain ops alone mis-handle negatives and overflow
+            // (-1 >>> 33 printed 2^63 instead of 2147483647).
+            let bitwise = matches!(
                 bop,
                 B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr
-            ) && xt == LTy::F64
-            {
-                let cx = dst_lid_noins(em, idmap, tymap, LTy::I64);
-                let cy = dst_lid_noins(em, idmap, tymap, LTy::I64);
-                // emit conversions with fresh dsts not in idmap
-                let vx = em.alloc_id();
-                em.blocks[em.cur]
-                    .insts
-                    .push(Inst::new(op::TO_INT_F, LTy::I64, vx, lx, 0, 0, 0, 0));
-                let vy = em.alloc_id();
-                em.blocks[em.cur]
-                    .insts
-                    .push(Inst::new(op::TO_INT_F, LTy::I64, vy, ly, 0, 0, 0, 0));
-                let _ = (cx, cy);
-                (vx, vy)
+            );
+            let (lx, ly) = if bitwise {
+                // f64 -> i64 truncation first when needed.
+                let to_i = |em: &mut LirEmitter, v: u32, ty: LTy| -> u32 {
+                    if ty == LTy::F64 {
+                        let d = em.alloc_id();
+                        em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, v, 0, 0, 0, 0));
+                        d
+                    } else {
+                        v
+                    }
+                };
+                let yt = tymap.get(&ly).copied().unwrap_or(LTy::F64);
+                let x0 = to_i(em, lx, xt);
+                let y0 = to_i(em, ly, yt);
+                // wrap32: sign-extend low 32 (x<<32; x>>32 arithmetic).
+                let wrap32 = |em: &mut LirEmitter, v: u32| -> u32 {
+                    let c32 = em.const_int(32).plain().0;
+                    let sh = em.alloc_id();
+                    em.emit(Inst::new(op::SHL_I, LTy::I64, sh, v, c32, 0, 0, 0));
+                    let r = em.alloc_id();
+                    em.emit(Inst::new(op::SHR_I, LTy::I64, r, sh, c32, 0, 0, 0));
+                    r
+                };
+                // zext32: zero-extend low 32 (for >>> left operand).
+                let zext32 = |em: &mut LirEmitter, v: u32| -> u32 {
+                    let c32 = em.const_int(32).plain().0;
+                    let sh = em.alloc_id();
+                    em.emit(Inst::new(op::SHL_I, LTy::I64, sh, v, c32, 0, 0, 0));
+                    let r = em.alloc_id();
+                    em.emit(Inst::new(op::USHR_I, LTy::I64, r, sh, c32, 0, 0, 0));
+                    r
+                };
+                let x32 = if matches!(bop, B::UShr) {
+                    zext32(em, x0)
+                } else {
+                    wrap32(em, x0)
+                };
+                let y32 = wrap32(em, y0);
+                (x32, y32)
             } else {
                 (lx, ly)
             };
@@ -663,6 +691,18 @@ fn lower_inst(
                 // downstream arithmetic/returns see F64 (found by test262 skeleton).
                 let tmp = em.alloc_id();
                 em.emit(Inst::new(opcode, LTy::I64, tmp, lx, ly, 0, 0, 0));
+                // Shl/Shr/Bit* results must be int32 again (1<<31 is
+                // -2147483648 in JS); >>> already yields uint32.
+                let tmp = if matches!(bop, B::UShr) {
+                    tmp
+                } else {
+                    let c32 = em.const_int(32).plain().0;
+                    let sh = em.alloc_id();
+                    em.emit(Inst::new(op::SHL_I, LTy::I64, sh, tmp, c32, 0, 0, 0));
+                    let w = em.alloc_id();
+                    em.emit(Inst::new(op::SHR_I, LTy::I64, w, sh, c32, 0, 0, 0));
+                    w
+                };
                 em.emit(Inst::new(op::TO_NUM_I, LTy::F64, d, tmp, 0, 0, 0, 0));
                 if inst.dst.is_some() {
                     tymap.insert(d, LTy::F64);
@@ -1095,16 +1135,6 @@ fn lower_inst(
         }
     }
     Ok(())
-}
-
-fn dst_lid_noins(
-    em: &mut LirEmitter,
-    idmap: &mut HashMap<u32, u32>,
-    tymap: &mut HashMap<u32, LTy>,
-    ty: LTy,
-) -> u32 {
-    let _ = (em, idmap, tymap, ty);
-    NO_DST
 }
 
 pub fn cop_code(c: &tsn_tir::CmpOp) -> u32 {

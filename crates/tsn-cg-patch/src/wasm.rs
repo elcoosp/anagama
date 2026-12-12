@@ -2358,10 +2358,10 @@ mod wasm_bitwise_tests {
         let h = instance
             .get_typed_func::<f64, f64>(&mut store, "h")
             .unwrap();
-        assert_eq!(
-            h.call(&mut store, -7.0).unwrap(),
-            (((-7i64) as u64 >> 28) as i64) as f64
-        );
+        // JS >>> is ToUint32: (-7 >>> 28) = (4294967289 >>> 28) = 15.
+        // (Was pinned to i64 logical shift before Batch EL fixed
+        // the i32 semantics.)
+        assert_eq!(h.call(&mut store, -7.0).unwrap(), 15.0);
         let m = instance
             .get_typed_func::<f64, f64>(&mut store, "m")
             .unwrap();

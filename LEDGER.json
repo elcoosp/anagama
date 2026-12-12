@@ -2750,6 +2750,36 @@
       "value": "Arr param call args pass through when seed kind matches; probe pass collects non-numeric sites (discarded on inference). head/total helpers verified vs D0 (8/42) on RefVm",
       "unit": "bool",
       "source": "test:d1_array_param_inference (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_obj_length_fix",
+      "value": "Sealed .length on objects reads the own length field (or undefined) instead of the array header; .length on any-typed values is an explicit Err (object vs array pointer indistinguishable). ObjectLit infers Any, so unannotated object literals Err on .length",
+      "unit": "bool",
+      "source": "test:obj-length-field-typed (annotated form) + sealed probe 2026-12-12"
+    },
+    {
+      "name": "sealed_bitwise_i32_semantics",
+      "value": "Sealed LIR bitwise/shift conversion now does JS ToInt32/ToUint32 (wrap32 via shl32/shr32, zext for >>>) with int32 results: -1>>>33 = 2147483647, 1<<31 = -2147483648 (was 2^63 / 2147483648)",
+      "unit": "bool",
+      "source": "tests:ushr-negative-typed, shift-overflow-typed (test262)"
+    },
+    {
+      "name": "d1_bitwise_i32_semantics",
+      "value": "D1 emit_binop mirrors JS ToInt32/ToUint32 wrapping (was i64-only; masking only). D1 suite 125 green",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/d1.rs emit_binop (Batch EL); lib suite"
+    },
+    {
+      "name": "sealed_ternary_branch_type_err",
+      "value": "Ternary with differing branch types Errs explicitly (join slot would hold one branch's representation; Clif verifier caught f64-into-i64, RefVm would accept silently). typeof now evaluates its operand before folding",
+      "unit": "bool",
+      "source": "test:sealed_mixed_ternary_err (test262); parity sweep 0 mismatches over 111 D0 cases"
+    },
+    {
+      "name": "sealed_d0_parity_sweep",
+      "value": "Scripted sweep of 111 D0 cases through sealed clif vs Node: 17 parity, 92 sealed-err-only, 0 mismatches (was 3 silent mismatches found pre-EL)",
+      "unit": "bool",
+      "source": "sweep script 2026-12-12 (target/release/tsn --tier clif vs node)"
     }
   ],
   "perf": {

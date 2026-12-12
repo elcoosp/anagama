@@ -167,6 +167,18 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let x: number = 5; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "obj-length-field-typed",
+        ts: "export function calc(): number { const o: {length: number} = {length: 42}; return o.length; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "ushr-negative-typed",
+        ts: "export function calc(): number { return -1 >>> 33; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "shift-overflow-typed",
+        ts: "export function calc(): number { return 1 << 31; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "shift-mask-typed",
         ts: "export function calc(): number { let x: number = 1; x <<= 33; return x; }\nconsole.log(calc());\n",
     },
@@ -270,6 +282,21 @@ fn sealed_null_err_and_logical_stmt() {
         "export function f(): number { let x: number = 0; x ||= 5; return x; }\nconsole.log(f());\n",
     );
     assert!(r.is_ok(), "sealed stmt logical assign compiles via desugar");
+}
+
+#[test]
+fn sealed_mixed_ternary_err() {
+    // Untagged ternary joins with differing branch types Err
+    // explicitly instead of misprinting one branch (Batch EL).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const x = 0 && true; return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "mixed-type && must Err");
+    let r = compile_source(
+        "export function f(): string { let s: string = \"ab\"; const t = true ? s : 1; return s; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "string/number ternary must Err");
 }
 
 #[test]

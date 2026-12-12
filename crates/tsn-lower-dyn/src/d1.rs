@@ -3126,8 +3126,22 @@ fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, St
         B::Rem => lo.fresh(op::REM_F, LTy::F64, x, y, 0, 0, 0),
         B::Pow => lo.fresh(op::POW_F, LTy::F64, x, y, 0, 0, 0),
         B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr => {
+            // JS semantics (Batch EL, mirroring the sealed LIR path):
+            // ToInt32 operands (ToUint32 for >>> left), int32 result.
             let xi = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
             let yi = lo.fresh(op::TO_INT_F, LTy::I64, y, 0, 0, 0, 0);
+            let c32 = lo.const_i(32);
+            let wrap32 = |lo: &mut FnLower, v: u32| -> u32 {
+                let sh = lo.fresh(op::SHL_I, LTy::I64, v, c32, 0, 0, 0);
+                lo.fresh(op::SHR_I, LTy::I64, sh, c32, 0, 0, 0)
+            };
+            let xi = if matches!(op, B::UShr) {
+                let sh = lo.fresh(op::SHL_I, LTy::I64, xi, c32, 0, 0, 0);
+                lo.fresh(op::USHR_I, LTy::I64, sh, c32, 0, 0, 0)
+            } else {
+                wrap32(lo, xi)
+            };
+            let yi = wrap32(lo, yi);
             // JS shift counts mask &31.
             let yi = if matches!(op, B::Shl | B::Shr | B::UShr) {
                 let c31 = lo.const_i(31);
@@ -3144,6 +3158,11 @@ fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, St
                 _ => op::USHR_I,
             };
             let t = lo.fresh(opcode, LTy::I64, xi, yi, 0, 0, 0);
+            let t = if matches!(op, B::UShr) {
+                t
+            } else {
+                wrap32(lo, t)
+            };
             lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0)
         }
         B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge => {

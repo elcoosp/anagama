@@ -312,7 +312,12 @@ impl<'a> FnLower<'a> {
             Expr::IncDec { name, .. } => env_get(env, name).map(|(t, _)| t).unwrap_or(Ty::Num),
             Expr::Member(o, f) => {
                 if f == "length" {
-                    return Ty::Num;
+                    // Arrays/strings: number. Objects: their own length
+                    // field type (or undefined). (Batch EL)
+                    return match self.infer(env, o) {
+                        Ty::Obj(sid) => self.sb.shape(sid).field_ty(f).unwrap_or(Ty::Void),
+                        _ => Ty::Num,
+                    };
                 }
                 match self.infer(env, o) {
                     Ty::Obj(sid) => self.sb.shape(sid).field_ty(f).unwrap_or(Ty::Any),
@@ -416,31 +421,36 @@ impl<'a> FnLower<'a> {
             Expr::LogicalAssign { .. } => {
                 Err("logical assignment expressions unsupported in sealed tier (D0 only)".into())
             }
-            Expr::Typeof(inner) => match self.infer(env, inner) {
-                Ty::Num => Ok(self.emit(Op::ConstStr("number".into()), true)),
-                Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
-                Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
-                Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
-                Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
-                Ty::Null => Ok(self.emit(Op::ConstStr("object".into()), true)),
-                Ty::Union(ms)
-                    if ms
-                        .iter()
-                        .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null)) =>
-                {
-                    Ok(self.emit(Op::ConstStr("object".into()), true))
+            Expr::Typeof(inner) => {
+                // JS evaluates the operand; keep its effects even
+                // though the type is folded statically.
+                let _ = self.lower_expr(env, inner, None)?;
+                match self.infer(env, inner) {
+                    Ty::Num => Ok(self.emit(Op::ConstStr("number".into()), true)),
+                    Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
+                    Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
+                    Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
+                    Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
+                    Ty::Null => Ok(self.emit(Op::ConstStr("object".into()), true)),
+                    Ty::Union(ms)
+                        if ms
+                            .iter()
+                            .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null)) =>
+                    {
+                        Ok(self.emit(Op::ConstStr("object".into()), true))
+                    }
+                    Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Num) => {
+                        Ok(self.emit(Op::ConstStr("number".into()), true))
+                    }
+                    Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Str) => {
+                        Ok(self.emit(Op::ConstStr("string".into()), true))
+                    }
+                    Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Bool) => {
+                        Ok(self.emit(Op::ConstStr("boolean".into()), true))
+                    }
+                    other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
                 }
-                Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Num) => {
-                    Ok(self.emit(Op::ConstStr("number".into()), true))
-                }
-                Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Str) => {
-                    Ok(self.emit(Op::ConstStr("string".into()), true))
-                }
-                Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Bool) => {
-                    Ok(self.emit(Op::ConstStr("boolean".into()), true))
-                }
-                other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
-            },
+            }
             Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
             Expr::FnExpr { .. } => {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
@@ -449,9 +459,31 @@ impl<'a> FnLower<'a> {
             Expr::Call(callee, args) => self.lower_call(env, callee, args),
             Expr::Member(obj, field) => {
                 if field == "length" {
+                    // JS: arrays/strings have length; objects read their
+                    // own length property (or undefined) — never the
+                    // array header of an object pointer (Batch EL fix).
                     let oty = self.infer(env, obj);
+                    if let Ty::Obj(sid) = oty {
+                        let ov = self.lower_expr(env, obj, None)?;
+                        return match self.sb.shape(sid).offset("length") {
+                            Some(off) => Ok(self.emit(
+                                Op::FieldGet {
+                                    obj: ov,
+                                    shape: sid,
+                                    offset: off as u32,
+                                },
+                                true,
+                            )),
+                            None => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
+                        };
+                    }
+                    if matches!(oty, Ty::Any) {
+                        return Err(
+                            "field access .length on any-typed value unsupported (object vs array pointer indistinguishable)"
+                                .into(),
+                        );
+                    }
                     let ov = self.lower_expr(env, obj, None)?;
-                    let _ = oty;
                     return Ok(self.emit(Op::ArrayLen(ov), true));
                 }
                 let oty = self.infer(env, obj);
@@ -735,6 +767,18 @@ impl<'a> FnLower<'a> {
         self.cur = then_b;
         let mut env_t = pre.clone();
         let rt = self.infer(&pre, t);
+        let rf = self.infer(&pre, f);
+        // Untagged ternary join: param typed as one branch while the
+        // other branch stores a different representation (e.g.
+        // `0 && true`: f64 into an i64 join slot). RefVm would accept
+        // the bits silently; Clif's verifier catches it. Explicit Err
+        // for all differing branch types (Batch EL) — null/undefined
+        // optional patterns included until a tagged join exists.
+        if rt != rf {
+            return Err(format!(
+                "ternary branches have different types ({rt:?} vs {rf:?}) (no runtime tags)"
+            ));
+        }
         let vt = self.lower_expr(&mut env_t, t, expected)?;
         let then_end = self.cur;
         self.cur = else_b;
