@@ -1280,6 +1280,24 @@
       "value": "closure programs (nested FnDecl) are explicit D1 lowering Errs, pinned by test",
       "unit": "bool",
       "source": "test:d1_closure_program_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "loop_body_iteration_cells",
+      "value": "loop-body-declared captured locals get a fresh cell per iteration (ByteInst::ReboxLocal emitted at While/For body entry); verified vs Node (0*100+10*10+20=120)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-loop-body-cells"
+    },
+    {
+      "name": "scope_divergences_pinned",
+      "value": "PINNED DIVERGENCES: D0 locals are function-flat \u2014 block shadowing writes outer slot (prints 2 vs Node 1); loop-variable capture shares one cell (prints 9 vs Node 3). Scope-aware locals deferred (cross-cutting rename)",
+      "unit": "bool",
+      "source": "test:d0_scope_divergences_pinned (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_cell_eval",
+      "value": "cell locals need no D1 support: cells only arise from nested-closure captures, and such programs already Err in D1 at MakeClosure (LoadCell also unsupported) \u2014 pinned by d1_closure_program_err",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch BE row 148"
     }
   ],
   "perf": {

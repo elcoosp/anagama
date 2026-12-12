@@ -65,6 +65,9 @@ pub enum ByteInst {
     ToString,
     /// Push the cell itself (for closure capture of a cell local).
     LoadCell(u32),
+    /// Replace locals[i] with a fresh cell (per-iteration loop-body
+    /// bindings: closures from prior iterations keep their cell).
+    ReboxLocal(u32),
     /// Patch locals[target]'s closure capture[capture] to
     /// locals[value_local] (FnDecl self/mutual recursion after
     /// hoisted creation).
@@ -499,6 +502,25 @@ impl Lower {
             }
         }
     }
+    /// Emit per-iteration re-boxing for cell locals declared
+    /// directly in a loop body (JS let/const-per-iteration for
+    /// body bindings; the loop variable itself stays shared —
+    /// pinned divergence, see STATUS Batch BE).
+    fn rebox_body_declared(&mut self, body: &[Stmt]) {
+        for s in body {
+            let declared = match &s.kind {
+                StmtKind::VarDecl { name, .. } => Some(name),
+                StmtKind::FnDecl { name, .. } => Some(name),
+                _ => None,
+            };
+            if let Some(name) = declared
+                && self.cell_names.contains(name)
+            {
+                let i = self.local(name);
+                self.emit(ByteInst::ReboxLocal(i));
+            }
+        }
+    }
     fn stmts(&mut self, ss: &[Stmt]) {
         // Hoist direct nested function declarations to block entry
         // (JS semantics): emit closure creation + store for each
@@ -617,6 +639,7 @@ impl Lower {
                 });
                 self.expr(cond);
                 let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.rebox_body_declared(body);
                 self.stmts(body);
                 self.emit(ByteInst::Jump(start as u32));
                 let end = self.code.len() as u32;
@@ -647,6 +670,7 @@ impl Lower {
                 });
                 self.expr(cond);
                 let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.rebox_body_declared(body);
                 self.stmts(body);
                 let cont_target = self.code.len();
                 self.stmt(update);
@@ -1647,6 +1671,12 @@ impl<'m> DynVm<'m> {
                         Value::Cell(_) => stack.push(v),
                         other => stack.push(Value::Cell(Rc::new(RefCell::new(other)))),
                     }
+                }
+                ByteInst::ReboxLocal(i) => {
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    *slot = Value::Cell(Rc::new(RefCell::new(Value::Void)));
                 }
                 ByteInst::StoreLocal(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;

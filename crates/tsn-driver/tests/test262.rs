@@ -424,6 +424,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function make() {\n  let n = 0;\n  function inc() { n = n + 1; return n; }\n  return inc;\n}\nconst c = make();\nconsole.log(c());\nconsole.log(c());\n",
     ),
     (
+        "d0-loop-body-cells",
+        "function outer() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    let j = i * 10;\n    function g() { return j; }\n    fs.push(g);\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
