@@ -942,17 +942,43 @@ fn lower_inst(
         T::Print { value, newline } => {
             let lv = a(idmap, *value);
             let vt = tymap.get(&lv).copied().unwrap_or(LTy::F64);
-            let arr_kind_code = match tir_ty.get(&lv) {
-                Some(tsn_tir::Ty::Arr(elem)) => match &**elem {
-                    tsn_tir::Ty::Num | tsn_tir::Ty::Any => Some(0u32),
-                    tsn_tir::Ty::Bool => Some(1),
-                    tsn_tir::Ty::Str => Some(2),
-                    tsn_tir::Ty::Obj(_) => Some(3),
-                    // Nested arrays: recorded PRINT_STR approximation
-                    // (no recursive display op yet).
+            // Kind-chain encoding for PRINT_ARR aux: 3 bits per nesting
+            // level, level 0 = outermost element kind
+            // (0 num, 1 bool, 2 str, 3 obj, 4 array). Single-level codes
+            // 0..3 are the depth-1 special case.
+            let arr_kind_code = {
+                // aux digits are per-level ELEMENT kinds (3 bits each):
+                // Arr(Num) -> 0, Arr(Arr(Str)) -> 4 | (2 << 3) = 20.
+                fn digit(ty: &tsn_tir::Ty) -> Option<u32> {
+                    match ty {
+                        tsn_tir::Ty::Num | tsn_tir::Ty::Any => Some(0),
+                        tsn_tir::Ty::Bool => Some(1),
+                        tsn_tir::Ty::Str => Some(2),
+                        tsn_tir::Ty::Obj(_) => Some(3),
+                        tsn_tir::Ty::Arr(_) => Some(4),
+                        _ => None,
+                    }
+                }
+                fn chain_code(ty: &tsn_tir::Ty, depth: u32) -> Option<u32> {
+                    if depth > 10 {
+                        return None;
+                    }
+                    match ty {
+                        tsn_tir::Ty::Arr(elem) => {
+                            let rest = if matches!(&**elem, tsn_tir::Ty::Arr(_)) {
+                                chain_code(elem, depth + 1)?
+                            } else {
+                                0
+                            };
+                            Some(digit(elem)? | (rest << 3))
+                        }
+                        _ => None,
+                    }
+                }
+                match tir_ty.get(&lv) {
+                    Some(ty @ tsn_tir::Ty::Arr(_)) => chain_code(ty, 0),
                     _ => None,
-                },
-                _ => None,
+                }
             };
             let opcode = if matches!(tir_ty.get(&lv), Some(tsn_tir::Ty::Obj(_))) {
                 // Object values print via PRINT_OBJ on every backend
@@ -1616,25 +1642,31 @@ impl<'m> RefVm<'m> {
             }
             op::PRINT_OBJ => self.push_out("[object Object]"),
             op::PRINT_ARR => {
-                let s = match self.heap.get(&get(vals, inst.a)) {
-                    Some(HeapObj::Arr(a)) => a[1..]
-                        .iter()
-                        .map(|v| match inst.aux {
-                            1 => {
-                                if *v != 0 {
-                                    "true".to_string()
-                                } else {
-                                    "false".to_string()
+                fn fmt_arr(vm: &RefVm, id: i64, aux: u32) -> String {
+                    let kind = aux & 7;
+                    let rest = aux >> 3;
+                    match vm.heap.get(&id) {
+                        Some(HeapObj::Arr(a)) => a[1..]
+                            .iter()
+                            .map(|v| match kind {
+                                4 => fmt_arr(vm, *v, rest),
+                                1 => {
+                                    if *v != 0 {
+                                        "true".to_string()
+                                    } else {
+                                        "false".to_string()
+                                    }
                                 }
-                            }
-                            2 => self.str_of(*v),
-                            3 => "[object Object]".to_string(),
-                            _ => fmt_num(frombits(*v)),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    _ => String::new(),
-                };
+                                2 => vm.str_of(*v),
+                                3 => "[object Object]".to_string(),
+                                _ => fmt_num(frombits(*v)),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        _ => String::new(),
+                    }
+                }
+                let s = fmt_arr(self, get(vals, inst.a), inst.aux);
                 self.push_out(&s);
             }
             op::JSON_DECODE_INTO => {
@@ -1846,6 +1878,18 @@ mod tests {
         let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines0, lines1, "\n{}", lir.to_text());
         assert_eq!(lines1[0], "10,20,30");
+        // Nested arrays print JS-style (flattened by commas).
+        let src2 = "const a: number[][] = [[1, 2], [3, 4]];\nconsole.log(a);\nconst s: string[][] = [[\"a\", \"b\"], [\"c\"]];\nconsole.log(s);\n";
+        let out2 = tsn_syntax::parse_source(src2);
+        let resolved2 = tsn_types::from_syntax(&out2.module, "test");
+        let tir2 = tsn_lower::lower_module(&out2.module, &resolved2).unwrap();
+        let lir2 = lower_module(&tir2).unwrap();
+        let (_v2, lines02) = tsn_interp::run_entry(&tir2, "main").unwrap();
+        let mut vm2 = RefVm::new(&lir2);
+        vm2.call("main", &[]).unwrap();
+        let lines12: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines02, lines12, "\n{}", lir2.to_text());
+        assert_eq!(lines12, vec!["1,2,3,4".to_string(), "a,b,c".to_string()]);
     }
 
     #[test]

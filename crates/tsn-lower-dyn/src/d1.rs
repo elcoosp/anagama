@@ -1297,6 +1297,23 @@ mod tests {
     }
 
     #[test]
+    fn d1_rejects_arr_methods() {
+        // ArrCall (push/pop/join/indexOf/concat/flat) is D0-only in v0:
+        // CG array layout is exact-size (push would need realloc, which
+        // breaks aliasing through locals; see STATUS Batch X NO-GO).
+        for src in [
+            "function f() { const a = [1, 2]; a.push(3); }\n",
+            "function f() { const a = [1, 2]; console.log(a.pop()); }\n",
+            "function f() { const a = [1, 2]; console.log(a.join(\"-\")); }\n",
+            "function f() { const a = [1, 2]; console.log(a.indexOf(2)); }\n",
+        ] {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            assert!(lower_dyn_to_lir(&dynm).is_err(), "{src}");
+        }
+    }
+
+    #[test]
     fn d1_rejects_str_methods() {
         // StrCall lowers, but returning its Str result is still an Err.
         let out = tsn_syntax::parse_source(

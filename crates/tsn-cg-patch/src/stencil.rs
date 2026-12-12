@@ -1191,7 +1191,7 @@ mod tests {
             tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
         );
         let m = lir(
-            "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\n",
+            "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\nconst n: number[][] = [[1, 2], [3, 4]];\nconsole.log(n);\n",
         );
         let captured = tsn_cg_clif::host::capture_prints();
         let mut c = PatchBackend.compile(&m).unwrap();
@@ -1200,6 +1200,10 @@ mod tests {
         let out = captured.lock().unwrap().clone();
         assert!(out.contains("10,20,30"), "num array print missing: {out:?}");
         assert!(out.contains("hi,yo"), "str array print missing: {out:?}");
+        assert!(
+            out.contains("1,2,3,4"),
+            "nested array print missing: {out:?}"
+        );
     }
     #[test]
     fn print_obj_stencil() {

@@ -1709,7 +1709,7 @@ mod wasm_array_tests {
 
     #[test]
     fn print_arr_under_wasmtime() {
-        let src = "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\n";
+        let src = "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\nconst n: number[][] = [[1, 2], [3, 4]];\nconsole.log(n);\n";
         let out = tsn_syntax::parse_source(src);
         let resolved = tsn_types::from_syntax(&out.module, "test");
         let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
@@ -1758,24 +1758,41 @@ mod wasm_array_tests {
                                     String::from_utf8_lossy(&data[off + 8..off + 8 + l])
                                         .into_owned()
                                 };
-                                let parts: Vec<String> = (0..len)
-                                    .map(|i| {
-                                        let v = rd(ptr as usize + 8 + i * 8);
-                                        match kind {
-                                            1 => {
-                                                if v != 0 {
-                                                    "true".into()
-                                                } else {
-                                                    "false".into()
+                                fn fmt_arr(data: &[u8], ptr: usize, kind: i64) -> String {
+                                    let rd = |off: usize| -> i64 {
+                                        i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+                                    };
+                                    let len = rd(ptr) as usize;
+                                    let level = kind & 7;
+                                    let rest = kind >> 3;
+                                    (0..len)
+                                        .map(|i| {
+                                            let v = rd(ptr + 8 + i * 8);
+                                            match level {
+                                                4 => fmt_arr(data, v as usize, rest),
+                                                1 => {
+                                                    if v != 0 {
+                                                        "true".to_string()
+                                                    } else {
+                                                        "false".to_string()
+                                                    }
                                                 }
+                                                2 => {
+                                                    let l = rd(v as usize) as usize;
+                                                    String::from_utf8_lossy(
+                                                        &data[v as usize + 8..v as usize + 8 + l],
+                                                    )
+                                                    .into_owned()
+                                                }
+                                                3 => "[object Object]".to_string(),
+                                                _ => tsn_lir::fmt_num(f64::from_bits(v as u64)),
                                             }
-                                            2 => read_str(v as usize),
-                                            3 => "[object Object]".to_string(),
-                                            _ => tsn_lir::fmt_num(f64::from_bits(v as u64)),
-                                        }
-                                    })
-                                    .collect();
-                                p2.lock().unwrap().push_str(&parts.join(","));
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                }
+                                let parts = fmt_arr(data, ptr as usize, kind);
+                                p2.lock().unwrap().push_str(&parts);
                             },
                         )
                         .unwrap();
@@ -1811,7 +1828,10 @@ mod wasm_array_tests {
             .get_typed_func::<(), ()>(&mut store, "main")
             .unwrap();
         main.call(&mut store, ()).unwrap();
-        assert_eq!(printed.lock().unwrap().as_str(), "10,20,30\nhi,yo\n");
+        assert_eq!(
+            printed.lock().unwrap().as_str(),
+            "10,20,30\nhi,yo\n1,2,3,4\n"
+        );
     }
 }
 

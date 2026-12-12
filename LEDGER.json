@@ -692,6 +692,24 @@
       "value": "Design recorded, not implemented: pointer-table ABI mirroring Clif host, emitter data segments + 2 emit arms; JSON ops remain explicit Errs in wasm emitter",
       "unit": "bool",
       "source": "docs/json-wasm-abi.md"
+    },
+    {
+      "name": "nested_print_arr",
+      "value": "Nested arrays print JS-style (recursive kind-chain aux encoding) on RefVm/Cranelift/stencil/wasm; single-level codes unchanged",
+      "unit": "bool",
+      "source": "tests: print_arr_matches_t0 (tsn-lir), print_arr_stencil, print_arr_under_wasmtime (tsn-cg-patch)"
+    },
+    {
+      "name": "d1_arrcall_no_go",
+      "value": "NO-GO: D1 push/pop/join/indexOf/concat/flat are explicit Errs (exact-size CG layout: push needs realloc breaking aliasing; header writes need new ops)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_rejects_arr_methods"
+    },
+    {
+      "name": "checked_get_call_bridge_design",
+      "value": "Design recorded, not implemented: ArrIdx-as-arg via flag split materializing elem-or-NaN (lowering-only slice, no new ops)",
+      "unit": "bool",
+      "source": "docs/checked-get-call-bridge.md"
     }
   ],
   "perf": {

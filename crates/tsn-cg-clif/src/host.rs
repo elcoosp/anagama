@@ -193,27 +193,36 @@ pub extern "C" fn tsn_print_arr(ptr: i64, kind: i64) {
         emit_print("");
         return;
     }
-    let slots = unsafe {
-        let p = ptr as *const i64;
-        let len = *p as usize;
-        std::slice::from_raw_parts(p.add(1), len)
-    };
-    let parts: Vec<String> = slots
-        .iter()
-        .map(|v| match kind {
-            1 => {
-                if *v != 0 {
-                    "true".to_string()
-                } else {
-                    "false".to_string()
+    fn fmt_arr(ptr: i64, kind: i64) -> String {
+        if ptr == 0 {
+            return String::new();
+        }
+        let slots: &[i64] = unsafe {
+            let p = ptr as *const i64;
+            let len = *p as usize;
+            std::slice::from_raw_parts(p.add(1), len)
+        };
+        let level = (kind & 7) as u32;
+        let rest = kind >> 3;
+        slots
+            .iter()
+            .map(|v| match level {
+                4 => fmt_arr(*v, rest),
+                1 => {
+                    if *v != 0 {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
                 }
-            }
-            2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
-            3 => "[object Object]".to_string(),
-            _ => tsn_lir::fmt_num(f64::from_bits(*v as u64)),
-        })
-        .collect();
-    emit_print(&parts.join(","));
+                2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
+                3 => "[object Object]".to_string(),
+                _ => tsn_lir::fmt_num(f64::from_bits(*v as u64)),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    emit_print(&fmt_arr(ptr, kind));
 }
 
 #[unsafe(no_mangle)]
