@@ -148,6 +148,7 @@ impl<'m> Emitter<'m> {
                         op::PRINT_NUM => needed.push("tsn_print_num".into()),
                         op::PRINT_BOOL => needed.push("tsn_print_bool".into()),
                         op::PRINT_OBJ => needed.push("tsn_print_obj".into()),
+                        op::PRINT_ARR => needed.push("tsn_print_arr".into()),
                         op::HOST_CALL => {
                             let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)
                                 .ok_or("bad intrinsic kind")?;
@@ -189,6 +190,7 @@ impl<'m> Emitter<'m> {
                 "tsn_print_num" => (vec![ValType::F64], vec![]),
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
                 "tsn_print_obj" => (vec![ValType::I32], vec![]),
+                "tsn_print_arr" => (vec![ValType::I32, ValType::I64], vec![]),
                 "tsn_now_ms" => (vec![], vec![ValType::I64]),
                 "tsn_random_f64" => (vec![], vec![ValType::F64]),
                 "tsn_print_str" => (vec![ValType::I32], vec![]),
@@ -770,6 +772,14 @@ impl<'m> Emitter<'m> {
                 }
             }
             op::NOP => {}
+            op::PRINT_ARR => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::I64Const(inst.aux as i64),
+                    Instruction::Call(self.import_map["tsn_print_arr"]),
+                ]);
+            }
             op::PRINT_OBJ => {
                 insts.extend([
                     get!(inst.a),
@@ -1695,6 +1705,113 @@ mod wasm_array_tests {
         let instance = linker.instantiate(&mut store, &module).unwrap();
         let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
         assert_eq!(f.call(&mut store, ()).unwrap(), 62.0);
+    }
+
+    #[test]
+    fn print_arr_under_wasmtime() {
+        let src = "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let mut linker = wasmtime::Linker::new(&engine);
+        for import in module.imports() {
+            let name = import.name().to_string();
+            match name.as_str() {
+                "tsn_alloc_arr" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, u32>, n: i32| -> i32 {
+                                let ptr = *caller.data();
+                                *caller.data_mut() += (n as u32) * 8 + 8;
+                                let mem =
+                                    caller.get_export("memory").unwrap().into_memory().unwrap();
+                                mem.write(&mut caller, ptr as usize, &(n as i64).to_le_bytes())
+                                    .unwrap();
+                                ptr as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_print_arr" => {
+                    let p2 = printed.clone();
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            move |mut caller: wasmtime::Caller<'_, u32>, ptr: i32, kind: i64| {
+                                let mem =
+                                    caller.get_export("memory").unwrap().into_memory().unwrap();
+                                let data = mem.data(&caller);
+                                let rd = |off: usize| -> i64 {
+                                    i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+                                };
+                                let len = rd(ptr as usize) as usize;
+                                let read_str = |off: usize| -> String {
+                                    let l = rd(off) as usize;
+                                    String::from_utf8_lossy(&data[off + 8..off + 8 + l])
+                                        .into_owned()
+                                };
+                                let parts: Vec<String> = (0..len)
+                                    .map(|i| {
+                                        let v = rd(ptr as usize + 8 + i * 8);
+                                        match kind {
+                                            1 => {
+                                                if v != 0 {
+                                                    "true".into()
+                                                } else {
+                                                    "false".into()
+                                                }
+                                            }
+                                            2 => read_str(v as usize),
+                                            3 => "[object Object]".to_string(),
+                                            _ => tsn_lir::fmt_num(f64::from_bits(v as u64)),
+                                        }
+                                    })
+                                    .collect();
+                                p2.lock().unwrap().push_str(&parts.join(","));
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_print_str" => {
+                    let p3 = printed.clone();
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            move |mut caller: wasmtime::Caller<'_, u32>, ptr: i32| {
+                                let mem =
+                                    caller.get_export("memory").unwrap().into_memory().unwrap();
+                                let data = mem.data(&caller);
+                                let len = i64::from_le_bytes(
+                                    data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                                ) as usize;
+                                let s = String::from_utf8_lossy(
+                                    &data[ptr as usize + 8..ptr as usize + 8 + len],
+                                )
+                                .into_owned();
+                                p3.lock().unwrap().push_str(&s);
+                            },
+                        )
+                        .unwrap();
+                }
+                other => panic!("unexpected import {other}"),
+            }
+        }
+        let mut store = wasmtime::Store::new(&engine, 8192u32);
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let main = instance
+            .get_typed_func::<(), ()>(&mut store, "main")
+            .unwrap();
+        main.call(&mut store, ()).unwrap();
+        assert_eq!(printed.lock().unwrap().as_str(), "10,20,30\nhi,yo\n");
     }
 }
 

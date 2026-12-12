@@ -183,6 +183,39 @@ pub extern "C" fn tsn_print_bool(v: i64) {
     emit_print(if v != 0 { "true" } else { "false" });
 }
 
+/// JS Array#toString for homogeneous scalar-element arrays (kind codes
+/// match LIR PRINT_ARR aux: 0 num, 1 bool, 2 str, 3 obj). Array layout:
+/// [len i64][slots...]. Nested arrays are excluded by the LIR Print
+/// selection (recorded approximation on CG tiers).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_print_arr(ptr: i64, kind: i64) {
+    if ptr == 0 {
+        emit_print("");
+        return;
+    }
+    let slots = unsafe {
+        let p = ptr as *const i64;
+        let len = *p as usize;
+        std::slice::from_raw_parts(p.add(1), len)
+    };
+    let parts: Vec<String> = slots
+        .iter()
+        .map(|v| match kind {
+            1 => {
+                if *v != 0 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
+            3 => "[object Object]".to_string(),
+            _ => tsn_lir::fmt_num(f64::from_bits(*v as u64)),
+        })
+        .collect();
+    emit_print(&parts.join(","));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsn_print_obj(_ptr: i64) {
     emit_print("[object Object]");

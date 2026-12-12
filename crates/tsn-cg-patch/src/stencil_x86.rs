@@ -164,6 +164,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             }
         }
         op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 7 + 10 + 3 + 2,
+        op::PRINT_ARR => 7 + 5 + 10 + 3 + 2,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 7 + 10 + 3 + 2 + 7,
         op::STR_INCLUDES => 7 + 7 + 10 + 3 + 2 + 7,
@@ -258,6 +259,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_print_num",
         "tsn_print_bool",
         "tsn_print_obj",
+        "tsn_print_arr",
         "tsn_print_str",
         "tsn_alloc_arr",
         "tsn_alloc_obj",
@@ -305,6 +307,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::PRINT_OBJ => {
                 needed.insert("tsn_print_obj");
+            }
+            op::PRINT_ARR => {
+                needed.insert("tsn_print_arr");
             }
             op::ALLOC_ARR => {
                 needed.insert("tsn_alloc_arr");
@@ -759,6 +764,13 @@ fn emit_inst(
         op::PRINT_NUM => {
             put!(&load_xmm(0, inst.a));
             host_call!("tsn_print_num");
+        }
+        op::PRINT_ARR => {
+            put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
+            put!(&[0xBE]); // mov esi, imm32 (kind code)
+            out[*cur..*cur + 4].copy_from_slice(&(inst.aux as i32).to_le_bytes());
+            *cur += 4;
+            host_call!("tsn_print_arr");
         }
         op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => {
             put!(&load_reg(7, inst.a)); // rdi = arg

@@ -171,6 +171,10 @@ fn main() -> ExitCode {
                             tsn_cg_clif::host::tsn_print_obj as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_print_arr",
+                            tsn_cg_clif::host::tsn_print_arr as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_alloc_arr",
                             tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
                         );

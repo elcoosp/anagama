@@ -22,7 +22,7 @@
 //! block — in-range loads the element, out-of-range sets a flag — and
 //! the ArrIdx result may only flow to Print (in-range value or
 //! "undefined "). Any other use (arithmetic, store, call, return) is
-//! an explicit Err. Printing an array itself is Err too.
+//! an explicit Err. Whole-array prints use PRINT_ARR (kind-coded).
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 
@@ -697,9 +697,20 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                     ));
                                 }
                                 Kind::ArrNum | Kind::ArrBool | Kind::ArrStr => {
-                                    return Err(format!(
-                                        "D1 v0: printing an array unsupported in {}",
-                                        f.name
+                                    let aux = match k {
+                                        Kind::ArrBool => 1,
+                                        Kind::ArrStr => 2,
+                                        _ => 0,
+                                    };
+                                    lo.emit(LInst::new(
+                                        op::PRINT_ARR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        v,
+                                        0,
+                                        0,
+                                        0,
+                                        aux,
                                     ));
                                 }
                                 Kind::ArrIdx => {
@@ -1033,6 +1044,7 @@ mod tests {
                 h::tsn_str_includes as *const () as usize,
             ),
             ("tsn_str_slice", h::tsn_str_slice as *const () as usize),
+            ("tsn_print_arr", h::tsn_print_arr as *const () as usize),
         ] {
             tsn_cg_patch::register_host(name, addr);
         }
@@ -1419,6 +1431,75 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "a0f\na1t\na9f\ns0f\ns1t\n"
         );
+    }
+
+    #[test]
+    fn d1_print_array() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const a = [10, 20, 30]; console.log(a); const s = [\"hi\", \"yo\"]; console.log(s); const b = [true, false]; console.log(b); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "10,20,30\nhi,yo\ntrue,false\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "10,20,30\nhi,yo\ntrue,false\n"
+        );
+    }
+
+    #[test]
+    fn d1_checked_get_while() {
+        use tsn_cg::Backend as _;
+        // ArrIdx condition in a loop head: splits inside the head range,
+        // back-edge jumps must still land on the head leader block.
+        let src = "function f() { const a = [10, 20, 0, 30]; let i = 0; while (a[i]) { console.log(a[i]); i = i + 1; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        let _ = d0.call("f", &[]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["10".to_string(), "20".to_string()]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
     }
 
     #[test]

@@ -83,6 +83,8 @@ pub mod op {
     pub const PRINT_STR: u8 = 91;
     pub const PRINT_BOOL: u8 = 92;
     pub const PRINT_OBJ: u8 = 93;
+    /// Print an array (aux = element-kind code: 0 num, 1 bool, 2 str, 3 obj).
+    pub const PRINT_ARR: u8 = 94;
     pub const JSON_PARSE: u8 = 100;
     pub const JSON_DECODE_INTO: u8 = 101;
     pub const HOST_CALL: u8 = 102;
@@ -535,6 +537,7 @@ fn lower_inst(
             if let Some(tid) = inst.dst {
                 idmap.insert(tid, managed.id());
                 tymap.insert(managed.id(), LTy::F64);
+                tir_ty.insert(managed.id(), tsn_tir::Ty::Num);
             }
         }
         T::ConstBool(b) => {
@@ -542,6 +545,7 @@ fn lower_inst(
             if let Some(tid) = inst.dst {
                 idmap.insert(tid, managed.id());
                 tymap.insert(managed.id(), LTy::I64);
+                tir_ty.insert(managed.id(), tsn_tir::Ty::Bool);
             }
         }
         T::ConstStr(s) => {
@@ -938,10 +942,24 @@ fn lower_inst(
         T::Print { value, newline } => {
             let lv = a(idmap, *value);
             let vt = tymap.get(&lv).copied().unwrap_or(LTy::F64);
+            let arr_kind_code = match tir_ty.get(&lv) {
+                Some(tsn_tir::Ty::Arr(elem)) => match &**elem {
+                    tsn_tir::Ty::Num | tsn_tir::Ty::Any => Some(0u32),
+                    tsn_tir::Ty::Bool => Some(1),
+                    tsn_tir::Ty::Str => Some(2),
+                    tsn_tir::Ty::Obj(_) => Some(3),
+                    // Nested arrays: recorded PRINT_STR approximation
+                    // (no recursive display op yet).
+                    _ => None,
+                },
+                _ => None,
+            };
             let opcode = if matches!(tir_ty.get(&lv), Some(tsn_tir::Ty::Obj(_))) {
                 // Object values print via PRINT_OBJ on every backend
                 // (PRINT_STR on an object pointer is garbage on CG tiers).
                 op::PRINT_OBJ
+            } else if arr_kind_code.is_some() {
+                op::PRINT_ARR
             } else {
                 match vt {
                     LTy::F64 => op::PRINT_NUM,
@@ -952,7 +970,12 @@ fn lower_inst(
                     LTy::Void => op::PRINT_NUM,
                 }
             };
-            em.emit(Inst::new(opcode, LTy::Void, NO_DST, lv, 0, 0, 0, 0));
+            let aux = if opcode == op::PRINT_ARR {
+                arr_kind_code.unwrap_or(0)
+            } else {
+                0
+            };
+            em.emit(Inst::new(opcode, LTy::Void, NO_DST, lv, 0, 0, 0, aux));
             if *newline {
                 if !em.strings.iter().any(|s| s == "\n") {
                     em.strings.push("\n".into());
@@ -1592,6 +1615,28 @@ impl<'m> RefVm<'m> {
                 self.push_out(s);
             }
             op::PRINT_OBJ => self.push_out("[object Object]"),
+            op::PRINT_ARR => {
+                let s = match self.heap.get(&get(vals, inst.a)) {
+                    Some(HeapObj::Arr(a)) => a[1..]
+                        .iter()
+                        .map(|v| match inst.aux {
+                            1 => {
+                                if *v != 0 {
+                                    "true".to_string()
+                                } else {
+                                    "false".to_string()
+                                }
+                            }
+                            2 => self.str_of(*v),
+                            3 => "[object Object]".to_string(),
+                            _ => fmt_num(frombits(*v)),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    _ => String::new(),
+                };
+                self.push_out(&s);
+            }
             op::JSON_DECODE_INTO => {
                 let src = self.str_of(get(vals, inst.a));
                 let obj_ptr = get(vals, inst.b);
@@ -1785,6 +1830,22 @@ mod tests {
         let mut vm = RefVm::new(&m);
         let err = vm.call("main", &[]).unwrap_err();
         assert!(err.contains("STORE_SLOT index 5"), "{err}");
+    }
+
+    #[test]
+    fn print_arr_matches_t0() {
+        let src = "export type P = {x: number};\nconst a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\nconst b: boolean[] = [true, false];\nconsole.log(b);\nconst o: P[] = [{x: 1}, {x: 2}];\nconsole.log(o);\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_v, lines0) = tsn_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+        assert_eq!(lines1[0], "10,20,30");
     }
 
     #[test]

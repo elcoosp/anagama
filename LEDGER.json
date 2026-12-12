@@ -674,6 +674,24 @@
       "value": "console.log(object) lowers to PRINT_OBJ (was PRINT_STR garbage on CG tiers) via tir_ty tracking in LIR lowering; stencil PRINT_OBJ executed + x86_64 cross-checked",
       "unit": "bool",
       "source": "tests: print_obj_under_wasmtime (wasm), print_obj_stencil (aarch64 stencil)"
+    },
+    {
+      "name": "d1_checked_get_while",
+      "value": "ArrIdx in while condition (loop head splits + back-edge) verified vs D0 on RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_while (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "print_arr_op",
+      "value": "PRINT_ARR (op 94, kind-coded aux): JS array display on RefVm/Cranelift/stencil/wasm + D1 ArrNum/ArrBool/ArrStr prints; nested arrays remain PRINT_STR approximation",
+      "unit": "bool",
+      "source": "tests: print_arr_matches_t0 (tsn-lir), d1_print_array (tsn-lower-dyn), print_arr_stencil, print_arr_under_wasmtime (tsn-cg-patch)"
+    },
+    {
+      "name": "json_wasm_abi_design",
+      "value": "Design recorded, not implemented: pointer-table ABI mirroring Clif host, emitter data segments + 2 emit arms; JSON ops remain explicit Errs in wasm emitter",
+      "unit": "bool",
+      "source": "docs/json-wasm-abi.md"
     }
   ],
   "perf": {

@@ -163,6 +163,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STORE_ARR | op::LOAD_ARR => 7,
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
+        op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
         op::STR_INCLUDES => 7,
@@ -279,6 +280,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_print_num",
         "tsn_print_bool",
         "tsn_print_obj",
+        "tsn_print_arr",
         "tsn_print_str",
         "tsn_alloc_arr",
         "tsn_alloc_obj",
@@ -325,6 +327,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::PRINT_OBJ => {
                 needed.insert("tsn_print_obj");
+            }
+            op::PRINT_ARR => {
+                needed.insert("tsn_print_arr");
             }
             op::ALLOC_ARR => {
                 needed.insert("tsn_alloc_arr");
@@ -675,6 +680,16 @@ fn emit_inst(
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
             push(words, cur, str_d(0, X19, slot(dst)));
+        }
+        op::PRINT_ARR => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, movz_x(1, inst.aux, 0));
+            let addr = base + host_pool_off + host_offsets["tsn_print_arr"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
         }
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => {
             let host = match inst.op {
@@ -1160,6 +1175,31 @@ mod tests {
         let m = lir("console.log(\"hi\");\nconsole.log(42);\n");
         let mut c = PatchBackend.compile(&m).unwrap();
         c.call("main", &[]).unwrap();
+    }
+    #[test]
+    fn print_arr_stencil() {
+        crate::register_host(
+            "tsn_print_arr",
+            tsn_cg_clif::host::tsn_print_arr as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_str",
+            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_alloc_arr",
+            tsn_cg_clif::host::tsn_alloc_arr as *const () as usize,
+        );
+        let m = lir(
+            "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\n",
+        );
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = PatchBackend.compile(&m).unwrap();
+        c.call("main", &[]).unwrap();
+        tsn_cg_clif::host::stop_capture();
+        let out = captured.lock().unwrap().clone();
+        assert!(out.contains("10,20,30"), "num array print missing: {out:?}");
+        assert!(out.contains("hi,yo"), "str array print missing: {out:?}");
     }
     #[test]
     fn print_obj_stencil() {

@@ -47,6 +47,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("tsn_print_str", &[LTy::Ptr], LTy::Void),
     ("tsn_print_bool", &[LTy::I64], LTy::Void),
     ("tsn_print_obj", &[LTy::Ptr], LTy::Void),
+    ("tsn_print_arr", &[LTy::Ptr, LTy::I64], LTy::Void),
     ("tsn_guard_check", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     (
         "tsn_json_parse",
@@ -97,6 +98,7 @@ fn host_ptr(name: &str) -> usize {
         "tsn_print_str" => host::tsn_print_str as *const () as usize,
         "tsn_print_bool" => host::tsn_print_bool as *const () as usize,
         "tsn_print_obj" => host::tsn_print_obj as *const () as usize,
+        "tsn_print_arr" => host::tsn_print_arr as *const () as usize,
         "tsn_guard_check" => host::tsn_guard_check as *const () as usize,
         "tsn_json_parse" => host::tsn_json_parse as *const () as usize,
         "tsn_json_parse_shape" => tsn_json_parse_shape as *const () as usize,
@@ -618,6 +620,10 @@ fn emit_inst<M: ClifModule>(
         }
         op::PRINT_OBJ => {
             host_call!("tsn_print_obj", &[va.unwrap()]);
+        }
+        op::PRINT_ARR => {
+            let kind = builder.ins().iconst(i64t, inst.aux as i64);
+            host_call!("tsn_print_arr", &[va.unwrap(), kind]);
         }
         op::JSON_DECODE_INTO => {
             let shape_idx = builder.ins().iconst(i64t, inst.aux as i64);

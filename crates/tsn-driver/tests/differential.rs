@@ -518,6 +518,48 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_print_arr",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32, kind: i64| {
+                    let text = {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&caller);
+                        let rd = |off: usize| -> i64 {
+                            i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+                        };
+                        let len = rd(ptr as usize) as usize;
+                        let read_str = |off: usize| -> String {
+                            let l = rd(off) as usize;
+                            String::from_utf8_lossy(&data[off + 8..off + 8 + l]).into_owned()
+                        };
+                        (0..len)
+                            .map(|i| {
+                                let v = rd(ptr as usize + 8 + i * 8);
+                                match kind {
+                                    1 => {
+                                        if v != 0 {
+                                            "true".to_string()
+                                        } else {
+                                            "false".to_string()
+                                        }
+                                    }
+                                    2 => read_str(v as usize),
+                                    3 => "[object Object]".to_string(),
+                                    _ => tsn_lir::fmt_num(f64::from_bits(v as u64)),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    caller.data().out.lock().unwrap().push_str(&text);
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_str_char_at",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32, idx: i64| -> i32 {
                     let text = {
@@ -663,6 +705,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "yo\nundefined\n");
 
+    // Whole-array printing on wasm (PRINT_ARR).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20, 30]; console.log(a); const b = [true, false]; console.log(b); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "10,20,30\ntrue,false\n");
+
     // Loop-carried checked gets on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [10, 20, 30]; for (let i = 0; i < 5; i++) { console.log(a[i]); } }\n",
@@ -683,6 +734,15 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "a0f\na9f\n");
+
+    // Checked-get while condition on wasm (splits in loop head).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20, 0, 30]; let i = 0; while (a[i]) { console.log(a[i]); i = i + 1; } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "10\n20\n");
 }
 
 #[test]
