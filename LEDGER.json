@@ -1658,6 +1658,24 @@
       "value": "NO-GO recorded: D1 TDZ needs sentinel init + per-load guards with declared-order tracking across blocks in the stream lowering; divergence pinned (prints 0)",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch BY row 207"
+    },
+    {
+      "name": "sealed_object_identity",
+      "value": "sealed Obj === Obj via new TIR Op::PtrEq (T0 heap/rref identity, LIR CMP_I); mixed Obj/non-Obj folds to const false; 30 typed CASES vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs object-identity-typed"
+    },
+    {
+      "name": "tdz_write_closure",
+      "value": "closure assigning a captured let before its declaration Errs (cell contents Tdz through StoreLocal check) vs Node ReferenceError class",
+      "unit": "bool",
+      "source": "test:tdz_write_via_closure_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "nan_negzero_eq",
+      "value": "NaN !== NaN, indexOf(NaN) = -1, +0 === -0, indexOf(-0) finds +0 slot vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-nan-negzero-eq"
     }
   ],
   "perf": {

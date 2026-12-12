@@ -4151,6 +4151,20 @@ mod tests {
     }
 
     #[test]
+    fn tdz_write_via_closure_errs() {
+        // Closure assigning a captured let before its declaration
+        // executes: cell contents are Tdz, StoreLocal Errs.
+        let src = "function outer() { function set() { x = 5; } set(); let x = 6; return x; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(
+            d0.call("outer", &[]).is_err(),
+            "TDZ write via closure must Err"
+        );
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

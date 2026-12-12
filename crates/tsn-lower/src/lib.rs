@@ -542,6 +542,25 @@ impl<'a> FnLower<'a> {
                     self.emit(Op::Not(eq), true)
                 });
             }
+            if op == BinOpKind::Eq || op == BinOpKind::Ne {
+                let a_obj = matches!(ta, Ty::Obj(_));
+                let b_obj = matches!(tb, Ty::Obj(_));
+                if a_obj && b_obj {
+                    let x = self.lower_expr(env, a, None)?;
+                    let y = self.lower_expr(env, b, None)?;
+                    let eq = self.emit(Op::PtrEq(x, y), true);
+                    return Ok(if op == BinOpKind::Eq {
+                        eq
+                    } else {
+                        self.emit(Op::Not(eq), true)
+                    });
+                }
+                if a_obj ^ b_obj {
+                    let _ = self.lower_expr(env, a, None)?;
+                    let _ = self.lower_expr(env, b, None)?;
+                    return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
+                }
+            }
             let x = self.lower_expr(env, a, None)?;
             let y = self.lower_expr(env, b, None)?;
             return Ok(self.emit(Op::Cmp(c, x, y), true));

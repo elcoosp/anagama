@@ -116,9 +116,11 @@ impl Interval {
 fn operands(op: &Op) -> Vec<u32> {
     let mut out = Vec::new();
     match op {
-        Op::BinOp(_, a, b) | Op::Cmp(_, a, b) | Op::StrConcat(a, b) | Op::StrEq(a, b) => {
-            out.extend([*a, *b])
-        }
+        Op::BinOp(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::StrConcat(a, b)
+        | Op::StrEq(a, b)
+        | Op::PtrEq(a, b) => out.extend([*a, *b]),
         Op::Neg(a) | Op::Not(a) | Op::ToInt(a) | Op::ArrayLen(a) | Op::Print { value: a, .. } => {
             out.push(*a)
         }

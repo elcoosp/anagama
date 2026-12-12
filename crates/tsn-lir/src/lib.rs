@@ -882,6 +882,20 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
         }
+        T::PtrEq(x, y) => {
+            let (lx, ly) = (a(idmap, *x), a(idmap, *y));
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(
+                op::CMP_I,
+                LTy::I64,
+                d,
+                lx,
+                ly,
+                0,
+                0,
+                cop_code(&tsn_tir::CmpOp::Eq),
+            ));
+        }
         T::HostCall { kind, args } => {
             let start = em.arg_pool.len() as i64;
             let largs: Vec<u32> = args

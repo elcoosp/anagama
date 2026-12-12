@@ -110,6 +110,8 @@ pub enum Op {
     ArrayLen(u32),
     StrConcat(u32, u32),
     StrEq(u32, u32),
+    /// Reference identity for objects (Obj === Obj).
+    PtrEq(u32, u32),
     /// Runtime guard at a trust boundary (ADR-49): kind = expected type name.
     Guard {
         kind: String,
@@ -349,7 +351,11 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
 fn collect_used(op: &Op, out: &mut Vec<u32>) {
     match op {
         Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
-        Op::BinOp(_, a, b) | Op::Cmp(_, a, b) | Op::StrConcat(a, b) | Op::StrEq(a, b) => {
+        Op::BinOp(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::StrConcat(a, b)
+        | Op::StrEq(a, b)
+        | Op::PtrEq(a, b) => {
             out.push(*a);
             out.push(*b);
         }

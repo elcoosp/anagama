@@ -529,6 +529,31 @@ impl<'m> Vm<'m> {
                 let r = vals[*a as usize].to_display() == vals[*b as usize].to_display();
                 set(Value::Bool(r), vals);
             }
+            Op::PtrEq(a, b) => {
+                let (x, y) = (&vals[*a as usize], &vals[*b as usize]);
+                let r = match (x, y) {
+                    (
+                        Value::ObjRt {
+                            heap: h1, rref: r1, ..
+                        },
+                        Value::ObjRt {
+                            heap: h2, rref: r2, ..
+                        },
+                    ) => std::rc::Rc::ptr_eq(h1, h2) && r1 == r2,
+                    (
+                        Value::Obj {
+                            shape: s1,
+                            fields: f1,
+                        },
+                        Value::Obj {
+                            shape: s2,
+                            fields: f2,
+                        },
+                    ) => std::rc::Rc::ptr_eq(s1, s2) && std::rc::Rc::ptr_eq(f1, f2),
+                    _ => false,
+                };
+                set(Value::Bool(r), vals);
+            }
             Op::JsonDecodeInto { shape, src, dst } => {
                 let text = match &vals[*src as usize] {
                     Value::Str(s) => s.clone(),
