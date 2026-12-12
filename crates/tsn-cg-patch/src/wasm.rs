@@ -2227,7 +2227,7 @@ mod wasm_json_tests {
         // Same LIR through ClifBackend (JIT) and wasm+wasmtime: field-by-
         // field agreement incl. bool fields and a missing field (both
         // hosts leave the slot 0, matching the Clif host contract).
-        let src = "export type Rec = {a: number, b: number, name: string, ok: boolean};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\",\\\"ok\\\":true}\") as Rec; return o.a + o.b + (o.ok ? 10 : 0); }\nexport function f2(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"name\\\":\\\"x\\\",\\\"ok\\\":false}\") as Rec; return o.a + o.b; }\nexport function f3(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\",\\\"ok\\\":true}\") as Rec; return o.name === \"hi\" ? 1 : 0; }\n";
+        let src = "export type Rec = {a: number, b: number, name: string, ok: boolean};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\",\\\"ok\\\":true}\") as Rec; return o.a + o.b + (o.ok ? 10 : 0); }\nexport function f2(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"name\\\":\\\"x\\\",\\\"ok\\\":false}\") as Rec; return o.a + o.b; }\nexport function f3(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\",\\\"ok\\\":true}\") as Rec; return o.name === \"hi\" ? 1 : 0; }\nexport function summ(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b + (o.ok ? 10 : 0); }\nexport function g(): number { const o: Rec = {a: 99, b: 99, name: \"\", ok: false}; return summ(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\",\\\"ok\\\":true}\", o); }\n";
         let out = tsn_syntax::parse_source(src);
         let resolved = tsn_types::from_syntax(&out.module, "test");
         let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
@@ -2241,6 +2241,10 @@ mod wasm_json_tests {
         assert_eq!(clif_f2, tsn_cg::Scalar::F64(1.0));
         let clif_f3 = cc.call("f3", &[]).unwrap();
         assert_eq!(clif_f3, tsn_cg::Scalar::F64(1.0));
+        // decodeInto on Clif via zero-arg wrapper (direct-call trampoline
+        // has no (Ptr, Ptr) shape): pre-filled 99s overwritten by decode.
+        let clif_summ = cc.call("g", &[]).unwrap();
+        assert_eq!(clif_summ, tsn_cg::Scalar::F64(13.0));
 
         // Wasm execution with harness hosts mirroring the Clif ABI.
         let bytes = super::compile_wasm(&lir).unwrap();
@@ -2266,6 +2270,30 @@ mod wasm_json_tests {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_alloc_obj",
+                |mut caller: wasmtime::Caller<'_, u32>, n: i32| -> i32 {
+                    let ptr = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8;
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_json_decode_into",
+                |mut caller: wasmtime::Caller<'_, u32>,
+                 src: i32,
+                 names: i32,
+                 types: i32,
+                 n: i32,
+                 obj: i32|
+                 -> i32 { decode_into(&mut caller, src, names, types, n, obj) },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_str_eq",
                 |mut caller: wasmtime::Caller<'_, u32>, a: i32, b: i32| -> i32 {
                     let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
@@ -2286,5 +2314,7 @@ mod wasm_json_tests {
             .get_typed_func::<(), f64>(&mut store, "f3")
             .unwrap();
         assert_eq!(f3.call(&mut store, ()).unwrap(), 1.0);
+        let g = instance.get_typed_func::<(), f64>(&mut store, "g").unwrap();
+        assert_eq!(g.call(&mut store, ()).unwrap(), 13.0);
     }
 }

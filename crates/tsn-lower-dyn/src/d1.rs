@@ -438,20 +438,31 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         }
                         continue;
                     }
-                    // ArrIdx Eq/Ne bridge (Batch AA): compare against the
-                    // checked-get flag/elem slots, branchlessly.
+                    // ArrIdx comparison bridge (Batches AA/AB): compare
+                    // against the checked-get flag/elem slots, branchlessly.
                     // Eq result = in_range AND elem==other (or, vs Void,
-                    // NOT in_range); Ne is its negation. All-numeric
-                    // materialization avoids Clif i8/icmp mixing.
+                    // NOT in_range); Ne is its negation; relational ops are
+                    // flag-gated compares (OOB -> false, as in JS).
+                    // All-numeric materialization avoids Clif i8 mixing.
+                    // swapped = ArrIdx is the RIGHT operand (relational
+                    // comparisons are order-sensitive; Eq/Ne are not).
                     let arridx_side = if kx == Kind::ArrIdx {
-                        Some((x, y, ky))
+                        Some((x, y, ky, false))
                     } else if ky == Kind::ArrIdx {
-                        Some((y, x, kx))
+                        Some((y, x, kx, true))
                     } else {
                         None
                     };
-                    if let Some((idx_val, other, kother)) = arridx_side {
-                        if !matches!(binop, BinOpKind::Eq | BinOpKind::Ne) {
+                    if let Some((idx_val, other, kother, swapped)) = arridx_side {
+                        if !matches!(
+                            binop,
+                            BinOpKind::Eq
+                                | BinOpKind::Ne
+                                | BinOpKind::Lt
+                                | BinOpKind::Le
+                                | BinOpKind::Gt
+                                | BinOpKind::Ge
+                        ) {
                             return Err(format!(
                                 "D1 v0: checked-get result used as {binop:?} operand unsupported in {}",
                                 f.name
@@ -465,10 +476,21 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let zero_i = lo.const_i(0);
                         let res = if kother == Kind::Void {
                             // `a[i] === undefined` idiom: true iff OOB.
-                            let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
-                            let c = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, code);
-                            lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                            // Relational vs undefined is always false in JS.
+                            if matches!(binop, BinOpKind::Eq | BinOpKind::Ne) {
+                                let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
+                                let c = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, code);
+                                lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                            } else {
+                                lo.const_f(0.0)
+                            }
                         } else if matches!(ek, Kind::Str | Kind::IdxStr) {
+                            if !matches!(binop, BinOpKind::Eq | BinOpKind::Ne) {
+                                return Err(format!(
+                                    "D1 v0: string checked-get relational comparison unsupported in {}",
+                                    f.name
+                                ));
+                            }
                             if !matches!(kother, Kind::Str | Kind::IdxStr) {
                                 return Err(format!(
                                     "D1 v0: string checked-get compared to non-string kind {kother:?} in {}",
@@ -489,7 +511,21 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         } else {
                             lo.no_str("eq operand", kother)?;
                             let elem = lo.load_local_typed(elem_slot, LTy::F64);
-                            let e = lo.fresh(op::CMP_F, LTy::I64, elem, other, 0, 0, 0);
+                            // Ne stays 1-(flag*eq) so OOB (->undefined) is
+                            // true; Eq/relational are flag*cmp(code).
+                            let code = match binop {
+                                BinOpKind::Eq | BinOpKind::Ne => 0,
+                                BinOpKind::Lt => 2,
+                                BinOpKind::Le => 3,
+                                BinOpKind::Gt => 4,
+                                _ => 5,
+                            };
+                            let (lhs, rhs) = if swapped {
+                                (other, elem)
+                            } else {
+                                (elem, other)
+                            };
+                            let e = lo.fresh(op::CMP_F, LTy::I64, lhs, rhs, 0, 0, code);
                             let eq_f = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                             let flag_f = lo.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
                             let r = lo.fresh(op::MUL_F, LTy::F64, flag_f, eq_f, 0, 0, 0);
@@ -2043,6 +2079,51 @@ mod tests {
         let out = tsn_syntax::parse_source("function f() { const a = [[[[1]]]]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_checked_get_relational() {
+        use tsn_cg::Backend as _;
+        // Relational ops on ArrIdx: in-range compares the element,
+        // OOB reads false (JS: undefined comparisons are false);
+        // operand order respected on both sides.
+        let src = "function f() { const a = [0, 20]; console.log(a[1] > 10); console.log(a[0] < 10); console.log(a[9] < 100); console.log(a[9] >= 0); console.log(20 > a[1]); console.log(10 < a[9]); console.log(a[9] < undefined); console.log(a[1] <= 20); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        // No D0-oracle compare here: DynVm errors on Void relational ops
+        // (stricter skeleton); expected values are JS semantics verified
+        // against Node.
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "true", "true", "false", "false", "false", "false", "false", "true"
+            ]
+        );
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\n"
+        );
     }
 
     #[test]

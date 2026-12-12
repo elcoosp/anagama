@@ -761,6 +761,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\nNaN\n");
 
+    // ArrIdx relational comparisons on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [0, 20]; console.log(a[1] > 10); console.log(a[9] < 100); console.log(20 > a[1]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "true\nfalse\nfalse\n");
+
     // Nested array printing on wasm (depth-2 PRINT_ARR).
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [[10, 20], [30]]; console.log(a); console.log(a[1]); }\n",

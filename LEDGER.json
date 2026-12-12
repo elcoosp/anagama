@@ -770,6 +770,24 @@
       "value": "JSON string field contents agree Clif vs wasm (name==\"hi\" -> 1 on both)",
       "unit": "bool",
       "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif (f3)"
+    },
+    {
+      "name": "d1_arridx_relational",
+      "value": "ArrIdx Lt/Le/Gt/Ge flag-gated branchless compares (OOB false, operand order respected) verified all backends vs Node semantics",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_relational (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "json_decodeinto_differential",
+      "value": "decodeInto overwrite semantics agree Clif vs wasm (pre-filled 99s -> 13 both hosts)",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif (summ/g)"
+    },
+    {
+      "name": "bare_undefined_constvoid",
+      "value": "Bare `undefined` ident lowers to ConstVoid in D0 (prints \"undefined\" in D1 via Void kind); shadowed locals unaffected",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/lib.rs Ident arm; d1_checked_get_eq (Void comparisons)"
     }
   ],
   "perf": {
