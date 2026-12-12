@@ -2924,6 +2924,24 @@
       "value": "Sealed Obj/Bool ternary branches Err explicitly (no tagged union); D1 counterpart is a leader-merge kind mismatch",
       "unit": "bool",
       "source": "test:sealed_mixed_bool_obj_ternary_err (test262)"
+    },
+    {
+      "name": "d1_nested_checked_store",
+      "value": "m[i][j] = v through checked-get chains (outer flag gates inner bounds-checked STORE_ARR); in-range matches D0 (9/2); OOB store skips in D1 (D0 Errs - recorded B3 divergence)",
+      "unit": "bool",
+      "source": "test:d1_nested_store_and_obj_param_mutation (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_obj_param_mutation",
+      "value": "Helper mutating a passed object field (Obj param, FieldSet same kind) verified on RefVm (42)",
+      "unit": "bool",
+      "source": "test:d1_nested_store_and_obj_param_mutation (tsn-lower-dyn)"
+    },
+    {
+      "name": "wasm_print_obj_driver",
+      "value": "Wasm PRINT_OBJ host stub + case: console.log(obj) prints [object Object] through the driver harness",
+      "unit": "bool",
+      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
     }
   ],
   "perf": {

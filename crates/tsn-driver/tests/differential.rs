@@ -363,6 +363,14 @@ fn d1_executes_on_wasm() {
                 },
             )
             .unwrap();
+        {
+            let p = printed.clone();
+            linker
+                .func_wrap("tsn", "tsn_print_obj", move |_ptr: i32| {
+                    p.lock().unwrap().push_str("[object Object]");
+                })
+                .unwrap();
+        }
         linker
             .func_wrap(
                 "tsn",
@@ -865,6 +873,13 @@ f(41);
         .unwrap();
     f.call(&mut store, 41.0).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\n");
+
+    // Object print on wasm (PRINT_OBJ host stub).
+    let (bytes, printed) = d1_wasm("function f() { const o = {x: 1}; console.log(o); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "[object Object]\n");
 
     // Array-of-objects whole print on wasm (PRINT_ARR Obj leaf).
     let (bytes, printed) = d1_wasm(

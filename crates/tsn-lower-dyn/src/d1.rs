@@ -2538,6 +2538,120 @@ fn lower_fn_full(
                         }
                         continue;
                     }
+                    if kbase == Kind::ArrIdx {
+                        // Nested checked store m[i][j] = v (Batch EV):
+                        // outer flag gates everything; inner bounds-
+                        // checked store; every OOB path skips.
+                        let (ofl, oe, oek) = *lo
+                            .idx_results
+                            .get(&base)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let Kind::Arr { .. } = oek else {
+                            return Err(format!(
+                                "D1 v0: nested store into checked-get kind {oek:?} unsupported in {}",
+                                f.name
+                            ));
+                        };
+                        let inner_elem = oek.elem_kind();
+                        if matches!(kidx, Kind::Str | Kind::IdxStr | Kind::PhiBool) {
+                            return Err(format!(
+                                "D1 v0: nested store index kind {kidx:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let val_id = if kval == inner_elem
+                            || (inner_elem == Kind::Str && kval == Kind::IdxStr)
+                        {
+                            val
+                        } else if inner_elem == Kind::Num && kval == Kind::ArrIdx {
+                            lo.materialize_arridx(val, &f.name)?
+                        } else {
+                            return Err(format!(
+                                "D1 v0: nested store kind mismatch (value {kval:?}, element {inner_elem:?}) unsupported in {}",
+                                f.name
+                            ));
+                        };
+                        let idx_id = if kidx == Kind::ArrIdx {
+                            lo.materialize_arridx(idx, &f.name)?
+                        } else {
+                            idx
+                        };
+                        let zero = lo.const_i(0);
+                        let flag_o = lo.load_local_typed(ofl, LTy::I64);
+                        let cond_o = lo.fresh(op::CMP_I, LTy::I64, flag_o, zero, 0, 0, 1);
+                        let (a_b, b_b, c_b) = lo.new_blocks3();
+                        let cur = lo.cur_block;
+                        lo.blocks[cur].term = LTerm::CondBranch {
+                            cond: cond_o,
+                            then_block: a_b,
+                            then_args: vec![],
+                            else_block: b_b,
+                            else_args: vec![],
+                        };
+                        // Outer in-range: inner bounds check.
+                        lo.cur_block = a_b;
+                        let inner = lo.load_local_typed(oe, LTy::Ptr);
+                        let len_i = lo.fresh(op::ARR_LEN, LTy::I64, inner, 0, 0, 0, 0);
+                        let idx_i = lo.fresh(op::TO_INT_F, LTy::I64, idx_id, 0, 0, 0, 0);
+                        let is_num = lo.fresh(op::CMP_F, LTy::I64, idx_id, idx_id, 0, 0, 0);
+                        let ge = lo.fresh(op::CMP_I, LTy::I64, idx_i, zero, 0, 0, 5);
+                        let lt = lo.fresh(op::CMP_I, LTy::I64, idx_i, len_i, 0, 0, 2);
+                        let ge_num = lo.fresh(op::AND_I, LTy::I64, ge, is_num, 0, 0, 0);
+                        let cond_i = lo.fresh(op::AND_I, LTy::I64, ge_num, lt, 0, 0, 0);
+                        let (d_b, e_b, g_b) = lo.new_blocks3();
+                        lo.blocks[a_b].term = LTerm::CondBranch {
+                            cond: cond_i,
+                            then_block: d_b,
+                            then_args: vec![],
+                            else_block: e_b,
+                            else_args: vec![],
+                        };
+                        lo.cur_block = d_b;
+                        let store_ty = match inner_elem {
+                            Kind::Num => LTy::F64,
+                            Kind::Bool => LTy::I64,
+                            _ => LTy::Ptr,
+                        };
+                        lo.emit(LInst::new(
+                            op::STORE_ARR,
+                            store_ty,
+                            u32::MAX,
+                            inner,
+                            idx_i,
+                            val_id,
+                            0,
+                            0,
+                        ));
+                        lo.blocks[d_b].term = LTerm::Branch {
+                            block: g_b,
+                            args: vec![],
+                        };
+                        lo.blocks[e_b].term = LTerm::Branch {
+                            block: g_b,
+                            args: vec![],
+                        };
+                        lo.cur_block = b_b;
+                        lo.blocks[b_b].term = LTerm::Branch {
+                            block: c_b,
+                            args: vec![],
+                        };
+                        lo.blocks[g_b].term = LTerm::Branch {
+                            block: c_b,
+                            args: vec![],
+                        };
+                        lo.cur_block = c_b;
+                        if keep_old {
+                            lo.push_k(old_v, kold);
+                        } else if dup_val {
+                            let vk = if kval == Kind::ArrIdx {
+                                Kind::Num
+                            } else {
+                                kval
+                            };
+                            lo.push_k(val_id, vk);
+                        }
+                        continue;
+                    }
                     let Kind::Arr { .. } = kbase else {
                         return Err(format!(
                             "D1 v0: array store into kind {kbase:?} unsupported in {}",
@@ -3305,6 +3419,46 @@ mod tests {
         };
         assert_eq!(d0n, d1);
         d1
+    }
+
+    #[test]
+    fn d1_nested_store_and_obj_param_mutation() {
+        use tsn_cg::Backend as _;
+        // m[i][j] = v through the checked-get chain (Batch EV).
+        // In-range: D0 is the oracle.
+        let src = "function f() { const m = [[1, 2], [3, 4]]; m[1][0] = 9; console.log(m[1][0]); console.log(m[0][1]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["9", "2"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "9\n2\n");
+        // OOB nested store: D1 skips (B3 model); D0 Errs, so this is
+        // asserted against the D1 output directly (recorded divergence).
+        let src = "function f() { const m = [[1, 2], [3, 4]]; m[9][0] = 5; m[1][9] = 6; console.log(m[0][0]); console.log(m[1][0]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["1", "3"]);
+        // Obj param mutation: helper writes a field on the passed object.
+        let src = "function bump(o) { o.x = o.x + 1; }\nfunction f() { const o = {x: 41}; bump(o); console.log(o.x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["42"]);
     }
 
     #[test]
