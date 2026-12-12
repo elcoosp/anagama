@@ -2834,6 +2834,12 @@
       "value": "STATUS Next-3 block numbering audited clean (EM duplicate fixed when EN block was written)",
       "unit": "bool",
       "source": "scripted audit 2026-12-12"
+    },
+    {
+      "name": "d1_void_null_then_value_errs",
+      "value": "Void->Num and Null->Obj reassignments in one local Err explicitly (union locals); D0 executes. Void-as-sentinel rejected (would silently print later value on the undefined path)",
+      "unit": "bool",
+      "source": "test:d1_void_null_then_value_errs (tsn-lower-dyn); CLI probes v1/v2"
     }
   ],
   "perf": {

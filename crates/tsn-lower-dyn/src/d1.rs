@@ -3260,6 +3260,25 @@ mod tests {
     }
 
     #[test]
+    fn d1_void_null_then_value_errs() {
+        // Void/Null followed by a concrete kind in the same local is
+        // a union local too (undefined|null|value): explicit Err, D0
+        // executes. A Void sentinel would silently print the later
+        // value on the undefined path.
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { let x = undefined; x = 5; return x; }\n");
+        assert!(e.contains("Void -> Num"), "got: {e}");
+        let e = err_of("function f() { let o = null; o = {x: 1}; return o.x; }\n");
+        assert!(e.contains("Null -> Obj"), "got: {e}");
+        // Obj field reassigned to another kind: already pinned in
+        // d1_object_errs (field store kind mismatch) — cross-ref.
+    }
+
+    #[test]
     fn d1_str_checked_get_call_arg_err() {
         // materialize_arridx is f64-only: a string checked-get used
         // as a call argument Errs explicitly (no silent bit pass).
