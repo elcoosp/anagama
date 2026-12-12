@@ -1214,6 +1214,30 @@
       "value": "DEFERRED: strings.raw for tagged templates needs arrays-with-properties in D0 (Arr is a plain Vec<Value> today) or a new ArrayLitRaw form; cooked-only divergence stands",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch AZ row 134"
+    },
+    {
+      "name": "fn_decl_hoisting",
+      "value": "StmtKind::FnDecl with D0 block-entry hoisting (stmts() pre-pass emits closure+store); call-before-declaration verified vs Node; decl-point re-emit is harmless fallback for single-stmt contexts",
+      "unit": "bool",
+      "source": "tests: d0-fn-hoist + d0-nested-fn-decl (test262), generator_async_are_explicit_errors (tsn-syntax)"
+    },
+    {
+      "name": "fn_decl_recursion_limit",
+      "value": "recursion through a nested decl's own name reads it as a capture of the hoisted value (snapshot semantics); documented limitation, top-level named functions unaffected",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch BA row 135"
+    },
+    {
+      "name": "generator_async_errors",
+      "value": "generator/async rejected explicitly at all four function conversion sites (top-level, nested decl, function expression, arrow async)",
+      "unit": "bool",
+      "source": "test:tests::generator_async_are_explicit_errors (tsn-syntax)"
+    },
+    {
+      "name": "d1_closure_calls_nogo",
+      "value": "NO-GO recorded: D1 CallValue/MakeClosure need Fn kind + capture plumbing (template locals are params+captures, call sites must materialize capture args) + indirect-call lowering per backend; closures stay D0-only",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch BA row 137"
     }
   ],
   "perf": {

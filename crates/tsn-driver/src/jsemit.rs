@@ -138,6 +138,11 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 emit_stmts(body, indent + 1, out);
                 out.push_str(&format!("{pad}}}\n"));
             }
+            StmtKind::FnDecl { name, params, body } => {
+                out.push_str(&format!("{pad}function {name}({}) {{\n", params.join(", ")));
+                emit_stmts(body, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
             StmtKind::Labeled { label, body } => {
                 out.push_str(&format!("{pad}{label}: "));
                 emit_stmts(std::slice::from_ref(body.as_ref()), indent, out);
@@ -206,6 +211,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             } => stmt(init) || expr(cond) || stmt(update) || body.iter().any(stmt),
             StmtKind::Block(ss) => ss.iter().any(stmt),
             StmtKind::Labeled { body, .. } => stmt(body),
+            StmtKind::FnDecl { body, .. } => body.iter().any(stmt),
             _ => false,
         }
     }

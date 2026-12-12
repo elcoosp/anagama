@@ -151,6 +151,14 @@ pub enum StmtKind {
         body: Box<Stmt>,
     },
     LabeledBreak(String),
+    /// Nested function declaration `function name(params) { body }`
+    /// (hoisted to block entry in D0 lowering; recursion through the
+    /// declared name is unsupported — see STATUS Batch BA).
+    FnDecl {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
     LabeledContinue(String),
     Throw(Expr),
     TryCatch {
@@ -375,6 +383,10 @@ fn iface_ty_fields(ctx: &mut Ctx, iface: &TSInterfaceDeclaration<'_>) -> Vec<(St
 
 fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let name = f.id.as_ref().map(|i| i.name.to_string())?;
+    if f.generator || f.r#async {
+        ctx.err("generator/async functions unsupported in subset");
+        return None;
+    }
     let node_id = ctx.id();
     let mut params = Vec::new();
     for p in &f.params.items {
@@ -878,10 +890,8 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             ])
         }
         Statement::FunctionDeclaration(f) => {
-            // Nested function declaration -> VarDecl(FnExpr). No
-            // hoisting: the binding is assigned at the declaration
-            // point (calling it earlier reads the undefined local
-            // slot) — recorded divergence from JS hoisting.
+            // Nested function declaration -> StmtKind::FnDecl
+            // (hoisted to block entry by D0 lowering).
             let name = match &f.id {
                 Some(id) => id.name.to_string(),
                 None => {
@@ -889,6 +899,10 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     return None;
                 }
             };
+            if f.generator || f.r#async {
+                ctx.err("generator/async function declarations unsupported in subset");
+                return None;
+            }
             let params = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
@@ -898,11 +912,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .collect(),
                 None => Vec::new(),
             };
-            StmtKind::VarDecl {
-                name,
-                ty: None,
-                init: Expr::FnExpr { params, body },
-            }
+            StmtKind::FnDecl { name, params, body }
         }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
             label: l.label.name.to_string(),
@@ -1133,6 +1143,10 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Box::new(convert_expr(ctx, &c.alternate)?),
         )),
         Expression::FunctionExpression(f) => {
+            if f.generator || f.r#async {
+                ctx.err("generator/async function expressions unsupported in subset");
+                return None;
+            }
             let params = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
@@ -1145,6 +1159,10 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::FnExpr { params, body })
         }
         Expression::ArrowFunctionExpression(a) => {
+            if a.r#async {
+                ctx.err("async arrow functions unsupported in subset");
+                return None;
+            }
             let params = fn_param_names(ctx, &a.params);
             let body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => b
@@ -1305,6 +1323,44 @@ mod tests {
             "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const v of a) { s = s + v; } let i = 0; do { i = i + 1; } while (i < 2); return s + i; }\n",
         );
         assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+
+    #[test]
+    fn generator_async_are_explicit_errors() {
+        // Generator/async flags must never be silently ignored.
+        for src in [
+            "export function f(): number { function* g() { yield 1; } return 0; }\n",
+            "export function f(): number { async function g() { return 1; } return 0; }\n",
+            "export function f(): number { const g = async () => 1; return 0; }\n",
+            "export async function f(): number { return 1; }\n",
+            "export function* f(): number { yield 1; }\n",
+        ] {
+            let out = parse_source(src);
+            assert!(
+                out.errors
+                    .iter()
+                    .any(|e| e.contains("generator") || e.contains("async")),
+                "{src:?} -> {:?}",
+                out.errors
+            );
+        }
+        // Nested declarations parse cleanly (FnDecl conversion).
+        let out = parse_source(
+            "export function f(): number { function g(): number { return 1; } return g(); }\n",
+        );
+        assert!(
+            out.errors
+                .iter()
+                .all(|e| e.contains("ADR-30") || e.is_empty()),
+            "{:?}",
+            out.errors
+        );
+        let f = out.module.function("f").unwrap();
+        assert!(
+            f.body
+                .iter()
+                .any(|s| matches!(s.kind, StmtKind::FnDecl { .. }))
+        );
     }
 
     #[test]

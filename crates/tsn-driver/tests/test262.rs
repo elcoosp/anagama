@@ -404,6 +404,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  function inner(x) { return x + 1; }\n  return inner(41);\n}\nconsole.log(outer());\nfunction outer2() {\n  let n = 41;\n  function inner2() { return n + 1; }\n  return inner2();\n}\nconsole.log(outer2());\n",
     ),
     (
+        "d0-fn-hoist",
+        "function outer() {\n  return inner() + inner2();\n  function inner() { return 20; }\n  function inner2() { return 22; }\n}\nconsole.log(outer());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

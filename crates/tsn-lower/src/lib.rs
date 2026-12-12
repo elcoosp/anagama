@@ -759,6 +759,10 @@ impl<'a> FnLower<'a> {
             StmtKind::ForIn { .. } => {
                 Err("for-in unsupported in sealed tier (use D0 or an index loop)".into())
             }
+            StmtKind::FnDecl { .. } => Err(
+                "nested function declarations unsupported in sealed tier (use top-level functions)"
+                    .into(),
+            ),
             StmtKind::Labeled { .. } | StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {
                 Err("labeled statements unsupported in sealed tier (use D0)".into())
             }

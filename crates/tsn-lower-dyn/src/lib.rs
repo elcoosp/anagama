@@ -179,6 +179,12 @@ impl Lower {
                 StmtKind::Labeled { body, .. } => {
                     Self::collect_locals(std::slice::from_ref(body.as_ref()), locals)
                 }
+                StmtKind::FnDecl { name, body, .. } => {
+                    if !locals.contains(name) {
+                        locals.push(name.clone());
+                    }
+                    Self::collect_locals(body, locals);
+                }
                 _ => {}
             }
         }
@@ -451,6 +457,20 @@ impl Lower {
         }
     }
     fn stmts(&mut self, ss: &[Stmt]) {
+        // Hoist direct nested function declarations to block entry
+        // (JS semantics): emit closure creation + store for each
+        // FnDecl before any other statement in this list.
+        for s in ss {
+            if let StmtKind::FnDecl { name, params, body } = &s.kind {
+                let e = Expr::FnExpr {
+                    params: params.clone(),
+                    body: body.clone(),
+                };
+                self.expr(&e);
+                let i = self.local(name);
+                self.emit(ByteInst::StoreLocal(i));
+            }
+        }
         for s in ss {
             self.stmt(s);
         }
@@ -461,6 +481,22 @@ impl Lower {
                 self.expr(init);
                 let i = self.local(name);
                 self.emit(ByteInst::StoreLocal(i));
+            }
+            StmtKind::FnDecl { .. } => {
+                // Normally already emitted by the stmts() hoist pass.
+                // Re-emitting here covers single-statement contexts
+                // that bypass stmts() (e.g. a labeled FnDecl body):
+                // a fresh closure store at the declaration point is
+                // semantically harmless (same template shape).
+                if let StmtKind::FnDecl { name, params, body } = &s.kind {
+                    let e = Expr::FnExpr {
+                        params: params.clone(),
+                        body: body.clone(),
+                    };
+                    self.expr(&e);
+                    let i = self.local(name);
+                    self.emit(ByteInst::StoreLocal(i));
+                }
             }
             StmtKind::Assign { target, value } => match target {
                 Expr::Ident(n) => {
@@ -896,6 +932,18 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             match &s.kind {
                 StmtKind::VarDecl { name, init, .. } => {
                     walk_expr(init, bound, free, fn_index);
+                    if !bound.contains(name) {
+                        bound.push(name.clone());
+                    }
+                }
+                StmtKind::FnDecl { name, params, body } => {
+                    // Params bound inside; the decl name itself is
+                    // NOT bound for the body walk, so recursion reads
+                    // it as a capture (snapshot semantics record the
+                    // limitation: self-recursion via the decl name
+                    // captures the hoisted closure value).
+                    let mut inner: Vec<String> = params.clone();
+                    walk_stmts(body, &mut inner, free, fn_index);
                     if !bound.contains(name) {
                         bound.push(name.clone());
                     }
