@@ -2552,6 +2552,18 @@
       "value": "CLI d0 (big-stack) vs Node at depth 5000: identical stdout (5000)",
       "unit": "bool",
       "source": "test:d0_deep_recursion_matches_node (tsn-driver differential)"
+    },
+    {
+      "name": "syntax_nesting_depth_guard",
+      "value": "BUGFIX: converter nesting guard (512) \u2014 3000-term binop chains and 3000-deep blocks aborted process pre-fix; now clean explicit Errs. Nesting >512 (previously working at 2000 for bang/nestcall shapes) Errs \u2014 recorded tradeoff",
+      "unit": "bool",
+      "source": "test:deep_nesting_errs_not_aborts (tsn-syntax); CLI probes plus5000/blocks3000 exit1 clean"
+    },
+    {
+      "name": "d0_cases_depth_audit",
+      "value": "test262 D0_CASES max recursion depth 15 (fib(15)) \u2014 far under default 128 VM bound; no harness big-stack routing needed",
+      "unit": "bool",
+      "source": "audit 2026-12-12; STATUS Batch DY row 357"
     }
   ],
   "perf": {

@@ -309,6 +309,10 @@ pub struct ParseOutcome {
 
 struct Ctx {
     next_id: u32,
+    /// Converter recursion depth (Batch DY): deeply nested
+    /// expressions/statements (e.g. 3000-term binop chains)
+    /// overflowed the native stack before this guard existed.
+    depth: usize,
     errors: Vec<String>,
     /// Lexical scopes for shadow-renaming (Batch BG): each scope maps
     /// original -> unique name; only names shadowing an enclosing
@@ -392,6 +396,7 @@ pub fn parse_source(source: &str) -> ParseOutcome {
         errors: Vec::new(),
         scopes: vec![Vec::new()],
         scope_seq: 0,
+        depth: 0,
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -653,7 +658,25 @@ fn stmt_as_block(ctx: &mut Ctx, s: &Statement<'_>) -> Vec<Stmt> {
     }
 }
 
+/// Max converter nesting depth (expressions and statements).
+/// Release main-thread overflow measured between 2000-3000 for
+/// left-deep binop chains (Batch DY); 512 keeps every embedding
+/// (incl. small test threads) safely clear. Deeper inputs Err
+/// explicitly instead of aborting.
+const MAX_NESTING_DEPTH: usize = 512;
+
 fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
+    if ctx.depth >= MAX_NESTING_DEPTH {
+        ctx.err("statement nested too deeply (max 512)");
+        return None;
+    }
+    ctx.depth += 1;
+    let out = convert_stmt_inner(ctx, s);
+    ctx.depth -= 1;
+    out
+}
+
+fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
     let id = ctx.id();
     let span = s.span();
     let _ = span;
@@ -1294,6 +1317,17 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
 }
 
 pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
+    if ctx.depth >= MAX_NESTING_DEPTH {
+        ctx.err("expression nested too deeply (max 512)");
+        return None;
+    }
+    ctx.depth += 1;
+    let out = convert_expr_inner(ctx, e);
+    ctx.depth -= 1;
+    out
+}
+
+fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     match e {
         Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
         Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
@@ -1803,6 +1837,38 @@ mod tests {
             "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const v of a) { s = s + v; } let i = 0; do { i = i + 1; } while (i < 2); return s + i; }\n",
         );
         assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+
+    #[test]
+    fn deep_nesting_errs_not_aborts() {
+        // 5000-term left-deep binop chain: converter depth guard
+        // Errs explicitly (pre-guard this aborted the process
+        // with a native stack overflow, Batch DY).
+        let n = 5000;
+        let src = format!(
+            "export function f(): number {{ return {}; }}\n",
+            "1+".repeat(n) + "1"
+        );
+        let out = parse_source(&src);
+        assert!(
+            out.errors.iter().any(|e| e.contains("nested too deeply")),
+            "expected depth Err, got: {:?} ({} errors)",
+            &out.errors[..out.errors.len().min(2)],
+            out.errors.len()
+        );
+        // Moderate nesting still converts cleanly.
+        let src = format!(
+            "export function f(): number {{ return {}; }}\n",
+            "1+".repeat(100) + "1"
+        );
+        let out = parse_source(&src);
+        assert!(
+            out.errors
+                .iter()
+                .all(|e| e.contains("ADR-30") || e.is_empty()),
+            "100-deep should convert: {:?}",
+            out.errors
+        );
     }
 
     #[test]
