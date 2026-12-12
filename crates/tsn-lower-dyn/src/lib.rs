@@ -100,6 +100,8 @@ pub enum ByteInst {
     JumpIfUndefined(u32),
     /// Push the cell itself (for closure capture of a cell local).
     LoadCell(u32),
+    LoadGlobal(u32),
+    StoreGlobal(u32),
     /// Replace locals[i] with a fresh cell (per-iteration loop-body
     /// bindings: closures from prior iterations keep their cell).
     ReboxLocal(u32),
@@ -159,6 +161,9 @@ pub struct DynFn {
 #[derive(Debug, Clone)]
 pub struct DynModule {
     pub functions: Vec<DynFn>,
+    /// Top-level declared names shared as globals (VarDecl + FnDecl
+    /// at module top level, post-rename).
+    pub globals: Vec<String>,
     /// Interned field-name lists (hidden-class shapes); object values
     /// carry the shape id in `Value::Obj.shape`.
     pub shapes: Vec<Vec<String>>,
@@ -179,6 +184,11 @@ struct Lower {
     locals: Vec<String>,
     /// Local names captured by nested closures (boxed as cells).
     cell_names: Vec<String>,
+    /// Global name -> DynVm.globals index (top-level declarations).
+    global_index: std::collections::HashMap<String, u32>,
+    /// Names declared in THIS frame (excl. globals): globals resolve
+    /// to LoadGlobal only when not frame-declared.
+    declared: Vec<String>,
     loops: Vec<LoopCtx>,
     pending_labels: Vec<String>,
     errors: Vec<String>,
@@ -202,6 +212,13 @@ impl Lower {
     fn emit(&mut self, inst: ByteInst) -> usize {
         self.code.push(inst);
         self.code.len() - 1
+    }
+    fn global_slot(&self, name: &str) -> Option<u32> {
+        if self.declared.iter().any(|d| d == name) {
+            None
+        } else {
+            self.global_index.get(name).copied()
+        }
     }
     fn local(&mut self, name: &str) -> u32 {
         if let Some(i) = self.locals.iter().position(|n| n == name) {
@@ -311,8 +328,14 @@ impl Lower {
             templates: self.templates.clone(),
             next_template: self.next_template.clone(),
             code: Vec::new(),
-            locals: sub_locals,
+            locals: sub_locals.clone(),
             cell_names: sub_cells,
+            global_index: self.global_index.clone(),
+            declared: sub_locals
+                .iter()
+                .filter(|n| !self.global_index.contains_key(*n))
+                .cloned()
+                .collect(),
             loops: Vec::new(),
             pending_labels: Vec::new(),
             errors: Vec::new(),
@@ -338,6 +361,10 @@ impl Lower {
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
         for cap in &captures {
+            if let Some(gi) = self.global_slot(cap) {
+                self.emit(ByteInst::LoadGlobal(gi));
+                continue;
+            }
             let i = self.local(cap);
             if self.cell_names.contains(cap) {
                 self.emit(ByteInst::LoadCell(i));
@@ -372,7 +399,9 @@ impl Lower {
                 self.emit(ByteInst::ConstBool(*b));
             }
             Expr::Ident(n) => {
-                if self.locals.iter().any(|x| x == n) {
+                if let Some(gi) = self.global_slot(n) {
+                    self.emit(ByteInst::LoadGlobal(gi));
+                } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
                 } else if n == "undefined" {
@@ -404,12 +433,20 @@ impl Lower {
                 self.emit(ByteInst::Not);
             }
             Expr::PostInc(n) => {
-                let i = self.local(n);
-                self.emit(ByteInst::LoadLocal(i));
-                self.emit(ByteInst::Dup);
-                self.emit(ByteInst::ConstNum(1.0));
-                self.emit(ByteInst::BinOp(BinOpKind::Add));
-                self.emit(ByteInst::StoreLocal(i));
+                if let Some(gi) = self.global_slot(n) {
+                    self.emit(ByteInst::LoadGlobal(gi));
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::ConstNum(1.0));
+                    self.emit(ByteInst::BinOp(BinOpKind::Add));
+                    self.emit(ByteInst::StoreGlobal(gi));
+                } else {
+                    let i = self.local(n);
+                    self.emit(ByteInst::LoadLocal(i));
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::ConstNum(1.0));
+                    self.emit(ByteInst::BinOp(BinOpKind::Add));
+                    self.emit(ByteInst::StoreLocal(i));
+                }
             }
             Expr::Call(callee, args) => {
                 // Segment counts around spreads (None = no spread).
@@ -799,8 +836,12 @@ impl Lower {
         match &s.kind {
             StmtKind::VarDecl { name, init, .. } => {
                 self.expr(init);
-                let i = self.local(name);
-                self.emit(ByteInst::StoreLocal(i));
+                if let Some(gi) = self.global_slot(name) {
+                    self.emit(ByteInst::StoreGlobal(gi));
+                } else {
+                    let i = self.local(name);
+                    self.emit(ByteInst::StoreLocal(i));
+                }
             }
             StmtKind::FnDecl { .. } => {
                 // Normally already emitted by the stmts() hoist pass.
@@ -831,8 +872,12 @@ impl Lower {
             StmtKind::Assign { target, value } => match target {
                 Expr::Ident(n) => {
                     self.expr(value);
-                    let i = self.local(n);
-                    self.emit(ByteInst::StoreLocal(i));
+                    if let Some(gi) = self.global_slot(n) {
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    } else {
+                        let i = self.local(n);
+                        self.emit(ByteInst::StoreLocal(i));
+                    }
                 }
                 Expr::Member(obj, field) => {
                     self.expr(obj);
@@ -1142,6 +1187,25 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         fn_index.insert("main".into(), module.functions.len() as u32);
     }
     let mut errors = Vec::new();
+    // Global bindings: top-level VarDecl/FnDecl names (post-rename).
+    let mut globals: Vec<String> = Vec::new();
+    for s in &module.toplevel {
+        let n = match &s.kind {
+            StmtKind::VarDecl { name, .. } => Some(name.clone()),
+            StmtKind::FnDecl { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(n) = n
+            && !globals.contains(&n)
+        {
+            globals.push(n);
+        }
+    }
+    let global_index: std::collections::HashMap<String, u32> = globals
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i as u32))
+        .collect();
     let mut functions = Vec::new();
     let mut all_shapes: Vec<Vec<String>> = Vec::new();
     let templates: Rc<RefCell<Vec<(u32, DynFn)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1156,6 +1220,11 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         let mut locals: Vec<String> = params.clone();
         Lower::collect_locals(body, &mut locals);
         let cell_names = captured_names(body, fn_index);
+        let declared: Vec<String> = locals
+            .iter()
+            .filter(|n| !global_index.contains_key(*n))
+            .cloned()
+            .collect();
         let mut lo = Lower {
             fn_index: fn_index.clone(),
             shapes: all_shapes.clone(),
@@ -1164,6 +1233,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             code: Vec::new(),
             locals,
             cell_names,
+            global_index: global_index.clone(),
+            declared,
             loops: Vec::new(),
             pending_labels: Vec::new(),
             errors: Vec::new(),
@@ -1221,6 +1292,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     if errors.is_empty() {
         Ok(DynModule {
             functions,
+            globals,
             shapes: all_shapes,
         })
     } else {
@@ -1553,6 +1625,7 @@ pub struct DynVm<'m> {
     /// Runtime shape table (cloned from the module; FieldSet may append
     /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
     shapes: RefCell<Vec<Vec<String>>>,
+    globals: Vec<Value>,
 }
 
 fn truthy(v: &Value) -> bool {
@@ -1933,6 +2006,7 @@ impl<'m> DynVm<'m> {
             depth: 0,
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
+            globals: vec![Value::Void; module.globals.len()],
         }
     }
 
@@ -2096,6 +2170,22 @@ impl<'m> DynVm<'m> {
                     if matches!(v, Value::Void) {
                         pc = target as usize;
                     }
+                }
+                ByteInst::LoadGlobal(i) => {
+                    let v = self
+                        .globals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 global index out of bounds")?;
+                    stack.push(v);
+                }
+                ByteInst::StoreGlobal(i) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let slot = self
+                        .globals
+                        .get_mut(i as usize)
+                        .ok_or("D0 global index out of bounds")?;
+                    *slot = v;
                 }
                 ByteInst::LoadCell(i) => {
                     let v = locals
@@ -2735,6 +2825,7 @@ mod tests {
                 rest_index: None,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
+            globals: vec![],
             shapes: vec![],
         };
         let mut vm = DynVm::new(&m);
@@ -2754,6 +2845,7 @@ mod tests {
                     ByteInst::Return,
                 ],
             }],
+            globals: vec![],
             shapes: vec![],
         };
         let mut vm = DynVm::new(&m);
@@ -2770,6 +2862,7 @@ mod tests {
                 rest_index: None,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
+            globals: vec![],
             shapes: vec![],
         };
         let mut vm = DynVm::new(&m);

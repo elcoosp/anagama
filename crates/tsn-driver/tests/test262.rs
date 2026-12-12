@@ -559,6 +559,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  let calls = 0;\n  function g() { calls = calls + 1; return 10; }\n  function f(a = g(), b = a + 1) { return a + b + calls; }\n  return f() * 100 + f(20);\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-globals-shared",
+        "let calls = 0;\nfunction g() { calls = calls + 1; return 10; }\nfunction f(a = g(), b = a + 1) { return a + b + calls; }\nconsole.log(f());\nconsole.log(f(20));\nconsole.log(calls);\n",
+    ),
+    (
+        "d0-spread-order",
+        "const log = [];\nfunction t(x) { log.push(x); return x; }\nfunction f(a, b, c) { return a + b + c; }\nconsole.log(f(t(1), ...[t(2)], t(3)));\nconsole.log(log.join(\"-\"));\n",
+    ),
+    (
+        "d0-object-method-spread",
+        "const o = {v: 0};\no.m = function (a, b) { return a * 10 + b; };\nconsole.log(o.m(...[2, 3]));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
