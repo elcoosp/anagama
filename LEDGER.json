@@ -1814,6 +1814,24 @@
       "value": "arguments.foo round-trips through ArrVal props vs Node",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-props"
+    },
+    {
+      "name": "json_parse_d0",
+      "value": "JSON.parse in D0 via ByteInst::JsonParse (dyn shape registration; HashMap key order nondeterminism recorded); null literal converts to ConstVoid",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-json-parse"
+    },
+    {
+      "name": "stringify_cycles",
+      "value": "cyclic stringify Errs via depth guard (TypeError class) instead of unbounded recursion; pinned",
+      "unit": "bool",
+      "source": "test:stringify_cycle_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "length_compound_postinc",
+      "value": "a.length += n resizes vs Node; member PostInc (a.length++) is explicit unsupported-update-target error (pinned)",
+      "unit": "bool",
+      "source": "tests: d0-length-compound (test262), member_postinc_unsupported (tsn-syntax)"
     }
   ],
   "perf": {

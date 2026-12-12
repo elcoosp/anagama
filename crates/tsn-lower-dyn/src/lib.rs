@@ -91,6 +91,8 @@ pub enum ByteInst {
     },
     /// JSON.stringify pop -> serialized string (or Void at top level).
     JsonStringify,
+    /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
+    JsonParse,
     SetupTry {
         catch_pc: u32,
     },
@@ -451,7 +453,7 @@ impl Lower {
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
-                } else if n == "undefined" {
+                } else if n == "undefined" || n == "null" {
                     // JS global `undefined` binding: reads as undefined
                     // (ConstVoid) unless shadowed by a declared local.
                     self.emit(ByteInst::ConstVoid);
@@ -637,9 +639,13 @@ impl Lower {
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
-                        self.errors
-                            .push("D0 skeleton: JSON.parse unsupported (use sealed tier)".into());
-                        self.emit(ByteInst::ConstVoid);
+                        if args.len() != 1 {
+                            self.errors.push("D0: JSON.parse arity unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::JsonParse);
                         return;
                     }
                 }
@@ -2237,14 +2243,18 @@ impl<'m> DynVm<'m> {
         self
     }
 
-    fn json_stringify_top(&self, v: &Value) -> Value {
-        match self.json_ser(v) {
-            Some(s) => Value::Str(s),
-            None => Value::Void,
+    fn json_stringify_top(&self, v: &Value) -> Result<Value, DynFlow> {
+        match self.json_ser(v, 0) {
+            Ok(Some(s)) => Ok(Value::Str(s)),
+            Ok(None) => Ok(Value::Void),
+            Err(e) => Err(DynFlow::Error(e)),
         }
     }
-    fn json_ser(&self, v: &Value) -> Option<String> {
-        match v {
+    fn json_ser(&self, v: &Value, depth: usize) -> Result<Option<String>, String> {
+        if depth > 100 {
+            return Err("TypeError: converting circular structure to JSON".into());
+        }
+        Ok(match v {
             Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) => None,
             Value::Num(n) => {
                 if n.is_finite() {
@@ -2257,11 +2267,13 @@ impl<'m> DynVm<'m> {
             Value::Str(s) => Some(json_quote(s)),
             Value::Arr(a) => {
                 let b = a.borrow();
-                let parts: Vec<String> = b
-                    .elems
-                    .iter()
-                    .map(|e| self.json_ser(e).unwrap_or_else(|| "null".to_string()))
-                    .collect();
+                let mut parts = Vec::new();
+                for e in b.elems.iter() {
+                    parts.push(
+                        self.json_ser(e, depth + 1)?
+                            .unwrap_or_else(|| "null".to_string()),
+                    );
+                }
                 Some(format!("[{}]", parts.join(",")))
             }
             Value::Obj { shape, fields } => {
@@ -2270,13 +2282,46 @@ impl<'m> DynVm<'m> {
                 let mut parts = Vec::new();
                 for (i, name) in names.iter().enumerate() {
                     let fv = b.get(i).cloned().unwrap_or(Value::Void);
-                    if let Some(sv) = self.json_ser(&fv) {
+                    if let Some(sv) = self.json_ser(&fv, depth + 1)? {
                         parts.push(format!("{}:{}", json_quote(name), sv));
                     }
                 }
                 Some(format!("{{{}}}", parts.join(",")))
             }
             Value::ObjRt { .. } => None,
+        })
+    }
+    fn dyn_json_to_value(&self, j: &tsn_interp::Json) -> Value {
+        use tsn_interp::Json;
+        match j {
+            Json::Num(n) => Value::Num(*n),
+            Json::Bool(b) => Value::Bool(*b),
+            Json::Str(s) => Value::Str(s.clone()),
+            Json::Void => Value::Void,
+            Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(tsn_interp::ArrVal::new(
+                a.iter().map(|e| self.dyn_json_to_value(e)).collect(),
+            )))),
+            Json::Obj(m) => {
+                let names: Vec<String> = m.keys().cloned().collect();
+                let shape_id = {
+                    let mut shapes = self.shapes.borrow_mut();
+                    match shapes.iter().position(|s| *s == names) {
+                        Some(i) => i as u32,
+                        None => {
+                            shapes.push(names.clone());
+                            (shapes.len() - 1) as u32
+                        }
+                    }
+                };
+                let fields: Vec<Value> = names
+                    .iter()
+                    .map(|n| self.dyn_json_to_value(&m[n]))
+                    .collect();
+                Value::Obj {
+                    shape: Rc::new(std::cell::Cell::new(shape_id)),
+                    fields: Rc::new(RefCell::new(fields)),
+                }
+            }
         }
     }
 
@@ -2625,7 +2670,16 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::JsonStringify => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(self.json_stringify_top(&v));
+                    stack.push(self.json_stringify_top(&v)?);
+                }
+                ByteInst::JsonParse => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Str(text) = &v else {
+                        return Err("D0 JSON.parse arg must be string".into());
+                    };
+                    let parsed = tsn_interp::parse_json(text)
+                        .map_err(|e| DynFlow::Error(format!("SyntaxError: {e}")))?;
+                    stack.push(self.dyn_json_to_value(&parsed));
                 }
                 ByteInst::HostIoSpread { kind, counts } => {
                     let argv = expand_spread_counts(&mut stack, &counts)?;

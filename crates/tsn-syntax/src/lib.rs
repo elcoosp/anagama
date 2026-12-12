@@ -1169,6 +1169,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
         Expression::Identifier(id) => Some(Expr::Ident(ctx.resolve(&id.name))),
+        Expression::NullLiteral(_) => Some(Expr::Ident("null".to_string())),
         Expression::ThisExpression(_) => Some(Expr::Ident("this".to_string())),
         Expression::NewExpression(c) => {
             let callee = convert_expr(ctx, &c.callee)?;
@@ -1635,6 +1636,22 @@ mod tests {
         let out = parse_source("export function f(): number { for (let i;;) {} return 0; }\n");
         assert!(
             out.errors.iter().any(|e| e.contains("without initializer")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn member_postinc_unsupported() {
+        // a.length++ has no converter arm (PostInc is Ident-only):
+        // explicit unsupported-update-target error.
+        let out = parse_source(
+            "export function f(): number { const a: number[] = [1]; a.length++; return a.length; }\n",
+        );
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.contains("unsupported update target")),
             "{:?}",
             out.errors
         );

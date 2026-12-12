@@ -4267,6 +4267,17 @@ mod tests {
     }
 
     #[test]
+    fn stringify_cycle_errs() {
+        // Circular structures Err (depth guard) instead of
+        // recursing forever (Node throws TypeError).
+        let src = "function f() { const a = []; a.push(a); return JSON.stringify(a); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

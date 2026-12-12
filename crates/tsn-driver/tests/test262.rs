@@ -647,6 +647,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function f() { arguments.foo = 42; return arguments.foo; }\nconsole.log(f(1));\n",
     ),
     (
+        "d0-json-parse",
+        "const o = JSON.parse(\"{\\\"a\\\": 1, \\\"b\\\": [2, 3]}\");\nconsole.log(o.a + o.b[1]);\nconsole.log(JSON.parse(\"[1, 2]\")[0]);\nconsole.log(JSON.parse(\"null\") === null);\n",
+    ),
+    (
+        "d0-length-compound",
+        "const a = [1, 2];\na.length += 1;\nconsole.log(a.length);\nconsole.log(a[2] === undefined);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
