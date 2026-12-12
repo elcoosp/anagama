@@ -2500,6 +2500,90 @@ mod tests {
     }
 
     #[test]
+    fn d1_and_result_value() {
+        use tsn_cg::Backend as _;
+        // && result materialized through phi slots into a local, then
+        // printed as a bool (merge value consumed by StoreLocal+Print).
+        let src = "function f() { let i = 1; let b = i < 2 && i >= 0; console.log(b); let c = i < 0 && i >= 0; console.log(c); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["true", "false"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\n");
+    }
+
+    #[test]
+    fn d1_phi_arridx_merge() {
+        use tsn_cg::Backend as _;
+        // Two checked-get paths merging at a ternary join (same ek):
+        // phi Pair slots copy each predecessor's flag/elem pair.
+        let src = "function f() { const a = [10, 20]; const x = true ? a[0] : a[9]; console.log(x); const y = false ? a[0] : a[9]; console.log(y); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["10", "undefined"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\nundefined\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\nundefined\n");
+    }
+
+    #[test]
+    fn d1_temp_reserve_mixed_stress() {
+        // Phi slots and checked-get pairs share the 256-slot reserve:
+        // under the limit lowers; over it is an explicit Err.
+        let prog = |n_and: usize, n_get: usize| {
+            let mut s = String::from("function f() { const a = [1]; let i = 1; ");
+            for k in 0..n_and {
+                s.push_str(&format!("let b{k} = i < 2 && i >= 0; "));
+            }
+            for _ in 0..n_get {
+                s.push_str("console.log(a[0]); ");
+            }
+            s.push_str("}\n");
+            s
+        };
+        let out = tsn_syntax::parse_source(&prog(100, 50));
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_ok(), "under reserve must lower");
+        let out = tsn_syntax::parse_source(&prog(200, 50));
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let err = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(err.contains("temp slots exhausted"), "{err}");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

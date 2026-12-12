@@ -890,6 +890,24 @@
       "value": "NO-GO: ArrIdx-vs-Bool phi merges (chained &&) stay explicit Err - unified pair representation would misprint merged bools as numbers",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (chained && pin)"
+    },
+    {
+      "name": "d1_phi_arridx_merge",
+      "value": "Ternary merges of checked gets (same ek) phi-materialize flag/elem pairs; 10/undefined verified all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phi_arridx_merge"
+    },
+    {
+      "name": "d1_and_result_phi",
+      "value": "&& result values stored+printed via phi slots (true/false) on RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_and_result_value (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_temp_reserve_mixed",
+      "value": "Mixed phi+checked-get temp usage: under 256-slot reserve lowers, over is explicit Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_reserve_mixed_stress"
     }
   ],
   "perf": {

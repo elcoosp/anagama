@@ -797,6 +797,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "3\nundefined\n");
 
+    // && result value + ternary ArrIdx phi merge on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20]; let b = 1 < 2 && 1 >= 0; console.log(b); const x = true ? a[0] : a[9]; console.log(x); const y = false ? a[0] : a[9]; console.log(y); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "true\n10\nundefined\n");
+
     // Chained get in a while condition on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [[10, 20], [0, 30]]; let i = 0; while (a[i][1]) { console.log(a[i][1]); i = i + 1; } }\n",
