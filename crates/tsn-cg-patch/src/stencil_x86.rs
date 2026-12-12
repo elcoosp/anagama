@@ -168,6 +168,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 7 + 10 + 3 + 2 + 7,
         op::STR_INCLUDES => 7 + 7 + 10 + 3 + 2 + 7,
+        op::INT_TO_STR => 7 + 10 + 3 + 2 + 7,
         op::STR_SLICE => 7 + 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         op::ARR_LEN => {
@@ -272,6 +273,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_str_trim",
         "tsn_str_includes",
         "tsn_str_slice",
+        "tsn_int_to_str",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -341,8 +343,16 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             op::STR_INCLUDES => {
                 needed.insert("tsn_str_includes");
             }
+            op::INT_TO_STR => {
+                put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
+                host_call!("tsn_int_to_str");
+                put!(&store_reg(0, dst));
+            }
             op::STR_SLICE => {
                 needed.insert("tsn_str_slice");
+            }
+            op::INT_TO_STR => {
+                needed.insert("tsn_int_to_str");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {

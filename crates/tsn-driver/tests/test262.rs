@@ -122,6 +122,10 @@ const CASES: &[Case] = &[
         name: "post-inc",
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
+    Case {
+        name: "switch-typed",
+        ts: "export function calc(): number { let r: number = 0; switch (2) { case 1: r = 10; break; case 2: r = 20; break; default: r = 30; break; } switch (9) { case 1: r = 1; break; default: r = 99; break; } return r; }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {

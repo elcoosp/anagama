@@ -157,6 +157,11 @@ pub extern "C" fn tsn_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_int_to_str(n: i64) -> i64 {
+    alloc_str_bytes(n.to_string().as_bytes())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tsn_str_eq(a: i64, b: i64) -> i64 {
     if unsafe { str_bytes(a) == str_bytes(b) } {
         1

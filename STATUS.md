@@ -1,5 +1,5 @@
 ---
-milestone: nested array literals (26/26) + STR_CHAR_AT all backends + driver --wasm concat
+milestone: INT_TO_STR op + D1 for-in + typed switch case + labeled-jump design note
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -1079,15 +1079,36 @@ toolchain here), self-host gate.
     parse error" pin is superseded by row 117 (test updated to the
     ForIn parse assertion; LEDGER claim corrected).
 
+## Batch AV rows landed this session
+
+119. **INT_TO_STR op (78)**: LIR op + `tsn_int_to_str` host across
+    RefVm, Cranelift, aarch64 stencil, x86_64 stencil (cross-checked),
+    and the wasm emitter (i64 import returning a string ptr).
+    Driver stencil registration + wasm test harness wired.
+120. **D1 for-in**: `ByteInst::IntToStr` lowers (TO_INT_F + INT_TO_STR,
+    Str kind), so for-in keys print correctly on all backends vs D0
+    (0/1). Supersedes Batch AU's "D1 explicit Err" — test renamed
+    `d1_for_in_rejected` -> `d1_for_in_keys`; LEDGER claim corrected.
+121. **Typed switch differential**: `switch-typed` case added to the
+    test262 CASES list (27 typed cases; Node/T0/Cranelift agree,
+    incl. default arm).
+122. **Labeled break/continue design note**: `docs/labeled-break-continue.md`
+    costs the named-context plumbing (syntax + D0 ~60 lines, D1
+    inherits via bytecode, sealed TIR Err first). Not implemented.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **for-in in D1 via IntToStr op**: add ByteInst::IntToStr's LIR
-   counterpart (host fn tsn_int_to_str across backends) so D1 lowers
-   for-in programs; per-backend tests.
-2. **Switch in typed tier differential**: add a typed switch case to
-   the test262 CASES list (T0/Clif/Node agreement incl. default).
-3. **Labeled break/continue design**: cost the label plumbing in
-   lower_dyn LoopCtx (named targets) — design note first.
+1. **Labeled break/continue implementation**: per
+   `docs/labeled-break-continue.md` — StmtKind::Labeled +
+   LabeledBreak/LabeledContinue in tsn-syntax, named LoopCtx in D0,
+   sealed-TIR explicit Err, all-backend tests (nested loops, block
+   labels, shadowing, continue-to-block Err, try/catch interaction).
+2. **for-in over objects (D0)**: `for (const k in obj)` enumerates
+   own string keys — evaluate against D0's shape field order; D1
+   stays Err (no object-key enumeration op).
+3. **INT_TO_STR general use**: `String(n)` / template `${n}` /
+   number-to-string concat coercions in D0+D1 via the new op
+   (evaluate which coercion sites exist in lower_dyn).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1114,6 +1135,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AV landed (continuation "until everything implemented"):
+  INT_TO_STR (op 78) on all backends; D1 lowers for-in (keys print
+  0/1 everywhere); typed switch differential case added (27 typed);
+  labeled break/continue costed in docs/labeled-break-continue.md.
 
 - 2026-12-12 Batch AU landed (continuation "until everything implemented"):
   for-in parses to StmtKind::ForIn and desugars in D0 to an index loop

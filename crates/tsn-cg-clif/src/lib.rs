@@ -43,6 +43,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("tsn_str_trim", &[LTy::Ptr], LTy::Ptr),
     ("tsn_str_includes", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     ("tsn_str_slice", &[LTy::Ptr, LTy::I64, LTy::I64], LTy::Ptr),
+    ("tsn_int_to_str", &[LTy::I64], LTy::Ptr),
     ("tsn_print_num", &[LTy::F64], LTy::Void),
     ("tsn_print_str", &[LTy::Ptr], LTy::Void),
     ("tsn_print_bool", &[LTy::I64], LTy::Void),
@@ -94,6 +95,7 @@ fn host_ptr(name: &str) -> usize {
         "tsn_str_trim" => host::tsn_str_trim as *const () as usize,
         "tsn_str_includes" => host::tsn_str_includes as *const () as usize,
         "tsn_str_slice" => host::tsn_str_slice as *const () as usize,
+        "tsn_int_to_str" => host::tsn_int_to_str as *const () as usize,
         "tsn_print_num" => host::tsn_print_num as *const () as usize,
         "tsn_print_str" => host::tsn_print_str as *const () as usize,
         "tsn_print_bool" => host::tsn_print_bool as *const () as usize,
@@ -547,6 +549,11 @@ fn emit_inst<M: ClifModule>(
         }
         op::STR_SLICE => {
             let r = host_call!("tsn_str_slice", &[va.unwrap(), vb.unwrap(), vc.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::INT_TO_STR => {
+            let r = host_call!("tsn_int_to_str", &[va.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }

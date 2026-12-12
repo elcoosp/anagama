@@ -1103,9 +1103,27 @@
     },
     {
       "name": "for_in_d0_desugar",
-      "value": "for-in parses to StmtKind::ForIn; D0 desugars to index loop with IntToStr keys (0/1 printed); D1 lowering explicit Err; sealed TIR explicit Err",
+      "value": "for-in parses to StmtKind::ForIn; D0 desugars to index loop with IntToStr keys; D1 since Batch AV lowers via INT_TO_STR; sealed TIR explicit Err",
       "unit": "bool",
-      "source": "tests: tests::for_in_parses_to_forin_stmt (tsn-syntax), d0-for-in (test262), d1_for_in_rejected (tsn-lower-dyn)"
+      "source": "tests: tests::for_in_parses_to_forin_stmt (tsn-syntax), d0-for-in (test262), d1_for_in_keys (tsn-lower-dyn)"
+    },
+    {
+      "name": "int_to_str_op",
+      "value": "LIR op 78 INT_TO_STR + host tsn_int_to_str on RefVm/Cranelift/aarch64+x86 stencils/wasm (i64->decimal string ptr)",
+      "unit": "bool",
+      "source": "crates/tsn-lir/src/lib.rs op 78; crates/tsn-cg-clif/src/host.rs tsn_int_to_str; stencil.rs/stencil_x86.rs/wasm.rs arms"
+    },
+    {
+      "name": "d1_for_in_keys",
+      "value": "D1 lowers for-in end-to-end (TO_INT_F+INT_TO_STR, Str kind); keys print 0/1 on RefVm/Cranelift/stencil/wasm vs D0",
+      "unit": "bool",
+      "source": "tests: d1_for_in_keys (tsn-lower-dyn), for-in case in d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "switch_typed_case",
+      "value": "typed switch differential case (numeric switch + default) agrees Node/T0/Cranelift (27 typed CASES)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs switch-typed"
     }
   ],
   "perf": {

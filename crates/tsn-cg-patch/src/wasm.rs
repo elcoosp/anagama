@@ -262,6 +262,7 @@ impl<'m> Emitter<'m> {
                         op::STR_TRIM => needed.push("tsn_str_trim".into()),
                         op::STR_INCLUDES => needed.push("tsn_str_includes".into()),
                         op::STR_SLICE => needed.push("tsn_str_slice".into()),
+                        op::INT_TO_STR => needed.push("tsn_int_to_str".into()),
                         op::HOST_IO => {
                             let n =
                                 tsn_host::host_name(inst.aux as u8).ok_or("bad host io kind")?;
@@ -322,6 +323,7 @@ impl<'m> Emitter<'m> {
                     vec![ValType::I32, ValType::I64, ValType::I64],
                     vec![ValType::I32],
                 ),
+                "tsn_int_to_str" => (vec![ValType::I64], vec![ValType::I32]),
                 n if n.starts_with("tsn_math_") => {
                     let kind = tsn_std::IntrinsicKind::from_code(
                         [
@@ -938,6 +940,14 @@ impl<'m> Emitter<'m> {
                     get!(inst.b),
                     Instruction::I32WrapI64,
                     Instruction::Call(self.import_map["tsn_str_includes"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::INT_TO_STR => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::Call(self.import_map["tsn_int_to_str"]),
                     Instruction::I64ExtendI32U,
                 ]);
                 set_dst!();

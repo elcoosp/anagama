@@ -1169,6 +1169,13 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     }
                     lo.push_k(arr, result_kind);
                 }
+                ByteInst::IntToStr => {
+                    let (v, k) = lo.pop_k()?;
+                    lo.no_str("IntToStr operand", k)?;
+                    let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                    let s = lo.fresh(op::INT_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
+                    lo.push_k(s, Kind::Str);
+                }
                 ByteInst::ArrayLen => {
                     let (v, k) = lo.pop_k()?;
                     if !matches!(k, Kind::Arr { .. } | Kind::Str) {
@@ -1801,6 +1808,7 @@ mod tests {
                 h::tsn_str_includes as *const () as usize,
             ),
             ("tsn_str_slice", h::tsn_str_slice as *const () as usize),
+            ("tsn_int_to_str", h::tsn_int_to_str as *const () as usize),
             ("tsn_print_arr", h::tsn_print_arr as *const () as usize),
         ] {
             tsn_cg_patch::register_host(name, addr);
@@ -3570,17 +3578,38 @@ mod tests {
     }
 
     #[test]
-    fn d1_for_in_rejected() {
-        // D0 desugars for-in (IntToStr keys); D1 has no IntToStr op, so
-        // lowering a for-in program is an explicit Err (not a silent
-        // skip). The D0 execution itself is covered by test262.
+    fn d1_for_in_keys() {
+        use tsn_cg::Backend as _;
+        // for-in keys (strings via INT_TO_STR) print correctly on all
+        // backends vs D0.
         let src = "function f() { const a = [10, 20]; for (const k in a) { console.log(k); } }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("f", &[]).unwrap();
         assert_eq!(d0.output, vec!["0", "1"]);
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let r = cc.call("f", &[]);
+        assert!(r.is_ok(), "clif for-in call: {r:?}");
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "0\n1\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let r2 = c.call("f", &[]);
+        assert!(r2.is_ok(), "stencil for-in call: {r2:?}");
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "0\n1\n");
     }
 
     #[test]

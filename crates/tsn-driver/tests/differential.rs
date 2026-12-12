@@ -518,6 +518,25 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_int_to_str",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i64| -> i32 {
+                    let out_text = n.to_string();
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + out_text.len() as u32;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let mut buf = (out_text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(out_text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_print_arr",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32, kind: i64| {
                     let text = {
@@ -795,6 +814,14 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "r\no\nu\nt\ne\n");
+
+    // for-in string keys on wasm.
+    let (bytes, printed) =
+        d1_wasm("function f() { const a = [10, 20]; for (const k in a) { console.log(k); } }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "0\n1\n");
 
     // IdxStr phi merge + ArrIdx-right && in if on wasm.
     let (bytes, printed) = d1_wasm(
