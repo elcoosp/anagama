@@ -98,6 +98,8 @@ fn resolve_ty(
                 Ty::Obj(sb.intern("union", merged))
             } else if tys.len() == 1 {
                 tys.into_iter().next().unwrap()
+            } else if tys.iter().all(|t| t == &tys[0]) {
+                tys.into_iter().next().unwrap()
             } else {
                 Ty::Union(tys)
             }
@@ -429,6 +431,15 @@ impl<'a> FnLower<'a> {
                         .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null)) =>
                 {
                     Ok(self.emit(Op::ConstStr("object".into()), true))
+                }
+                Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Num) => {
+                    Ok(self.emit(Op::ConstStr("number".into()), true))
+                }
+                Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Str) => {
+                    Ok(self.emit(Op::ConstStr("string".into()), true))
+                }
+                Ty::Union(ms) if ms.iter().all(|m| *m == Ty::Bool) => {
+                    Ok(self.emit(Op::ConstStr("boolean".into()), true))
                 }
                 other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
             },

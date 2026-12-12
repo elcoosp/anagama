@@ -131,6 +131,10 @@ const CASES: &[Case] = &[
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; const p: U = {x: 1}; return (o === null ? 1 : 0) + (p === null ? 10 : 0); }\nconsole.log(calc());\n",
     },
     Case {
+        name: "typeof-degen-union-typed",
+        ts: "export type U = number | number;\nexport function calc(): number { const x: U = 3; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "typeof-union-obj-typed",
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; return typeof o === \"object\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -221,6 +225,10 @@ fn sealed_mixed_union_typeof_err() {
         "export type U = number | {x: number};\nexport function f(v: U): number { return typeof v === \"number\" ? 1 : 0; }\nconsole.log(f(1));\n",
     );
     assert!(r.is_err(), "sealed mixed-union typeof must Err");
+    let r = compile_source(
+        "export type U = string | boolean;\nexport function f(v: U): number { return typeof v === \"string\" ? 1 : 0; }\nconsole.log(f(\"x\"));\n",
+    );
+    assert!(r.is_err(), "sealed string|bool union typeof must Err");
     let r = compile_source(
         "export function f(): number { return Object.is(1, 1) ? 1 : 0; }\nconsole.log(f());\n",
     );

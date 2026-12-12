@@ -2108,6 +2108,24 @@
       "value": "PhiBool typeof analysis recorded: slots are fresh phi pairs (flag/elem copies), left ArrIdx flag not retained separately \u2014 origin tracking needs slot redesign; NO-GO stands",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch CZ row 279"
+    },
+    {
+      "name": "union_degen_dedup",
+      "value": "resolve_ty dedups homogeneous unions (number|number collapses); sealed typeof folds all-Num/all-Str/all-Bool unions",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs typeof-degen-union-typed"
+    },
+    {
+      "name": "scalar_union_typeof_pin",
+      "value": "mixed scalar unions (string|bool) typeof is explicit sealed Err \u2014 pinned",
+      "unit": "bool",
+      "source": "test:sealed_mixed_union_typeof_err (test262)"
+    },
+    {
+      "name": "phibool_slots_analysis",
+      "value": "PhiBool slot analysis recorded: Bool preds store flag=1/elem, ArrIdx preds store (arridx_flag, elem) \u2014 Bool-false indistinguishable from ArrIdx-0; origin tracking needs pred-kind side table at merge sites",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch DA row 280"
     }
   ],
   "perf": {
