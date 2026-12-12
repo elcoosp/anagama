@@ -1388,6 +1388,24 @@
       "value": "concise-arrow param shadowing an outer let matches Node (42 inner, 5 outer)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-arrow-param-shadow"
+    },
+    {
+      "name": "shadow_callee",
+      "value": "shadowed arrow-valued local called in shadow scope matches Node (40 inner, top-level g(1)=2 after)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-shadow-callee"
+    },
+    {
+      "name": "module_registration_audit",
+      "value": "export {} lists are explicit parse errors (pinned); top-level VarDecls declare into module scope, functions register in convert_function, type names are separate namespace",
+      "unit": "bool",
+      "source": "tests: export_list_is_explicit_error (tsn-syntax); audit 2026-12-12"
+    },
+    {
+      "name": "sealed_block_shadow",
+      "value": "typed block shadowing matches Node/T0/Cranelift (returns outer 1) via converter renaming feeding sealed env distinct keys (28 typed CASES)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs block-shadow-typed"
     }
   ],
   "perf": {

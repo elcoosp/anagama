@@ -1450,6 +1450,19 @@ mod tests {
     }
 
     #[test]
+    fn export_list_is_explicit_error() {
+        // Module-registration audit (Batch BK): `export {}` lists are
+        // explicit errors (no silent name registration gaps);
+        // top-level VarDecls and functions register in module scope.
+        let out = parse_source("function f(): number { return 1; }\nexport { f };\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("export {}")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
     fn await_yield_are_explicit_errors() {
         // Await/yield expressions must surface as errors (parse,
         // semantic, or unsupported-expression), never silently
