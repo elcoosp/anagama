@@ -1289,7 +1289,7 @@
     },
     {
       "name": "scope_divergences_pinned",
-      "value": "PINNED DIVERGENCES: D0 locals are function-flat \u2014 block shadowing writes outer slot (prints 2 vs Node 1); loop-variable capture shares one cell (prints 9 vs Node 3). Scope-aware locals deferred (cross-cutting rename)",
+      "value": "PINNED DIVERGENCE (remaining): block shadowing writes outer slot (prints 2 vs Node 1). Loop-variable capture RESOLVED in Batch BF (per-iteration cells)",
       "unit": "bool",
       "source": "test:d0_scope_divergences_pinned (tsn-lower-dyn)"
     },
@@ -1298,6 +1298,24 @@
       "value": "cell locals need no D1 support: cells only arise from nested-closure captures, and such programs already Err in D1 at MakeClosure (LoadCell also unsupported) \u2014 pinned by d1_closure_program_err",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch BE row 148"
+    },
+    {
+      "name": "loop_var_iteration_cells",
+      "value": "per-iteration loop-variable cells in D0: For-init captured var reboxed-keep at iteration entry and before update (ReboxLocalKeep); ForIn key var fresh cell per iteration; verified vs Node (0*100+1*10+2=12)",
+      "unit": "bool",
+      "source": "tests: d0-loop-var-cells (test262)"
+    },
+    {
+      "name": "nested_block_rebox",
+      "value": "loop-body cell re-boxing collects declared names recursively through Block/If/TryCatch/Labeled (not nested loops/fns); verified vs Node case = 120",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-loop-nested-block-cells"
+    },
+    {
+      "name": "scope_renaming_defer",
+      "value": "DEFERRED: scope-aware locals via unique renaming in tsn-syntax converter \u2014 needs scope tracking in converter (bound-name stacks per block/fn) touching VarDecl/params/for/for-in/FnDecl + free_vars/captures across lower-dyn; costed in STATUS, block-shadow pin remains",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch BF row 152"
     }
   ],
   "perf": {

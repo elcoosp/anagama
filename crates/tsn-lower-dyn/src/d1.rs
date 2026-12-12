@@ -3964,19 +3964,7 @@ mod tests {
             d0.output,
             vec!["2"],
             "block-shadow divergence pin (Node: 1)"
-        );
-        // (2) Loop-variable capture: one shared cell for `i`
-        // (Node let-per-iteration prints 0+1+2=3), ours sees final.
-        let src = "function f() { const fs = []; for (let i = 0; i < 3; i++) { function g() { return i; } fs.push(g); } console.log(fs[0]() + fs[1]() + fs[2]()); }\n";
-        let out = tsn_syntax::parse_source(src);
-        let dynm = crate::lower_dyn(&out.module).unwrap();
-        let mut d0 = crate::DynVm::new(&dynm);
-        d0.call("f", &[]).unwrap();
-        assert_eq!(
-            d0.output,
-            vec!["9"],
-            "loop-var capture divergence pin (Node: 3)"
-        );
+        )
     }
 
     #[test]

@@ -68,6 +68,10 @@ pub enum ByteInst {
     /// Replace locals[i] with a fresh cell (per-iteration loop-body
     /// bindings: closures from prior iterations keep their cell).
     ReboxLocal(u32),
+    /// Fresh cell carrying locals[i]'s current value (per-iteration
+    /// loop-variable bindings: the next iteration's env copies the
+    /// previous value, closures keep their iteration's cell).
+    ReboxLocalKeep(u32),
     /// Patch locals[target]'s closure capture[capture] to
     /// locals[value_local] (FnDecl self/mutual recursion after
     /// hoisted creation).
@@ -507,15 +511,36 @@ impl Lower {
     /// body bindings; the loop variable itself stays shared —
     /// pinned divergence, see STATUS Batch BE).
     fn rebox_body_declared(&mut self, body: &[Stmt]) {
-        for s in body {
-            let declared = match &s.kind {
-                StmtKind::VarDecl { name, .. } => Some(name),
-                StmtKind::FnDecl { name, .. } => Some(name),
-                _ => None,
-            };
-            if let Some(name) = declared
-                && self.cell_names.contains(name)
-            {
+        fn collect(ss: &[Stmt], out: &mut Vec<String>) {
+            for s in ss {
+                match &s.kind {
+                    StmtKind::VarDecl { name, .. } | StmtKind::FnDecl { name, .. } => {
+                        if !out.contains(name) {
+                            out.push(name.clone());
+                        }
+                    }
+                    StmtKind::Block(inner) => collect(inner, out),
+                    StmtKind::If { then, els, .. } => {
+                        collect(then, out);
+                        collect(els, out);
+                    }
+                    StmtKind::TryCatch {
+                        body, catch_body, ..
+                    } => {
+                        collect(body, out);
+                        collect(catch_body, out);
+                    }
+                    StmtKind::Labeled { body, .. } => {
+                        collect(std::slice::from_ref(body.as_ref()), out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut names = Vec::new();
+        collect(body, &mut names);
+        for name in &names {
+            if self.cell_names.contains(name) {
                 let i = self.local(name);
                 self.emit(ByteInst::ReboxLocal(i));
             }
@@ -659,6 +684,19 @@ impl Lower {
                 body,
             } => {
                 self.stmt(init);
+                // Per-iteration loop-variable binding (when the init
+                // declares a captured local): fresh cell carrying the
+                // current value at iteration entry (below) and again
+                // before the update (next iteration's env).
+                let loop_var_cell = match &init.kind {
+                    StmtKind::VarDecl { name, .. } if self.cell_names.contains(name) => {
+                        Some(self.local(name))
+                    }
+                    _ => None,
+                };
+                if let Some(i) = loop_var_cell {
+                    self.emit(ByteInst::ReboxLocalKeep(i));
+                }
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
@@ -673,6 +711,9 @@ impl Lower {
                 self.rebox_body_declared(body);
                 self.stmts(body);
                 let cont_target = self.code.len();
+                if let Some(i) = loop_var_cell {
+                    self.emit(ByteInst::ReboxLocalKeep(i));
+                }
                 self.stmt(update);
                 self.emit(ByteInst::Jump(start as u32));
                 let end = self.code.len() as u32;
@@ -716,6 +757,9 @@ impl Lower {
                 self.emit(ByteInst::LoadLocal(ii));
                 self.emit(ByteInst::ForInKey);
                 let vi = self.local(name);
+                if self.cell_names.contains(name) {
+                    self.emit(ByteInst::ReboxLocal(vi));
+                }
                 self.emit(ByteInst::StoreLocal(vi));
                 self.stmts(body);
                 let cont_target = self.code.len();
@@ -1677,6 +1721,16 @@ impl<'m> DynVm<'m> {
                         .get_mut(i as usize)
                         .ok_or("D0 local index out of bounds")?;
                     *slot = Value::Cell(Rc::new(RefCell::new(Value::Void)));
+                }
+                ByteInst::ReboxLocalKeep(i) => {
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    let cur = match &*slot {
+                        Value::Cell(c) => c.borrow().clone(),
+                        other => other.clone(),
+                    };
+                    *slot = Value::Cell(Rc::new(RefCell::new(cur)));
                 }
                 ByteInst::StoreLocal(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
