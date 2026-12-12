@@ -761,6 +761,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "20\n");
 
+    // IdxStr condition + && string result on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const s = \"route\"; if (s[0]) { console.log(\"t0\"); } if (s[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } const r = s && \"yo\"; console.log(r); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "t0\nf9\nyo\n");
+
     // Call bridge (ArrIdx -> elem-or-NaN argument) on wasm.
     let (bytes, printed) = d1_wasm(
         "function g(x) { return x + 1; }\nfunction f() { const a = [41]; console.log(g(a[0])); console.log(g(a[9])); }\n",

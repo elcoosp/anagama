@@ -944,6 +944,24 @@
       "value": "NO-GO deferred: liveness-based temp slot reuse needs use-tracking across Dup/phi/store copies; 1024-slot reserve + explicit exhaustion Err stands",
       "unit": "bool",
       "source": "STATUS Batch AK row 110 analysis"
+    },
+    {
+      "name": "d1_idxstr_truthiness",
+      "value": "IdxStr conditions recompute bounds from STR_CHAR_AT provenance (direct results only; stored char conditions Err)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_condition"
+    },
+    {
+      "name": "d1_phibool_in_if",
+      "value": "PhiBool consumed by if conditions (not just loop heads) verified all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phibool_in_if_condition"
+    },
+    {
+      "name": "d1_and_str_values",
+      "value": "&& string results materialize via phi One slots and print (yo/empty/len 0) all backends; .length on Str locals works",
+      "unit": "bool",
+      "source": "tests: d1_and_str_result (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
     }
   ],
   "perf": {

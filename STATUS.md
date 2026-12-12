@@ -935,16 +935,28 @@ toolchain here), self-host gate.
     (8 KiB/frame) with explicit exhaustion Errs. Revisit if a real
     workload hits the cap.
 
+## Batch AL rows landed this session
+
+108. **IdxStr truthiness**: JumpIfFalse/Not on STR_CHAR_AT results
+    recompute validity from tracked (string, index) provenance
+    (ARR_LEN + bounds compares; NOT via f64 negation to respect Clif
+    i8 icmp typing). Stored-then-loaded IdxStr conditions remain Err
+    (provenance does not survive locals — recorded limit).
+109. **PhiBool in if conditions**: mixed Bool/ArrIdx merges consumed
+    by if JumpIfFalse work on all backends (same widening as loops).
+110. **&& string results**: `s && t` materializes through phi One
+    slots (Ptr-typed) and prints/stores correctly (yo / "" / len 0);
+    ArrayLen now accepts Kind::Str (header length on all backends).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **PhiBool in if conditions**: `if (i<1 && a[i][1])` — same widening
-   at if-merge consumers (not just loop heads), differential case.
-2. **IdxStr truthiness via STR_CHAR_AT flag**: add a flag-carrying
-   char-at lowering (STR_CHAR_AT2 with validity) or record why
-   IdxStr conditions stay Err; test `if (s[i])` on strings.
-3. **D1 && with Str operands**: `s && t` truthiness materialization
-   (len-based, JS returns operand values — D1 && currently yields
-   bool via JumpIfFalse-shaped merges only in condition position).
+1. **IdxStr provenance through locals**: extend charat_sites to locals
+   (like ArrIdx pairs) so stored char results keep condition support.
+2. **StrCall on IdxStr receivers**: `s[i].toUpperCase()` chains —
+   receiver kind IdxStr at StrCall (currently Str only) with tests.
+3. **D1 && with ArrIdx left operand**: `a[i] && x` merges ArrIdx+Num
+   via Num widening when consumed by JumpIfFalse only (PhiBool-style
+   pair), or record why condition-position widening stays separate.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -971,6 +983,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AL landed (continuation "until everything implemented"):
+  IdxStr truthiness from char-at provenance (direct results);
+  PhiBool in if conditions; && string results via phi slots and
+  Str .length in D1.
 
 - 2026-12-12 Batch AK landed (continuation "until everything implemented"):
   chained && works via PhiBool widening (condition-only merged kind);

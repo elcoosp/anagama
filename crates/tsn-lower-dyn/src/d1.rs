@@ -147,6 +147,10 @@ struct FnLower {
     resume: Option<usize>,
     /// ArrIdx dummy value id -> (flag_slot, elem_slot, elem_kind).
     idx_results: HashMap<u32, (u32, u32, Kind)>,
+    /// STR_CHAR_AT provenance: result SSA id -> (string SSA, index SSA),
+    /// for IdxStr truthiness recomputation (Batch AL). Direct results
+    /// only; stored-then-loaded IdxStr conditions remain Err.
+    charat_sites: HashMap<u32, (u32, u32)>,
     /// Local index -> (flag_slot, elem_slot, elem_kind) for locals
     /// holding a stored ArrIdx (pair copied at StoreLocal, Batch AD).
     local_idx_pairs: HashMap<u32, (u32, u32, Kind)>,
@@ -503,6 +507,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         tmp_used: 0,
         resume: None,
         idx_results: HashMap::new(),
+        charat_sites: HashMap::new(),
         local_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
         phi_slots: HashMap::new(),
@@ -828,6 +833,24 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::Not => {
                     let (x, kx) = lo.pop_k()?;
+                    if kx == Kind::IdxStr {
+                        let (sval, ival) = *lo
+                            .charat_sites
+                            .get(&x)
+                            .ok_or("D1 v0: IdxStr negation without provenance (stored char results unsupported in conditions)")?;
+                        let zero_i = lo.const_i(0);
+                        let len = lo.fresh(op::ARR_LEN, LTy::I64, sval, 0, 0, 0, 0);
+                        let ge = lo.fresh(op::CMP_I, LTy::I64, ival, zero_i, 0, 0, 5);
+                        let lt = lo.fresh(op::CMP_I, LTy::I64, ival, len, 0, 0, 2);
+                        let valid = lo.fresh(op::AND_I, LTy::I64, ge, lt, 0, 0, 0);
+                        // NOT valid via f64 negation (icmp results are i8
+                        // on Clif and cannot feed a further CMP_I).
+                        let vf = lo.fresh(op::TO_NUM_I, LTy::F64, valid, 0, 0, 0, 0);
+                        let one = lo.const_f(1.0);
+                        let v = lo.fresh(op::SUB_F, LTy::F64, one, vf, 0, 0, 0);
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
                     if kx == Kind::Str {
                         let zero_i = lo.const_i(0);
                         let len = lo.fresh(op::ARR_LEN, LTy::I64, x, 0, 0, 0, 0);
@@ -894,6 +917,20 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         // i64 CMP_I (verifier type mismatch).
                         let falsy = lo.fresh(op::OR_I, LTy::I64, is_undef, elem_falsy, 0, 0, 0);
                         (falsy, true)
+                    } else if kc == Kind::IdxStr {
+                        // IdxStr truthiness (Batch AL): valid iff the char
+                        // index was in range (recomputed from provenance;
+                        // the OOB "undefined" string is length-truthy and
+                        // must not be trusted).
+                        let (sval, ival) = *lo
+                            .charat_sites
+                            .get(&c)
+                            .ok_or("D1 v0: IdxStr condition without provenance (stored char results unsupported in conditions)")?;
+                        let zero_i = lo.const_i(0);
+                        let len = lo.fresh(op::ARR_LEN, LTy::I64, sval, 0, 0, 0, 0);
+                        let ge = lo.fresh(op::CMP_I, LTy::I64, ival, zero_i, 0, 0, 5);
+                        let lt = lo.fresh(op::CMP_I, LTy::I64, ival, len, 0, 0, 2);
+                        (lo.fresh(op::AND_I, LTy::I64, ge, lt, 0, 0, 0), false)
                     } else if kc == Kind::Str {
                         // String truthiness: non-empty. (IdxStr stays Err:
                         // its OOB "undefined" string is indistinguishable
@@ -1067,7 +1104,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::ArrayLen => {
                     let (v, k) = lo.pop_k()?;
-                    if !matches!(k, Kind::Arr { .. }) {
+                    if !matches!(k, Kind::Arr { .. } | Kind::Str) {
                         return Err(format!(
                             "D1 v0: length of non-array kind {k:?} unsupported in {}",
                             f.name
@@ -1086,6 +1123,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         // string or "undefined" (all backends).
                         let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
                         let v = lo.fresh(op::STR_CHAR_AT, LTy::Ptr, base, ii, 0, 0, 0);
+                        lo.charat_sites.insert(v, (base, ii));
                         lo.push_k(v, Kind::IdxStr);
                     } else if matches!(kbase, Kind::Arr { .. }) {
                         // B3 print-only checked get (docs/checked-array-get.md):
@@ -2797,6 +2835,102 @@ mod tests {
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_idxstr_condition() {
+        use tsn_cg::Backend as _;
+        // IdxStr truthiness recomputed from char-at provenance:
+        // in-range chars are truthy, OOB (undefined) is falsy.
+        let src = "function f() { const s = \"route\"; if (s[0]) { console.log(\"t0\"); } if (s[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } let i = 0; while (s[i]) { console.log(s[i]); i = i + 1; } console.log(!s[9]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["t0", "f9", "r", "o", "u", "t", "e", "true"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "t0\nf9\nr\no\nu\nt\ne\ntrue\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "t0\nf9\nr\no\nu\nt\ne\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn d1_phibool_in_if() {
+        use tsn_cg::Backend as _;
+        // PhiBool consumed by an if (not just loop heads).
+        let src = "function f() { const a = [[10, 20]]; let i = 0; if (i < 1 && a[i][1]) { console.log(\"yes\"); } else { console.log(\"no\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["yes"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\n");
+    }
+
+    #[test]
+    fn d1_and_str_result() {
+        use tsn_cg::Backend as _;
+        // && as a value: Str operands materialize through phi One slots.
+        let src = "function f() { const s = \"hi\"; const t = \"yo\"; const r = s && t; console.log(r); const e = \"\"; const q = e && t; console.log(q); console.log(q.length); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        assert_eq!(vm2.output, vec!["yo", "", "0"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yo\n\n0\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yo\n\n0\n");
     }
 
     #[test]
