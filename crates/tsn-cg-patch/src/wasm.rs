@@ -2116,6 +2116,53 @@ mod wasm_json_tests {
         i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
     }
 
+    fn decode_into(
+        caller: &mut wasmtime::Caller<'_, u32>,
+        src_ptr: i32,
+        names: i32,
+        types: i32,
+        n: i32,
+        obj: i32,
+    ) -> i32 {
+        let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+        let data = mem.data(&*caller).to_vec();
+        let text = read_str(&data, src_ptr as usize);
+        let obj_json = match tsn_lir::json::parse_json(&text).unwrap() {
+            tsn_lir::json::Json::Obj(m) => m,
+            _ => panic!("JSON root not object"),
+        };
+        let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut bump = *caller.data();
+        for i in 0..n as usize {
+            let name = read_str(&data, read_i64(&data, names as usize + i * 8) as usize);
+            let ty = read_i64(&data, types as usize + i * 8);
+            let slot = (obj as usize) + i * 8;
+            match (ty, obj_json.get(&name)) {
+                (0, Some(tsn_lir::json::Json::Num(x))) => {
+                    writes.push((slot, x.to_bits().to_le_bytes().to_vec()))
+                }
+                (1, Some(tsn_lir::json::Json::Str(s))) => {
+                    let mut buf = (s.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(s.as_bytes());
+                    let p = bump;
+                    bump += (buf.len() as u32).div_ceil(8) * 8;
+                    writes.push((p as usize, buf));
+                    writes.push((slot, (p as i64).to_le_bytes().to_vec()));
+                }
+                (2, Some(tsn_lir::json::Json::Bool(b))) => {
+                    writes.push((slot, (*b as i64).to_le_bytes().to_vec()))
+                }
+                (_, None) => writes.push((slot, 0i64.to_le_bytes().to_vec())),
+                _ => panic!("JSON field {name} type mismatch"),
+            }
+        }
+        *caller.data_mut() = bump;
+        for (addr, bytes) in writes {
+            mem.write(&mut *caller, addr, &bytes).unwrap();
+        }
+        obj
+    }
+
     #[test]
     fn json_parse_under_wasmtime() {
         let src = "export type Rec = {a: number, b: number, name: string};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\n";
@@ -2126,53 +2173,6 @@ mod wasm_json_tests {
         let bytes = super::compile_wasm(&lir).unwrap();
         let engine = wasmtime::Engine::default();
         let module = wasmtime::Module::new(&engine, &bytes).unwrap();
-
-        fn decode_into(
-            caller: &mut wasmtime::Caller<'_, u32>,
-            src_ptr: i32,
-            names: i32,
-            types: i32,
-            n: i32,
-            obj: i32,
-        ) -> i32 {
-            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
-            let data = mem.data(&*caller).to_vec();
-            let text = read_str(&data, src_ptr as usize);
-            let obj_json = match tsn_lir::json::parse_json(&text).unwrap() {
-                tsn_lir::json::Json::Obj(m) => m,
-                _ => panic!("JSON root not object"),
-            };
-            let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
-            let mut bump = *caller.data();
-            for i in 0..n as usize {
-                let name = read_str(&data, read_i64(&data, names as usize + i * 8) as usize);
-                let ty = read_i64(&data, types as usize + i * 8);
-                let slot = (obj as usize) + i * 8;
-                match (ty, obj_json.get(&name)) {
-                    (0, Some(tsn_lir::json::Json::Num(x))) => {
-                        writes.push((slot, x.to_bits().to_le_bytes().to_vec()))
-                    }
-                    (1, Some(tsn_lir::json::Json::Str(s))) => {
-                        let mut buf = (s.len() as i64).to_le_bytes().to_vec();
-                        buf.extend_from_slice(s.as_bytes());
-                        let p = bump;
-                        bump += (buf.len() as u32).div_ceil(8) * 8;
-                        writes.push((p as usize, buf));
-                        writes.push((slot, (p as i64).to_le_bytes().to_vec()));
-                    }
-                    (2, Some(tsn_lir::json::Json::Bool(b))) => {
-                        writes.push((slot, (*b as i64).to_le_bytes().to_vec()))
-                    }
-                    (_, None) => panic!("missing JSON field {name}"),
-                    _ => panic!("JSON field {name} type mismatch"),
-                }
-            }
-            *caller.data_mut() = bump;
-            for (addr, bytes) in writes {
-                mem.write(&mut *caller, addr, &bytes).unwrap();
-            }
-            obj
-        }
 
         let mut linker = wasmtime::Linker::new(&engine);
         linker
@@ -2219,5 +2219,55 @@ mod wasm_json_tests {
         let instance = linker.instantiate(&mut store, &module).unwrap();
         let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
         assert_eq!(f.call(&mut store, ()).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn json_differential_vs_clif() {
+        use tsn_cg::Backend as _;
+        // Same LIR through ClifBackend (JIT) and wasm+wasmtime: field-by-
+        // field agreement incl. bool fields and a missing field (both
+        // hosts leave the slot 0, matching the Clif host contract).
+        let src = "export type Rec = {a: number, b: number, name: string, ok: boolean};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\",\\\"ok\\\":true}\") as Rec; return o.a + o.b + (o.ok ? 10 : 0); }\nexport function f2(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"name\\\":\\\"x\\\",\\\"ok\\\":false}\") as Rec; return o.a + o.b; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+
+        // Clif reference results.
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let clif_f = cc.call("f", &[]).unwrap();
+        let clif_f2 = cc.call("f2", &[]).unwrap();
+        assert_eq!(clif_f, tsn_cg::Scalar::F64(13.0));
+        assert_eq!(clif_f2, tsn_cg::Scalar::F64(1.0));
+
+        // Wasm execution with harness hosts mirroring the Clif ABI.
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_json_parse",
+                |mut caller: wasmtime::Caller<'_, u32>,
+                 src: i32,
+                 names: i32,
+                 types: i32,
+                 n: i32|
+                 -> i32 {
+                    let obj = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8;
+                    decode_into(&mut caller, src, names, types, n, obj as i32)
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, 8192u32);
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 13.0);
+        let f2 = instance
+            .get_typed_func::<(), f64>(&mut store, "f2")
+            .unwrap();
+        assert_eq!(f2.call(&mut store, ()).unwrap(), 1.0);
     }
 }

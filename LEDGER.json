@@ -734,6 +734,24 @@
       "value": "Wasm emitter now supports every LIR op (56 ops emit; JSON implemented Batch Y)",
       "unit": "count",
       "source": "op-coverage sweep re-run 2026-12-12 (Batch V table + JSON arms)"
+    },
+    {
+      "name": "d1_checked_get_nested_cond",
+      "value": "ArrIdx-of-ArrArr* at JumpIfFalse: inner arrays always truthy, OOB undefined falsy; verified all backends",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_nested_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_print_method_result_arrays",
+      "value": "ArrStr from IdxStr/StrCall elements prints whole (r,ROUTE,ro) on RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_print_array_of_method_results, d1_executes_on_wasm"
+    },
+    {
+      "name": "json_clif_wasm_differential",
+      "value": "JSON parse field agreement Clif vs wasm incl. bool field (13) and missing field -> 0 slot (1)",
+      "unit": "bool",
+      "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif"
     }
   ],
   "perf": {

@@ -470,8 +470,10 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let is_undef = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
                         let elem_falsy =
                             if matches!(ek, Kind::ArrNum | Kind::ArrBool | Kind::ArrStr) {
-                                // Arrays are always truthy in JS.
-                                lo.const_i(0)
+                                // Arrays are always truthy in JS. The falsy
+                                // operand must be an icmp result (i8 on Clif)
+                                // to feed OR_I — a plain i64 const mismatches.
+                                lo.fresh(op::CMP_I, LTy::I64, zero_i, zero_i, 0, 0, 1)
                             } else if matches!(ek, Kind::Str | Kind::IdxStr) {
                                 let p = lo.load_local_typed(elem_slot, LTy::Ptr);
                                 let len = lo.fresh(op::ARR_LEN, LTy::I64, p, 0, 0, 0, 0);
@@ -1745,6 +1747,68 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "10,20,30\n30\nundefined\nhi,yo,lo\nyo,lo\n"
         );
+    }
+
+    #[test]
+    fn d1_checked_get_nested_condition() {
+        use tsn_cg::Backend as _;
+        // ArrIdx-of-ArrArr* at JumpIfFalse: inner arrays are always
+        // truthy in-range (even empty); OOB is undefined (falsy).
+        let src = "function f() { const a = [[1], []]; if (a[0]) { console.log(\"t0\"); } if (a[1]) { console.log(\"t1\"); } if (a[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["t0", "t1", "f9"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "t0\nt1\nf9\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "t0\nt1\nf9\n");
+    }
+
+    #[test]
+    fn d1_print_array_of_method_results() {
+        use tsn_cg::Backend as _;
+        // ArrStr elements built from IdxStr/StrCall results print whole.
+        let src = "function f() { const s = \"route\"; const a = [s[0], s.toUpperCase(), s.slice(0, 2)]; console.log(a); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["r,ROUTE,ro"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r,ROUTE,ro\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r,ROUTE,ro\n");
     }
 
     #[test]
