@@ -5419,6 +5419,30 @@ mod tests {
     }
 
     #[test]
+    fn d1_object_phi_loop_print() {
+        use tsn_cg::Backend as _;
+        // Obj through ternary phi merges (same shape), loop-
+        // carried reassignment, and PRINT_OBJ format parity
+        // ([object Object] on D0, RefVm, and Clif per CLI probe).
+        let src = "function f() { const a = {x: 1}; const b = {x: 2}; const c = true ? a : b; console.log(c.x); let o = {x: 0}; let i = 0; while (i < 3) { o = {x: i}; i = i + 1; } console.log(o.x); console.log(o); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["1", "2", "[object Object]"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "1\n2\n[object Object]\n");
+    }
+
+    #[test]
     fn d1_object_identity() {
         use tsn_cg::Backend as _;
         let src = "function f() { const o = {x: 1}; const p = o; const q = {x: 1}; console.log(o === p); console.log(o === q); console.log(o !== q); console.log(Object.is(o, p)); console.log(Object.is(o, q)); console.log(o === null); }\n";

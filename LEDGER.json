@@ -2666,6 +2666,24 @@
       "value": "NO-GO D1 dynamic CallSpread: runtime arg counts cannot form static CALL arg pools (flattening needs runtime loop materialization); static literal spreads already expand in converter. Recorded",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch EF row 378"
+    },
+    {
+      "name": "d1_object_phi_loop",
+      "value": "Obj through ternary phi merges (same shape) and loop-carried reassignment verified vs D0 on RefVm+Clif",
+      "unit": "bool",
+      "source": "test:d1_object_phi_loop_print (tsn-lower-dyn)"
+    },
+    {
+      "name": "print_obj_format_parity",
+      "value": "PRINT_OBJ format [object Object] agrees across D0/D1(Clif)/RefVm for static-shape objects",
+      "unit": "bool",
+      "source": "test:d1_object_phi_loop_print (tsn-lower-dyn); CLI probes --tier d0/d1"
+    },
+    {
+      "name": "d1_trycatch_nogo",
+      "value": "NO-GO recorded: D1 try/catch within-fn slice possible (handler blocks exist) but cross-frame unwind has no compiled-model support \u2014 partial try semantics risk silent miscatches; D1 Errs explicitly, D0 serves try programs",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch EG row 382"
     }
   ],
   "perf": {
