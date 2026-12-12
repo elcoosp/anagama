@@ -176,6 +176,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         | op::SHL_I
         | op::SHR_I
         | op::USHR_I => 4,
+        op::NOT_I => 4,
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
@@ -678,6 +679,12 @@ fn emit_inst(
                 _ => mul_x(0, 0, 1),
             };
             push(words, cur, w);
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::NOT_I => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, 0x9280_0001); // movn x1, #0 (=-1)
+            push(words, cur, eor_x(0, 0, 1));
             push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::TO_INT_F => {

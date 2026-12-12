@@ -120,6 +120,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::CMP_F => 8 + 8 + 4 + 3 + 3 + 3 + 2 + 5 + 7,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
+        op::NOT_I => 7 + 3 + 7,
         op::SHL_I | op::SHR_I | op::USHR_I => 7 + 7 + 3 + 7,
         op::MUL_I => 7 + 8 + 7,
         op::TO_INT_F => 8 + 5 + 7,
@@ -757,6 +758,11 @@ fn emit_inst(
                 b[3..].copy_from_slice(&disp(inst.b));
                 put!(&b);
             }
+            put!(&store_reg(0, dst));
+        }
+        op::NOT_I => {
+            put!(&load_reg(0, inst.a));
+            put!(&[0x48, 0xF7, 0xD0]); // not rax
             put!(&store_reg(0, dst));
         }
         op::TO_INT_F => {

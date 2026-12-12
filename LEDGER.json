@@ -2186,6 +2186,24 @@
       "value": "Object.is on PhiBool operands verified on stencil (D1 test phase) and wasm (driver harness case)",
       "unit": "bool",
       "source": "tests: d1_object_is_phibool stencil phase, d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "stencil_not_i",
+      "value": "NOT_I implemented on aarch64 (movn+eor) and x86_64 (not rax) stencils \u2014 was an unsupported-op gap found by audit",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil.rs + stencil_x86.rs"
+    },
+    {
+      "name": "opcode_audit",
+      "value": "59 LIR consts audited vs stencil size/emit tables: remaining stencil gaps are GUARD/JSON_* (explicit compile Errs by design); NOP is opt-only dead inst (never emitted by lowerings)",
+      "unit": "bool",
+      "source": "audit 2026-12-12; STATUS Batch DE row 295"
+    },
+    {
+      "name": "sealed_and_bool_case",
+      "value": "sealed && of comparisons via ternary desugar verified (bool-typed CASE vs Node)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs sealed-and-bool-typed"
     }
   ],
   "perf": {

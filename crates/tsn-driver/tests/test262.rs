@@ -131,6 +131,10 @@ const CASES: &[Case] = &[
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; const p: U = {x: 1}; return (o === null ? 1 : 0) + (p === null ? 10 : 0); }\nconsole.log(calc());\n",
     },
     Case {
+        name: "sealed-and-bool-typed",
+        ts: "export function calc(): number { const x: boolean = 5 > 3 && 2 > 1; return x ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "string-union-eq-typed",
         ts: "export type U = string | string;\nexport function calc(): number { const s: U = \"x\"; return s === \"x\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -819,6 +823,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-object-is",
         "console.log(Object.is(0 / 0, 0 / 0));\nconsole.log(Object.is(0, -0));\nconsole.log(Object.is(0, 0));\nconsole.log(Object.is(\"a\", \"a\"));\nconsole.log(Object.is(null, undefined));\n",
+    ),
+    (
+        "d0-typeof-merge",
+        "console.log(typeof (5 && true));\nconsole.log(typeof (0 && true));\nconsole.log(typeof (\"\" && 1));\n",
     ),
     (
         "d0-array-assign",

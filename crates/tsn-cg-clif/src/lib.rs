@@ -447,6 +447,7 @@ fn emit_inst<M: ClifModule>(
                 _ => FloatCC::GreaterThanOrEqual,
             };
             let v = builder.ins().fcmp(cc, va.unwrap(), vb.unwrap());
+            let v = builder.ins().uextend(i64t, v);
             def!(v, i64t);
         }
         op::CMP_I => {
@@ -459,6 +460,7 @@ fn emit_inst<M: ClifModule>(
                 _ => IntCC::SignedGreaterThanOrEqual,
             };
             let v = builder.ins().icmp(cc, va.unwrap(), vb.unwrap());
+            let v = builder.ins().uextend(i64t, v);
             def!(v, i64t);
         }
         op::COPY => {
