@@ -115,6 +115,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => 8 + 8 + 4 + 8,
         op::NEG_F => 8 + 4 + 4 + 8,
         op::REM_F => 8 + 8 + 10 + 3 + 2 + 8,
+        op::POW_F => 8 + 8 + 10 + 3 + 2 + 8,
         op::CMP_F => 8 + 8 + 4 + 3 + 3 + 3 + 2 + 5 + 7,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
@@ -267,6 +268,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_alloc_arr",
         "tsn_alloc_obj",
         "tsn_rem_f",
+        "tsn_pow_f",
         "tsn_str_concat",
         "tsn_str_eq",
         "tsn_str_char_at",
@@ -325,6 +327,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::REM_F => {
                 needed.insert("tsn_rem_f");
+            }
+            op::POW_F => {
+                needed.insert("tsn_pow_f");
             }
             op::STR_CONCAT => {
                 needed.insert("tsn_str_concat");
@@ -669,6 +674,12 @@ fn emit_inst(
                 _ => "tsn_str_eq",
             });
             put!(&store_reg(0, dst));
+        }
+        op::POW_F => {
+            put!(&load_xmm(0, inst.a));
+            put!(&load_xmm(1, inst.b));
+            host_call!("tsn_pow_f");
+            put!(&store_xmm(0, dst));
         }
         op::REM_F => {
             put!(&load_xmm(0, inst.a));

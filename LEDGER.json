@@ -1862,6 +1862,24 @@
       "value": "JSON.stringify replacer: function replacer invoked per key with holder semantics (root key empty string), array whitelist filters object keys vs Node",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-stringify-replacer"
+    },
+    {
+      "name": "compound_assign_ops",
+      "value": "compound assignments **= <<= >>= >>>= &= |= ^= via BinOpKind mapping; logical &&=/||=/??= desugar to conditional assigns (member targets double-eval recorded)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-compound-ops + d0-logical-assign"
+    },
+    {
+      "name": "pow_vertical",
+      "value": "** operator end-to-end: BinOpKind::Pow, TIR BinOp::Pow, LIR POW_F (84) on RefVm/Clif/stencils/wasm via tsn_pow_f host",
+      "unit": "bool",
+      "source": "tests: d0-compound-ops (test262); opcode guard updated (57 consts)"
+    },
+    {
+      "name": "replacer_shared_state",
+      "value": "stringify replacer runs on the same DynVm (globals/output shared; depth-guarded) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-replacer-state"
     }
   ],
   "perf": {

@@ -53,6 +53,7 @@ pub enum BinOp {
     Shl,
     Shr,
     UShr,
+    Pow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

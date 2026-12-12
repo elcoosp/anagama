@@ -254,6 +254,7 @@ impl<'m> Emitter<'m> {
                             needed.push(kind.host_name().to_string());
                         }
                         op::REM_F => needed.push("tsn_rem_f".into()),
+                        op::POW_F => needed.push("tsn_pow_f".into()),
                         op::STR_CONCAT => needed.push("tsn_str_concat".into()),
                         op::STR_EQ => needed.push("tsn_str_eq".into()),
                         op::STR_CHAR_AT => needed.push("tsn_str_char_at".into()),
@@ -313,6 +314,7 @@ impl<'m> Emitter<'m> {
                 "tsn_alloc_obj" | "tsn_alloc_arr" => (vec![ValType::I32], vec![ValType::I32]),
                 "tsn_read_file" => (vec![ValType::I32], vec![ValType::I32]),
                 "tsn_rem_f" => (vec![ValType::F64, ValType::F64], vec![ValType::F64]),
+                "tsn_pow_f" => (vec![ValType::F64, ValType::F64], vec![ValType::F64]),
                 "tsn_str_concat" | "tsn_str_eq" => {
                     (vec![ValType::I32, ValType::I32], vec![ValType::I32])
                 }
@@ -1009,6 +1011,14 @@ impl<'m> Emitter<'m> {
                 ]);
                 set_dst!();
             }
+            op::POW_F => {
+                insts.extend([
+                    get!(inst.a),
+                    get!(inst.b),
+                    Instruction::Call(self.import_map["tsn_pow_f"]),
+                ]);
+                set_dst!();
+            }
             op::REM_F => {
                 insts.extend([
                     get!(inst.a),
@@ -1290,6 +1300,11 @@ mod wasm_tests {
                         .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a % b)
                         .unwrap();
                 }
+                "tsn_pow_f" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a.powf(b))
+                        .unwrap();
+                }
                 n if n.starts_with("tsn_math_") => {
                     let kind = tsn_std::IntrinsicKind::from_code(
                         [
@@ -1508,6 +1523,11 @@ mod wasm_e2e_tests {
                 "tsn_rem_f" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a % b)
+                        .unwrap();
+                }
+                "tsn_pow_f" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a.powf(b))
                         .unwrap();
                 }
                 n if n.starts_with("tsn_math_") => {
@@ -1735,6 +1755,11 @@ mod wasm_witness_tests {
                 "tsn_rem_f" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a % b)
+                        .unwrap();
+                }
+                "tsn_pow_f" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a.powf(b))
                         .unwrap();
                 }
                 "tsn_now_ms" => {

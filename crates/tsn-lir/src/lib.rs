@@ -83,6 +83,8 @@ pub mod op {
     pub const NUM_TO_STR: u8 = 79;
     /// Bool (i64 0/1) -> "true"/"false" string ptr (String(bool)).
     pub const BOOL_TO_STR: u8 = 83;
+    /// f64 pow (host/libm on CG tiers).
+    pub const POW_F: u8 = 84;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -583,6 +585,7 @@ fn lower_inst(
                 (B::Mul, LTy::F64) => op::MUL_F,
                 (B::Div, LTy::F64) => op::DIV_F,
                 (B::Rem, LTy::F64) => op::REM_F,
+                (B::Pow, LTy::F64) => op::POW_F,
                 (B::Add, _) => op::ADD_I,
                 (B::Sub, _) => op::SUB_I,
                 (B::Mul, _) => op::MUL_I,
@@ -594,6 +597,7 @@ fn lower_inst(
                 (B::UShr, _) => op::USHR_I,
                 (B::Div, _) => op::DIV_F,
                 (B::Rem, _) => op::REM_F,
+                (B::Pow, _) => op::POW_F,
             };
             // Bitwise on f64 operands: convert via TO_INT_F first.
             let (lx, ly) = if matches!(
@@ -1394,13 +1398,14 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(s));
                 set(vals, inst, id);
             }
-            op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F | op::REM_F => {
+            op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F | op::REM_F | op::POW_F => {
                 let (x, y) = (frombits(get(vals, inst.a)), frombits(get(vals, inst.b)));
                 let r = match inst.op {
                     op::ADD_F => x + y,
                     op::SUB_F => x - y,
                     op::MUL_F => x * y,
                     op::DIV_F => x / y,
+                    op::POW_F => x.powf(y),
                     _ => x % y,
                 };
                 set(vals, inst, fbits(r));
@@ -1854,6 +1859,7 @@ mod tests {
             ("MUL_F", op::MUL_F),
             ("DIV_F", op::DIV_F),
             ("REM_F", op::REM_F),
+            ("POW_F", op::POW_F),
             ("CMP_F", op::CMP_F),
             ("CMP_I", op::CMP_I),
             ("ADD_I", op::ADD_I),
@@ -1903,7 +1909,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 56, "op const added/removed: update this list");
+        assert_eq!(all.len(), 57, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

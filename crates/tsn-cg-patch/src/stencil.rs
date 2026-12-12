@@ -147,6 +147,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::CONST_INT => 5,
         op::ADD_F | op::SUB_F | op::MUL_F | op::DIV_F => 4,
         op::REM_F => 7,
+        op::POW_F => 7,
         op::NEG_F => 3,
         op::CMP_F => {
             if is_order_cond(inst.aux) {
@@ -288,6 +289,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_alloc_arr",
         "tsn_alloc_obj",
         "tsn_rem_f",
+        "tsn_pow_f",
         "tsn_str_concat",
         "tsn_str_eq",
         "tsn_str_char_at",
@@ -345,6 +347,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::REM_F => {
                 needed.insert("tsn_rem_f");
+            }
+            op::POW_F => {
+                needed.insert("tsn_pow_f");
             }
             op::STR_CONCAT => {
                 needed.insert("tsn_str_concat");
@@ -808,6 +813,17 @@ fn emit_inst(
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
             push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::POW_F => {
+            load_val(words, cur, LTy::F64, 0, inst.a);
+            load_val(words, cur, LTy::F64, 1, inst.b);
+            let addr = base + host_pool_off + host_offsets["tsn_pow_f"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_d(0, X19, slot(dst)));
         }
         op::REM_F => {
             load_val(words, cur, LTy::F64, 0, inst.a);

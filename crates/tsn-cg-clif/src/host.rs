@@ -303,6 +303,11 @@ pub fn str_len_pub(ptr: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_pow_f(a: f64, b: f64) -> f64 {
+    a.powf(b)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tsn_rem_f(a: f64, b: f64) -> f64 {
     a % b
 }

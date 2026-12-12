@@ -596,6 +596,7 @@ impl<'a> FnLower<'a> {
             BinOpKind::Mul => BinOp::Mul,
             BinOpKind::Div => BinOp::Div,
             BinOpKind::Rem => BinOp::Rem,
+            BinOpKind::Pow => BinOp::Pow,
             BinOpKind::BitOr => BinOp::BitOr,
             BinOpKind::BitAnd => BinOp::BitAnd,
             BinOpKind::BitXor => BinOp::BitXor,

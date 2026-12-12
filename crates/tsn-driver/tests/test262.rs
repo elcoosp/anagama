@@ -671,6 +671,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(JSON.stringify({a: 1, b: 2}, (k, v) => k === \"b\" ? 99 : v));\nconsole.log(JSON.stringify({a: 1, b: 2, c: 3}, [\"a\", \"c\"]));\n",
     ),
     (
+        "d0-compound-ops",
+        "let x = 2;\nx **= 3;\nconsole.log(x);\nx <<= 1;\nconsole.log(x);\nx &= 12;\nconsole.log(x);\nx |= 3;\nconsole.log(x);\nx ^= 5;\nconsole.log(x);\nx %= 4;\nconsole.log(x);\nconsole.log(2 ** 10);\n",
+    ),
+    (
+        "d0-logical-assign",
+        "let a = 0;\na ||= 5;\nconsole.log(a);\na &&= 7;\nconsole.log(a);\nlet b = undefined;\nb ??= 9;\nconsole.log(b);\nlet c = 3;\nc ??= 9;\nconsole.log(c);\nconst o = {n: 0};\no.n ||= 4;\nconsole.log(o.n);\n",
+    ),
+    (
+        "d0-replacer-state",
+        "let calls = 0;\nconsole.log(JSON.stringify({a: 1}, (k, v) => { calls = calls + 1; return v; }));\nconsole.log(calls);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

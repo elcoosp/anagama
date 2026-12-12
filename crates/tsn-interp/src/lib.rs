@@ -382,6 +382,7 @@ impl<'m> Vm<'m> {
                     BinOp::Mul => Value::Num(x.as_num()? * y.as_num()?),
                     BinOp::Div => Value::Num(x.as_num()? / y.as_num()?),
                     BinOp::Rem => Value::Num(x.as_num()? % y.as_num()?),
+                    BinOp::Pow => Value::Num(x.as_num()?.powf(y.as_num()?)),
                     BinOp::BitOr => Value::Num((x.as_num()? as i32 | y.as_num()? as i32) as f64),
                     BinOp::BitAnd => Value::Num((x.as_num()? as i32 & y.as_num()? as i32) as f64),
                     BinOp::BitXor => Value::Num((x.as_num()? as i32 ^ y.as_num()? as i32) as f64),

@@ -75,6 +75,7 @@ pub enum BinOpKind {
     Le,
     Gt,
     Ge,
+    Pow,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -658,6 +659,39 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     }
                 };
                 let value = convert_expr(ctx, &a.right)?;
+                // Logical assignments desugar to a conditional assign
+                // (member targets evaluate obj/index twice — recorded).
+                let logical_cond = match a.operator {
+                    AssignmentOperator::LogicalAnd => Some(target.clone()),
+                    AssignmentOperator::LogicalOr => Some(Expr::UnaryNot(Box::new(target.clone()))),
+                    AssignmentOperator::LogicalNullish => Some(Expr::Ternary(
+                        Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(target.clone()),
+                            Box::new(Expr::Ident("null".to_string())),
+                        )),
+                        Box::new(Expr::Bool(true)),
+                        Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(target.clone()),
+                            Box::new(Expr::Ident("undefined".to_string())),
+                        )),
+                    )),
+                    _ => None,
+                };
+                if let Some(cond) = logical_cond {
+                    return Some(Stmt {
+                        id,
+                        kind: StmtKind::If {
+                            cond,
+                            then: vec![Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Assign { target, value },
+                            }],
+                            els: Vec::new(),
+                        },
+                    });
+                }
                 let op = match a.operator {
                     AssignmentOperator::Assign => None,
                     AssignmentOperator::Addition => Some(BinOpKind::Add),
@@ -665,6 +699,13 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     AssignmentOperator::Multiplication => Some(BinOpKind::Mul),
                     AssignmentOperator::Division => Some(BinOpKind::Div),
                     AssignmentOperator::Remainder => Some(BinOpKind::Rem),
+                    AssignmentOperator::Exponential => Some(BinOpKind::Pow),
+                    AssignmentOperator::ShiftLeft => Some(BinOpKind::Shl),
+                    AssignmentOperator::ShiftRight => Some(BinOpKind::Shr),
+                    AssignmentOperator::ShiftRightZeroFill => Some(BinOpKind::UShr),
+                    AssignmentOperator::BitwiseOR => Some(BinOpKind::BitOr),
+                    AssignmentOperator::BitwiseXOR => Some(BinOpKind::BitXor),
+                    AssignmentOperator::BitwiseAnd => Some(BinOpKind::BitAnd),
                     _ => {
                         ctx.err("unsupported compound assignment in M1 subset");
                         return None;
@@ -1129,6 +1170,7 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
         BinaryOperator::LessEqualThan => BinOpKind::Le,
         BinaryOperator::GreaterThan => BinOpKind::Gt,
         BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
+        BinaryOperator::Exponential => BinOpKind::Pow,
         _ => return None,
     })
 }

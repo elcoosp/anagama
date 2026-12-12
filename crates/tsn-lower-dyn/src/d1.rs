@@ -1781,6 +1781,7 @@ fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, St
         B::Mul => lo.fresh(op::MUL_F, LTy::F64, x, y, 0, 0, 0),
         B::Div => lo.fresh(op::DIV_F, LTy::F64, x, y, 0, 0, 0),
         B::Rem => lo.fresh(op::REM_F, LTy::F64, x, y, 0, 0, 0),
+        B::Pow => lo.fresh(op::POW_F, LTy::F64, x, y, 0, 0, 0),
         B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr => {
             let xi = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
             let yi = lo.fresh(op::TO_INT_F, LTy::I64, y, 0, 0, 0, 0);
@@ -1897,6 +1898,7 @@ mod tests {
             ("tsn_alloc_arr", h::tsn_alloc_arr as *const () as usize),
             ("tsn_alloc_obj", h::tsn_alloc_obj as *const () as usize),
             ("tsn_rem_f", h::tsn_rem_f as *const () as usize),
+            ("tsn_pow_f", h::tsn_pow_f as *const () as usize),
             ("tsn_str_char_at", h::tsn_str_char_at as *const () as usize),
             ("tsn_str_concat", h::tsn_str_concat as *const () as usize),
             ("tsn_str_eq", h::tsn_str_eq as *const () as usize),

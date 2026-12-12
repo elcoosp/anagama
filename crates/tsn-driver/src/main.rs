@@ -187,6 +187,10 @@ fn main() -> ExitCode {
                             tsn_cg_clif::host::tsn_rem_f as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_pow_f",
+                            tsn_cg_clif::host::tsn_pow_f as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_str_concat",
                             tsn_cg_clif::host::tsn_str_concat as *const () as usize,
                         );

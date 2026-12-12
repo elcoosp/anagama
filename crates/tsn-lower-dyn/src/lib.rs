@@ -2244,6 +2244,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Mul => Value::Num(as_num(&x)? * as_num(&y)?),
         B::Div => Value::Num(as_num(&x)? / as_num(&y)?),
         B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
+        B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
         B::BitOr => Value::Num((as_num(&x)? as i32 | as_num(&y)? as i32) as f64),
         B::BitAnd => Value::Num((as_num(&x)? as i32 & as_num(&y)? as i32) as f64),
         B::BitXor => Value::Num((as_num(&x)? as i32 ^ as_num(&y)? as i32) as f64),
@@ -2357,7 +2358,7 @@ impl<'m> DynVm<'m> {
     }
 
     fn json_stringify_top(
-        &self,
+        &mut self,
         v: &Value,
         indent: &str,
         replacer: &Value,
@@ -2385,7 +2386,7 @@ impl<'m> DynVm<'m> {
         }
     }
     fn json_ser_prop(
-        &self,
+        &mut self,
         holder: &Value,
         key: &str,
         val: &Value,
@@ -2401,7 +2402,7 @@ impl<'m> DynVm<'m> {
         self.json_ser(&val, replacer, depth, indent)
     }
     fn call_json_replacer(
-        &self,
+        &mut self,
         replacer: &Value,
         holder: &Value,
         key: &str,
@@ -2432,24 +2433,22 @@ impl<'m> DynVm<'m> {
                 locals2[tmpl.params.len() + k] = c.clone();
             }
         }
-        // depth guard is enforced by the caller via json_ser depth;
-        // the VM call itself is bounded by exec step fuel.
-        let mut vm = DynVm {
-            module: self.module,
-            host: None,
-            output: Vec::new(),
-            depth: self.depth + 1,
-            shapes: RefCell::new(self.shapes.borrow().clone()),
-            globals: self.globals.clone(),
-        };
-        match vm.exec_prepared(&tmpl, locals2, &argv) {
+        // Replacer runs on THIS vm (shared globals/output/shapes):
+        // depth is bounded by the caller's json_ser depth guard.
+        if self.depth > 4096 {
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&tmpl, locals2, &argv);
+        self.depth -= 1;
+        match r {
             Ok(v) => Ok(v),
             Err(DynFlow::Throw(v)) => Err(format!("replacer threw: {}", v.to_display())),
             Err(DynFlow::Error(e)) => Err(e),
         }
     }
     fn json_ser(
-        &self,
+        &mut self,
         v: &Value,
         replacer: &Value,
         depth: usize,

@@ -25,6 +25,7 @@ fn op_str(op: BinOpKind) -> &'static str {
         BinOpKind::Shl => "<<",
         BinOpKind::Shr => ">>",
         BinOpKind::UShr => ">>>",
+        BinOpKind::Pow => "**",
         BinOpKind::Eq => "===",
         BinOpKind::Ne => "!==",
         BinOpKind::Lt => "<",
