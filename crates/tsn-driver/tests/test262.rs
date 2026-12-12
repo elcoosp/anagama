@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "null-typed",
+        ts: "export function calc(): number { const x = null; return x === null ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "typeof-typed",
         ts: "export function calc(): number { let x: number = 5; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -176,13 +180,13 @@ fn node_bin() -> Option<String> {
 
 #[test]
 fn sealed_null_err_and_logical_stmt() {
-    // Sealed tier: null literal and logical assignment expressions
-    // are explicit Errs (D0-only features, recorded Batch CQ).
+    // Sealed null literal now compiles (TIR Null, Batch CR);
+    // logical assignment expressions Err (stmt form desugars).
     unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
     let r = compile_source(
         "export function f(): number { const x = null; return 0; }\nconsole.log(f());\n",
     );
-    assert!(r.is_err(), "sealed null must Err");
+    assert!(r.is_ok(), "sealed null compiles");
     // Statement-level logical assignment desugars to If+Assign in
     // the converter, which the sealed tier handles.
     let r = compile_source(

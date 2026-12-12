@@ -367,6 +367,7 @@ impl<'m> Vm<'m> {
             }
         };
         match &inst.op {
+            Op::ConstNull => set(Value::Null, vals),
             Op::ConstNum(n) => set(Value::Num(*n), vals),
             Op::ConstBool(b) => set(Value::Bool(*b), vals),
             Op::ConstStr(s) => set(Value::Str(s.clone()), vals),
@@ -754,6 +755,7 @@ pub fn decode_json(text: &str, shape: u32, module: &Module) -> Result<Value, Str
             (Ty::Str, Json::Str(s)) => Value::Str(s.clone()),
             (Ty::Bool, Json::Bool(b)) => Value::Bool(*b),
             (Ty::Any, _) => json_to_value(&v),
+            (Ty::Null, Json::Void) => Value::Null,
             (_, Json::Void) => Value::Void,
             (Ty::Obj(_), Json::Obj(_)) => Value::Void,
             (t, _) => {
@@ -783,7 +785,7 @@ fn json_to_value(j: &Json) -> Value {
             shape: Rc::new(Cell::new(0)),
             fields: Rc::new(RefCell::new(m.values().map(json_to_value).collect())),
         },
-        Json::Void => Value::Void,
+        Json::Void => Value::Null,
     }
 }
 

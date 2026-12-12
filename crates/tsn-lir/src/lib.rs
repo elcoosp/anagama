@@ -541,6 +541,14 @@ fn lower_inst(
     let a = |idmap: &HashMap<u32, u32>, t: u32| idmap[&t];
     use tsn_tir::Op as T;
     match &inst.op {
+        T::ConstNull => {
+            let managed = em.const_int(0);
+            if let Some(tid) = inst.dst {
+                idmap.insert(tid, managed.id());
+                tymap.insert(managed.id(), LTy::Ptr);
+                tir_ty.insert(managed.id(), tsn_tir::Ty::Null);
+            }
+        }
         T::ConstNum(n) => {
             let managed = em.const_num(*n);
             if let Some(tid) = inst.dst {

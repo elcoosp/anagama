@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Ty {
+    Null,
     Num,
     Bool,
     Str,
@@ -68,6 +69,7 @@ pub enum CmpOp {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
+    ConstNull,
     ConstNum(f64),
     ConstBool(bool),
     ConstStr(String),
@@ -351,7 +353,7 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
 
 fn collect_used(op: &Op, out: &mut Vec<u32>) {
     match op {
-        Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
+        Op::ConstNull | Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
         Op::BinOp(_, a, b)
         | Op::Cmp(_, a, b)
         | Op::StrConcat(a, b)

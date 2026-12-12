@@ -280,7 +280,13 @@ impl<'a> FnLower<'a> {
             Expr::Num(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
-            Expr::Ident(n) => env_get(env, n).map(|(t, _)| t).unwrap_or(Ty::Any),
+            Expr::Ident(n) => {
+                if n == "null" {
+                    Ty::Null
+                } else {
+                    env_get(env, n).map(|(t, _)| t).unwrap_or(Ty::Any)
+                }
+            }
             Expr::BinOp(op, a, b) => match op {
                 BinOpKind::Eq
                 | BinOpKind::Ne
@@ -358,10 +364,16 @@ impl<'a> FnLower<'a> {
             Expr::Num(n) => Ok(self.emit(Op::ConstNum(*n), true)),
             Expr::Str(s) => Ok(self.emit(Op::ConstStr(s.clone()), true)),
             Expr::Bool(b) => Ok(self.emit(Op::ConstBool(*b), true)),
-            Expr::Ident(name) => match env_get(env, name) {
-                Some((_, id)) => Ok(id),
-                None => Err(format!("unknown identifier {name}")),
-            },
+            Expr::Ident(name) => {
+                if name == "null" {
+                    Ok(self.emit(Op::ConstNull, true))
+                } else {
+                    match env_get(env, name) {
+                        Some((_, id)) => Ok(id),
+                        None => Err(format!("unknown identifier {name}")),
+                    }
+                }
+            }
             Expr::UnaryNeg(x) => {
                 let v = self.lower_expr(env, x, Some(&Ty::Num))?;
                 Ok(self.emit(Op::Neg(v), true))
@@ -407,6 +419,7 @@ impl<'a> FnLower<'a> {
                 Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
                 Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
                 Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
+                Ty::Null => Ok(self.emit(Op::ConstStr("object".into()), true)),
                 other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
             },
             Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
@@ -593,6 +606,17 @@ impl<'a> FnLower<'a> {
                     let _ = self.lower_expr(env, a, None)?;
                     let _ = self.lower_expr(env, b, None)?;
                     return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
+                }
+            }
+            if op == BinOpKind::Eq || op == BinOpKind::Ne {
+                let a_null = ta == Ty::Null;
+                let b_null = tb == Ty::Null;
+                if a_null || b_null {
+                    let _ = self.lower_expr(env, a, None)?;
+                    let _ = self.lower_expr(env, b, None)?;
+                    let eq = a_null && b_null;
+                    let v = if op == BinOpKind::Eq { eq } else { !eq };
+                    return Ok(self.emit(Op::ConstBool(v), true));
                 }
             }
             let x = self.lower_expr(env, a, None)?;

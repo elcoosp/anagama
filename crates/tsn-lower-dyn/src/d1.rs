@@ -1017,6 +1017,28 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     };
                     terminated = true;
                 }
+                ByteInst::JumpIfNullish(t) => {
+                    let (_c, kc) = lo.pop_k()?;
+                    match kc {
+                        Kind::Void | Kind::Null => {
+                            let target =
+                                *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                            lo.snapshot(target)?;
+                            lo.blocks[lo.cur_block].term = LTerm::Branch {
+                                block: target,
+                                args: vec![],
+                            };
+                            terminated = true;
+                        }
+                        Kind::ArrIdx | Kind::PhiBool => {
+                            return Err(format!(
+                                "D1 v0: nullish test of kind {kc:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 ByteInst::JumpIfFalse(t) => {
                     let (c, kc) = lo.pop_k()?;
                     // ArrIdx condition (Batch V): truthy = in-range AND

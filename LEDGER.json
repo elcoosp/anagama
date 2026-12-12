@@ -1955,7 +1955,7 @@
     },
     {
       "name": "sealed_null_pin",
-      "value": "sealed null literal is explicit Err (no Null type yet); sealed statement logical-assign compiles via converter desugar",
+      "value": "RESOLVED in Batch CR: TIR Null type (sealed null compiles, Eq folds, typeof object)",
       "unit": "bool",
       "source": "test:sealed_null_err_and_logical_stmt (test262)"
     },
@@ -1964,6 +1964,18 @@
       "value": "Ident logical assign works in D1 via generic jumps; nullish expression form Errs (JumpIfNullish unsupported) \u2014 pinned",
       "unit": "bool",
       "source": "test:d1_null_and_logical_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "tir_null_type",
+      "value": "TIR Null type + ConstNull op through interp/LIR (Ptr 0); sealed null literal, Eq folds, typeof folds object; JSON decode null fields -> Null",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs null-typed (33 typed CASES)"
+    },
+    {
+      "name": "d1_jumpifnullish",
+      "value": "D1 JumpIfNullish lowering (Void/Null unconditional jump, others fallthrough, ArrIdx Err) \u2014 nullish logical assign now works in D1",
+      "unit": "bool",
+      "source": "test:d1_null_and_logical_pins (tsn-lower-dyn, updated to success path where applicable)"
     }
   ],
   "perf": {
