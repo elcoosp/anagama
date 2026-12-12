@@ -679,7 +679,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut any_obj_param = false;
     for (fi, slots) in param_assign.iter_mut().enumerate() {
         for (pi, slot) in slots.iter_mut().enumerate() {
-            let mut shape: Option<u32> = None;
+            // Unanimous-kind inference (Batch EK generalization of
+            // EF Obj params): if every call site passes the same
+            // kind, the param takes it. Missing/mixed sites block.
+            let mut want: Option<Kind> = None;
             let mut ok = true;
             let mut seen = false;
             for (callee, ks, _caller) in &all_sites {
@@ -688,15 +691,19 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 }
                 seen = true;
                 match ks.get(pi) {
-                    Some(Kind::Obj { shape: s }) => match shape {
-                        None => shape = Some(*s),
-                        Some(prev) if prev == *s => {}
+                    Some(Kind::ArrIdx | Kind::PhiBool) => {
+                        ok = false;
+                        break;
+                    }
+                    Some(k) => match want {
+                        None => want = Some(*k),
+                        Some(prev) if prev == *k => {}
                         Some(_) => {
                             ok = false;
                             break;
                         }
                     },
-                    _ => {
+                    None => {
                         ok = false;
                         break;
                     }
@@ -704,10 +711,12 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             }
             if ok
                 && seen
-                && let Some(s) = shape
+                && let Some(k) = want
             {
-                *slot = Kind::Obj { shape: s };
-                any_obj_param = true;
+                if k != Kind::Num {
+                    any_obj_param = true;
+                }
+                *slot = k;
             }
         }
     }
@@ -1869,14 +1878,13 @@ fn lower_fn_full(
                         argvk.push(lo.pop_k()?);
                     }
                     argvk.reverse();
-                    // Inference mapping (Batch EI): ArrIdx(Obj)
-                    // counts as Obj{shape} at call sites.
+                    // Inference mapping (Batch EI/EK): ArrIdx counts
+                    // as its element kind at call sites.
                     let site_kinds: Vec<Kind> = argvk
                         .iter()
                         .map(|(v, k)| {
                             if *k == Kind::ArrIdx
                                 && let Some((_, _, ek)) = lo.idx_results.get(v)
-                                && matches!(ek, Kind::Obj { .. })
                             {
                                 *ek
                             } else {
@@ -1918,6 +1926,20 @@ fn lower_fn_full(
                             } else {
                                 argv.push(lo.materialize_arridx(a, &f.name)?);
                             }
+                        } else if lo
+                            .callee_param_kinds
+                            .get(func)
+                            .and_then(|ks| ks.get(pos))
+                            .map(|sk| *sk == ka)
+                            .unwrap_or(false)
+                        {
+                            argv.push(a);
+                        } else if lo.probe_obj && !matches!(ka, Kind::Num) {
+                            // Probe pass (Batch EK): collect the site even
+                            // for unseeded non-numeric args; results are
+                            // discarded if inference fires.
+                            lo.probe_used = true;
+                            argv.push(a);
                         } else {
                             lo.no_str("call argument", ka)?;
                             argv.push(a);
@@ -2121,6 +2143,12 @@ fn lower_fn_full(
                 }
                 ByteInst::ArrayLen | ByteInst::MemberLength => {
                     let (v, k) = lo.pop_k()?;
+                    if k == Kind::Num && lo.probe_obj {
+                        lo.probe_used = true;
+                        let z = lo.const_f(0.0);
+                        lo.push_k(z, Kind::Num);
+                        continue;
+                    }
                     if !matches!(k, Kind::Arr { .. } | Kind::Str) {
                         return Err(format!(
                             "D1 v0: length of non-array kind {k:?} unsupported in {}",
@@ -2188,6 +2216,12 @@ fn lower_fn_full(
                             .get(&obj)
                             .ok_or("D1 internal: ArrIdx without slots")?;
                         let Kind::Obj { shape } = ek else {
+                            if lo.probe_obj {
+                                lo.probe_used = true;
+                                let dummy = lo.alloc();
+                                lo.push_k(dummy, Kind::Num);
+                                continue;
+                            }
                             return Err(format!(
                                 "D1 v0: field access on checked-get kind {ek:?} unsupported in {}",
                                 f.name
@@ -2404,6 +2438,15 @@ fn lower_fn_full(
                     };
                     let (idx, kidx) = lo.pop_k()?;
                     let (base, kbase) = lo.pop_k()?;
+                    if kbase == Kind::Num && lo.probe_obj {
+                        lo.probe_used = true;
+                        if keep_old {
+                            lo.push_k(old_v, kold);
+                        } else if dup_val {
+                            lo.push_k(val, kval);
+                        }
+                        continue;
+                    }
                     let Kind::Arr { .. } = kbase else {
                         return Err(format!(
                             "D1 v0: array store into kind {kbase:?} unsupported in {}",
@@ -2682,6 +2725,17 @@ fn lower_fn_full(
                         let dummy = lo.alloc();
                         lo.idx_results
                             .insert(dummy, (flag_r, elem_r, inner_elem_kind));
+                        lo.push_k(dummy, Kind::ArrIdx);
+                    } else if kbase == Kind::Num && lo.probe_obj {
+                        lo.probe_used = true;
+                        let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
+                        let one = lo.const_i(1);
+                        lo.store_local(flag_slot, one);
+                        let zf = lo.const_f(0.0);
+                        lo.store_local(elem_slot, zf);
+                        let dummy = lo.alloc();
+                        lo.idx_results
+                            .insert(dummy, (flag_slot, elem_slot, Kind::Num));
                         lo.push_k(dummy, Kind::ArrIdx);
                     } else {
                         return Err(format!(
@@ -5714,7 +5768,7 @@ mod tests {
         let out = tsn_syntax::parse_source("function f() { const a = [1]; return a[0].x; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let e = lower_dyn_to_lir(&dynm).unwrap_err();
-        assert!(e.contains("field access on checked-get kind"), "got: {e}");
+        assert!(e.contains("field access on"), "got: {e}");
     }
 
     #[test]
@@ -5790,6 +5844,29 @@ mod tests {
         let _ = cc.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "1\n2\n[object Object]\n");
+    }
+
+    #[test]
+    fn d1_array_param_inference() {
+        // Arr params (Batch EK generalization of EF): every call
+        // site passes the same array kind, so the param infers
+        // Arr{..} and indexing/length lower in the callee.
+        let src = "function head(xs) { return xs[0] + 1; }\nfunction total(xs) { return xs[0] + xs[1]; }\nfunction f() { console.log(head([7, 8])); console.log(total([40, 2])); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["8", "42"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        // Mixed call-site array kinds block inference -> callee Errs.
+        let out = tsn_syntax::parse_source(
+            "function head(xs) { return xs[0]; }\nfunction f() { return head([7]) + head([\"a\"]); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

@@ -2738,6 +2738,18 @@
       "value": "docs/union-tagging.md status refreshed: Null type + homogeneous folds + PtrEq landed since sketch; mixed scalar unions still Err; T0-only tag rejected (DC)",
       "unit": "bool",
       "source": "docs/union-tagging.md (Batch EJ)"
+    },
+    {
+      "name": "d1_param_inference_generalized",
+      "value": "Param inference generalized beyond Obj: unanimous call-site kinds for Arr/Str/etc; ArrIdx/PhiBool sites and mixed/missing sites block inference (callee Errs explicitly)",
+      "unit": "bool",
+      "source": "test:d1_array_param_inference (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_arr_param_passthrough",
+      "value": "Arr param call args pass through when seed kind matches; probe pass collects non-numeric sites (discarded on inference). head/total helpers verified vs D0 (8/42) on RefVm",
+      "unit": "bool",
+      "source": "test:d1_array_param_inference (tsn-lower-dyn)"
     }
   ],
   "perf": {
