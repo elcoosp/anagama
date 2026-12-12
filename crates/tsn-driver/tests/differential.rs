@@ -1363,6 +1363,39 @@ fn patch_tier_guard_executes() {
 }
 
 #[test]
+fn sealed_read_text_file_positive() {
+    // Positive sealed readTextFile through the CLI clif tier
+    // with the real host (contents round-trip).
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-read-positive-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("msg.txt");
+    std::fs::write(&data, "sealed-file-contents").unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        format!(
+            "export function f(): string {{ return readTextFile(\"{}\"); }}\nconsole.log(f());\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "clif"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sealed readTextFile run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "sealed-file-contents\n"
+    );
+}
+
+#[test]
 fn patch_tier_guard_failure_exits_3() {
     // Sealed cast of null through the CLI patch tier: the aux-3
     // GUARD host exits the process with code 3 (fatal-exit guard

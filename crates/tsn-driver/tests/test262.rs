@@ -392,6 +392,21 @@ fn sealed_binop_and_json_errs() {
 }
 
 #[test]
+fn sealed_param_shape_errs() {
+    // Rest and default parameters are D0-only: the sealed
+    // signature pass Errs explicitly (tsn-lower lower_module).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(...rest: number[]): number { return rest.length; }\nconsole.log(f(1, 2));\n",
+    );
+    assert!(r.is_err(), "sealed rest parameter must Err");
+    let r = compile_source(
+        "export function f(x: number = 1): number { return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed default parameter must Err");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).

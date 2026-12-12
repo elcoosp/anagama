@@ -2462,6 +2462,24 @@
       "value": "tsn-lower lower_expr Err surface fully pinned: every return-Err site in the audited regions (506-1046) has a negative pin test",
       "unit": "bool",
       "source": "audit 2026-12-12; STATUS Batch DS row 339"
+    },
+    {
+      "name": "sealed_param_shape_err_pins",
+      "value": "Sealed rest-parameter and default-parameter Errs pinned (D0-only features, explicit sealed Err)",
+      "unit": "bool",
+      "source": "test:sealed_param_shape_errs (tsn-driver test262)"
+    },
+    {
+      "name": "sealed_readfile_positive",
+      "value": "Sealed readTextFile positive execution via CLI clif tier round-trips file contents",
+      "unit": "bool",
+      "source": "test:sealed_read_text_file_positive (tsn-driver differential)"
+    },
+    {
+      "name": "d0_sealed_err_parity_table",
+      "value": "Cross-tier Err parity recorded: break-outside-loop Errs in both D0 (lowering) and sealed; rest/default params work in D0, Err in sealed; unknown-label lowering errors D0-only",
+      "unit": "bool",
+      "source": "probe 2026-12-12 + STATUS Batch DT row 342"
     }
   ],
   "perf": {
