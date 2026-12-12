@@ -663,6 +663,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(JSON.stringify({a: 1, b: [2]}, null, 2));\nconsole.log(JSON.stringify([1, 2], null, \"--\"));\nconsole.log(JSON.stringify({a: 1, b: 2}, null, 2));\n",
     ),
     (
+        "d0-incdec-forms",
+        "let x = 5;\nconsole.log(++x);\nconsole.log(x++);\nconsole.log(x);\nconsole.log(--x);\nconsole.log(x--);\nconsole.log(x);\nconst o = {n: 10};\nconsole.log(++o.n);\nconsole.log(o.n--);\nconsole.log(o.n);\n",
+    ),
+    (
+        "d0-stringify-replacer",
+        "console.log(JSON.stringify({a: 1, b: 2}, (k, v) => k === \"b\" ? 99 : v));\nconsole.log(JSON.stringify({a: 1, b: 2, c: 3}, [\"a\", \"c\"]));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

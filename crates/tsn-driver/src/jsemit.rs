@@ -43,12 +43,38 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
         Expr::UnaryNeg(x) => format!("(-{})", emit_expr(x)),
         Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
-        Expr::PostInc(n) => format!("{n}++"),
+        Expr::IncDec {
+            name,
+            delta,
+            prefix,
+        } => {
+            let op = if *delta >= 0.0 { "++" } else { "--" };
+            if *prefix {
+                format!("{op}{name}")
+            } else {
+                format!("{name}{op}")
+            }
+        }
         Expr::Spread(inner) => format!("...{}", emit_expr(inner)),
-        Expr::PostIncMember { obj, key } => match key {
-            tsn_syntax::MemberKey::Field(f) => format!("{}.{f}++", emit_expr(obj)),
-            tsn_syntax::MemberKey::Index(i) => format!("{}[{}]++", emit_expr(obj), emit_expr(i)),
-        },
+        Expr::IncDecMember {
+            obj,
+            key,
+            delta,
+            prefix,
+        } => {
+            let base = match key {
+                tsn_syntax::MemberKey::Field(f) => format!("{}.{f}", emit_expr(obj)),
+                tsn_syntax::MemberKey::Index(i) => {
+                    format!("{}[{}]", emit_expr(obj), emit_expr(i))
+                }
+            };
+            let op = if *delta >= 0.0 { "++" } else { "--" };
+            if *prefix {
+                format!("{op}{base}")
+            } else {
+                format!("{base}{op}")
+            }
+        }
         Expr::New(c, args) => {
             let args: Vec<String> = args.iter().map(emit_expr).collect();
             format!("new {}({})", emit_expr(c), args.join(", "))
@@ -233,7 +259,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             Expr::ArrayLit(es) => es.iter().any(expr),
             Expr::Ternary(a, b, c) => expr(a) || expr(b) || expr(c),
             Expr::FnExpr { body, .. } => body.iter().any(stmt),
-            Expr::PostInc(_) => false,
+            Expr::IncDec { .. } => false,
             _ => false,
         }
     }

@@ -92,12 +92,18 @@ pub enum Expr {
     BinOp(BinOpKind, Box<Expr>, Box<Expr>),
     UnaryNeg(Box<Expr>),
     UnaryNot(Box<Expr>),
-    /// `x++` / `++x` desugared by lower as update statement value.
-    PostInc(String),
-    /// `obj.field++` / `obj[idx]++` member post-increment.
-    PostIncMember {
+    /// `x++` / `++x` / `x--` / `--x` (delta +-1.0, prefix flag).
+    IncDec {
+        name: String,
+        delta: f64,
+        prefix: bool,
+    },
+    /// Member update: `obj.field++`, `obj[idx]--`, prefix forms.
+    IncDecMember {
         obj: Box<Expr>,
         key: MemberKey,
+        delta: f64,
+        prefix: bool,
     },
     Call(Box<Expr>, Vec<Expr>),
     /// Spread element inside a call argument list (dynamic spreads;
@@ -866,7 +872,11 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ),
                 update: Box::new(Stmt {
                     id: ctx.id(),
-                    kind: StmtKind::ExprStmt(Expr::PostInc(idx_name)),
+                    kind: StmtKind::ExprStmt(Expr::IncDec {
+                        name: idx_name,
+                        delta: 1.0,
+                        prefix: false,
+                    }),
                 }),
                 body,
             }
@@ -1234,27 +1244,36 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         },
         Expression::UpdateExpression(u) => {
-            if !matches!(u.operator, UpdateOperator::Increment) {
-                ctx.err("only ++ supported in M1 subset");
-                return None;
-            }
+            let delta = match u.operator {
+                UpdateOperator::Increment => 1.0,
+                UpdateOperator::Decrement => -1.0,
+            };
+            let prefix = u.prefix;
             match &u.argument {
                 oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    Some(Expr::PostInc(ctx.resolve(&id.name)))
+                    Some(Expr::IncDec {
+                        name: ctx.resolve(&id.name),
+                        delta,
+                        prefix,
+                    })
                 }
                 oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
                     let obj = convert_expr(ctx, &m.object)?;
-                    Some(Expr::PostIncMember {
+                    Some(Expr::IncDecMember {
                         obj: Box::new(obj),
                         key: MemberKey::Field(m.property.name.to_string()),
+                        delta,
+                        prefix,
                     })
                 }
                 oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
                     let obj = convert_expr(ctx, &m.object)?;
                     let idx = convert_expr(ctx, &m.expression)?;
-                    Some(Expr::PostIncMember {
+                    Some(Expr::IncDecMember {
                         obj: Box::new(obj),
                         key: MemberKey::Index(Box::new(idx)),
+                        delta,
+                        prefix,
                     })
                 }
                 _ => {

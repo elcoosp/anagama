@@ -1850,6 +1850,18 @@
       "value": "malformed JSON.parse input Errs with SyntaxError-class message in D0",
       "unit": "bool",
       "source": "test:json_parse_error_class (tsn-lower-dyn)"
+    },
+    {
+      "name": "prefix_incdec",
+      "value": "prefix/postfix ++ and -- for locals, globals, fields, computed and length (IncDec/IncDecMember delta+prefix; FieldSetDup/ArraySetDup) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-incdec-forms"
+    },
+    {
+      "name": "stringify_replacer",
+      "value": "JSON.stringify replacer: function replacer invoked per key with holder semantics (root key empty string), array whitelist filters object keys vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-stringify-replacer"
     }
   ],
   "perf": {

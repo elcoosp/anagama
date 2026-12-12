@@ -300,7 +300,7 @@ impl<'a> FnLower<'a> {
             },
             Expr::UnaryNot(_) => Ty::Bool,
             Expr::UnaryNeg(_) => Ty::Num,
-            Expr::PostInc(n) => env_get(env, n).map(|(t, _)| t).unwrap_or(Ty::Num),
+            Expr::IncDec { name, .. } => env_get(env, name).map(|(t, _)| t).unwrap_or(Ty::Num),
             Expr::Member(o, f) => {
                 if f == "length" {
                     return Ty::Num;
@@ -328,7 +328,7 @@ impl<'a> FnLower<'a> {
             }
             Expr::Ternary(_, a, _) => self.infer(env, a),
             Expr::Spread(_) => Ty::Any,
-            Expr::PostIncMember { .. } => Ty::Any,
+            Expr::IncDecMember { .. } => Ty::Any,
             Expr::New(_, _) => Ty::Any,
             Expr::FnExpr { .. } => Ty::Any,
         }
@@ -366,20 +366,29 @@ impl<'a> FnLower<'a> {
                 let v = self.lower_expr(env, x, Some(&Ty::Bool))?;
                 Ok(self.emit(Op::Not(v), true))
             }
-            Expr::PostInc(name) => {
+            Expr::IncDec {
+                name,
+                delta,
+                prefix,
+            } => {
                 let (ty, old) =
                     env_get(env, name).ok_or_else(|| format!("unknown identifier {name}"))?;
-                let one = self.emit(Op::ConstNum(1.0), true);
-                let nv = self.emit(Op::BinOp(BinOp::Add, old, one), true);
+                let one = self.emit(Op::ConstNum(delta.abs()), true);
+                let binop = if *delta >= 0.0 {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let nv = self.emit(Op::BinOp(binop, old, one), true);
                 env_set(env, name, ty, nv);
-                Ok(old)
+                Ok(if *prefix { nv } else { old })
             }
             Expr::BinOp(op, a, b) => self.lower_binop(env, *op, a, b),
             Expr::Spread(_) => {
                 Err("spread expressions unsupported in sealed tier (D0 only)".into())
             }
-            Expr::PostIncMember { .. } => {
-                Err("member post-increment unsupported in sealed tier (D0 only)".into())
+            Expr::IncDecMember { .. } => {
+                Err("member inc/dec unsupported in sealed tier (D0 only)".into())
             }
             Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
             Expr::FnExpr { .. } => {
@@ -1070,7 +1079,7 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
     }
     fn expr(e: &Expr, out: &mut Vec<String>) {
         match e {
-            Expr::PostInc(n) => push(out, n),
+            Expr::IncDec { name, .. } => push(out, name),
             Expr::BinOp(_, a, b) => {
                 expr(a, out);
                 expr(b, out);
