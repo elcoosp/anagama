@@ -1786,7 +1786,7 @@ fn expand_spread_counts(stack: &mut Vec<Value>, counts: &[u32]) -> Result<Vec<Va
         if idx > 0 {
             let arr = stack.pop().ok_or("D0 stack underflow")?;
             let elems: Vec<Value> = match &arr {
-                Value::Arr(a) => a.borrow().clone(),
+                Value::Arr(a) => a.borrow().elems.clone(),
                 Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
                 _ => return Err("D0 spread of non-iterable".into()),
             };
@@ -1808,7 +1808,7 @@ fn as_num(v: &Value) -> Result<f64, String> {
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
 fn arr_method_value(
-    a: &std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+    a: &std::rc::Rc<std::cell::RefCell<tsn_interp::ArrVal>>,
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
@@ -1817,15 +1817,15 @@ fn arr_method_value(
             // JS push is variadic: push(...items) appends all.
             let mut b = a.borrow_mut();
             for v in args {
-                b.push(v.clone());
+                b.elems.push(v.clone());
             }
-            Ok(Value::Num(b.len() as f64))
+            Ok(Value::Num(b.elems.len() as f64))
         }
         "pop" => {
             if !args.is_empty() {
                 return Err("D0 array pop bad arity".into());
             }
-            Ok(a.borrow_mut().pop().unwrap_or(Value::Void))
+            Ok(a.borrow_mut().elems.pop().unwrap_or(Value::Void))
         }
         "join" => {
             if args.len() > 1 {
@@ -1843,6 +1843,7 @@ fn arr_method_value(
             };
             let parts: Vec<String> = a
                 .borrow()
+                .elems
                 .iter()
                 .map(|v| match v {
                     Value::Void => String::new(),
@@ -1855,7 +1856,7 @@ fn arr_method_value(
             if args.len() != 1 {
                 return Err("D0 array indexOf bad arity".into());
             }
-            let pos = a.borrow().iter().position(|v| dyn_eq(v, &args[0]));
+            let pos = a.borrow().elems.iter().position(|v| dyn_eq(v, &args[0]));
             Ok(Value::Num(match pos {
                 Some(i) => i as f64,
                 None => -1.0,
@@ -1866,21 +1867,23 @@ fn arr_method_value(
                 return Err("D0 array includes bad arity".into());
             }
             // SameValueZero: NaN matches NaN (unlike indexOf).
-            let found = a.borrow().iter().any(|v| {
+            let found = a.borrow().elems.iter().any(|v| {
                 matches!((v, &args[0]), (Value::Num(x), Value::Num(y)) if x.is_nan() && y.is_nan())
                     || dyn_eq(v, &args[0])
             });
             Ok(Value::Bool(found))
         }
         "concat" => {
-            let mut out: Vec<Value> = a.borrow().clone();
+            let mut out: Vec<Value> = a.borrow().elems.clone();
             for arg in args {
                 match arg {
-                    Value::Arr(other) => out.extend(other.borrow().iter().cloned()),
+                    Value::Arr(other) => out.extend(other.borrow().elems.iter().cloned()),
                     v => out.push(v.clone()),
                 }
             }
-            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(out))))
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+                tsn_interp::ArrVal::new(out),
+            ))))
         }
         "flat" => {
             if args.len() > 1 {
@@ -1894,15 +1897,17 @@ fn arr_method_value(
                 for v in elems {
                     match v {
                         Value::Arr(inner) if depth > 0 => {
-                            flatten_into(out, &inner.borrow().clone(), depth - 1)
+                            flatten_into(out, &inner.borrow().elems.clone(), depth - 1)
                         }
                         _ => out.push(v.clone()),
                     }
                 }
             }
             let mut out = Vec::new();
-            flatten_into(&mut out, &a.borrow().clone(), depth);
-            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(out))))
+            flatten_into(&mut out, &a.borrow().elems.clone(), depth);
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+                tsn_interp::ArrVal::new(out),
+            ))))
         }
         other => Err(format!("D0 unsupported array method {other}")),
     }
@@ -2256,7 +2261,9 @@ impl<'m> DynVm<'m> {
         if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
             && pos >= f.params.len()
         {
-            locals[pos] = Value::Arr(Rc::new(RefCell::new(argv.to_vec())));
+            locals[pos] = Value::Arr(Rc::new(RefCell::new(tsn_interp::ArrVal::new(
+                argv.to_vec(),
+            ))));
         }
         // Rest parameter: trailing argv as an array (rest_index is
         // a locals index; argv excludes any `this` slot).
@@ -2269,7 +2276,7 @@ impl<'m> DynVm<'m> {
             } else {
                 Vec::new()
             };
-            locals[ri] = Value::Arr(Rc::new(RefCell::new(tail)));
+            locals[ri] = Value::Arr(Rc::new(RefCell::new(tsn_interp::ArrVal::new(tail))));
         }
         // Box cell locals (skip slots that already carry a shared cell).
         for (i, is_cell) in f.cell_locals.iter().enumerate() {
@@ -2887,7 +2894,9 @@ impl<'m> DynVm<'m> {
                         elems.push(stack.pop().ok_or("D0 stack underflow")?);
                     }
                     elems.reverse();
-                    stack.push(Value::Arr(Rc::new(RefCell::new(elems))));
+                    stack.push(Value::Arr(Rc::new(RefCell::new(tsn_interp::ArrVal::new(
+                        elems,
+                    )))));
                 }
                 ByteInst::ArrayGet => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
@@ -2921,8 +2930,13 @@ impl<'m> DynVm<'m> {
                     let Value::Arr(a) = &arr else {
                         return Err("D0 index on non-array".into());
                     };
+                    if let Value::Str(name) = &idx {
+                        let v = a.borrow().prop(name).unwrap_or(Value::Void);
+                        stack.push(v);
+                        continue;
+                    }
                     let i = as_num(&idx)? as usize;
-                    stack.push(a.borrow().get(i).cloned().unwrap_or(Value::Void));
+                    stack.push(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void));
                 }
                 ByteInst::ArraySet => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
@@ -2931,17 +2945,21 @@ impl<'m> DynVm<'m> {
                     let Value::Arr(a) = &arr else {
                         return Err("D0 index-set on non-array".into());
                     };
+                    if let Value::Str(name) = &idx {
+                        a.borrow_mut().set_prop(name, val);
+                        continue;
+                    }
                     let i = as_num(&idx)? as usize;
                     let mut b = a.borrow_mut();
-                    if i >= b.len() {
+                    if i >= b.elems.len() {
                         return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
                     }
-                    b[i] = val;
+                    b.elems[i] = val;
                 }
                 ByteInst::ArrayLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = match &v {
-                        Value::Arr(a) => a.borrow().len() as f64,
+                        Value::Arr(a) => a.borrow().elems.len() as f64,
                         Value::Str(s) => s.chars().count() as f64,
                         _ => return Err("D0 length on non-array/string".into()),
                     };
@@ -2950,7 +2968,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::MemberLength => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     match &v {
-                        Value::Arr(a) => stack.push(Value::Num(a.borrow().len() as f64)),
+                        Value::Arr(a) => stack.push(Value::Num(a.borrow().elems.len() as f64)),
                         Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
                         Value::Obj { shape, fields } => {
                             let names = self.shape_names(shape.get());
@@ -2975,7 +2993,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::CollLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = match &v {
-                        Value::Arr(a) => a.borrow().len() as f64,
+                        Value::Arr(a) => a.borrow().elems.len() as f64,
                         Value::Str(s) => s.chars().count() as f64,
                         Value::Obj { shape, .. } => self.shape_names(shape.get()).len() as f64,
                         Value::ObjRt { shape, .. } => self.shape_names(shape.get()).len() as f64,
@@ -3143,13 +3161,19 @@ impl<'m> DynVm<'m> {
                         // undefined — except the poisoned callee/caller
                         // accessors (arguments.callee throws in strict
                         // mode; plain arrays lose here — recorded).
+                        // Named props on arrays read through (Batch CG).
                         if name == "callee" || name == "caller" {
                             return Err(format!(
                                 "TypeError: '{name}' is a poisoned accessor (strict)"
                             )
                             .into());
                         }
-                        stack.push(Value::Void);
+                        let v = if let Value::Arr(a) = &obj {
+                            a.borrow().prop(&name).unwrap_or(Value::Void)
+                        } else {
+                            Value::Void
+                        };
+                        stack.push(v);
                         continue;
                     }
                     let Value::Obj { shape, fields } = &obj else {
@@ -3166,6 +3190,13 @@ impl<'m> DynVm<'m> {
                 ByteInst::FieldSet(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Value::Arr(a) = &obj {
+                        if name == "length" {
+                            return Err("D0 array length assignment unsupported".into());
+                        }
+                        a.borrow_mut().set_prop(&name, val);
+                        continue;
+                    }
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field set on non-object".into());
                     };

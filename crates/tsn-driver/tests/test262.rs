@@ -631,6 +631,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [1];\nconsole.log(a.foo);\nconsole.log(\"route\".foo);\nconsole.log(a.length);\n",
     ),
     (
+        "d0-array-props",
+        "const a = [10, 20];\na.foo = 99;\nconsole.log(a.foo);\nconsole.log(a[\"foo\"]);\nconsole.log(a.length);\na[\"bar\"] = 7;\nconsole.log(a.bar);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

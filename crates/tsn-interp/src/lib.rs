@@ -17,6 +17,36 @@ pub struct ClosureVal {
     pub captures: Rc<std::cell::RefCell<Vec<Value>>>,
 }
 
+/// Array storage: elements plus named properties (JS arrays are
+/// objects; a.foo=1 creates a named prop invisible to length/JSON).
+#[derive(Debug, Clone)]
+pub struct ArrVal {
+    pub elems: Vec<Value>,
+    pub props: Vec<(String, Value)>,
+}
+
+impl ArrVal {
+    pub fn new(elems: Vec<Value>) -> Self {
+        Self {
+            elems,
+            props: Vec::new(),
+        }
+    }
+    pub fn prop(&self, name: &str) -> Option<Value> {
+        self.props
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    }
+    pub fn set_prop(&mut self, name: &str, v: Value) {
+        if let Some(slot) = self.props.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = v;
+        } else {
+            self.props.push((name.to_string(), v));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     Num(f64),
@@ -33,7 +63,7 @@ pub enum Value {
         rref: tsn_rt::CageRef,
         shape: Rc<Cell<u32>>,
     },
-    Arr(Rc<RefCell<Vec<Value>>>),
+    Arr(Rc<RefCell<ArrVal>>),
     /// Shared cell for live-binding closure captures (D0). LoadLocal
     /// unwraps cell locals; cells flow only through capture slots.
     Cell(Rc<RefCell<Value>>),
@@ -59,6 +89,7 @@ impl Value {
             Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".into(),
             Value::Arr(a) => a
                 .borrow()
+                .elems
                 .iter()
                 .map(|v| v.to_display())
                 .collect::<Vec<_>>()
@@ -180,7 +211,11 @@ impl<'m> Vm<'m> {
                     }
                 }
                 Value::Arr(a) => {
-                    for x in a.borrow().iter() {
+                    let b = a.borrow();
+                    for x in b.elems.iter() {
+                        gather(x, refs, seen);
+                    }
+                    for (_, x) in b.props.iter() {
                         gather(x, refs, seen);
                     }
                 }
@@ -489,14 +524,14 @@ impl<'m> Vm<'m> {
             }
             Op::ArrayNew { values } => {
                 let fs: Vec<Value> = values.iter().map(|id| vals[*id as usize].clone()).collect();
-                set(Value::Arr(Rc::new(RefCell::new(fs))), vals);
+                set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(fs)))), vals);
             }
             Op::ArrayGet { arr, idx } => {
                 let i = vals[*idx as usize].as_num()? as usize;
                 let Value::Arr(a) = &vals[*arr as usize] else {
                     return Err("index on non-array".into());
                 };
-                let v = a.borrow().get(i).cloned().unwrap_or(Value::Void);
+                let v = a.borrow().elems.get(i).cloned().unwrap_or(Value::Void);
                 set(v, vals);
             }
             Op::ArraySet { arr, idx, val } => {
@@ -505,14 +540,17 @@ impl<'m> Vm<'m> {
                     return Err("index set on non-array".into());
                 };
                 let mut b = a.borrow_mut();
-                if i >= b.len() {
-                    return Err(format!("array index {i} out of bounds (len {})", b.len()));
+                if i >= b.elems.len() {
+                    return Err(format!(
+                        "array index {i} out of bounds (len {})",
+                        b.elems.len()
+                    ));
                 }
-                b[i] = vals[*val as usize].clone();
+                b.elems[i] = vals[*val as usize].clone();
             }
             Op::ArrayLen(a) => {
                 let n = match &vals[*a as usize] {
-                    Value::Arr(v) => v.borrow().len() as f64,
+                    Value::Arr(v) => v.borrow().elems.len() as f64,
                     Value::Str(s) => s.chars().count() as f64,
                     _ => return Err("length on non-array/string".into()),
                 };
@@ -733,7 +771,9 @@ fn json_to_value(j: &Json) -> Value {
         Json::Num(n) => Value::Num(*n),
         Json::Bool(b) => Value::Bool(*b),
         Json::Str(s) => Value::Str(s.clone()),
-        Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(a.iter().map(json_to_value).collect()))),
+        Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(ArrVal::new(
+            a.iter().map(json_to_value).collect(),
+        )))),
         Json::Obj(m) => Value::Obj {
             shape: Rc::new(Cell::new(0)),
             fields: Rc::new(RefCell::new(m.values().map(json_to_value).collect())),

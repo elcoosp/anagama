@@ -1769,7 +1769,7 @@
     },
     {
       "name": "fieldset_array_pin",
-      "value": "PINNED: named-property writes on arrays Err in D0 (Arr has no props storage; JS creates the prop) \u2014 design recorded (ArrVal{elems,props} refactor deferred)",
+      "value": "RESOLVED in Batch CG: ArrVal props storage (named writes/reads vs Node); length assignment remains Err",
       "unit": "bool",
       "source": "test:fieldset_array_and_str_index_pins (tsn-lower-dyn)"
     },
@@ -1784,6 +1784,18 @@
       "value": "audit phase 2: every return-None in converter now has ctx.err within 6 lines except binop_kind helper (callers record); for-init-no-initializer regression pinned",
       "unit": "bool",
       "source": "tests: for_init_without_initializer_errs (tsn-syntax); audit 2026-12-12"
+    },
+    {
+      "name": "array_named_props",
+      "value": "arrays carry named props (ArrVal{elems,props}): a.foo writes, dot/computed reads, length unaffected, GC gathers props; verified vs Node",
+      "unit": "bool",
+      "source": "tests: d0-array-props (test262), array_props_and_str_index_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "lowering_error_audit",
+      "value": "all lower_dyn errors.push sites funnel to lower_dyn Err (errors.is_empty gate) \u2014 no silent ConstVoid degradations reach execution; JSON.stringify entirely unsupported (no member handling) Errs at runtime",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-lower-dyn/src/lib.rs lower_dyn return"
     }
   ],
   "perf": {
