@@ -412,6 +412,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  function fact(n) { return n < 2 ? 1 : n * fact(n - 1); }\n  return fact(5);\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-nested-mutual",
+        "function outer() {\n  function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\n  function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\n  return isEven(10);\n}\nconsole.log(outer());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

@@ -3919,6 +3919,23 @@ mod tests {
     }
 
     #[test]
+    fn d0_capture_snapshot_divergence() {
+        // PINNED DIVERGENCE (Batch BC): D0 closures capture by-value
+        // snapshots at creation; JS captures bindings (live). The
+        // cell-local representation needed for live bindings is
+        // deferred (see STATUS). This test pins current behavior so
+        // the divergence is explicit, not accidental.
+        let src = "function outer() { let n = 1; function get() { return n; } console.log(get()); n = 2; console.log(get()); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("outer", &[]).unwrap();
+        // Both prints read the creation-time snapshot (1), whereas
+        // Node prints 1 then 2 (live binding).
+        assert_eq!(d0.output, vec!["1", "1"], "snapshot-capture divergence pin");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

@@ -1256,6 +1256,18 @@
       "value": "NO-GO recorded: sealed-tier FnDecl needs TIR function values (FnExpr is already an explicit sealed Err); promoting FnDecl alone would diverge tiers",
       "unit": "bool",
       "source": "crates/tsn-lower/src/lib.rs FnExpr arm; STATUS Batch BB row 140"
+    },
+    {
+      "name": "nested_mutual_recursion",
+      "value": "mutual recursion between nested FnDecls works in D0 via generalized BindCapture second pass after hoist stores (isEven/isOdd verified vs Node)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-mutual"
+    },
+    {
+      "name": "capture_snapshot_divergence",
+      "value": "PINNED DIVERGENCE: D0 closures capture by-value snapshots (later assignments invisible); JS live bindings need cell locals \u2014 deferred with design in STATUS",
+      "unit": "bool",
+      "source": "test:d0_capture_snapshot_divergence (tsn-lower-dyn)"
     }
   ],
   "perf": {
@@ -1288,7 +1300,8 @@
       "hello CLI cold start 32.5ms vs v8 <=1ms AOT target (CLI includes tsgo spawn + JIT compile; AOT image/startup path not built in M1)",
       "tsn build repeat 31.1ms vs <=30ms no-op target (no incremental cache/store yet)",
       "string_build_clif (1224us) slower than string_build_t0 (694us): host concat copies the growing string O(n^2) with leaked allocations",
-      "json_decode_100_t0 (10.6us) faster than clif path (34.6us): JIT host JSON parse + registry indirection; T0 direct decode is leaner at this size"
+      "json_decode_100_t0 (10.6us) faster than clif path (34.6us): JIT host JSON parse + registry indirection; T0 direct decode is leaner at this size",
+      "D0 self/mutual-capturing closures form Rc cycles (BindCapture) that leak for the interpreter lifetime; accepted skeleton behavior (no drop-cycle collection)"
     ],
     "vs_node": {
       "fib25_steady": "tsn clif 535us vs Node ~400us per fib(25) steady-state (in-process x20 elapsed 8ms) => ~1.34x Node, inside the 2x exit gate; recorded actual, not a promise"

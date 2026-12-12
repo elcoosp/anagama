@@ -63,11 +63,13 @@ pub enum ByteInst {
     IntToStr,
     /// JS ToString(x) via Value::to_display (the `String()` builtin).
     ToString,
-    /// Patch locals[local]'s closure capture[capture] to the closure
-    /// itself (FnDecl self-recursion after hoisted creation).
-    BindSelfCapture {
-        local: u32,
+    /// Patch locals[target]'s closure capture[capture] to
+    /// locals[value_local] (FnDecl self/mutual recursion after
+    /// hoisted creation).
+    BindCapture {
+        target: u32,
         capture: u32,
+        value_local: u32,
     },
     /// Pops coll, then idx; pushes the idx-th enumerable key as a
     /// string (array/string: the index; object: the idx-th field
@@ -200,10 +202,9 @@ impl Lower {
         params: &[String],
         body: &[Stmt],
         self_name: Option<&str>,
-    ) -> Option<u32> {
+    ) -> Vec<String> {
         let captures = free_vars(body, params, &self.fn_index);
-        let self_cap =
-            self_name.and_then(|n| captures.iter().position(|c| c == n).map(|i| i as u32));
+        let _ = self_name;
         let template_idx = self.next_template.get();
         self.next_template.set(template_idx + 1);
         let mut sub_locals: Vec<String> = params.to_vec();
@@ -241,7 +242,7 @@ impl Lower {
             func: template_idx,
             ncaptures: captures.len() as u32,
         });
-        self_cap
+        captures
     }
 
     fn expr(&mut self, e: &Expr) {
@@ -478,15 +479,24 @@ impl Lower {
         // Hoist direct nested function declarations to block entry
         // (JS semantics): emit closure creation + store for each
         // FnDecl before any other statement in this list.
+        let mut hoisted: Vec<(String, u32, Vec<String>)> = Vec::new();
         for s in ss {
             if let StmtKind::FnDecl { name, params, body } = &s.kind {
-                let self_cap = self.closure_expr(params, body, Some(name));
+                let captures = self.closure_expr(params, body, Some(name));
                 let i = self.local(name);
                 self.emit(ByteInst::StoreLocal(i));
-                if let Some(cap) = self_cap {
-                    self.emit(ByteInst::BindSelfCapture {
-                        local: i,
-                        capture: cap,
+                hoisted.push((name.clone(), i, captures));
+            }
+        }
+        // Second pass: bind self/mutual captures now that every
+        // hoisted closure is stored in its local.
+        for (_, target_local, captures) in &hoisted {
+            for (ci, capname) in captures.iter().enumerate() {
+                if let Some((_, src_local, _)) = hoisted.iter().find(|(n, _, _)| n == capname) {
+                    self.emit(ByteInst::BindCapture {
+                        target: *target_local,
+                        capture: ci as u32,
+                        value_local: *src_local,
                     });
                 }
             }
@@ -509,13 +519,14 @@ impl Lower {
                 // a fresh closure store at the declaration point is
                 // semantically harmless (same template shape).
                 if let StmtKind::FnDecl { name, params, body } = &s.kind {
-                    let self_cap = self.closure_expr(params, body, Some(name));
+                    let captures = self.closure_expr(params, body, Some(name));
                     let i = self.local(name);
                     self.emit(ByteInst::StoreLocal(i));
-                    if let Some(cap) = self_cap {
-                        self.emit(ByteInst::BindSelfCapture {
-                            local: i,
-                            capture: cap,
+                    if let Some(cap) = captures.iter().position(|c| c == name) {
+                        self.emit(ByteInst::BindCapture {
+                            target: i,
+                            capture: cap as u32,
+                            value_local: i,
                         });
                     }
                 }
@@ -1549,19 +1560,27 @@ impl<'m> DynVm<'m> {
                         captures: Rc::new(RefCell::new(caps)),
                     })));
                 }
-                ByteInst::BindSelfCapture { local, capture } => {
+                ByteInst::BindCapture {
+                    target,
+                    capture,
+                    value_local,
+                } => {
                     let v = locals
-                        .get(local as usize)
+                        .get(value_local as usize)
                         .cloned()
-                        .ok_or("D0 BindSelfCapture local out of range")?;
-                    if let Value::Fn(cl) = &v {
+                        .ok_or("D0 BindCapture value_local out of range")?;
+                    let tv = locals
+                        .get(target as usize)
+                        .cloned()
+                        .ok_or("D0 BindCapture target out of range")?;
+                    if let Value::Fn(cl) = &tv {
                         let mut caps = cl.captures.borrow_mut();
                         let slot = caps
                             .get_mut(capture as usize)
-                            .ok_or("D0 BindSelfCapture capture out of range")?;
-                        *slot = v.clone();
+                            .ok_or("D0 BindCapture capture out of range")?;
+                        *slot = v;
                     } else {
-                        return Err("D0 BindSelfCapture on non-function".into());
+                        return Err("D0 BindCapture target is non-function".into());
                     }
                 }
                 ByteInst::CallValue { argc } => {
