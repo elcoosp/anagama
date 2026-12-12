@@ -131,6 +131,10 @@ const CASES: &[Case] = &[
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; const p: U = {x: 1}; return (o === null ? 1 : 0) + (p === null ? 10 : 0); }\nconsole.log(calc());\n",
     },
     Case {
+        name: "union-eq-typed",
+        ts: "export type U = {x: number} | {y: number};\nexport function calc(): number { const a: U = {x: 1}; const b: U = a; const c: U = {x: 1}; return (a === b ? 1 : 0) + (a === c ? 10 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "typeof-degen-union-typed",
         ts: "export type U = number | number;\nexport function calc(): number { const x: U = 3; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
     },

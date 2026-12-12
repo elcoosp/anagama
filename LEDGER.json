@@ -2138,6 +2138,24 @@
       "value": "resolve_ty dedups homogeneous unions; sealed typeof folds all-Num/all-Str/all-Bool unions; mixed scalar union typeof pinned Err",
       "unit": "bool",
       "source": "tests: typeof-degen-union-typed (test262), sealed_mixed_union_typeof_err"
+    },
+    {
+      "name": "phibool_typeof_wasm",
+      "value": "PhiBool typeof executes on wasm via TYPEOF_ARRIDX flag provenance (boolean/undefined) vs Node values",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/differential.rs d1_executes_on_wasm"
+    },
+    {
+      "name": "sealed_union_eq_merged",
+      "value": "sealed === on merged object unions via PtrEq (same ref true, distinct false) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs union-eq-typed"
+    },
+    {
+      "name": "scalar_union_tagging_nogo",
+      "value": "NO-GO recorded: T0-only runtime typeof for scalar unions would diverge from untagged LIR tiers; needs tagged representation (docs/union-tagging.md)",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch DC row 289"
     }
   ],
   "perf": {
