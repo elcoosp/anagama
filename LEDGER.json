@@ -2816,6 +2816,24 @@
       "value": "ArrIdx(Str) as call argument Errs explicitly in D1 (materialize is f64-only)",
       "unit": "bool",
       "source": "test:d1_str_checked_get_call_arg_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_union_local_err",
+      "value": "Kind-changing local stores Err explicitly (union local) instead of silently reinterpreting the slot (was: object pointer bits printed as number). Str<->IdxStr allowed (representation-compatible). Same-kind reassignment unaffected",
+      "unit": "bool",
+      "source": "test:d1_union_local_err (tsn-lower-dyn); CLI probe uni.ts --tier d1"
+    },
+    {
+      "name": "union_cost_refresh",
+      "value": "Tagged-union cost refreshed after EN audit: central change is abi_of(Union)/map_ty plus pair threading; D1 slot-pair compatibility lowers backend risk; remaining cost is idmap widening + re-pinning Err tests",
+      "unit": "bool",
+      "source": "docs/union-tagging.md (Batch EO)"
+    },
+    {
+      "name": "status_numbering_audit",
+      "value": "STATUS Next-3 block numbering audited clean (EM duplicate fixed when EN block was written)",
+      "unit": "bool",
+      "source": "scripted audit 2026-12-12"
     }
   ],
   "perf": {

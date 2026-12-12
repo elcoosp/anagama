@@ -56,3 +56,13 @@ The idmap widening touches every TIR op conversion arm that can
 produce/consume unions (calls, returns, fields, arrays of unions).
 Estimated 300-500 lines + backend re-validation. Until then:
 homogeneous folds (CU) + explicit Errs (CS) are the honest state.
+
+Cost refresh after the EN audit (2026-12-12): the central change is
+`abi_of(Union)`/`map_ty` (currently Boxed -> F64) plus pair threading
+for every union id. Evidence since the sketch: ternary null-joins are
+verifier-invalid without tags (EM), sealed scalar-union equality and
+mixed typeof are explicit Errs (CZ/DA), and merged object unions
+already compare via PtrEq (CW/CY). A tag word alongside the Payload in
+the locals array is compatible with D1's existing slot pairs, which
+lowers the backend risk; the remaining cost is the TIR/LIR idmap
+widening and re-pinning the union Err tests to positive cases.

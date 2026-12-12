@@ -1015,6 +1015,26 @@ fn lower_fn_full(
                 }
                 ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) => {
                     let (v, k) = lo.pop_k()?;
+                    // Kind-stable locals only (Batch EO): D1 locals have
+                    // one static kind; a different-kind store would
+                    // silently reinterpret the slot (e.g. object pointer
+                    // bits printed as a number). Union locals need a
+                    // tagged representation (docs/union-tagging.md).
+                    let compatible = |a: Kind, b: Kind| {
+                        matches!(
+                            (a, b),
+                            (Kind::Str, Kind::IdxStr) | (Kind::IdxStr, Kind::Str)
+                        )
+                    };
+                    if let Some(prev) = lo.local_kinds.get(i).copied()
+                        && prev != k
+                        && !compatible(prev, k)
+                    {
+                        return Err(format!(
+                            "D1 v0: local {i} reassigned with different kind ({prev:?} -> {k:?}) (union local) unsupported in {}",
+                            f.name
+                        ));
+                    }
                     if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
                         // Persist the checked-get pair into fresh temp
                         // slots (snapshot semantics, like a JS value copy).
@@ -3214,6 +3234,29 @@ mod tests {
         };
         assert_eq!(d0n, d1);
         d1
+    }
+
+    #[test]
+    fn d1_union_local_err() {
+        // Reassigning one local with different kinds is a union
+        // local: explicit Err (was a silent pointer-bits-as-number
+        // miscompile: f(true) printed 2.29e310-ish garbage).
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of(
+            "function f(c) { let x = 0; if (c) { x = {a: 1}; } else { x = 5; } return x; }\n",
+        );
+        assert!(e.contains("union local"), "got: {e}");
+        let e = err_of("function f() { let x = 1; x = \"s\"; return x; }\n");
+        assert!(e.contains("union local"), "got: {e}");
+        // Same-kind reassignment stays supported.
+        let out =
+            tsn_syntax::parse_source("function f() { let x = 1; x = 2; x = x + 3; return x; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_ok());
     }
 
     #[test]
