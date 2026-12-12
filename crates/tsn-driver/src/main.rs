@@ -9,6 +9,21 @@ fn usage() -> ! {
 }
 
 fn main() -> ExitCode {
+    // Run the whole CLI on a big-stack thread: the oxc parser
+    // recurses on deeply nested source (50k parens abort on the
+    // 8MB main stack — Batch DZ probe) and our converter guards
+    // only fire after parsing succeeds. Library callers remain
+    // bound by their own thread stacks (recorded contract).
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn_scoped(scope, real_main)
+            .expect("spawn CLI big-stack thread");
+        handle.join().expect("CLI thread panicked")
+    })
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         usage();

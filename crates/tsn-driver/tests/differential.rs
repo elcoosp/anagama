@@ -1434,6 +1434,34 @@ fn d0_deep_recursion_matches_node() {
 }
 
 #[test]
+fn deep_nesting_cli_clean_err() {
+    // 50000-deep parens: pre-fix the CLI aborted (exit 134,
+    // oxc parser stack overflow on the main thread). The CLI
+    // now runs on a big-stack thread and the converter depth
+    // guard Errs cleanly (exit 1, never abort).
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-deepnest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    let n = 50000;
+    std::fs::write(
+        &file,
+        format!("console.log({}42{});\n", "(".repeat(n), ")".repeat(n)),
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "must Err cleanly, not abort");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nested too deeply"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn patch_tier_guard_failure_exits_3() {
     // Sealed cast of null through the CLI patch tier: the aux-3
     // GUARD host exits the process with code 3 (fatal-exit guard

@@ -2564,6 +2564,24 @@
       "value": "test262 D0_CASES max recursion depth 15 (fib(15)) \u2014 far under default 128 VM bound; no harness big-stack routing needed",
       "unit": "bool",
       "source": "audit 2026-12-12; STATUS Batch DY row 357"
+    },
+    {
+      "name": "cli_big_stack_entry",
+      "value": "CLI entry runs on scoped 256MB-stack thread: 50k-deep parens no longer abort (clean depth-guard Err exit1); parser+convert+lower protected at CLI level",
+      "unit": "bool",
+      "source": "test:deep_nesting_cli_clean_err (tsn-driver differential)"
+    },
+    {
+      "name": "depth_512_lowering_ok",
+      "value": "500-deep converted trees lower+execute in D0 (big-stack CLI), sealed clif, and D1 (501) without abort",
+      "unit": "bool",
+      "source": "CLI probes 2026-12-12 (bang500/plus500); STATUS Batch DZ row 359"
+    },
+    {
+      "name": "fresh_assets_audit_dz",
+      "value": "No todo!/unimplemented! anywhere in crates/; zero panic! in shipped code (all panic! sites inside #[cfg(test)] helpers across audited crates)",
+      "unit": "bool",
+      "source": "grep audit 2026-12-12; STATUS Batch DZ row 361"
     }
   ],
   "perf": {
