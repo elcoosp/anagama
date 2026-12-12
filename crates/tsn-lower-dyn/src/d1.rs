@@ -38,6 +38,10 @@ enum Leaf {
     Num,
     Bool,
     Str,
+    /// Static-shape object elements (Batch EH; PRINT_ARR code 3).
+    Obj {
+        shape: u32,
+    },
 }
 
 impl Leaf {
@@ -46,6 +50,7 @@ impl Leaf {
             Leaf::Num => 0,
             Leaf::Bool => 1,
             Leaf::Str => 2,
+            Leaf::Obj { .. } => 3,
         }
     }
     fn kind(self) -> Kind {
@@ -53,6 +58,7 @@ impl Leaf {
             Leaf::Num => Kind::Num,
             Leaf::Bool => Kind::Bool,
             Leaf::Str => Kind::Str,
+            Leaf::Obj { shape } => Kind::Obj { shape },
         }
     }
 }
@@ -135,6 +141,16 @@ type ObjKindMap = HashMap<u32, Vec<Kind>>;
 /// Named-call sites for Obj param inference (Batch EF).
 type CallSites = Vec<(u32, Vec<Kind>)>;
 
+/// Full per-fn lowering output (Batch EH).
+type LowerFullOut = (
+    LirFunction,
+    u32,
+    ObjKindMap,
+    CallSites,
+    Vec<(usize, Kind)>,
+    bool,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhiSlot {
     One(u32, Kind),
@@ -201,6 +217,13 @@ struct FnLower {
     /// discarded when inference fires (pass B strict).
     probe_obj: bool,
     probe_used: bool,
+    /// (bytecode pc, kind) at Return sites (Batch EH inference).
+    return_kinds: Vec<(usize, Kind)>,
+    /// Callee fn index -> inferred return kind (Obj only).
+    call_ret_kinds: std::collections::HashMap<u32, Kind>,
+    /// This fn's inferred return kind (for synthetic trailing
+    /// return typing, Batch EH).
+    own_ret_kind: Kind,
 }
 
 impl FnLower {
@@ -299,7 +322,10 @@ impl FnLower {
             .idx_results
             .get(&v)
             .ok_or("D1 internal: ArrIdx without slots")?;
-        if matches!(ek, Kind::Str | Kind::IdxStr | Kind::Arr { .. }) {
+        if matches!(
+            ek,
+            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. }
+        ) {
             return Err(format!(
                 "D1 v0: string/array checked-get result as call argument unsupported in {fname}"
             ));
@@ -404,7 +430,7 @@ impl FnLower {
                     if pek != sek {
                         return Err("D1 v0: ArrIdx kind mismatch at leader merge".into());
                     }
-                    let ty = if matches!(pek, Kind::Str | Kind::Arr { .. }) {
+                    let ty = if matches!(pek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -504,7 +530,7 @@ impl FnLower {
         for slot in &self.phi_slots[&succ].clone() {
             match *slot {
                 PhiSlot::One(s, k) => {
-                    let ty = if matches!(k, Kind::Str | Kind::Arr { .. }) {
+                    let ty = if matches!(k, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -558,9 +584,60 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut probe_used_fns: Vec<String> = Vec::new();
     let mut merged: ObjKindMap = HashMap::new();
     let mut all_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
-    for f in &m.functions {
+    let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
+    for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
-        let (func, _temps, kinds, sites, probe_used) = lower_fn_full(m, f, &empty, &params, true)?;
+        let (func, _temps, kinds, sites, ret_kinds, probe_used) = lower_fn_full(
+            m,
+            f,
+            &empty,
+            &params,
+            true,
+            &std::collections::HashMap::new(),
+            Kind::Num,
+        )?;
+        // Return-kind inference (Batch EH): unanimous Obj{shape}
+        // across all CFG-REACHABLE Return sites (the synthetic
+        // trailing Void return is unreachable when every path
+        // returns explicitly, and must not block inference).
+        {
+            let mut reachable = vec![false; f.code.len()];
+            let mut work = vec![0usize];
+            while let Some(pc) = work.pop() {
+                if pc >= f.code.len() || reachable[pc] {
+                    continue;
+                }
+                reachable[pc] = true;
+                let mut succ: Vec<usize> = Vec::new();
+                match &f.code[pc] {
+                    ByteInst::Return | ByteInst::Throw => {}
+                    ByteInst::Jump(t) => succ.push(*t as usize),
+                    ByteInst::JumpIfFalse(t)
+                    | ByteInst::JumpIfNullish(t)
+                    | ByteInst::JumpIfUndefined(t) => {
+                        succ.push(*t as usize);
+                        succ.push(pc + 1);
+                    }
+                    ByteInst::SetupTry { catch_pc } => {
+                        succ.push(*catch_pc as usize);
+                        succ.push(pc + 1);
+                    }
+                    _ => succ.push(pc + 1),
+                }
+                work.extend(succ);
+            }
+            let live: Vec<Kind> = ret_kinds
+                .iter()
+                .filter(|(pc, _)| reachable.get(*pc).copied().unwrap_or(false))
+                .map(|(_, k)| *k)
+                .collect();
+            if !live.is_empty() {
+                let first = live[0];
+                if matches!(first, Kind::Obj { .. }) && live.iter().all(|k| *k == first) {
+                    ret_assign.insert(fi as u32, first);
+                }
+            }
+        }
         if probe_used {
             probe_used_fns.push(f.name.clone());
         }
@@ -630,9 +707,18 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // seeded shape kinds + param kinds; merges must agree with
     // pass A (same ObjectNew sites, identical recordings).
     let mut functions: Vec<LirFunction> = Vec::new();
-    if any_obj_param {
+    if any_obj_param || !ret_assign.is_empty() {
         for (fi, f) in m.functions.iter().enumerate() {
-            let (func, _t, kinds, _s, _p) = lower_fn_full(m, f, &merged, &param_assign[fi], false)?;
+            let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
+            let (func, _t, kinds, _s, _r, _p) = lower_fn_full(
+                m,
+                f,
+                &merged,
+                &param_assign[fi],
+                false,
+                &ret_assign,
+                own_ret,
+            )?;
             for (sid, ks) in &kinds {
                 match merged.get(sid) {
                     Some(prev) if prev != ks => {
@@ -716,7 +802,15 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
-    let (func, temps, _kinds, _sites, _probe) = lower_fn_full(module, f, &empty, &params, false)?;
+    let (func, temps, _kinds, _sites, _rets, _probe) = lower_fn_full(
+        module,
+        f,
+        &empty,
+        &params,
+        false,
+        &std::collections::HashMap::new(),
+        Kind::Num,
+    )?;
     Ok((func, temps))
 }
 
@@ -728,7 +822,9 @@ fn lower_fn_full(
     seed_kinds: &ObjKindMap,
     param_kinds: &[Kind],
     probe: bool,
-) -> Result<(LirFunction, u32, ObjKindMap, CallSites, bool), String> {
+    call_ret_kinds: &std::collections::HashMap<u32, Kind>,
+    own_ret_kind: Kind,
+) -> Result<LowerFullOut, String> {
     // leaders: 0, jump targets, instructions after terminators
     let mut leaders: Vec<usize> = vec![0];
     for (i, inst) in f.code.iter().enumerate() {
@@ -773,6 +869,9 @@ fn lower_fn_full(
         call_sites: Vec::new(),
         probe_obj: probe,
         probe_used: false,
+        return_kinds: Vec::new(),
+        call_ret_kinds: call_ret_kinds.clone(),
+        own_ret_kind,
         phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
@@ -898,7 +997,7 @@ fn lower_fn_full(
                         lo.store_local(nf, flag);
                         let elem = lo.load_local_typed(
                             elem_slot,
-                            if matches!(ek, Kind::Str | Kind::Arr { .. }) {
+                            if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -1107,6 +1206,54 @@ fn lower_fn_full(
                             let eq_f = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                             let flag_f = lo.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
                             let r = lo.fresh(op::MUL_F, LTy::F64, flag_f, eq_f, 0, 0, 0);
+                            if *binop == BinOpKind::Ne {
+                                let one = lo.const_f(1.0);
+                                lo.fresh(op::SUB_F, LTy::F64, one, r, 0, 0, 0)
+                            } else {
+                                r
+                            }
+                        } else if matches!(ek, Kind::Obj { .. }) {
+                            if !matches!(binop, BinOpKind::Eq | BinOpKind::Ne) {
+                                return Err(format!(
+                                    "D1 v0: object checked-get relational comparison unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                            let r = if kother == Kind::Null {
+                                // Obj elem (or undefined when OOB) is
+                                // never === null.
+                                lo.const_f(0.0)
+                            } else if kother == Kind::ArrIdx {
+                                let (fs2, es2, ek2) = *lo
+                                    .idx_results
+                                    .get(&other)
+                                    .ok_or("D1 internal: ArrIdx without slots")?;
+                                if !matches!(ek2, Kind::Obj { .. }) {
+                                    return Err(format!(
+                                        "D1 v0: object checked-get compared to checked-get kind {ek2:?} in {}",
+                                        f.name
+                                    ));
+                                }
+                                let elem2 = lo.load_local_typed(es2, LTy::Ptr);
+                                let e = lo.fresh(op::CMP_I, LTy::I64, elem_p, elem2, 0, 0, 0);
+                                let eq_f = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                                let f1 = lo.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
+                                let flag2 = lo.load_local_typed(fs2, LTy::I64);
+                                let f2 = lo.fresh(op::TO_NUM_I, LTy::F64, flag2, 0, 0, 0, 0);
+                                let t = lo.fresh(op::MUL_F, LTy::F64, f1, f2, 0, 0, 0);
+                                lo.fresh(op::MUL_F, LTy::F64, t, eq_f, 0, 0, 0)
+                            } else if matches!(kother, Kind::Obj { .. }) {
+                                let e = lo.fresh(op::CMP_I, LTy::I64, elem_p, other, 0, 0, 0);
+                                let eq_f = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                                let flag_f = lo.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
+                                lo.fresh(op::MUL_F, LTy::F64, flag_f, eq_f, 0, 0, 0)
+                            } else {
+                                return Err(format!(
+                                    "D1 v0: object checked-get compared to non-object kind {kother:?} in {}",
+                                    f.name
+                                ));
+                            };
                             if *binop == BinOpKind::Ne {
                                 let one = lo.const_f(1.0);
                                 lo.fresh(op::SUB_F, LTy::F64, one, r, 0, 0, 0)
@@ -1447,7 +1594,7 @@ fn lower_fn_full(
                             Kind::Num => 0,
                             Kind::Bool => 1,
                             Kind::Str | Kind::IdxStr => 2,
-                            Kind::Arr { .. } => 3,
+                            Kind::Arr { .. } | Kind::Obj { .. } => 3,
                             _ => {
                                 return Err(format!(
                                     "D1 v0: typeof ArrIdx elem kind {ek:?} unsupported in {}",
@@ -1709,8 +1856,14 @@ fn lower_fn_full(
                     }
                     let start = lo.pool.len() as i64;
                     lo.pool.extend(argv.iter().copied());
-                    let v = lo.fresh(op::CALL, LTy::F64, 0, 0, *argc, start, *func);
-                    lo.push(v);
+                    let rk = lo.call_ret_kinds.get(func).copied().unwrap_or(Kind::Num);
+                    let rty = if matches!(rk, Kind::Obj { .. }) {
+                        LTy::Ptr
+                    } else {
+                        LTy::F64
+                    };
+                    let v = lo.fresh(op::CALL, rty, 0, 0, *argc, start, *func);
+                    lo.push_k(v, rk);
                 }
                 ByteInst::StrCall { method, argc } => {
                     let mut argvk = Vec::new();
@@ -1793,6 +1946,10 @@ fn lower_fn_full(
                         Kind::Str | Kind::IdxStr if all_str => Kind::Arr {
                             depth: 1,
                             leaf: Leaf::Str,
+                        },
+                        Kind::Obj { shape } if all_same => Kind::Arr {
+                            depth: 1,
+                            leaf: Leaf::Obj { shape },
                         },
                         Kind::Arr { depth, leaf } if depth < 10 && all_same => Kind::Arr {
                             depth: depth + 1,
@@ -2262,7 +2419,8 @@ fn lower_fn_full(
                         lo.cur_block = in_b;
                         let elem = lo.fresh(
                             op::LOAD_ARR,
-                            if matches!(elem_kind, Kind::Str | Kind::Arr { .. }) {
+                            if matches!(elem_kind, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
+                            {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -2356,7 +2514,10 @@ fn lower_fn_full(
                         lo.cur_block = d_b;
                         let elem = lo.fresh(
                             op::LOAD_ARR,
-                            if matches!(inner_elem_kind, Kind::Str | Kind::Arr { .. }) {
+                            if matches!(
+                                inner_elem_kind,
+                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }
+                            ) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -2555,8 +2716,13 @@ fn lower_fn_full(
                                     lo.cur_block = in_b;
                                     let elem = lo.load_local_typed(
                                         elem_slot,
-                                        if matches!(ek, Kind::Str | Kind::IdxStr | Kind::Arr { .. })
-                                        {
+                                        if matches!(
+                                            ek,
+                                            Kind::Str
+                                                | Kind::IdxStr
+                                                | Kind::Arr { .. }
+                                                | Kind::Obj { .. }
+                                        ) {
                                             LTy::Ptr
                                         } else {
                                             LTy::F64
@@ -2689,7 +2855,11 @@ fn lower_fn_full(
                     }
                 }
                 ByteInst::Return => {
-                    let v = match lo.pop_k() {
+                    let popped = lo.pop_k();
+                    if let Ok((_, rk)) = &popped {
+                        lo.return_kinds.push((pc - 1, *rk));
+                    }
+                    let v = match popped {
                         Ok((
                             _v,
                             Kind::Str
@@ -2704,9 +2874,24 @@ fn lower_fn_full(
                             ));
                         }
                         Ok((v, _)) => v,
-                        Err(_) => lo.const_f(0.0),
+                        Err(_) => {
+                            if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
+                                lo.const_i(0)
+                            } else {
+                                lo.const_f(0.0)
+                            }
+                        }
                     };
-                    // D1 numeric subset: return f64 (void becomes 0.0)
+                    // D1 numeric subset: return f64 (void becomes 0.0).
+                    // Obj-returning fns (Ptr ret): a Void fallthrough
+                    // return must be an i64 zero to typecheck (EH).
+                    let v = if matches!(lo.own_ret_kind, Kind::Obj { .. })
+                        && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
+                    {
+                        lo.const_i(0)
+                    } else {
+                        v
+                    };
                     lo.blocks[lo.cur_block].term = LTerm::Return(Some(v));
                     terminated = true;
                 }
@@ -2735,6 +2920,7 @@ fn lower_fn_full(
     let obj_kinds = std::mem::take(&mut lo.obj_kinds);
     let call_sites = std::mem::take(&mut lo.call_sites);
     let probe_used = lo.probe_used;
+    let return_kinds = std::mem::take(&mut lo.return_kinds);
     Ok((
         LirFunction {
             name: f.name.clone(),
@@ -2746,7 +2932,11 @@ fn lower_fn_full(
                     _ => LTy::F64,
                 })
                 .collect(),
-            ret: LTy::F64,
+            ret: if matches!(own_ret_kind, Kind::Obj { .. }) {
+                LTy::Ptr
+            } else {
+                LTy::F64
+            },
             blocks: lo.blocks,
             consts: lo.consts,
             strings: lo.strings,
@@ -2756,6 +2946,7 @@ fn lower_fn_full(
         used,
         obj_kinds,
         call_sites,
+        return_kinds,
         probe_used,
     ))
 }
@@ -5365,6 +5556,49 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "3\n10\nhi\nobject\n1\nfalse\n5\n"
         );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "3\n10\nhi\nobject\n1\nfalse\n5\n"
+        );
+    }
+
+    #[test]
+    fn d1_array_of_objects() {
+        use tsn_cg::Backend as _;
+        // Arrays of static-shape objects (Leaf::Obj, Batch EH):
+        // whole-element uses work (typeof, identity, helper
+        // params); chained field access a[0].x Errs explicitly.
+        let src = "function f() { const a = [{x: 41}, {x: 1}]; console.log(typeof a[0]); console.log(a[0] === a[0]); console.log(a[1] === a[0]); console.log(a[0] === null); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["object", "true", "false", "false"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "object\ntrue\nfalse\nfalse\n"
+        );
+        // Chained field access on a checked get: explicit Err.
+        let out = tsn_syntax::parse_source("function f() { const a = [{x: 1}]; return a[0].x; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("field access on kind ArrIdx"), "got: {e}");
     }
 
     #[test]
@@ -5440,6 +5674,30 @@ mod tests {
         let _ = cc.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "1\n2\n[object Object]\n");
+    }
+
+    #[test]
+    fn d1_object_return_inference() {
+        use tsn_cg::Backend as _;
+        // Cross-fn Obj returns (Batch EH): unanimous Obj return
+        // sites infer the callee return kind; callers FieldGet
+        // the result. Mixed returns stay Num (caller Errs).
+        let src = "function make(x) { return {v: x}; }\nfunction f() { const o = make(41); console.log(o.v + 1); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["42"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n");
     }
 
     #[test]

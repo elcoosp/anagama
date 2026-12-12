@@ -2684,6 +2684,24 @@
       "value": "NO-GO recorded: D1 try/catch within-fn slice possible (handler blocks exist) but cross-frame unwind has no compiled-model support \u2014 partial try semantics risk silent miscatches; D1 Errs explicitly, D0 serves try programs",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch EG row 382"
+    },
+    {
+      "name": "d1_array_of_objects",
+      "value": "Arrays of static-shape objects (Leaf::Obj code 3): whole-element typeof/identity/helper flows work; a[i].x chained field access explicit Err; Obj elem as call arg explicit Err (materialize is f64-only)",
+      "unit": "bool",
+      "source": "test:d1_array_of_objects (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_obj_stencil_wasm_phases",
+      "value": "Obj slice executes on stencil (d1_object_slice phase) and wasm (driver harness case prints 42)",
+      "unit": "bool",
+      "source": "test:d1_object_slice stencil phase; test:d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_object_return_inference",
+      "value": "Cross-fn Obj returns inferred (unanimous reachable Obj{shape} Return sites, CFG-filtered synthetic Void ignored); Ptr-typed call results + synthetic-return i64 zero; mixed returns stay Num",
+      "unit": "bool",
+      "source": "test:d1_object_return_inference (tsn-lower-dyn)"
     }
   ],
   "perf": {
