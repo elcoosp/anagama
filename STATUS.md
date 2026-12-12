@@ -917,19 +917,34 @@ toolchain here), self-host gate.
     tests retuned (600 gets or 900&&+100 gets exceed with explicit
     Err). Liveness-based slot reuse remains future work (row below).
 
+## Batch AK rows landed this session
+
+107. **PhiBool widening**: Bool+ArrIdx(Num) merges (chained `&&` in
+    loop heads) materialize as PhiBool flag/elem pairs, consumed only
+    at JumpIfFalse (truthiness = flag AND elem-truthy). Printing,
+    storing, returning or operating on PhiBool is an explicit Err.
+    Verified chained && loop on RefVm/Cranelift/stencil/wasm.
+108. **Str conditions**: JumpIfFalse/Not on Kind::Str use ARR_LEN
+    truthiness (empty = falsy), verified with a slice-shrink loop on
+    all backends. IdxStr conditions stay Err (its OOB "undefined"
+    string has truthy length — indistinguishable from real text).
+109. **Temp slot reuse: evaluated NO-GO (deferred)**: freeing pair/
+    phi slots after last use needs use-tracking across Dup, phi
+    copies and StoreLocal pair copies; a conservative reference-count
+    pass was judged disproportionate vs the 1024-slot reserve
+    (8 KiB/frame) with explicit exhaustion Errs. Revisit if a real
+    workload hits the cap.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Phi slot reuse**: free temp slots after last use (dead ArrIdx
-   pairs / consumed phi slots) so large functions stop hitting the
-   reserve; measure with the stress case at 2-4x current limit.
-2. **Chained && via widening**: `i<1 && a[i][1]` merges Bool with
-   ArrIdx(Num) — the Num widening covers Num preds only; evaluate
-   Bool->Num materialization (bool f64 0/1 as elem with flag=1,
-   merged print via ArrIdx(Num) would print 0/1 not true/false —
-   restrict consumption to conditions only, or record NO-GO).
-3. **D1 && with Str operands**: `s && t` string truthiness in D1
-   conditions (Str-kind at JumpIfFalse currently Err via no_str);
-   evaluate ARR_LEN-based truthiness for Str/IdxStr conditions.
+1. **PhiBool in if conditions**: `if (i<1 && a[i][1])` — same widening
+   at if-merge consumers (not just loop heads), differential case.
+2. **IdxStr truthiness via STR_CHAR_AT flag**: add a flag-carrying
+   char-at lowering (STR_CHAR_AT2 with validity) or record why
+   IdxStr conditions stay Err; test `if (s[i])` on strings.
+3. **D1 && with Str operands**: `s && t` truthiness materialization
+   (len-based, JS returns operand values — D1 && currently yields
+   bool via JumpIfFalse-shaped merges only in condition position).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -956,6 +971,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AK landed (continuation "until everything implemented"):
+  chained && works via PhiBool widening (condition-only merged kind);
+  Str truthiness by length in conditions/Not (IdxStr stays Err);
+  temp slot reuse evaluated NO-GO deferred (liveness tracking cost).
 
 - 2026-12-12 Batch AJ landed (continuation "until everything implemented"):
   mixed ArrIdx(Num)+Num ternary merges widen to ArrIdx(Num); ArrIdx

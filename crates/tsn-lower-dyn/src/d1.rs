@@ -77,6 +77,10 @@ enum Kind {
     ArrIdx,
     /// JS `undefined` (ConstVoid / locals only ever storing it).
     Void,
+    /// Merged && condition result (Bool pred + ArrIdx pred widened to a
+    /// flag/elem pair, Batch AK). Usable ONLY at JumpIfFalse; printing,
+    /// storing, returning or operating on it is an explicit Err.
+    PhiBool,
 }
 
 impl Kind {
@@ -117,7 +121,9 @@ type PhiPred = (usize, Vec<u32>, Vec<Kind>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhiSlot {
     One(u32, Kind),
-    Pair(u32, u32, Kind),
+    /// (flag_slot, elem_slot, elem_kind, result_kind): result is ArrIdx
+    /// normally, or PhiBool for Bool/ArrIdx mixed merges (Batch AK).
+    Pair(u32, u32, Kind, Kind),
 }
 
 struct FnLower {
@@ -315,12 +321,12 @@ impl FnLower {
                 (PhiSlot::One(slot, sk), k) if k == sk => {
                     self.store_local(slot, vals[i]);
                 }
-                (PhiSlot::Pair(fslot, eslot, Kind::Num), Kind::Num) => {
+                (PhiSlot::Pair(fslot, eslot, Kind::Num, _), Kind::Num | Kind::Bool) => {
                     let one = self.const_i(1);
                     self.store_local(fslot, one);
                     self.store_local(eslot, vals[i]);
                 }
-                (PhiSlot::Pair(fslot, eslot, sek), Kind::ArrIdx) => {
+                (PhiSlot::Pair(fslot, eslot, sek, _), Kind::ArrIdx) => {
                     let (pf, pe, pek) = *self
                         .idx_results
                         .get(&vals[i])
@@ -375,12 +381,24 @@ impl FnLower {
                 p.2[i] == Kind::Num
                     || (p.2[i] == Kind::ArrIdx && self.idx_results[&p.1[i]].2 == Kind::Num)
             }) && preds.iter().any(|p| p.2[i] == Kind::ArrIdx);
-            if !all_same_kind && !mixed_num_widening {
+            // Bool+ArrIdx(Num) widening: merged result is PhiBool
+            // (flag/elem pair, ek=Num), condition-only consumption.
+            let mixed_bool_widening = preds.iter().all(|p| {
+                matches!(p.2[i], Kind::Bool | Kind::Num)
+                    || (p.2[i] == Kind::ArrIdx && self.idx_results[&p.1[i]].2 == Kind::Num)
+            }) && preds.iter().any(|p| p.2[i] == Kind::ArrIdx)
+                && preds.iter().any(|p| p.2[i] == Kind::Bool);
+            if !all_same_kind && !mixed_num_widening && !mixed_bool_widening {
                 return Err("D1 v0: stack kind mismatch at leader merge".into());
+            }
+            if mixed_bool_widening {
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Pair(base, base + 1, Kind::Num, Kind::PhiBool));
+                continue;
             }
             if mixed_num_widening {
                 let base = self.alloc_tmp_n(2)?;
-                slots.push(PhiSlot::Pair(base, base + 1, Kind::Num));
+                slots.push(PhiSlot::Pair(base, base + 1, Kind::Num, Kind::ArrIdx));
                 continue;
             }
             if k0 == Kind::ArrIdx {
@@ -391,7 +409,7 @@ impl FnLower {
                     }
                 }
                 let base = self.alloc_tmp_n(2)?;
-                slots.push(PhiSlot::Pair(base, base + 1, ek0));
+                slots.push(PhiSlot::Pair(base, base + 1, ek0, Kind::ArrIdx));
             } else {
                 let base = self.alloc_tmp_n(1)?;
                 slots.push(PhiSlot::One(base, k0));
@@ -412,10 +430,10 @@ impl FnLower {
                     let v = self.load_local_typed(s, ty);
                     self.push_k(v, k);
                 }
-                PhiSlot::Pair(f, e, ek) => {
+                PhiSlot::Pair(f, e, ek, res) => {
                     let dummy = self.alloc();
                     self.idx_results.insert(dummy, (f, e, ek));
-                    self.push_k(dummy, Kind::ArrIdx);
+                    self.push_k(dummy, res);
                 }
             }
         }
@@ -424,7 +442,7 @@ impl FnLower {
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
         if matches!(
             k,
-            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::ArrIdx
+            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::ArrIdx | Kind::PhiBool
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -576,6 +594,12 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::StoreLocal(i) => {
                     let (v, k) = lo.pop_k()?;
+                    if k == Kind::PhiBool {
+                        return Err(format!(
+                            "D1 v0: merged && condition (PhiBool) may only feed a branch, not be stored, in {}",
+                            f.name
+                        ));
+                    }
                     if k == Kind::ArrIdx {
                         // Persist the checked-get pair into fresh temp
                         // slots (snapshot semantics, like a JS value copy).
@@ -804,6 +828,14 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::Not => {
                     let (x, kx) = lo.pop_k()?;
+                    if kx == Kind::Str {
+                        let zero_i = lo.const_i(0);
+                        let len = lo.fresh(op::ARR_LEN, LTy::I64, x, 0, 0, 0, 0);
+                        let v = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
+                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0);
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
                     let x = if kx == Kind::ArrIdx {
                         lo.materialize_arridx(x, &f.name)?
                     } else {
@@ -834,7 +866,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     // element truthy (0/""/false are falsy; OOB undefined
                     // is falsy). Computed branchlessly from the flag/elem
                     // temp slots the checked get already wrote.
-                    let cond = if kc == Kind::ArrIdx {
+                    let cond = if matches!(kc, Kind::ArrIdx | Kind::PhiBool) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
                             .get(&c)
@@ -862,6 +894,13 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         // i64 CMP_I (verifier type mismatch).
                         let falsy = lo.fresh(op::OR_I, LTy::I64, is_undef, elem_falsy, 0, 0, 0);
                         (falsy, true)
+                    } else if kc == Kind::Str {
+                        // String truthiness: non-empty. (IdxStr stays Err:
+                        // its OOB "undefined" string is indistinguishable
+                        // from real text by length.)
+                        let zero_i = lo.const_i(0);
+                        let len = lo.fresh(op::ARR_LEN, LTy::I64, c, 0, 0, 0, 0);
+                        (lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 1), false)
                     } else {
                         lo.no_str("branch condition", kc)?;
                         // JS truthiness: NaN is falsy. (c != 0) AND (c == c)
@@ -1301,6 +1340,12 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                         aux,
                                     ));
                                 }
+                                Kind::PhiBool => {
+                                    return Err(format!(
+                                        "D1 v0: printing a merged && condition (PhiBool) unsupported in {}",
+                                        f.name
+                                    ));
+                                }
                                 Kind::ArrIdx => {
                                     // B3 print: branch on the checked-get
                                     // flag slot (see ArrayGet arm).
@@ -1459,7 +1504,14 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::Return => {
                     let v = match lo.pop_k() {
-                        Ok((_v, Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::ArrIdx)) => {
+                        Ok((
+                            _v,
+                            Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::ArrIdx
+                            | Kind::PhiBool,
+                        )) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
                                 f.name
@@ -2666,6 +2718,88 @@ mod tests {
     }
 
     #[test]
+    fn d1_str_condition() {
+        use tsn_cg::Backend as _;
+        // Str truthiness by length at JumpIfFalse/Not (IdxStr stays Err).
+        let src = "function f() { let s = \"route\"; if (s) { console.log(\"t1\"); } let e = \"\"; if (e) { console.log(\"t2\"); } else { console.log(\"f2\"); } while (s) { console.log(s); s = s.slice(1); } console.log(!s); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(
+            got,
+            vec!["t1", "f2", "route", "oute", "ute", "te", "e", "true"]
+        );
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "t1\nf2\nroute\noute\nute\nte\ne\ntrue\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "t1\nf2\nroute\noute\nute\nte\ne\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn d1_chained_and_condition() {
+        use tsn_cg::Backend as _;
+        // Chained && (Bool pred + ArrIdx pred) widened to PhiBool,
+        // consumed only by JumpIfFalse in the loop head.
+        let src = "function f() { const a = [[10, 20]]; let i = 0; while (i < 1 && a[i][1]) { console.log(a[i][1]); i = i + 1; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["20"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "20\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "20\n");
+        // Printing or storing the merged condition is an explicit Err.
+        let out = tsn_syntax::parse_source(
+            "function f() { const a = [[10, 20]]; let i = 0; console.log(i < 1 && a[i][1]); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let out = tsn_syntax::parse_source(
+            "function f() { const a = [[10, 20]]; let i = 0; let b = i < 1 && a[i][1]; return i; }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.
@@ -2769,13 +2903,14 @@ mod tests {
         let mut vm3 = tsn_lir::RefVm::new(&lir2);
         let r = vm3.call("f", &[]).unwrap();
         assert_eq!(f64::from_bits(r as u64), 2.0);
-        // Chained && (ArrIdx vs Bool kinds at the merge) stays an
-        // explicit Err: phi kinds must agree across predecessors.
+        // Chained && (ArrIdx vs Bool at the merge) lowers via PhiBool
+        // widening (Batch AK) — execution covered in
+        // d1_chained_and_condition.
         let out = tsn_syntax::parse_source(
             "function f() { const a = [[10, 20]]; let i = 0; while (i < 1 && a[i][1]) { i = i + 1; } return i; }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        assert!(lower_dyn_to_lir(&dynm).is_ok());
         let _guard = print_lock();
         let captured = tsn_cg_clif::host::capture_prints();
         let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();

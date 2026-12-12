@@ -926,6 +926,24 @@
       "value": "TEMP_RESERVE raised 256->1024 (8KiB/frame); mixed stress pinned at new limit",
       "unit": "bool",
       "source": "tests: d1_temp_reserve_exhaustion + d1_temp_reserve_mixed_stress (retuned)"
+    },
+    {
+      "name": "d1_phibool_widening",
+      "value": "Bool+ArrIdx(Num) merges widen to PhiBool (flag/elem pair, condition-only); chained && in while heads works on all backends; print/store of PhiBool Err",
+      "unit": "bool",
+      "source": "tests: d1_chained_and_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_str_conditions",
+      "value": "Str truthiness by length at JumpIfFalse/Not (while(slide) loop verified); IdxStr conditions stay Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_str_condition"
+    },
+    {
+      "name": "phi_slot_reuse_no_go",
+      "value": "NO-GO deferred: liveness-based temp slot reuse needs use-tracking across Dup/phi/store copies; 1024-slot reserve + explicit exhaustion Err stands",
+      "unit": "bool",
+      "source": "STATUS Batch AK row 110 analysis"
     }
   ],
   "perf": {

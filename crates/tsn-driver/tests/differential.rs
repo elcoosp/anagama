@@ -752,6 +752,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "10\n20\n");
 
+    // Chained && condition (PhiBool widening) on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [[10, 20]]; let i = 0; while (i < 1 && a[i][1]) { console.log(a[i][1]); i = i + 1; } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "20\n");
+
     // Call bridge (ArrIdx -> elem-or-NaN argument) on wasm.
     let (bytes, printed) = d1_wasm(
         "function g(x) { return x + 1; }\nfunction f() { const a = [41]; console.log(g(a[0])); console.log(g(a[9])); }\n",
@@ -805,6 +814,18 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "true\n10\nundefined\n");
+
+    // Str truthiness in conditions on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { let s = \"route\"; if (s) { console.log(\"t1\"); } let e = \"\"; if (e) { console.log(\"t2\"); } else { console.log(\"f2\"); } while (s) { console.log(s); s = s.slice(1); } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(
+        printed.lock().unwrap().as_str(),
+        "t1\nf2\nroute\noute\nute\nte\ne\n"
+    );
 
     // Ternary mixed phi + ArrIdx && in loop head on wasm.
     let (bytes, printed) = d1_wasm(
