@@ -882,6 +882,14 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "v=42!\ntrue\n");
 
+    // Block-shadowed locals on wasm.
+    let (bytes, printed) =
+        d1_wasm("function f() { let x = 1; { let x = 2; console.log(x); } console.log(x); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "2\n1\n");
+
     // IdxStr phi merge + ArrIdx-right && in if on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const s = \"route\"; const c = true ? s[0] : s[9]; console.log(c); const a = [0, 20]; let i = 1; if (i < 2 && a[i]) { console.log(\"yes\"); } }\n",

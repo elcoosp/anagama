@@ -452,6 +452,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer(x) {\n  function inner(x) { return x + 1; }\n  return inner(41) + x;\n}\nconsole.log(outer(1));\n",
     ),
     (
+        "d0-catch-shadow",
+        "let e = 10;\ntry { throw 20; } catch (e) { console.log(e); }\nconsole.log(e);\n",
+    ),
+    (
+        "d0-forof-shadow",
+        "let v = \"outer\";\nfor (const v of [1, 2]) { console.log(v); }\nconsole.log(v);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

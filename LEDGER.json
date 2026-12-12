@@ -1352,6 +1352,24 @@
       "value": "For/ForIn conversion arms single-exit via closure wrap (pop always runs); TryCatch pops before early return \u2014 no scope leaks on ? paths",
       "unit": "bool",
       "source": "crates/tsn-syntax/src/lib.rs ForStatement/ForIn/TryStatement arms"
+    },
+    {
+      "name": "d1_shadowed_vars",
+      "value": "shadow-renamed locals (block + for-of loop var) execute identically on RefVm/Cranelift/stencil/wasm vs D0 (2,1,1,2,9)",
+      "unit": "bool",
+      "source": "tests: d1_shadowed_vars (tsn-lower-dyn), wasm case (tsn-driver)"
+    },
+    {
+      "name": "catch_param_shadow",
+      "value": "catch parameter shadowing an outer local matches Node (20 inner, 10 outer after)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-catch-shadow"
+    },
+    {
+      "name": "forof_loopvar_shadow",
+      "value": "for-of loop variable shadowing an outer let matches Node (1,2 then outer restored)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-forof-shadow"
     }
   ],
   "perf": {
