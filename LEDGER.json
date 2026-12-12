@@ -1586,6 +1586,24 @@
       "value": "spread into object-method closure calls via macro dispatch with expanded argv vs Node",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-object-method-spread"
+    },
+    {
+      "name": "global_closure_live",
+      "value": "nested closures read globals live (LoadGlobal in template frames; capture loads degrade TDZ to Void slot) vs Node",
+      "unit": "bool",
+      "source": "tests: d0-global-closure-live + d0-global-capture-before-let (test262)"
+    },
+    {
+      "name": "global_tdz",
+      "value": "let-globals are TDZ until their declaration runs (Value::Tdz sentinel; LoadGlobal Errs ReferenceError-class; capture loads degrade to Void)",
+      "unit": "bool",
+      "source": "test:global_tdz_and_sloppy_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "sloppy_assign_pin",
+      "value": "PINNED DIVERGENCE: assignment to undeclared name creates a frame local in D0 (Node modules throw ReferenceError); strict creation deferred",
+      "unit": "bool",
+      "source": "test:global_tdz_and_sloppy_pins (tsn-lower-dyn)"
     }
   ],
   "perf": {

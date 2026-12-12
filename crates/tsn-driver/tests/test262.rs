@@ -571,6 +571,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const o = {v: 0};\no.m = function (a, b) { return a * 10 + b; };\nconsole.log(o.m(...[2, 3]));\n",
     ),
     (
+        "d0-global-closure-live",
+        "let g = 1;\nfunction outer() {\n  function get() { return g; }\n  g = 2;\n  return get();\n}\nconsole.log(outer());\nconsole.log(g);\n",
+    ),
+    (
+        "d0-global-capture-before-let",
+        "function outer() {\n  function get() { return g; }\n  return get;\n}\nconst h = outer();\nlet g = 5;\nconsole.log(h());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

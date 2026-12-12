@@ -4087,6 +4087,26 @@ mod tests {
     }
 
     #[test]
+    fn global_tdz_and_sloppy_pins() {
+        // Global TDZ: reading a let-global before its declaration
+        // executes Errs (Node ReferenceError class).
+        let src = "function f() { return g; }\nconsole.log(f());\nlet g = 5;\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("main", &[]).is_err());
+        // PINNED DIVERGENCE: assignment to an undeclared name
+        // silently creates a frame local in D0 (Node modules throw
+        // ReferenceError). Strict globals creation is future work.
+        let src = "function f() { y = 42; return y; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        let r = d0.call("f", &[]).unwrap();
+        assert_eq!(r.to_display(), "42", "sloppy-assign divergence pin");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

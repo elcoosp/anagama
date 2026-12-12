@@ -101,6 +101,9 @@ pub enum ByteInst {
     /// Push the cell itself (for closure capture of a cell local).
     LoadCell(u32),
     LoadGlobal(u32),
+    /// LoadGlobal that degrades TDZ to Void (closure capture loads:
+    /// creation must not throw for a TDZ binding).
+    LoadGlobalCapture(u32),
     StoreGlobal(u32),
     /// Replace locals[i] with a fresh cell (per-iteration loop-body
     /// bindings: closures from prior iterations keep their cell).
@@ -362,7 +365,7 @@ impl Lower {
         self.templates.borrow_mut().push((template_idx, tmpl));
         for cap in &captures {
             if let Some(gi) = self.global_slot(cap) {
-                self.emit(ByteInst::LoadGlobal(gi));
+                self.emit(ByteInst::LoadGlobalCapture(gi));
                 continue;
             }
             let i = self.local(cap);
@@ -2006,7 +2009,7 @@ impl<'m> DynVm<'m> {
             depth: 0,
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
-            globals: vec![Value::Void; module.globals.len()],
+            globals: vec![Value::Tdz; module.globals.len()],
         }
     }
 
@@ -2177,7 +2180,25 @@ impl<'m> DynVm<'m> {
                         .get(i as usize)
                         .cloned()
                         .ok_or("D0 global index out of bounds")?;
+                    if matches!(v, Value::Tdz) {
+                        return Err(
+                            "ReferenceError: cannot access before initialization (global TDZ)"
+                                .into(),
+                        );
+                    }
                     stack.push(v);
+                }
+                ByteInst::LoadGlobalCapture(i) => {
+                    let v = self
+                        .globals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 global index out of bounds")?;
+                    stack.push(if matches!(v, Value::Tdz) {
+                        Value::Void
+                    } else {
+                        v
+                    });
                 }
                 ByteInst::StoreGlobal(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;

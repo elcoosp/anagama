@@ -37,6 +37,9 @@ pub enum Value {
     /// Shared cell for live-binding closure captures (D0). LoadLocal
     /// unwraps cell locals; cells flow only through capture slots.
     Cell(Rc<RefCell<Value>>),
+    /// Uninitialized TDZ slot (globals before their declaration
+    /// statement runs; reads Err, capture loads degrade to Void).
+    Tdz,
     Void,
 }
 
@@ -62,6 +65,7 @@ impl Value {
                 .join(","),
             Value::Void => "undefined".into(),
             Value::Cell(c) => c.borrow().to_display(),
+            Value::Tdz => "undefined".into(),
         }
     }
     pub fn kind_name(&self) -> &'static str {
@@ -72,6 +76,7 @@ impl Value {
             Value::Fn(_) => "function",
             Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) => "object",
             Value::Cell(_) => "cell",
+            Value::Tdz => "undefined",
             Value::Void => "undefined",
         }
     }
