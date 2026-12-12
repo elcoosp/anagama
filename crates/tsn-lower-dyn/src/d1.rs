@@ -4249,6 +4249,24 @@ mod tests {
     }
 
     #[test]
+    fn fieldset_array_and_str_index_pins() {
+        // PINNED: named-property writes on arrays Err in D0 (no
+        // props storage on Arr; JS would create the prop).
+        let src = "function f() { const a = [1]; a.foo = 2; return a.foo; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err());
+        // String index assignment Errs (strict TypeError class in
+        // Node modules; D0 ArraySet on Str Errs).
+        let src = "function f() { let s = \"abc\"; s[0] = \"x\"; return s; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

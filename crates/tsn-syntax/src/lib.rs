@@ -1629,6 +1629,18 @@ mod tests {
     }
 
     #[test]
+    fn for_init_without_initializer_errs() {
+        // Batch CE audit fix verification: `for (let i;;)` records
+        // an explicit error instead of silently dropping.
+        let out = parse_source("export function f(): number { for (let i;;) {} return 0; }\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("without initializer")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
     fn instanceof_unsupported() {
         // No prototype machinery (Batch CC NO-GO): instanceof is an
         // explicit unsupported-expression parse error.
