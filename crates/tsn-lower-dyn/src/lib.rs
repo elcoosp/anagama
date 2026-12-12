@@ -99,6 +99,8 @@ pub enum ByteInst {
     },
     /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
     JsonParse,
+    /// Object.is(a, b) SameValue -> Bool.
+    ObjectIs,
     SetupTry {
         catch_pc: u32,
     },
@@ -992,6 +994,18 @@ impl Lower {
                             indent,
                             has_replacer,
                         });
+                        return;
+                    }
+                    if m == "is" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
+                        if args.len() != 2 || spread_counts.is_some() {
+                            self.errors
+                                .push("D0: Object.is arity/spread unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.expr(&args[1]);
+                        self.emit(ByteInst::ObjectIs);
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
@@ -2471,6 +2485,17 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
     })
 }
 
+/// SameValue (Object.is): NaN equals NaN; +0 and -0 differ.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => {
+            (x.is_nan() && y.is_nan())
+                || ((*x == *y) && (*x != 0.0 || x.is_sign_positive() == y.is_sign_positive()))
+        }
+        _ => dyn_eq(a, b),
+    }
+}
+
 fn dyn_eq(a: &Value, b: &Value) -> bool {
     // Strict equality incl. reference identity for aggregates (indexOf).
     match (a, b) {
@@ -3373,6 +3398,11 @@ impl<'m> DynVm<'m> {
                     };
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     stack.push(self.json_stringify_top(&v, &indent, &replacer)?);
+                }
+                ByteInst::ObjectIs => {
+                    let b = stack.pop().ok_or("D0 stack underflow")?;
+                    let a = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Bool(same_value(&a, &b)));
                 }
                 ByteInst::JsonParse => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;

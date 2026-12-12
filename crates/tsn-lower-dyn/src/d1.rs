@@ -4542,6 +4542,11 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "number\nundefined\nstring\n"
         );
+        // PhiBool typeof stays Err (merged type is runtime-dependent).
+        let src = "function f() { const a = [1]; console.log(typeof (a[0] && true)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "typeof-union-obj-typed",
+        ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; return typeof o === \"object\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "null-typed",
         ts: "export function calc(): number { const x = null; return x === null ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -761,6 +765,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-typeof-captured-null",
         "function outer() {\n  let x = null;\n  function get() { return typeof x; }\n  return get();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-object-is",
+        "console.log(Object.is(0 / 0, 0 / 0));\nconsole.log(Object.is(0, -0));\nconsole.log(Object.is(0, 0));\nconsole.log(Object.is(\"a\", \"a\"));\nconsole.log(Object.is(null, undefined));\n",
     ),
     (
         "d0-array-assign",

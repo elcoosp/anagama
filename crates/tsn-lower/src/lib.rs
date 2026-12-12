@@ -103,8 +103,11 @@ fn resolve_ty(
             }
         }
         TyExpr::Named(name) => {
-            if name == "undefined" || name == "null" {
-                return Ty::Any;
+            if name == "null" {
+                return Ty::Null;
+            }
+            if name == "undefined" {
+                return Ty::Void;
             }
             if let Some(a) = module.alias(name) {
                 let inner = a.ty.clone();
@@ -420,6 +423,13 @@ impl<'a> FnLower<'a> {
                 Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
                 Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
                 Ty::Null => Ok(self.emit(Op::ConstStr("object".into()), true)),
+                Ty::Union(ms)
+                    if ms
+                        .iter()
+                        .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null)) =>
+                {
+                    Ok(self.emit(Op::ConstStr("object".into()), true))
+                }
                 other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
             },
             Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
