@@ -1,4 +1,4 @@
-# Labeled break/continue — design note (Batch AV, not yet implemented)
+# Labeled break/continue — design note (Batch AV) — IMPLEMENTED Batch AW
 
 ## Current state
 
@@ -88,9 +88,14 @@ for-in), promote when a typed test case needs it.
   labeled loop inside the body appears in both copies; a labeled jump
   to it binds to the nearest copy — sound).
 
-## Recommendation
+## Recommendation — implemented in Batch AW as follows
 
-Implement syntax + D0 + D1 inheritance in one batch (~1 session),
-sealed-tier Err until needed. Test matrix: labeled break from nested
+Syntax + D0 + D1 inheritance landed; sealed-tier Err. Deviations
+from the sketch: pending-labels Vec on Lower (drained by loop arms);
+non-loop labeled statements push a block LoopCtx (is_loop=false);
+unlabeled jumps search for the innermost *loop* context; errors go
+through the existing `errors` vec. Known edge: `continue` to a label
+on a do-while desugars to a block context and errors (D0) instead of
+re-testing the condition — recorded, rare. Test matrix: labeled break from nested
 loop, labeled continue in nested loop, labeled block break, shadowed
 labels, continue-to-block-label Err, try/catch inside the labeled loop.

@@ -78,6 +78,9 @@ pub mod op {
     pub const STR_SLICE: u8 = 77;
     /// Integer -> decimal string (TSN int-to-string; INT_TO_STR result is a Str ptr).
     pub const INT_TO_STR: u8 = 78;
+    /// Number -> decimal string (JS Number::toString as spec'd by
+    /// Value::to_display: integral |n|<1e15 plain, else Display).
+    pub const NUM_TO_STR: u8 = 79;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -1541,6 +1544,16 @@ impl<'m> RefVm<'m> {
             op::INT_TO_STR => {
                 let n = get(vals, inst.a);
                 let id = self.alloc(HeapObj::Str(n.to_string()));
+                set(vals, inst, id);
+            }
+            op::NUM_TO_STR => {
+                let n = frombits(get(vals, inst.a));
+                let s = if n == n.trunc() && n.abs() < 1e15 {
+                    format!("{}", n as i64)
+                } else {
+                    format!("{n}")
+                };
+                let id = self.alloc(HeapObj::Str(s));
                 set(vals, inst, id);
             }
             op::STR_SLICE => {

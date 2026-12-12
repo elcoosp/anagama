@@ -58,6 +58,16 @@ pub enum ByteInst {
     ArrayLen,
     /// Integer-to-string materialization for for-in key bindings.
     IntToStr,
+    /// JS ToString(x) via Value::to_display (the `String()` builtin).
+    ToString,
+    /// Pops coll, then idx; pushes the idx-th enumerable key as a
+    /// string (array/string: the index; object: the idx-th field
+    /// name in shape order). For-in key materialization.
+    ForInKey,
+    /// Length for for-in bounds: array/string length, object field
+    /// count (distinct from ArrayLen so `obj.length` stays a field
+    /// read, not a field count).
+    CollLen,
     /// Direct string-method call on a receiver (toUpperCase, toLowerCase,
     /// trim, includes, slice). Receiver is below the args on the stack.
     /// Object receivers fall back to calling the same-named field.
@@ -109,6 +119,7 @@ struct Lower {
     code: Vec<ByteInst>,
     locals: Vec<String>,
     loops: Vec<LoopCtx>,
+    pending_labels: Vec<String>,
     errors: Vec<String>,
     try_depth: usize,
 }
@@ -119,6 +130,11 @@ struct LoopCtx {
     try_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
+    /// Labels attached to this context (loop or labeled block).
+    labels: Vec<String>,
+    /// false for labeled blocks (continue to them is an error;
+    /// unlabeled break/continue skip them).
+    is_loop: bool,
 }
 
 impl Lower {
@@ -157,6 +173,9 @@ impl Lower {
                     Self::collect_locals(body, locals);
                 }
                 StmtKind::Block(ss) => Self::collect_locals(ss, locals),
+                StmtKind::Labeled { body, .. } => {
+                    Self::collect_locals(std::slice::from_ref(body.as_ref()), locals)
+                }
                 _ => {}
             }
         }
@@ -292,6 +311,17 @@ impl Lower {
                         self.emit(ByteInst::HostIo(kind));
                         return;
                     }
+                    if name == "String" {
+                        // JS String(): no args -> "", else ToString
+                        // of the first argument.
+                        if let Some(a) = args.first() {
+                            self.expr(a);
+                            self.emit(ByteInst::ToString);
+                        } else {
+                            self.emit(ByteInst::ConstStr(String::new()));
+                        }
+                        return;
+                    }
                 }
                 if let Expr::Ident(name) = &**callee {
                     if self.locals.iter().any(|x| x == name) {
@@ -378,6 +408,7 @@ impl Lower {
                     code: Vec::new(),
                     locals: sub_locals,
                     loops: Vec::new(),
+                    pending_labels: Vec::new(),
                     errors: Vec::new(),
                     try_depth: 0,
                 };
@@ -485,6 +516,8 @@ impl Lower {
                     try_depth: self.try_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
+                    labels: std::mem::take(&mut self.pending_labels),
+                    is_loop: true,
                 });
                 self.expr(cond);
                 let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
@@ -513,6 +546,8 @@ impl Lower {
                     try_depth: self.try_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
+                    labels: std::mem::take(&mut self.pending_labels),
+                    is_loop: true,
                 });
                 self.expr(cond);
                 let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
@@ -549,14 +584,17 @@ impl Lower {
                     try_depth: self.try_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
+                    labels: std::mem::take(&mut self.pending_labels),
+                    is_loop: true,
                 });
                 self.emit(ByteInst::LoadLocal(ii));
                 self.emit(ByteInst::LoadLocal(ci));
-                self.emit(ByteInst::ArrayLen);
+                self.emit(ByteInst::CollLen);
                 self.emit(ByteInst::BinOp(BinOpKind::Lt));
                 let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.emit(ByteInst::LoadLocal(ci));
                 self.emit(ByteInst::LoadLocal(ii));
-                self.emit(ByteInst::IntToStr);
+                self.emit(ByteInst::ForInKey);
                 let vi = self.local(name);
                 self.emit(ByteInst::StoreLocal(vi));
                 self.stmts(body);
@@ -574,6 +612,35 @@ impl Lower {
                 }
                 for c in ctx.continues {
                     self.code[c] = ByteInst::Jump(cont_target as u32);
+                }
+            }
+            StmtKind::Labeled { label, body } => {
+                match &body.kind {
+                    // Labels on a directly-enclosed loop attach to the
+                    // loop context (pending_labels drained there).
+                    StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. } => {
+                        self.pending_labels.push(label.clone());
+                        self.stmt(body);
+                    }
+                    // Any other statement: a labeled block context.
+                    // `break label` jumps to its end; unlabeled jumps
+                    // skip it; `continue label` is an error.
+                    _ => {
+                        self.loops.push(LoopCtx {
+                            start: usize::MAX,
+                            try_depth: self.try_depth,
+                            breaks: Vec::new(),
+                            continues: Vec::new(),
+                            labels: vec![label.clone()],
+                            is_loop: false,
+                        });
+                        self.stmt(body);
+                        let end = self.code.len() as u32;
+                        let ctx = self.loops.pop().unwrap();
+                        for b in ctx.breaks {
+                            self.code[b] = ByteInst::Jump(end);
+                        }
+                    }
                 }
             }
             StmtKind::Block(ss) => self.stmts(ss),
@@ -606,33 +673,70 @@ impl Lower {
                 let end = self.code.len() as u32;
                 self.code[jmp] = ByteInst::Jump(end);
             }
-            StmtKind::Break => {
-                if let Some(ctx) = self.loops.last()
-                    && self.try_depth > ctx.try_depth
+            StmtKind::Break | StmtKind::LabeledBreak(_) => {
+                let label = match &s.kind {
+                    StmtKind::LabeledBreak(l) => Some(l.clone()),
+                    _ => None,
+                };
+                // Innermost matching context: unlabeled -> innermost
+                // loop; labeled -> innermost context carrying the
+                // label (shadowing = first match from the top).
+                let target = self.loops.iter().rposition(|ctx| match &label {
+                    Some(l) => ctx.labels.contains(l),
+                    None => ctx.is_loop,
+                });
+                if let Some(i) = target
+                    && self.try_depth > self.loops[i].try_depth
                 {
                     self.errors
                         .push("D0 skeleton: break across try boundary unsupported".into());
                 }
                 let j = self.emit(ByteInst::Jump(u32::MAX));
-                if let Some(ctx) = self.loops.last_mut() {
-                    ctx.breaks.push(j);
-                } else {
-                    self.errors.push("D0 skeleton: break outside loop".into());
+                match target {
+                    Some(i) => self.loops[i].breaks.push(j),
+                    None => match &label {
+                        Some(l) => self.errors.push(format!("D0: break to unknown label {l}")),
+                        None => self.errors.push("D0 skeleton: break outside loop".into()),
+                    },
                 }
             }
-            StmtKind::Continue => {
-                if let Some(ctx) = self.loops.last()
-                    && self.try_depth > ctx.try_depth
+            StmtKind::Continue | StmtKind::LabeledContinue(_) => {
+                let label = match &s.kind {
+                    StmtKind::LabeledContinue(l) => Some(l.clone()),
+                    _ => None,
+                };
+                let target = self.loops.iter().rposition(|ctx| match &label {
+                    Some(l) => ctx.labels.contains(l),
+                    None => ctx.is_loop,
+                });
+                if let Some(i) = target
+                    && !self.loops[i].is_loop
+                {
+                    self.errors.push(format!(
+                        "D0: continue to non-loop label {}",
+                        label.as_deref().unwrap_or("")
+                    ));
+                }
+                if let Some(i) = target
+                    && self.try_depth > self.loops[i].try_depth
                 {
                     self.errors
                         .push("D0 skeleton: continue across try boundary unsupported".into());
                 }
                 let j = self.emit(ByteInst::Jump(u32::MAX));
-                if let Some(ctx) = self.loops.last_mut() {
-                    ctx.continues.push(j);
-                } else {
-                    self.errors
-                        .push("D0 skeleton: continue outside loop".into());
+                match target {
+                    Some(i) if self.loops[i].is_loop => self.loops[i].continues.push(j),
+                    _ => match &label {
+                        Some(l) if target.is_none() => self
+                            .errors
+                            .push(format!("D0: continue to unknown label {l}")),
+                        _ => {
+                            if target.is_none() {
+                                self.errors
+                                    .push("D0 skeleton: continue outside loop".into())
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -667,6 +771,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             code: Vec::new(),
             locals,
             loops: Vec::new(),
+            pending_labels: Vec::new(),
             errors: Vec::new(),
             try_depth: 0,
         };
@@ -815,6 +920,9 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 StmtKind::While { cond, body } => {
                     walk_expr(cond, bound, free, fn_index);
                     walk_stmts(body, bound, free, fn_index);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    walk_stmts(std::slice::from_ref(body.as_ref()), bound, free, fn_index)
                 }
                 StmtKind::ForIn { name, coll, body } => {
                     walk_expr(coll, bound, free, fn_index);
@@ -1114,7 +1222,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
             if let (Value::Str(s), t) = (&x, &y) {
                 Value::Str(format!("{s}{}", t.to_display()))
             } else if let (s, Value::Str(t)) = (&x, &y) {
-                Value::Str(format!("{}{}", t, s.to_display()))
+                Value::Str(format!("{}{}", s.to_display(), t))
             } else {
                 Value::Num(as_num(&x)? + as_num(&y)?)
             }
@@ -1453,6 +1561,22 @@ impl<'m> DynVm<'m> {
                         stack.push(ch);
                         continue;
                     }
+                    if let Value::Obj { shape, fields } = &arr {
+                        // Computed member access on objects: o[k]
+                        // with a string key reads the named field
+                        // (missing reads undefined, as FieldGet).
+                        let Value::Str(name) = &idx else {
+                            return Err("D0 object index with non-string key".into());
+                        };
+                        let names = self.shape_names(shape.get());
+                        match names.iter().position(|n| n == name) {
+                            Some(i) => {
+                                stack.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void))
+                            }
+                            None => stack.push(Value::Void),
+                        }
+                        continue;
+                    }
                     let Value::Arr(a) = &arr else {
                         return Err("D0 index on non-array".into());
                     };
@@ -1482,10 +1606,42 @@ impl<'m> DynVm<'m> {
                     };
                     stack.push(Value::Num(n));
                 }
+                ByteInst::ToString => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Str(v.to_display()));
+                }
                 ByteInst::IntToStr => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = as_num(&v)?;
                     stack.push(Value::Str((n.trunc() as i64).to_string()));
+                }
+                ByteInst::CollLen => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let n = match &v {
+                        Value::Arr(a) => a.borrow().len() as f64,
+                        Value::Str(s) => s.chars().count() as f64,
+                        Value::Obj { shape, .. } => self.shape_names(shape.get()).len() as f64,
+                        Value::ObjRt { shape, .. } => self.shape_names(shape.get()).len() as f64,
+                        _ => return Err("D0 for-in length on non-collection".into()),
+                    };
+                    stack.push(Value::Num(n));
+                }
+                ByteInst::ForInKey => {
+                    let idxv = stack.pop().ok_or("D0 stack underflow")?;
+                    let coll = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = as_num(&idxv)? as i64;
+                    let key = match &coll {
+                        Value::Arr(_) | Value::Str(_) => idx.to_string(),
+                        Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
+                            let names = self.shape_names(shape.get());
+                            match names.get(idx as usize) {
+                                Some(n) => n.clone(),
+                                None => return Err("D0 for-in key index out of range".into()),
+                            }
+                        }
+                        _ => return Err("D0 for-in over non-collection".into()),
+                    };
+                    stack.push(Value::Str(key));
                 }
                 ByteInst::StrCall { method, argc } => {
                     let mut argv = Vec::new();

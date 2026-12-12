@@ -1124,6 +1124,36 @@
       "value": "typed switch differential case (numeric switch + default) agrees Node/T0/Cranelift (27 typed CASES)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs switch-typed"
+    },
+    {
+      "name": "labeled_jumps",
+      "value": "StmtKind::Labeled/LabeledBreak/LabeledContinue; D0 named LoopCtx (loop pending labels + block contexts), shadowing, continue-to-nonloop Err; D1 inherits via bytecode; sealed TIR Err; jsemit round-trips",
+      "unit": "bool",
+      "source": "tests: d1_labeled_jumps (tsn-lower-dyn), d0-labeled (test262); docs/labeled-break-continue.md"
+    },
+    {
+      "name": "for_in_objects_d0",
+      "value": "for-in over objects enumerates own keys in shape order in D0 (CollLen/ForInKey); string for-in keys are indices; D1 array/string for-in via INT_TO_STR unchanged; object for-in D1 Err",
+      "unit": "bool",
+      "source": "tests: d0_for_in_object_d1_err (tsn-lower-dyn), d0-for-in-object (test262)"
+    },
+    {
+      "name": "obj_computed_access",
+      "value": "D0 o[k] with string key reads the named field (missing -> undefined), matching FieldGet",
+      "unit": "bool",
+      "source": "test: d0_for_in_object_d1_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "num_to_str_op",
+      "value": "LIR op 79 NUM_TO_STR + tsn_num_to_str host on all backends (mirrors Value::to_display Num arm); D0 String() builtin via ByteInst::ToString; D1 String(Num/ArrIdx) + mixed Str+Num concat",
+      "unit": "bool",
+      "source": "tests: d1_num_to_str_and_mixed_concat (tsn-lower-dyn), d0-string-builtin (test262), wasm case (tsn-driver)"
+    },
+    {
+      "name": "d0_num_str_concat_order_fix",
+      "value": "pre-existing D0 bug fixed: Num+Str concat swapped operands (7+\"!\" printed \"!7\"); caught by Batch AW tests",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/lib.rs binop Add arm"
     }
   ],
   "perf": {

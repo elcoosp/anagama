@@ -144,6 +144,14 @@ pub enum StmtKind {
     Block(Vec<Stmt>),
     Break,
     Continue,
+    /// `label: stmt` — labels resolve at lowering time (D0 named
+    /// contexts; D1 inherits via bytecode jumps).
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
+    LabeledBreak(String),
+    LabeledContinue(String),
     Throw(Expr),
     TryCatch {
         body: Vec<Stmt>,
@@ -768,6 +776,15 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         binds_own_breaks(then) || binds_own_breaks(els)
                     }
                     StmtKind::Block(ss) => binds_own_breaks(ss),
+                    StmtKind::Labeled { body, .. } => match &body.kind {
+                        // A labeled loop owns its unlabeled jumps;
+                        // labeled jumps bind to their label, never to
+                        // this do-while, so they are allowed anywhere.
+                        StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. } => {
+                            false
+                        }
+                        _ => binds_own_breaks(std::slice::from_ref(body.as_ref())),
+                    },
                     StmtKind::TryCatch {
                         body, catch_body, ..
                     } => binds_own_breaks(body) || binds_own_breaks(catch_body),
@@ -860,8 +877,18 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 },
             ])
         }
-        Statement::BreakStatement(_) => StmtKind::Break,
-        Statement::ContinueStatement(_) => StmtKind::Continue,
+        Statement::LabeledStatement(l) => StmtKind::Labeled {
+            label: l.label.name.to_string(),
+            body: Box::new(convert_stmt(ctx, &l.body)?),
+        },
+        Statement::BreakStatement(b) => match &b.label {
+            Some(l) => StmtKind::LabeledBreak(l.name.to_string()),
+            None => StmtKind::Break,
+        },
+        Statement::ContinueStatement(c) => match &c.label {
+            Some(l) => StmtKind::LabeledContinue(l.name.to_string()),
+            None => StmtKind::Continue,
+        },
         other => {
             ctx.err(format!("unsupported statement at span {:?}", other.span()));
             return None;

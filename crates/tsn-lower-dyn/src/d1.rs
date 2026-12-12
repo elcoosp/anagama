@@ -744,6 +744,30 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         }
                         continue;
                     }
+                    // Mixed Str+Num concat (Batch AW): JS coerces the
+                    // numeric side via Number::toString (NUM_TO_STR);
+                    // ArrIdx materializes elem-or-NaN first. Other ops
+                    // with a string operand fall through to errors.
+                    if (x_str ^ y_str) && *binop == BinOpKind::Add {
+                        let conv = |lo: &mut FnLower, v: u32, k: Kind| -> Result<u32, String> {
+                            match k {
+                                Kind::Num => Ok(lo.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0)),
+                                Kind::ArrIdx => {
+                                    let m = lo.materialize_arridx(v, &f.name)?;
+                                    Ok(lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0))
+                                }
+                                _ => Err(format!(
+                                    "D1 v0: mixed concat with kind {k:?} unsupported in {}",
+                                    f.name
+                                )),
+                            }
+                        };
+                        let cx = if x_str { x } else { conv(&mut lo, x, kx)? };
+                        let cy = if y_str { y } else { conv(&mut lo, y, ky)? };
+                        let v = lo.fresh(op::STR_CONCAT, LTy::Ptr, cx, cy, 0, 0, 0);
+                        lo.push_k(v, Kind::Str);
+                        continue;
+                    }
                     // ArrIdx comparison bridge (Batches AA/AB): compare
                     // against the checked-get flag/elem slots, branchlessly.
                     // Eq result = in_range AND elem==other (or, vs Void,
@@ -1175,6 +1199,57 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
                     let s = lo.fresh(op::INT_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
                     lo.push_k(s, Kind::Str);
+                }
+                ByteInst::ToString => {
+                    let (v, k) = lo.pop_k()?;
+                    match k {
+                        Kind::Num => {
+                            let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0);
+                            lo.push_k(s, Kind::Str);
+                        }
+                        Kind::Str | Kind::IdxStr => lo.push_k(v, Kind::Str),
+                        Kind::ArrIdx => {
+                            let m = lo.materialize_arridx(v, &f.name)?;
+                            let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0);
+                            lo.push_k(s, Kind::Str);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: String() of kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    }
+                }
+                ByteInst::ForInKey => {
+                    // Stack: coll, idx. D1 collections here are only
+                    // arrays/strings (no object kind), whose keys are
+                    // index strings - INT_TO_STR suffices. Object
+                    // for-in never reaches D1 (no object literals).
+                    let (idx, kidx) = lo.pop_k()?;
+                    lo.no_str("for-in index", kidx)?;
+                    let (_coll, kcoll) = lo.pop_k()?;
+                    if !matches!(kcoll, Kind::Arr { .. } | Kind::Str) {
+                        return Err(format!(
+                            "D1 v0: for-in over kind {kcoll:?} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
+                    let s = lo.fresh(op::INT_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
+                    lo.push_k(s, Kind::Str);
+                }
+                ByteInst::CollLen => {
+                    let (v, k) = lo.pop_k()?;
+                    if !matches!(k, Kind::Arr { .. } | Kind::Str) {
+                        return Err(format!(
+                            "D1 v0: for-in length of kind {k:?} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let n = lo.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
+                    let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
+                    lo.push(r);
                 }
                 ByteInst::ArrayLen => {
                     let (v, k) = lo.pop_k()?;
@@ -1809,6 +1884,7 @@ mod tests {
             ),
             ("tsn_str_slice", h::tsn_str_slice as *const () as usize),
             ("tsn_int_to_str", h::tsn_int_to_str as *const () as usize),
+            ("tsn_num_to_str", h::tsn_num_to_str as *const () as usize),
             ("tsn_print_arr", h::tsn_print_arr as *const () as usize),
         ] {
             tsn_cg_patch::register_host(name, addr);
@@ -3610,6 +3686,112 @@ mod tests {
         assert!(r2.is_ok(), "stencil for-in call: {r2:?}");
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "0\n1\n");
+    }
+
+    #[test]
+    fn d1_labeled_jumps() {
+        use tsn_cg::Backend as _;
+        // Labeled break/continue (D0 named contexts; D1 inherits via
+        // bytecode jumps) on all backends vs D0.
+        let src = "function f() { let s = 0; outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) { continue outer; } s = s + 1; } } console.log(s); blk: { console.log(\"in\"); break blk; console.log(\"never\"); } console.log(\"out\"); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["3", "in", "out"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "3\nin\nout\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "3\nin\nout\n");
+        // continue to a non-loop label is an explicit lowering error.
+        let out = tsn_syntax::parse_source("function f() { blk: { continue blk; } }\n");
+        let dynm2 = crate::lower_dyn(&out.module);
+        assert!(dynm2.is_err(), "expected Err, got {dynm2:?}");
+        // Shadowed labels: inner break resolves to the inner label.
+        let out = tsn_syntax::parse_source(
+            "function f() { let n = 0; x: while (n < 5) { x: while (true) { break x; } n = n + 1; if (n === 3) { break x; } } console.log(n); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["3"]);
+    }
+
+    #[test]
+    fn d0_for_in_object_d1_err() {
+        // for-in over objects enumerates own keys in shape order in
+        // D0; D1 has no object kind, so it is an explicit Err there.
+        let src = "function f() { const o = {a: 1, b: 2}; for (const k in o) { console.log(k); console.log(o[k]); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["a", "1", "b", "2"]);
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        // String for-in keys are indices too (JS).
+        let src = "function f() { const s = \"ab\"; for (const k in s) { console.log(k); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["0", "1"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["0", "1"]);
+    }
+
+    #[test]
+    fn d1_num_to_str_and_mixed_concat() {
+        use tsn_cg::Backend as _;
+        // String(n) + mixed Str+Num concat via NUM_TO_STR, all backends.
+        let src = "function f() { console.log(String(42)); console.log(String(1.5)); let s = \"n=\"; console.log(s + 42); console.log(7 + \"!\"); console.log(String(\"/\" + 3)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["42", "1.5", "n=42", "7!", "/3"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n1.5\nn=42\n7!\n/3\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n1.5\nn=42\n7!\n/3\n");
+        // String(bool) stays an explicit D1 Err (no bool->string op).
+        let out = tsn_syntax::parse_source("function f() { return String(true); }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

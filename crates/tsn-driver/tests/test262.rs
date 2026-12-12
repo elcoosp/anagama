@@ -372,6 +372,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [10, 20, 30];\nfor (const k in a) { console.log(k); }\nconsole.log(\"done\");\n",
     ),
     (
+        "d0-labeled",
+        "let s = 0;\nouter: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) { continue outer; } s = s + 1; } }\nconsole.log(s);\nblk: { console.log(\"in\"); break blk; console.log(\"never\"); }\nconsole.log(\"out\");\n",
+    ),
+    (
+        "d0-for-in-object",
+        "const o = {a: 1, b: 2};\nfor (const k in o) { console.log(k); }\n",
+    ),
+    (
+        "d0-string-builtin",
+        "console.log(String(42));\nconsole.log(String(1.5));\nconsole.log(\"n=\" + 42);\nconsole.log(String(true));\nconsole.log(7 + \"!\");\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

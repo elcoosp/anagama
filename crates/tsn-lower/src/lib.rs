@@ -759,6 +759,9 @@ impl<'a> FnLower<'a> {
             StmtKind::ForIn { .. } => {
                 Err("for-in unsupported in sealed tier (use D0 or an index loop)".into())
             }
+            StmtKind::Labeled { .. } | StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {
+                Err("labeled statements unsupported in sealed tier (use D0)".into())
+            }
             StmtKind::VarDecl { name, ty, init } => {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let vty = declared.clone().unwrap_or_else(|| self.infer(env, init));

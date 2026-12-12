@@ -518,6 +518,29 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_num_to_str",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, n: f64| -> i32 {
+                    let out_text = if n == n.trunc() && n.abs() < 1e15 {
+                        format!("{}", n as i64)
+                    } else {
+                        format!("{n}")
+                    };
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + out_text.len() as u32;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let mut buf = (out_text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(out_text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_int_to_str",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i64| -> i32 {
                     let out_text = n.to_string();
@@ -822,6 +845,14 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "0\n1\n");
+
+    // String(n) + mixed concat on wasm.
+    let (bytes, printed) =
+        d1_wasm("function f() { console.log(String(42)); console.log(\"n=\" + 7); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\nn=7\n");
 
     // IdxStr phi merge + ArrIdx-right && in if on wasm.
     let (bytes, printed) = d1_wasm(

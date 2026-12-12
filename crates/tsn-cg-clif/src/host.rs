@@ -157,6 +157,18 @@ pub extern "C" fn tsn_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_num_to_str(n: f64) -> i64 {
+    // Mirrors tsn_interp::Value::to_display for Num (integral
+    // |n| < 1e15 prints plain, else Rust Display).
+    let s = if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    };
+    alloc_str_bytes(s.as_bytes())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tsn_int_to_str(n: i64) -> i64 {
     alloc_str_bytes(n.to_string().as_bytes())
 }
