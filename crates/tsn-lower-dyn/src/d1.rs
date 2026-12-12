@@ -976,6 +976,15 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                             continue;
                         }
                     }
+                    // ArrIdx vs Null: never SameValue (undefined/num/bool
+                    // elems are all !== null).
+                    if (ka == Kind::ArrIdx && kb == Kind::Null)
+                        || (kb == Kind::ArrIdx && ka == Kind::Null)
+                    {
+                        let r = lo.const_f(0.0);
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
                     // ArrIdx operands materialize to elem-or-NaN first
                     // (numeric elems only; Batch CX).
                     let mut arridx_flag_a: Option<u32> = None;
@@ -4769,6 +4778,21 @@ mod tests {
         let _ = cc.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\ntrue\n");
+    }
+
+    #[test]
+    fn d1_object_is_null_arridx() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const a = [10]; console.log(Object.is(a[0], null)); console.log(Object.is(a[9], null)); console.log(Object.is(null, a[0])); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["false", "false", "false"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
     }
 
     #[test]

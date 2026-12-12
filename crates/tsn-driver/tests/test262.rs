@@ -202,6 +202,17 @@ fn sealed_union_null_err() {
 }
 
 #[test]
+fn sealed_scalar_union_eq_err() {
+    // Equality on scalar unions has no runtime tag in the sealed
+    // tier: explicit Err instead of a wrong Cmp (Batch CZ).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type U = number | string;\nexport function f(x: U): number { return x === 1 ? 1 : 0; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "sealed scalar-union equality must Err");
+}
+
+#[test]
 fn sealed_mixed_union_typeof_err() {
     // Mixed unions have no static typeof (no runtime tags yet):
     // explicit sealed Err, never a wrong fold (Batch CV).

@@ -2090,6 +2090,24 @@
       "value": "PhiBool typeof remains NO-GO: needs (left,right) origin kinds + runtime select; elem-kind slot alone insufficient \u2014 recorded",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch CY row 276"
+    },
+    {
+      "name": "d1_object_is_null_arridx",
+      "value": "D1 Object.is between checked gets and null folds false (undefined/num never SameValue null) matching D0/Node",
+      "unit": "bool",
+      "source": "test:d1_object_is_null_arridx (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_scalar_union_eq_err",
+      "value": "sealed equality on scalar unions is explicit Err (no runtime tags) instead of wrong Cmp; pinned",
+      "unit": "bool",
+      "source": "test:sealed_scalar_union_eq_err (test262)"
+    },
+    {
+      "name": "phibool_typeof_analysis",
+      "value": "PhiBool typeof analysis recorded: slots are fresh phi pairs (flag/elem copies), left ArrIdx flag not retained separately \u2014 origin tracking needs slot redesign; NO-GO stands",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch CZ row 279"
     }
   ],
   "perf": {

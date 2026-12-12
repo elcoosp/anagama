@@ -650,6 +650,12 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::ConstBool(v), true));
                 }
             }
+            if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
+                return Err(
+                    "equality on union operands unsupported in sealed tier (no runtime tags)"
+                        .into(),
+                );
+            }
             let x = self.lower_expr(env, a, None)?;
             let y = self.lower_expr(env, b, None)?;
             return Ok(self.emit(Op::Cmp(c, x, y), true));
