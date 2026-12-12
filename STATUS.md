@@ -995,14 +995,32 @@ toolchain here), self-host gate.
     which operand produced the value (JS `&&` returns operand
     values, D1 PhiBool returns only truthiness). Pinned by test.
 
+## Batch AP rows landed this session
+
+113. **IdxStr+Str widening**: ternary merges of IdxStr with plain Str
+    widen to IdxStr (Str predecessors contribute provenance
+    (self, 0) — truthiness recomputes as len>0, matching JS).
+    Chars phi slots gain a value slot so merged values print/
+    dispatch correctly (no recompute). Verified on all backends.
+114. **|| operator in D1**: desugars via ternary (Not+JumpIfFalse) —
+    ArrIdx/Num merges via mixed widening, Str merges via phi One.
+    Verified vs D0 on all backends (10/43/hi/yo case).
+115. **PRE-EXISTING BUG FIXED — inverted || desugar**: tsn-syntax
+    lowered `a || b` as `!a ? a : b` (backwards) at all three
+    conversion sites, so every tier (T0/D0/D1) returned the wrong
+    operand. Fixed to `!a ? b : a`. No prior test exercised || with
+    non-boolean operands, which is how it survived.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **D1 || operator**: short-circuit or materializes like && (phi
-   merges with swapped edges); conditions and result values.
-2. **IdxStr phi across loops**: char-var merging at loop heads via
-   Chars slots (provenance pair carried around the back-edge).
-3. **StrCall on phi-merged IdxStr**: merged char results as method
-   receivers (provenance pairs already flow; verify end-to-end).
+1. **IdxStr+Str widening in loops**: merged char values carried
+   around loop heads (Chars slots + back-edge preds) differential.
+2. **D1 || result values**: `let x = a || b` materialized through phi
+   then stored (mixed Num/Str merges at StoreLocal) — kind must
+   agree or widen; pin Errs for mismatched kinds.
+3. **tsn-syntax desugar audit**: sweep remaining ternary_and/Or and
+   clone_boolish sites for similar inversions (&& verified correct
+   by test262 logical-and; add a booleans-only && differential).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1029,6 +1047,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AP landed (continuation "until everything implemented"):
+  IdxStr+Str merges widen via provenance slots; || works in D1 via
+  ternary+phi; PRE-EXISTING inverted || desugar in tsn-syntax fixed
+  at all 3 conversion sites (all tiers were consistently wrong).
 
 - 2026-12-12 Batch AO landed (continuation "until everything implemented"):
   IdxStr phi merges via Chars provenance slots (successor recomputes

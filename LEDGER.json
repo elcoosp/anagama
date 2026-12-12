@@ -1016,6 +1016,24 @@
       "value": "NO-GO: PhiBool === true stays Err (merged operand identity lost; value comparison would diverge from JS)",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_phi_merge (pin)"
+    },
+    {
+      "name": "or_desugar_fix",
+      "value": "tsn-syntax || desugar was inverted (!a ? a : b) at all 3 sites; now !a ? b : a with JS value semantics on every tier",
+      "unit": "bool",
+      "source": "crates/tsn-syntax/src/lib.rs LogicalOperator::Or arms; test d1_or_operator"
+    },
+    {
+      "name": "d1_or_operator",
+      "value": "|| via ternary+phi: ArrIdx/Num mixed merge, Str merges verified vs D0 on all backends",
+      "unit": "bool",
+      "source": "tests: d1_or_operator (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_idxstr_str_widening",
+      "value": "IdxStr+Str ternary merges widen to IdxStr provenance slots (Str pred: sval=self, ival=0); StrCall on merged receivers works",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_str_widening"
     }
   ],
   "perf": {

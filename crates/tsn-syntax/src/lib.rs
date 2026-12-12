@@ -696,11 +696,11 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 LogicalOperator::Or => {
                     let a = convert_expr(ctx, &l.left)?;
                     let b = convert_expr(ctx, &l.right)?;
-                    // `a || b` for booleans: !a ? a : b
+                    // `a || b` for booleans: !a ? b : a (value semantics)
                     Some(Expr::Ternary(
                         Box::new(Expr::UnaryNot(Box::new(clone_boolish(&a)))),
-                        Box::new(a),
                         Box::new(b),
+                        Box::new(a),
                     ))
                 }
                 LogicalOperator::Coalesce => {
@@ -912,7 +912,8 @@ pub(crate) fn convert_argument(ctx: &mut Ctx, a: &Argument<'_>) -> Option<Expr> 
                 let x = convert_expr(ctx, &l.left)?;
                 let y = convert_expr(ctx, &l.right)?;
                 let n = Expr::UnaryNot(Box::new(x.clone()));
-                Some(Expr::Ternary(Box::new(n), Box::new(x), Box::new(y)))
+                // `x || y` == !x ? y : x (value semantics).
+                Some(Expr::Ternary(Box::new(n), Box::new(y), Box::new(x)))
             }
             _ => {
                 ctx.err("unsupported logical operator");
@@ -1013,7 +1014,8 @@ pub(crate) fn convert_array_element(
                 let x = convert_expr(ctx, &l.left)?;
                 let y = convert_expr(ctx, &l.right)?;
                 let n = Expr::UnaryNot(Box::new(x.clone()));
-                Some(Expr::Ternary(Box::new(n), Box::new(x), Box::new(y)))
+                // `x || y` == !x ? y : x (value semantics).
+                Some(Expr::Ternary(Box::new(n), Box::new(y), Box::new(x)))
             }
             _ => {
                 ctx.err("unsupported logical operator");

@@ -124,9 +124,11 @@ enum PhiSlot {
     /// (flag_slot, elem_slot, elem_kind, result_kind): result is ArrIdx
     /// normally, or PhiBool for Bool/ArrIdx mixed merges (Batch AK).
     Pair(u32, u32, Kind, Kind),
-    /// IdxStr provenance pair (string slot, index slot) for ternary
-    /// merges of char-at results (Batch AO).
-    Chars(u32, u32),
+    /// IdxStr provenance pair (string slot, index slot, value slot) for
+    /// ternary merges of char-at results (Batch AO/AP): the value slot
+    /// carries the materialized char/string pointer itself, the other
+    /// two carry provenance for truthiness recomputation.
+    Chars(u32, u32, u32),
 }
 
 struct FnLower {
@@ -338,13 +340,23 @@ impl FnLower {
                     self.store_local(fslot, one);
                     self.store_local(eslot, vals[i]);
                 }
-                (PhiSlot::Chars(sslot, islot), Kind::IdxStr) => {
+                (PhiSlot::Chars(sslot, islot, vslot), Kind::IdxStr) => {
                     let (sv, iv) = *self
                         .charat_sites
                         .get(&vals[i])
                         .ok_or("D1 internal: IdxStr without provenance")?;
                     self.store_local(sslot, sv);
                     self.store_local(islot, iv);
+                    self.store_local(vslot, vals[i]);
+                }
+                (PhiSlot::Chars(sslot, islot, vslot), Kind::Str) => {
+                    // Str predecessor widened to IdxStr provenance
+                    // (string itself, index 0): truthiness recomputes
+                    // as 0 < len(string), matching JS string truthiness.
+                    let z = self.const_i(0);
+                    self.store_local(sslot, vals[i]);
+                    self.store_local(islot, z);
+                    self.store_local(vslot, vals[i]);
                 }
                 (PhiSlot::Pair(fslot, eslot, sek, _), Kind::ArrIdx) => {
                     let (pf, pe, pek) = *self
@@ -408,7 +420,12 @@ impl FnLower {
                     || (p.2[i] == Kind::ArrIdx && self.idx_results[&p.1[i]].2 == Kind::Num)
             }) && preds.iter().any(|p| p.2[i] == Kind::ArrIdx)
                 && preds.iter().any(|p| p.2[i] == Kind::Bool);
-            if !all_same_kind && !mixed_num_widening && !mixed_bool_widening {
+            let str_widening = preds
+                .iter()
+                .all(|p| matches!(p.2[i], Kind::Str | Kind::IdxStr))
+                && preds.iter().any(|p| p.2[i] == Kind::IdxStr)
+                && preds.iter().any(|p| p.2[i] == Kind::Str);
+            if !all_same_kind && !mixed_num_widening && !mixed_bool_widening && !str_widening {
                 return Err("D1 v0: stack kind mismatch at leader merge".into());
             }
             if mixed_bool_widening {
@@ -421,9 +438,9 @@ impl FnLower {
                 slots.push(PhiSlot::Pair(base, base + 1, Kind::Num, Kind::ArrIdx));
                 continue;
             }
-            if k0 == Kind::IdxStr {
-                let base = self.alloc_tmp_n(2)?;
-                slots.push(PhiSlot::Chars(base, base + 1));
+            if str_widening || k0 == Kind::IdxStr {
+                let base = self.alloc_tmp_n(3)?;
+                slots.push(PhiSlot::Chars(base, base + 1, base + 2));
                 continue;
             }
             if k0 == Kind::ArrIdx {
@@ -460,13 +477,10 @@ impl FnLower {
                     self.idx_results.insert(dummy, (f, e, ek));
                     self.push_k(dummy, res);
                 }
-                PhiSlot::Chars(sslot, islot) => {
+                PhiSlot::Chars(sslot, islot, vslot) => {
                     let sv = self.load_local_typed(sslot, LTy::Ptr);
                     let iv = self.load_local_typed(islot, LTy::I64);
-                    // The merged IdxStr value is re-materialized from the
-                    // provenance pair (a bare dummy id has no defining
-                    // inst for Print/StrCall consumers to read).
-                    let dummy = self.fresh(op::STR_CHAR_AT, LTy::Ptr, sv, iv, 0, 0, 0);
+                    let dummy = self.load_local_typed(vslot, LTy::Ptr);
                     self.charat_sites.insert(dummy, (sv, iv));
                     self.push_k(dummy, Kind::IdxStr);
                 }
@@ -3221,6 +3235,69 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "yes\nno2\n");
+    }
+
+    #[test]
+    fn d1_or_operator() {
+        use tsn_cg::Backend as _;
+        // || desugars to ternary in D0 lowering: ArrIdx/Num merges via
+        // mixed widening, Str merges via phi One slots.
+        let src = "function f() { const a = [10, 20]; const x = a[0] || 42; console.log(x); const y = a[9] || 43; console.log(y); const s = \"hi\"; const r = s || \"yo\"; console.log(r); const e = \"\"; const q = e || \"yo\"; console.log(q); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["10", "43", "hi", "yo"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n43\nhi\nyo\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n43\nhi\nyo\n");
+    }
+
+    #[test]
+    fn d1_idxstr_str_widening() {
+        use tsn_cg::Backend as _;
+        // IdxStr+Str ternary merge widens to IdxStr provenance slots;
+        // StrCall on the merged char works (receiver is IdxStr).
+        let src = "function f() { const s = \"route\"; const c = true ? s[0] : \"zz\"; console.log(c); console.log(c.toUpperCase()); if (c) { console.log(\"t\"); } const d = false ? s[0] : \"\"; if (d) { console.log(\"t9\"); } else { console.log(\"f9\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["r", "R", "t", "f9"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\nR\nt\nf9\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\nR\nt\nf9\n");
     }
 
     #[test]

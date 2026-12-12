@@ -788,6 +788,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "r\nyes\n");
 
+    // || operator + IdxStr/Str widening on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20]; const y = a[9] || 43; console.log(y); const s = \"route\"; const c = true ? s[0] : \"zz\"; console.log(c.toUpperCase()); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "43\nR\n");
+
     // IdxStr condition + && string result on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const s = \"route\"; if (s[0]) { console.log(\"t0\"); } if (s[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } const r = s && \"yo\"; console.log(r); }\n",
