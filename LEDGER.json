@@ -908,6 +908,24 @@
       "value": "Mixed phi+checked-get temp usage: under 256-slot reserve lowers, over is explicit Err",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_reserve_mixed_stress"
+    },
+    {
+      "name": "d1_phi_arridx_loop_merge",
+      "value": "ArrIdx phi merge in loop head (a[i] && a[i+1]) verified all backends vs D0",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_in_loop_head"
+    },
+    {
+      "name": "d1_ternary_mixed_phi",
+      "value": "Mixed ArrIdx(Num)+Num ternary merges widen to ArrIdx(Num) (10/43/undefined) on all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_ternary_mixed_phi"
+    },
+    {
+      "name": "temp_reserve_1024",
+      "value": "TEMP_RESERVE raised 256->1024 (8KiB/frame); mixed stress pinned at new limit",
+      "unit": "bool",
+      "source": "tests: d1_temp_reserve_exhaustion + d1_temp_reserve_mixed_stress (retuned)"
     }
   ],
   "perf": {

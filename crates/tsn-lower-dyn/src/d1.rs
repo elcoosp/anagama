@@ -107,7 +107,7 @@ impl Kind {
     }
 }
 
-const TEMP_RESERVE: u32 = 256;
+const TEMP_RESERVE: u32 = 1024;
 
 /// Phi materialization slot for one operand-stack position at a leader
 /// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx
@@ -315,6 +315,11 @@ impl FnLower {
                 (PhiSlot::One(slot, sk), k) if k == sk => {
                     self.store_local(slot, vals[i]);
                 }
+                (PhiSlot::Pair(fslot, eslot, Kind::Num), Kind::Num) => {
+                    let one = self.const_i(1);
+                    self.store_local(fslot, one);
+                    self.store_local(eslot, vals[i]);
+                }
                 (PhiSlot::Pair(fslot, eslot, sek), Kind::ArrIdx) => {
                     let (pf, pe, pek) = *self
                         .idx_results
@@ -360,9 +365,23 @@ impl FnLower {
                 if pred.1.len() != h {
                     return Err("D1 v0: stack height mismatch at leader merge".into());
                 }
-                if pred.2[i] != k0 {
-                    return Err("D1 v0: stack kind mismatch at leader merge".into());
-                }
+            }
+            // Mixed-kind widening (Batch AJ): ArrIdx(Num) merged with
+            // plain Num values materializes as ArrIdx(Num) — plain Num
+            // predecessors store (flag=1, elem=value). Other mixtures
+            // (Bool/Str/Arr kinds) stay explicit Errs.
+            let all_same_kind = preds.iter().all(|p| p.2[i] == k0);
+            let mixed_num_widening = preds.iter().all(|p| {
+                p.2[i] == Kind::Num
+                    || (p.2[i] == Kind::ArrIdx && self.idx_results[&p.1[i]].2 == Kind::Num)
+            }) && preds.iter().any(|p| p.2[i] == Kind::ArrIdx);
+            if !all_same_kind && !mixed_num_widening {
+                return Err("D1 v0: stack kind mismatch at leader merge".into());
+            }
+            if mixed_num_widening {
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Pair(base, base + 1, Kind::Num));
+                continue;
             }
             if k0 == Kind::ArrIdx {
                 let ek0 = self.idx_results[&preds[0].1[i]].2;
@@ -2577,10 +2596,73 @@ mod tests {
         let out = tsn_syntax::parse_source(&prog(100, 50));
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_ok(), "under reserve must lower");
-        let out = tsn_syntax::parse_source(&prog(200, 50));
+        let out = tsn_syntax::parse_source(&prog(900, 100));
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let err = lower_dyn_to_lir(&dynm).unwrap_err();
         assert!(err.contains("temp slots exhausted"), "{err}");
+    }
+
+    #[test]
+    fn d1_ternary_mixed_phi() {
+        use tsn_cg::Backend as _;
+        // Mixed-kind phi widening: ArrIdx(Num) merged with plain Num
+        // materializes as ArrIdx(Num) (flag=1 on the plain path).
+        let src = "function f() { const a = [10, 20]; const x = true ? a[0] : 42; console.log(x); const y = false ? a[0] : 43; console.log(y); const z = true ? a[9] : 44; console.log(z); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["10", "43", "undefined"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n43\nundefined\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n43\nundefined\n");
+    }
+
+    #[test]
+    fn d1_and_arridx_in_loop_head() {
+        use tsn_cg::Backend as _;
+        // Both && operands are checked gets: the merge at the second
+        // JumpIfFalse sees ArrIdx(Num) from both predecessors.
+        let src = "function f() { const a = [10, 20, 30]; let i = 0; while (a[i] && a[i + 1]) { console.log(a[i]); i = i + 1; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["10", "20"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
     }
 
     #[test]
@@ -2734,7 +2816,7 @@ mod tests {
         let out = tsn_syntax::parse_source(&prog(100));
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_ok());
-        let out = tsn_syntax::parse_source(&prog(200));
+        let out = tsn_syntax::parse_source(&prog(600));
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let err = lower_dyn_to_lir(&dynm).unwrap_err();
         assert!(err.contains("temp slots exhausted"), "{err}");
