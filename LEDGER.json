@@ -2702,6 +2702,24 @@
       "value": "Cross-fn Obj returns inferred (unanimous reachable Obj{shape} Return sites, CFG-filtered synthetic Void ignored); Ptr-typed call results + synthetic-return i64 zero; mixed returns stay Num",
       "unit": "bool",
       "source": "test:d1_object_return_inference (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_chained_field_access",
+      "value": "a[i].x on ArrIdx(Obj) via GUARD-guarded LOAD_SLOT: in-range reads field, OOB traps fatal (RefVm Err / host exit 3) matching D0 fatality class; non-Obj elems explicit Err",
+      "unit": "bool",
+      "source": "test:d1_array_of_objects (tsn-lower-dyn); CLI probes arrObj/oob"
+    },
+    {
+      "name": "d1_obj_call_arg_bridge",
+      "value": "getx(a[0]) Obj call-arg bridge: ArrIdx(Obj) site kinds count as Obj for param inference; elem ptr passed when param inferred Obj (probe pass placeholder-discarded); OOB passes null bits -> callee GUARD traps",
+      "unit": "bool",
+      "source": "test:d1_array_of_objects (tsn-lower-dyn); probe-pollution fix in return inference"
+    },
+    {
+      "name": "d1_globals_design_note",
+      "value": "docs/d1-globals.md: globals slice options (host-backed ops = honest path); deferred, D0 serves globals",
+      "unit": "bool",
+      "source": "docs/d1-globals.md (Batch EI)"
     }
   ],
   "perf": {

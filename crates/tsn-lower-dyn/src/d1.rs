@@ -224,6 +224,9 @@ struct FnLower {
     /// This fn's inferred return kind (for synthetic trailing
     /// return typing, Batch EH).
     own_ret_kind: Kind,
+    /// Callee fn index -> inferred param kinds (pass B only;
+    /// Obj call-arg bridge reads these, Batch EI).
+    callee_param_kinds: std::collections::HashMap<u32, Vec<Kind>>,
 }
 
 impl FnLower {
@@ -590,17 +593,22 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         let (func, _temps, kinds, sites, ret_kinds, probe_used) = lower_fn_full(
             m,
             f,
-            &empty,
-            &params,
-            true,
-            &std::collections::HashMap::new(),
-            Kind::Num,
+            LowerSeeds {
+                seed_kinds: &empty,
+                param_kinds: &params,
+                probe: true,
+                call_ret_kinds: &std::collections::HashMap::new(),
+                own_ret_kind: Kind::Num,
+                callee_param_kinds: &std::collections::HashMap::new(),
+            },
         )?;
         // Return-kind inference (Batch EH): unanimous Obj{shape}
         // across all CFG-REACHABLE Return sites (the synthetic
         // trailing Void return is unreachable when every path
         // returns explicitly, and must not block inference).
-        {
+        // Probe-used fns are skipped: their pass-A return kinds
+        // may come from FieldGet placeholders (Batch EI fix).
+        if !probe_used {
             let mut reachable = vec![false; f.code.len()];
             let mut work = vec![0usize];
             while let Some(pc) = work.pop() {
@@ -710,14 +718,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     if any_obj_param || !ret_assign.is_empty() {
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
+            let callee_params: std::collections::HashMap<u32, Vec<Kind>> = param_assign
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, ks)| (i as u32, ks))
+                .collect();
             let (func, _t, kinds, _s, _r, _p) = lower_fn_full(
                 m,
                 f,
-                &merged,
-                &param_assign[fi],
-                false,
-                &ret_assign,
-                own_ret,
+                LowerSeeds {
+                    seed_kinds: &merged,
+                    param_kinds: &param_assign[fi],
+                    probe: false,
+                    call_ret_kinds: &ret_assign,
+                    own_ret_kind: own_ret,
+                    callee_param_kinds: &callee_params,
+                },
             )?;
             for (sid, ks) in &kinds {
                 match merged.get(sid) {
@@ -805,25 +822,33 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
     let (func, temps, _kinds, _sites, _rets, _probe) = lower_fn_full(
         module,
         f,
-        &empty,
-        &params,
-        false,
-        &std::collections::HashMap::new(),
-        Kind::Num,
+        LowerSeeds {
+            seed_kinds: &empty,
+            param_kinds: &params,
+            probe: false,
+            call_ret_kinds: &std::collections::HashMap::new(),
+            own_ret_kind: Kind::Num,
+            callee_param_kinds: &std::collections::HashMap::new(),
+        },
     )?;
     Ok((func, temps))
 }
 
 /// Full lowering returning recorded object-shape kinds for
 /// module-level LShape construction (Batch EE).
+struct LowerSeeds<'a> {
+    seed_kinds: &'a ObjKindMap,
+    param_kinds: &'a [Kind],
+    probe: bool,
+    call_ret_kinds: &'a std::collections::HashMap<u32, Kind>,
+    own_ret_kind: Kind,
+    callee_param_kinds: &'a std::collections::HashMap<u32, Vec<Kind>>,
+}
+
 fn lower_fn_full(
     module: &DynModule,
     f: &DynFn,
-    seed_kinds: &ObjKindMap,
-    param_kinds: &[Kind],
-    probe: bool,
-    call_ret_kinds: &std::collections::HashMap<u32, Kind>,
-    own_ret_kind: Kind,
+    seeds: LowerSeeds<'_>,
 ) -> Result<LowerFullOut, String> {
     // leaders: 0, jump targets, instructions after terminators
     let mut leaders: Vec<usize> = vec![0];
@@ -865,13 +890,14 @@ fn lower_fn_full(
         local_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
         dyn_shapes: module.shapes.clone(),
-        obj_kinds: seed_kinds.clone(),
+        obj_kinds: seeds.seed_kinds.clone(),
         call_sites: Vec::new(),
-        probe_obj: probe,
+        probe_obj: seeds.probe,
         probe_used: false,
         return_kinds: Vec::new(),
-        call_ret_kinds: call_ret_kinds.clone(),
-        own_ret_kind,
+        call_ret_kinds: seeds.call_ret_kinds.clone(),
+        own_ret_kind: seeds.own_ret_kind,
+        callee_param_kinds: seeds.callee_param_kinds.clone(),
         phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
@@ -886,7 +912,7 @@ fn lower_fn_full(
     for (i, _) in f.params.iter().enumerate() {
         lo.store_local(i as u32, i as u32);
     }
-    for (i, k) in param_kinds.iter().enumerate() {
+    for (i, k) in seeds.param_kinds.iter().enumerate() {
         if *k != Kind::Num {
             lo.local_kinds.insert(i as u32, *k);
         }
@@ -1843,12 +1869,55 @@ fn lower_fn_full(
                         argvk.push(lo.pop_k()?);
                     }
                     argvk.reverse();
-                    lo.call_sites
-                        .push((*func, argvk.iter().map(|(_, k)| *k).collect()));
+                    // Inference mapping (Batch EI): ArrIdx(Obj)
+                    // counts as Obj{shape} at call sites.
+                    let site_kinds: Vec<Kind> = argvk
+                        .iter()
+                        .map(|(v, k)| {
+                            if *k == Kind::ArrIdx
+                                && let Some((_, _, ek)) = lo.idx_results.get(v)
+                                && matches!(ek, Kind::Obj { .. })
+                            {
+                                *ek
+                            } else {
+                                *k
+                            }
+                        })
+                        .collect();
+                    lo.call_sites.push((*func, site_kinds));
                     let mut argv = Vec::new();
-                    for (a, ka) in argvk {
+                    for (pos, (a, ka)) in argvk.into_iter().enumerate() {
                         if ka == Kind::ArrIdx {
-                            argv.push(lo.materialize_arridx(a, &f.name)?);
+                            let (_, elem_slot, ek) = *lo
+                                .idx_results
+                                .get(&a)
+                                .ok_or("D1 internal: ArrIdx without slots")?;
+                            if matches!(ek, Kind::Obj { .. }) {
+                                // Obj call-arg bridge: pass the elem
+                                // pointer when the callee param
+                                // inferred Obj (probe mode: pass A
+                                // only, results discarded). OOB passes
+                                // 0 bits; callee FieldGet GUARD traps.
+                                let param_obj = lo
+                                    .callee_param_kinds
+                                    .get(func)
+                                    .and_then(|ks| ks.get(pos))
+                                    .map(|k| matches!(k, Kind::Obj { .. }))
+                                    .unwrap_or(false);
+                                if param_obj {
+                                    argv.push(lo.load_local_typed(elem_slot, LTy::Ptr));
+                                } else if lo.probe_obj {
+                                    lo.probe_used = true;
+                                    argv.push(lo.load_local_typed(elem_slot, LTy::Ptr));
+                                } else {
+                                    return Err(format!(
+                                        "D1 v0: object checked-get as call argument unsupported in {}",
+                                        f.name
+                                    ));
+                                }
+                            } else {
+                                argv.push(lo.materialize_arridx(a, &f.name)?);
+                            }
                         } else {
                             lo.no_str("call argument", ka)?;
                             argv.push(a);
@@ -2108,6 +2177,48 @@ fn lower_fn_full(
                 }
                 ByteInst::FieldGet(name) => {
                     let (obj, kobj) = lo.pop_k()?;
+                    if kobj == Kind::ArrIdx {
+                        // Chained field access a[i].x (Batch EI):
+                        // GUARD(aux=3) on the element pointer traps
+                        // (RefVm Err / host exit) when OOB (elem bits
+                        // are 0.0), matching D0's fatal field-access
+                        // error within D1-supported programs.
+                        let (flag_slot, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&obj)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let Kind::Obj { shape } = ek else {
+                            return Err(format!(
+                                "D1 v0: field access on checked-get kind {ek:?} unsupported in {}",
+                                f.name
+                            ));
+                        };
+                        let _ = flag_slot;
+                        let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                        let guarded = lo.fresh(op::GUARD, LTy::Ptr, elem_p, 0, 0, 0, 3);
+                        let names = lo
+                            .dyn_shapes
+                            .get(shape as usize)
+                            .ok_or("D1 internal: FieldGet bad shape")?;
+                        let Some(slot) = names.iter().position(|n| n == name) else {
+                            return Err(format!(
+                                "D1 v0: field {name} not in static shape {shape} in {}",
+                                f.name
+                            ));
+                        };
+                        let fk = lo
+                            .obj_kinds
+                            .get(&shape)
+                            .and_then(|ks| ks.get(slot).copied())
+                            .ok_or("D1 internal: FieldGet without recorded kinds")?;
+                        let ty = match fk {
+                            Kind::Num | Kind::Bool => LTy::F64,
+                            _ => LTy::Ptr,
+                        };
+                        let v = lo.fresh(op::LOAD_SLOT, ty, guarded, 0, 0, 0, slot as u32);
+                        lo.push_k(v, fk);
+                        continue;
+                    }
                     if kobj == Kind::Num && lo.probe_obj {
                         lo.probe_used = true;
                         let v = lo.alloc();
@@ -2925,14 +3036,14 @@ fn lower_fn_full(
         LirFunction {
             name: f.name.clone(),
             params: (0..f.params.len())
-                .map(|i| match param_kinds.get(i) {
+                .map(|i| match seeds.param_kinds.get(i) {
                     Some(Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }) => {
                         LTy::Ptr
                     }
                     _ => LTy::F64,
                 })
                 .collect(),
-            ret: if matches!(own_ret_kind, Kind::Obj { .. }) {
+            ret: if matches!(seeds.own_ret_kind, Kind::Obj { .. }) {
                 LTy::Ptr
             } else {
                 LTy::F64
@@ -5575,12 +5686,15 @@ mod tests {
         // Arrays of static-shape objects (Leaf::Obj, Batch EH):
         // whole-element uses work (typeof, identity, helper
         // params); chained field access a[0].x Errs explicitly.
-        let src = "function f() { const a = [{x: 41}, {x: 1}]; console.log(typeof a[0]); console.log(a[0] === a[0]); console.log(a[1] === a[0]); console.log(a[0] === null); }\n";
+        let src = "function getx(o) { return o.x; }\nfunction f() { const a = [{x: 41}, {x: 1}]; console.log(typeof a[0]); console.log(a[0] === a[0]); console.log(getx(a[0])); console.log(a[1] === a[0]); console.log(a[0] === null); console.log(a[0].x); }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("f", &[]).unwrap();
-        assert_eq!(d0.output, vec!["object", "true", "false", "false"]);
+        assert_eq!(
+            d0.output,
+            vec!["object", "true", "41", "false", "false", "41"]
+        );
         let lir = lower_dyn_to_lir(&dynm).unwrap();
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
@@ -5592,13 +5706,15 @@ mod tests {
         tsn_cg_clif::host::stop_capture();
         assert_eq!(
             captured.lock().unwrap().as_str(),
-            "object\ntrue\nfalse\nfalse\n"
+            "object\ntrue\n41\nfalse\nfalse\n41\n"
         );
-        // Chained field access on a checked get: explicit Err.
-        let out = tsn_syntax::parse_source("function f() { const a = [{x: 1}]; return a[0].x; }\n");
+        // Chained field access on a checked get of a NON-object
+        // element: explicit Err (Obj elems trap via GUARD at
+        // runtime when OOB — CLI probe, Batch EI).
+        let out = tsn_syntax::parse_source("function f() { const a = [1]; return a[0].x; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let e = lower_dyn_to_lir(&dynm).unwrap_err();
-        assert!(e.contains("field access on kind ArrIdx"), "got: {e}");
+        assert!(e.contains("field access on checked-get kind"), "got: {e}");
     }
 
     #[test]
