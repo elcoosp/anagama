@@ -116,6 +116,8 @@ pub struct DynFn {
     pub locals: Vec<String>,
     /// Parallel to locals: true = boxed cell local (live capture).
     pub cell_locals: Vec<bool>,
+    /// Index of the rest parameter in locals, if any.
+    pub rest_index: Option<usize>,
     pub code: Vec<ByteInst>,
 }
 
@@ -214,6 +216,7 @@ impl Lower {
         &mut self,
         params: &[String],
         body: &[Stmt],
+        rest: Option<usize>,
         self_name: Option<&str>,
     ) -> Vec<String> {
         let captures = free_vars(body, params, &self.fn_index);
@@ -258,6 +261,7 @@ impl Lower {
                 .iter()
                 .map(|n| sub.cell_names.contains(n))
                 .collect(),
+            rest_index: rest,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -489,8 +493,8 @@ impl Lower {
                     len: es.len() as u32,
                 });
             }
-            Expr::FnExpr { params, body } => {
-                self.closure_expr(params, body, None);
+            Expr::FnExpr { params, body, rest } => {
+                self.closure_expr(params, body, *rest, None);
             }
             Expr::TypeCast(inner, _) => self.expr(inner),
             Expr::Ternary(c, a, b) => {
@@ -552,8 +556,14 @@ impl Lower {
         // FnDecl before any other statement in this list.
         let mut hoisted: Vec<(String, u32, Vec<String>)> = Vec::new();
         for s in ss {
-            if let StmtKind::FnDecl { name, params, body } = &s.kind {
-                let captures = self.closure_expr(params, body, Some(name));
+            if let StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest,
+            } = &s.kind
+            {
+                let captures = self.closure_expr(params, body, *rest, Some(name));
                 let i = self.local(name);
                 self.emit(ByteInst::StoreLocal(i));
                 hoisted.push((name.clone(), i, captures));
@@ -589,8 +599,14 @@ impl Lower {
                 // that bypass stmts() (e.g. a labeled FnDecl body):
                 // a fresh closure store at the declaration point is
                 // semantically harmless (same template shape).
-                if let StmtKind::FnDecl { name, params, body } = &s.kind {
-                    let captures = self.closure_expr(params, body, Some(name));
+                if let StmtKind::FnDecl {
+                    name,
+                    params,
+                    body,
+                    rest,
+                } = &s.kind
+                {
+                    let captures = self.closure_expr(params, body, *rest, Some(name));
                     let i = self.local(name);
                     self.emit(ByteInst::StoreLocal(i));
                     if let Some(cap) = captures.iter().position(|c| c == name) {
@@ -922,6 +938,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
     let mut lower_one = |name: &str,
                          params: Vec<String>,
+                         rest_index: Option<usize>,
                          body: &[Stmt],
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
@@ -948,7 +965,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         lo.emit(ByteInst::Return);
         DynFn {
             name: name.to_string(),
-            params,
+            params: params.clone(),
+            rest_index,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -960,10 +978,10 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     };
     for f in &module.functions {
         let params: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
-        functions.push(lower_one(&f.name, params, &f.body, &fn_index));
+        functions.push(lower_one(&f.name, params, f.rest, &f.body, &fn_index));
     }
     if !module.toplevel.is_empty() {
-        functions.push(lower_one("main", vec![], &module.toplevel, &fn_index));
+        functions.push(lower_one("main", vec![], None, &module.toplevel, &fn_index));
     }
     // Closure templates reserve indices starting at fn_index.len() (the
     // position right after the named functions + main); append them in
@@ -1045,7 +1063,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(b, bound, free, fn_index);
                 walk_expr(c, bound, free, fn_index);
             }
-            Expr::FnExpr { params, body } => {
+            Expr::FnExpr { params, body, .. } => {
                 let inner = free_vars(body, params, fn_index);
                 for n in inner {
                     use_name(&n, bound, free, fn_index);
@@ -1068,7 +1086,9 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                         bound.push(name.clone());
                     }
                 }
-                StmtKind::FnDecl { name, params, body } => {
+                StmtKind::FnDecl {
+                    name, params, body, ..
+                } => {
                     // Params bound inside; the decl name itself is
                     // NOT bound for the body walk, so recursion reads
                     // it as a capture (snapshot semantics record the
@@ -1146,7 +1166,7 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
     }
     fn walk_expr(e: &Expr, acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
         match e {
-            Expr::FnExpr { params, body } => {
+            Expr::FnExpr { params, body, .. } => {
                 let f = free_vars(body, params, fn_index);
                 add(acc, &f);
             }
@@ -1661,26 +1681,35 @@ impl<'m> DynVm<'m> {
                 locals[i] = a.clone();
             }
         }
-        self.exec_prepared(f, locals, args.len())
+        self.exec_prepared(f, locals, args)
     }
 
     fn exec_prepared(
         &mut self,
         f: &DynFn,
         mut locals: Vec<Value>,
-        nargs: usize,
+        argv: &[Value],
     ) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Void);
         }
         // `arguments` binding (unless a parameter occupies the
-        // name): first nargs slots are the call arguments.
+        // name): the full argv slice, extras included.
         if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
             && pos >= f.params.len()
         {
-            let n = nargs.min(locals.len());
-            let arr: Vec<Value> = locals[..n].to_vec();
-            locals[pos] = Value::Arr(Rc::new(RefCell::new(arr)));
+            locals[pos] = Value::Arr(Rc::new(RefCell::new(argv.to_vec())));
+        }
+        // Rest parameter: trailing argv as an array.
+        if let Some(ri) = f.rest_index
+            && ri < locals.len()
+        {
+            let tail: Vec<Value> = if ri < argv.len() {
+                argv[ri..].to_vec()
+            } else {
+                Vec::new()
+            };
+            locals[ri] = Value::Arr(Rc::new(RefCell::new(tail)));
         }
         // Box cell locals (skip slots that already carry a shared cell).
         for (i, is_cell) in f.cell_locals.iter().enumerate() {
@@ -1883,13 +1912,20 @@ impl<'m> DynVm<'m> {
                         .get(cl.func as usize)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
-                    let mut locals2: Vec<Value> = argv.clone();
-                    locals2.extend(cl.captures.borrow().iter().cloned());
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+                        locals2[i] = a.clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
                     if self.depth > 4096 {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, argv.len());
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
                     self.depth -= 1;
                     match r {
                         Ok(v) => stack.push(v),
@@ -2086,13 +2122,20 @@ impl<'m> DynVm<'m> {
                                     format!("D0 closure func index {} out of range", cl.func)
                                 })?
                                 .clone();
-                            let mut locals2: Vec<Value> = argv.clone();
-                            locals2.extend(cl.captures.borrow().iter().cloned());
+                            let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                            for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+                                locals2[i] = a.clone();
+                            }
+                            for (k, c) in cl.captures.borrow().iter().enumerate() {
+                                if tmpl.params.len() + k < locals2.len() {
+                                    locals2[tmpl.params.len() + k] = c.clone();
+                                }
+                            }
                             if self.depth > 4096 {
                                 return Err("D0 call depth exceeded".into());
                             }
                             self.depth += 1;
-                            let r = self.exec_prepared(&tmpl, locals2, argv.len());
+                            let r = self.exec_prepared(&tmpl, locals2, &argv);
                             self.depth -= 1;
                             match r {
                                 Ok(v) => stack.push(v),
@@ -2155,13 +2198,20 @@ impl<'m> DynVm<'m> {
                                     format!("D0 closure func index {} out of range", cl.func)
                                 })?
                                 .clone();
-                            let mut locals2: Vec<Value> = argv.clone();
-                            locals2.extend(cl.captures.borrow().iter().cloned());
+                            let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                            for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+                                locals2[i] = a.clone();
+                            }
+                            for (k, c) in cl.captures.borrow().iter().enumerate() {
+                                if tmpl.params.len() + k < locals2.len() {
+                                    locals2[tmpl.params.len() + k] = c.clone();
+                                }
+                            }
                             if self.depth > 4096 {
                                 return Err("D0 call depth exceeded".into());
                             }
                             self.depth += 1;
-                            let r = self.exec_prepared(&tmpl, locals2, argv.len());
+                            let r = self.exec_prepared(&tmpl, locals2, &argv);
                             self.depth -= 1;
                             match r {
                                 Ok(v) => stack.push(v),
@@ -2275,6 +2325,7 @@ mod tests {
                 params: vec![],
                 locals: vec![],
                 cell_locals: vec![],
+                rest_index: None,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             shapes: vec![],
@@ -2289,6 +2340,7 @@ mod tests {
                 params: vec!["x".into()],
                 locals: vec!["x".into()],
                 cell_locals: vec![],
+                rest_index: None,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -2308,6 +2360,7 @@ mod tests {
                 params: vec!["x".into()],
                 locals: vec!["x".into()],
                 cell_locals: vec![],
+                rest_index: None,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             shapes: vec![],

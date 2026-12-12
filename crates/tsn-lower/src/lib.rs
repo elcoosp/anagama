@@ -1134,6 +1134,11 @@ pub fn lower_module(
     // falling back per-function to explicit syntax annotations when absent.
     let mut sigs: BTreeMap<String, (Vec<Ty>, Ty)> = BTreeMap::new();
     for f in &syntax.functions {
+        if f.rest.is_some() {
+            return Err(vec![
+                "rest parameters unsupported in sealed tier (D0 only)".to_string(),
+            ]);
+        }
         let (ptys, ret) = match resolved.functions.get(&f.name) {
             Some(sig) => {
                 let ptys: Vec<Ty> = sig

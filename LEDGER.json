@@ -1460,6 +1460,24 @@
       "value": "for-init shadowed self-reference Errs at D0 runtime (TDZ class, Node ReferenceError)",
       "unit": "bool",
       "source": "test:arguments_tier_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "rest_params_d0",
+      "value": "rest parameters in D0 (top-level, nested, arrow via shared fn_param_names): trailing argv materialized as array at frame setup (DynFn.rest_index); sealed tier explicit Err; jsemit round-trips ...rest",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-rest-params"
+    },
+    {
+      "name": "frame_layout_argv",
+      "value": "call frames rebuilt properly sized (params padded, captures at params offset) at all 3 closure call sites; exec_prepared fills arguments/rest from true argv slice \u2014 extras beyond locals vec preserved",
+      "unit": "bool",
+      "source": "tests: d0-arguments-extras + d0-closure-arguments (test262)"
+    },
+    {
+      "name": "arguments_unmapped",
+      "value": "arguments is an unmapped snapshot (module/strict semantics): arguments[0]=99 does not write param a \u2014 matches Node .mjs",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-unmapped"
     }
   ],
   "perf": {

@@ -65,12 +65,27 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ternary(c, a, b) => {
             format!("({} ? {} : {})", emit_expr(c), emit_expr(a), emit_expr(b))
         }
-        Expr::FnExpr { params, body } => {
+        Expr::FnExpr { params, body, rest } => {
             let mut inner = String::new();
             emit_stmts(body, 1, &mut inner);
-            format!("({}) => {{\n{inner}  }}", params.join(", "))
+            format!("({}) => {{\n{inner}  }}", param_list(params, *rest))
         }
     }
+}
+
+fn param_list(params: &[String], rest: Option<usize>) -> String {
+    let parts: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if rest == Some(i) {
+                format!("...{p}")
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    parts.join(", ")
 }
 
 pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
@@ -138,8 +153,16 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 emit_stmts(body, indent + 1, out);
                 out.push_str(&format!("{pad}}}\n"));
             }
-            StmtKind::FnDecl { name, params, body } => {
-                out.push_str(&format!("{pad}function {name}({}) {{\n", params.join(", ")));
+            StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest,
+            } => {
+                out.push_str(&format!(
+                    "{pad}function {name}({}) {{\n",
+                    param_list(params, *rest)
+                ));
                 emit_stmts(body, indent + 1, out);
                 out.push_str(&format!("{pad}}}\n"));
             }
@@ -225,7 +248,11 @@ pub fn emit_module(m: &SyntaxModule) -> String {
             out.push_str("export ");
         }
         let params: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
-        out.push_str(&format!("function {}({}) {{\n", f.name, params.join(", ")));
+        out.push_str(&format!(
+            "function {}({}) {{\n",
+            f.name,
+            param_list(&params, f.rest)
+        ));
         emit_stmts(&f.body, 1, &mut out);
         out.push_str("}\n");
     }

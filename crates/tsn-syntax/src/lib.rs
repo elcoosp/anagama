@@ -102,6 +102,7 @@ pub enum Expr {
     FnExpr {
         params: Vec<String>,
         body: Vec<Stmt>,
+        rest: Option<usize>,
     },
 }
 
@@ -158,6 +159,7 @@ pub enum StmtKind {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        rest: Option<usize>,
     },
     LabeledContinue(String),
     Throw(Expr),
@@ -179,6 +181,8 @@ pub struct FunctionDecl {
     pub node_id: u32,
     pub name: String,
     pub params: Vec<(String, Option<TyExpr>)>,
+    /// Index of the rest parameter in params, if any.
+    pub rest: Option<usize>,
     pub ret: Option<TyExpr>,
     pub body: Vec<Stmt>,
     pub exported: bool,
@@ -470,6 +474,22 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
             .map(|a| convert_ty(ctx, &a.type_annotation));
         params.push((pname, ty));
     }
+    let mut rest = None;
+    if let Some(r) = &f.params.rest {
+        let rname = match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err("unsupported rest parameter pattern");
+                "exparam".into()
+            }
+        };
+        let rty = r
+            .type_annotation
+            .as_ref()
+            .map(|a| convert_ty(ctx, &a.type_annotation));
+        rest = Some(params.len());
+        params.push((rname, rty));
+    }
     let ret = f
         .return_type
         .as_ref()
@@ -492,6 +512,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         node_id,
         name,
         params,
+        rest,
         ret,
         body,
         exported: false,
@@ -1002,7 +1023,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             }
             let name = ctx.declare(&name);
             ctx.push_scope();
-            let params = fn_param_names(ctx, &f.params);
+            let (params, rest) = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
                     .statements
@@ -1012,7 +1033,12 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 None => Vec::new(),
             };
             ctx.pop_scope();
-            StmtKind::FnDecl { name, params, body }
+            StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest,
+            }
         }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
             label: l.label.name.to_string(),
@@ -1248,7 +1274,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 return None;
             }
             ctx.push_scope();
-            let params = fn_param_names(ctx, &f.params);
+            let (params, rest) = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
                     .statements
@@ -1258,7 +1284,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 None => Vec::new(),
             };
             ctx.pop_scope();
-            Some(Expr::FnExpr { params, body })
+            Some(Expr::FnExpr { params, body, rest })
         }
         Expression::ArrowFunctionExpression(a) => {
             if a.r#async {
@@ -1266,7 +1292,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 return None;
             }
             ctx.push_scope();
-            let params = fn_param_names(ctx, &a.params);
+            let (params, rest) = fn_param_names(ctx, &a.params);
             let body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => b
                     .statements
@@ -1282,7 +1308,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 },
             };
             ctx.pop_scope();
-            Some(Expr::FnExpr { params, body })
+            Some(Expr::FnExpr { params, body, rest })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
         other => {
@@ -1334,7 +1360,10 @@ pub(crate) fn convert_array_element(
     }
 }
 
-pub(crate) fn fn_param_names(ctx: &mut Ctx, params: &FormalParameters<'_>) -> Vec<String> {
+pub(crate) fn fn_param_names(
+    ctx: &mut Ctx,
+    params: &FormalParameters<'_>,
+) -> (Vec<String>, Option<usize>) {
     let mut out = Vec::new();
     for p in &params.items {
         match &p.pattern {
@@ -1345,7 +1374,19 @@ pub(crate) fn fn_param_names(ctx: &mut Ctx, params: &FormalParameters<'_>) -> Ve
             }
         }
     }
-    out
+    let mut rest = None;
+    if let Some(r) = &params.rest {
+        let name = match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err("unsupported rest parameter pattern");
+                "exparam".into()
+            }
+        };
+        rest = Some(out.len());
+        out.push(name);
+    }
+    (out, rest)
 }
 
 pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Option<Expr> {

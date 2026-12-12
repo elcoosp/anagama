@@ -515,6 +515,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  function inner(a) { return arguments.length + arguments[2]; }\n  return inner(1, 2, 3);\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-rest-params",
+        "function f(a, ...rest) { return a + rest.length + rest[0] + rest[1]; }\nconsole.log(f(10, 20, 30));\nfunction h(...rest) { return rest.length; }\nconsole.log(h());\nfunction outer() {\n  function g(...xs) { return xs.length; }\n  return g(1, 2, 3, 4);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-arguments-extras",
+        "function f(a) { return arguments.length; }\nconsole.log(f(1, 2, 3, 4, 5));\n",
+    ),
+    (
+        "d0-arguments-unmapped",
+        "function f(a) { arguments[0] = 99; return a; }\nconsole.log(f(1));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
