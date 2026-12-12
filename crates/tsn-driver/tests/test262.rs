@@ -531,6 +531,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer(...xs) {\n  function get() { return xs[1]; }\n  return get();\n}\nconsole.log(outer(10, 20, 30));\n",
     ),
     (
+        "d0-spread-call",
+        "function add3(a, b, c) { return a + b + c; }\nconsole.log(add3(...[1, 2, 3]));\nconsole.log(add3(0, ...[4, 5]));\n",
+    ),
+    (
+        "d0-default-params",
+        "function f(x = 10, y = x + 1) { return x + y; }\nconsole.log(f());\nconsole.log(f(1));\nconsole.log(f(1, 2));\nconsole.log(f(undefined, 5));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

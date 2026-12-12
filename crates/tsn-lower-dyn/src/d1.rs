@@ -4041,6 +4041,25 @@ mod tests {
     }
 
     #[test]
+    fn arguments_callee_errs() {
+        // Strict-mode poisoned accessor: arguments.callee on the
+        // snapshot array is not a field read we honor — FieldGet on
+        // Arr Errs in D0 (Node .mjs throws TypeError; error class
+        // matches, pinned here).
+        let src = "function f() { return arguments.callee; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err());
+        // Default params are D0-only: D1 lowering Errs on the
+        // JumpIfUndefined prologue bytecode.
+        let src = "function f(x = 10) { return x; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

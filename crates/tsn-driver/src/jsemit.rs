@@ -65,21 +65,31 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ternary(c, a, b) => {
             format!("({} ? {} : {})", emit_expr(c), emit_expr(a), emit_expr(b))
         }
-        Expr::FnExpr { params, body, rest } => {
+        Expr::FnExpr {
+            params,
+            body,
+            rest,
+            defaults,
+        } => {
             let mut inner = String::new();
             emit_stmts(body, 1, &mut inner);
-            format!("({}) => {{\n{inner}  }}", param_list(params, *rest))
+            format!(
+                "({}) => {{\n{inner}  }}",
+                param_list(params, *rest, defaults)
+            )
         }
     }
 }
 
-fn param_list(params: &[String], rest: Option<usize>) -> String {
+fn param_list(params: &[String], rest: Option<usize>, defaults: &[Option<Expr>]) -> String {
     let parts: Vec<String> = params
         .iter()
         .enumerate()
         .map(|(i, p)| {
             if rest == Some(i) {
                 format!("...{p}")
+            } else if let Some(Some(d)) = defaults.get(i) {
+                format!("{} = {}", p, emit_expr(d))
             } else {
                 p.clone()
             }
@@ -158,10 +168,11 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 params,
                 body,
                 rest,
+                defaults,
             } => {
                 out.push_str(&format!(
                     "{pad}function {name}({}) {{\n",
-                    param_list(params, *rest)
+                    param_list(params, *rest, defaults)
                 ));
                 emit_stmts(body, indent + 1, out);
                 out.push_str(&format!("{pad}}}\n"));
@@ -251,7 +262,7 @@ pub fn emit_module(m: &SyntaxModule) -> String {
         out.push_str(&format!(
             "function {}({}) {{\n",
             f.name,
-            param_list(&params, f.rest)
+            param_list(&params, f.rest, &f.defaults)
         ));
         emit_stmts(&f.body, 1, &mut out);
         out.push_str("}\n");

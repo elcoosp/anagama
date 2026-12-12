@@ -103,6 +103,7 @@ pub enum Expr {
         params: Vec<String>,
         body: Vec<Stmt>,
         rest: Option<usize>,
+        defaults: Vec<Option<Expr>>,
     },
 }
 
@@ -160,6 +161,7 @@ pub enum StmtKind {
         params: Vec<String>,
         body: Vec<Stmt>,
         rest: Option<usize>,
+        defaults: Vec<Option<Expr>>,
     },
     LabeledContinue(String),
     Throw(Expr),
@@ -183,6 +185,8 @@ pub struct FunctionDecl {
     pub params: Vec<(String, Option<TyExpr>)>,
     /// Index of the rest parameter in params, if any.
     pub rest: Option<usize>,
+    /// Per-param default expressions (parallel to params).
+    pub defaults: Vec<Option<Expr>>,
     pub ret: Option<TyExpr>,
     pub body: Vec<Stmt>,
     pub exported: bool,
@@ -460,6 +464,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     ctx.declare(&name);
     ctx.push_scope();
     let mut params = Vec::new();
+    let mut defaults: Vec<Option<Expr>> = Vec::new();
     for p in &f.params.items {
         let pname = match &p.pattern {
             BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
@@ -472,6 +477,11 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
             .type_annotation
             .as_ref()
             .map(|a| convert_ty(ctx, &a.type_annotation));
+        let dflt = match &p.initializer {
+            Some(e) => convert_expr(ctx, e),
+            None => None,
+        };
+        defaults.push(dflt);
         params.push((pname, ty));
     }
     let mut rest = None;
@@ -488,6 +498,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
             .as_ref()
             .map(|a| convert_ty(ctx, &a.type_annotation));
         rest = Some(params.len());
+        defaults.push(None);
         params.push((rname, rty));
     }
     let ret = f
@@ -513,6 +524,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         name,
         params,
         rest,
+        defaults,
         ret,
         body,
         exported: false,
@@ -1023,7 +1035,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             }
             let name = ctx.declare(&name);
             ctx.push_scope();
-            let (params, rest) = fn_param_names(ctx, &f.params);
+            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
                     .statements
@@ -1038,6 +1050,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 params,
                 body,
                 rest,
+                defaults,
             }
         }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
@@ -1204,10 +1217,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::CallExpression(c) => {
             let callee = convert_expr(ctx, &c.callee)?;
-            let mut args = Vec::new();
-            for a in &c.arguments {
-                args.push(convert_argument(ctx, a)?);
-            }
+            let args = convert_call_args(ctx, &c.arguments)?;
             Some(Expr::Call(Box::new(callee), args))
         }
         Expression::StaticMemberExpression(m) => {
@@ -1274,7 +1284,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 return None;
             }
             ctx.push_scope();
-            let (params, rest) = fn_param_names(ctx, &f.params);
+            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
             let body = match &f.body {
                 Some(b) => b
                     .statements
@@ -1284,7 +1294,12 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 None => Vec::new(),
             };
             ctx.pop_scope();
-            Some(Expr::FnExpr { params, body, rest })
+            Some(Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+            })
         }
         Expression::ArrowFunctionExpression(a) => {
             if a.r#async {
@@ -1292,7 +1307,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 return None;
             }
             ctx.push_scope();
-            let (params, rest) = fn_param_names(ctx, &a.params);
+            let (params, rest, defaults) = fn_param_names(ctx, &a.params);
             let body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => b
                     .statements
@@ -1308,7 +1323,12 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 },
             };
             ctx.pop_scope();
-            Some(Expr::FnExpr { params, body, rest })
+            Some(Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+            })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
         other => {
@@ -1318,24 +1338,28 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     }
 }
 
-pub(crate) fn convert_argument(ctx: &mut Ctx, a: &Argument<'_>) -> Option<Expr> {
-    // Batch AY: delegate to convert_expr (full expression subset)
-    // instead of the former hand-rolled sub-subset, which silently
-    // lagged behind (ternary/object/array/call args all Err'd).
-    match a {
-        Argument::SpreadElement(_) => {
-            ctx.err("spread call unsupported");
-            None
-        }
-        other => match other.as_expression() {
-            Some(e) => convert_expr(ctx, e),
-            None => {
-                ctx.err("unsupported argument");
-                None
+fn convert_call_args(ctx: &mut Ctx, args: &[Argument<'_>]) -> Option<Vec<Expr>> {
+    let mut out = Vec::new();
+    for a in args {
+        match a {
+            Argument::SpreadElement(s) => {
+                // Static spread only: f(...[1, 2]) expands inline.
+                // Dynamic spreads (unknown length here) stay explicit
+                // errors — a runtime variadic call op is future work.
+                match convert_expr(ctx, &s.argument)? {
+                    Expr::ArrayLit(elems) => out.extend(elems),
+                    _ => {
+                        ctx.err("spread of non-array-literal unsupported in subset");
+                        return None;
+                    }
+                }
             }
-        },
+            other => out.push(convert_expr(ctx, other.as_expression()?)?),
+        }
     }
+    Some(out)
 }
+
 pub(crate) fn convert_array_element(
     ctx: &mut Ctx,
     el: &ArrayExpressionElement<'_>,
@@ -1363,8 +1387,9 @@ pub(crate) fn convert_array_element(
 pub(crate) fn fn_param_names(
     ctx: &mut Ctx,
     params: &FormalParameters<'_>,
-) -> (Vec<String>, Option<usize>) {
+) -> (Vec<String>, Option<usize>, Vec<Option<Expr>>) {
     let mut out = Vec::new();
+    let mut defaults: Vec<Option<Expr>> = Vec::new();
     for p in &params.items {
         match &p.pattern {
             BindingPattern::BindingIdentifier(id) => out.push(ctx.declare(&id.name)),
@@ -1373,6 +1398,11 @@ pub(crate) fn fn_param_names(
                 out.push("exparam".into());
             }
         }
+        let d = match &p.initializer {
+            Some(e) => convert_expr(ctx, e),
+            None => None,
+        };
+        defaults.push(d);
     }
     let mut rest = None;
     if let Some(r) = &params.rest {
@@ -1385,8 +1415,9 @@ pub(crate) fn fn_param_names(
         };
         rest = Some(out.len());
         out.push(name);
+        defaults.push(None);
     }
-    (out, rest)
+    (out, rest, defaults)
 }
 
 pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Option<Expr> {
@@ -1405,10 +1436,7 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
         )),
         ArrowFunctionBody::CallExpression(c) => {
             let callee = convert_expr(ctx, &c.callee)?;
-            let mut args = Vec::new();
-            for a in &c.arguments {
-                args.push(convert_argument(ctx, a)?);
-            }
+            let args = convert_call_args(ctx, &c.arguments)?;
             Some(Expr::Call(Box::new(callee), args))
         }
         ArrowFunctionBody::StaticMemberExpression(m) => Some(Expr::Member(

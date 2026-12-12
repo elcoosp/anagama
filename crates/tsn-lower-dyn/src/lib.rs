@@ -63,6 +63,8 @@ pub enum ByteInst {
     IntToStr,
     /// JS ToString(x) via Value::to_display (the `String()` builtin).
     ToString,
+    /// Jump if popped value is undefined (Void) — default-param prologue.
+    JumpIfUndefined(u32),
     /// Push the cell itself (for closure capture of a cell local).
     LoadCell(u32),
     /// Replace locals[i] with a fresh cell (per-iteration loop-body
@@ -212,11 +214,29 @@ impl Lower {
             }
         }
     }
+    /// Default-parameter prologue: for each param with a default,
+    /// if the slot is still undefined, evaluate and store.
+    fn emit_defaults(&mut self, defaults: &[Option<Expr>]) {
+        for (i, d) in defaults.iter().enumerate() {
+            if let Some(e) = d {
+                self.emit(ByteInst::LoadLocal(i as u32));
+                let jf = self.emit(ByteInst::JumpIfUndefined(u32::MAX));
+                let j = self.emit(ByteInst::Jump(u32::MAX));
+                let def_start = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfUndefined(def_start);
+                self.expr(e);
+                self.emit(ByteInst::StoreLocal(i as u32));
+                let end = self.code.len() as u32;
+                self.code[j] = ByteInst::Jump(end);
+            }
+        }
+    }
     fn closure_expr(
         &mut self,
         params: &[String],
         body: &[Stmt],
         rest: Option<usize>,
+        defaults: &[Option<Expr>],
         self_name: Option<&str>,
     ) -> Vec<String> {
         let captures = free_vars(body, params, &self.fn_index);
@@ -247,6 +267,7 @@ impl Lower {
             errors: Vec::new(),
             try_depth: 0,
         };
+        sub.emit_defaults(defaults);
         sub.stmts(body);
         sub.emit(ByteInst::ConstVoid);
         sub.emit(ByteInst::Return);
@@ -493,8 +514,13 @@ impl Lower {
                     len: es.len() as u32,
                 });
             }
-            Expr::FnExpr { params, body, rest } => {
-                self.closure_expr(params, body, *rest, None);
+            Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+            } => {
+                self.closure_expr(params, body, *rest, defaults, None);
             }
             Expr::TypeCast(inner, _) => self.expr(inner),
             Expr::Ternary(c, a, b) => {
@@ -561,9 +587,10 @@ impl Lower {
                 params,
                 body,
                 rest,
+                defaults,
             } = &s.kind
             {
-                let captures = self.closure_expr(params, body, *rest, Some(name));
+                let captures = self.closure_expr(params, body, *rest, defaults, Some(name));
                 let i = self.local(name);
                 self.emit(ByteInst::StoreLocal(i));
                 hoisted.push((name.clone(), i, captures));
@@ -604,9 +631,10 @@ impl Lower {
                     params,
                     body,
                     rest,
+                    defaults,
                 } = &s.kind
                 {
-                    let captures = self.closure_expr(params, body, *rest, Some(name));
+                    let captures = self.closure_expr(params, body, *rest, defaults, Some(name));
                     let i = self.local(name);
                     self.emit(ByteInst::StoreLocal(i));
                     if let Some(cap) = captures.iter().position(|c| c == name) {
@@ -939,6 +967,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let mut lower_one = |name: &str,
                          params: Vec<String>,
                          rest_index: Option<usize>,
+                         defaults: Vec<Option<Expr>>,
                          body: &[Stmt],
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
@@ -958,6 +987,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             errors: Vec::new(),
             try_depth: 0,
         };
+        lo.emit_defaults(&defaults);
         lo.stmts(body);
         all_shapes = lo.shapes.clone();
         errors.extend(lo.errors.iter().cloned());
@@ -978,10 +1008,24 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     };
     for f in &module.functions {
         let params: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
-        functions.push(lower_one(&f.name, params, f.rest, &f.body, &fn_index));
+        functions.push(lower_one(
+            &f.name,
+            params,
+            f.rest,
+            f.defaults.clone(),
+            &f.body,
+            &fn_index,
+        ));
     }
     if !module.toplevel.is_empty() {
-        functions.push(lower_one("main", vec![], None, &module.toplevel, &fn_index));
+        functions.push(lower_one(
+            "main",
+            vec![],
+            None,
+            vec![],
+            &module.toplevel,
+            &fn_index,
+        ));
     }
     // Closure templates reserve indices starting at fn_index.len() (the
     // position right after the named functions + main); append them in
@@ -1748,6 +1792,12 @@ impl<'m> DynVm<'m> {
                         v
                     };
                     stack.push(v);
+                }
+                ByteInst::JumpIfUndefined(target) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(v, Value::Void) {
+                        pc = target as usize;
+                    }
                 }
                 ByteInst::LoadCell(i) => {
                     let v = locals

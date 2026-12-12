@@ -1139,6 +1139,11 @@ pub fn lower_module(
                 "rest parameters unsupported in sealed tier (D0 only)".to_string(),
             ]);
         }
+        if f.defaults.iter().any(|d| d.is_some()) {
+            return Err(vec![
+                "default parameters unsupported in sealed tier (D0 only)".to_string(),
+            ]);
+        }
         let (ptys, ret) = match resolved.functions.get(&f.name) {
             Some(sig) => {
                 let ptys: Vec<Ty> = sig

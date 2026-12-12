@@ -1496,6 +1496,24 @@
       "value": "all exec_prepared callers (exec + 3 closure sites) use argv-slice fills; no argv++captures layout assumptions remain (grep-clean)",
       "unit": "bool",
       "source": "audit 2026-12-12; crates/tsn-lower-dyn/src/lib.rs"
+    },
+    {
+      "name": "static_spread_calls",
+      "value": "spread of array literals in calls expands inline at conversion (all tiers via syntax tree); dynamic spreads are explicit parse errors (runtime variadic call deferred)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-call"
+    },
+    {
+      "name": "default_params_d0",
+      "value": "default parameters in D0 via JumpIfUndefined prologue (explicit undefined triggers default; earlier params visible); sealed explicit Err; D1 Err pinned",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-default-params"
+    },
+    {
+      "name": "arguments_callee_pin",
+      "value": "arguments.callee Errs in D0 (FieldGet on array) matching strict TypeError class; pinned",
+      "unit": "bool",
+      "source": "test:arguments_callee_errs (tsn-lower-dyn)"
     }
   ],
   "perf": {
