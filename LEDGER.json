@@ -860,6 +860,18 @@
       "value": "100 checked-get sites fit 256-slot temp reserve; 200 sites give explicit 'temp slots exhausted' Err",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_reserve_exhaustion"
+    },
+    {
+      "name": "d1_phi_materialization",
+      "value": "Leader phi materialization: plain && while conditions lower+run in D1 (merged bool via temp slot); kind-mismatched merges (ArrIdx vs Bool) explicit Err",
+      "unit": "bool",
+      "source": "tests: d1_chained_get_in_loop_condition (tsn-lower-dyn)"
+    },
+    {
+      "name": "chained_null_base_fix",
+      "value": "Chained get outer-OOB no longer dereferences null elem pointer on Clif (inner bounds computed only in outer-in block); Str OOB elem slot holds valid \"\" pointer",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_checked_get (Clif phase)"
     }
   ],
   "perf": {

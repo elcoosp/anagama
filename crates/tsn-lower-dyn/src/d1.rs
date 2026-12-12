@@ -109,6 +109,17 @@ impl Kind {
 
 const TEMP_RESERVE: u32 = 256;
 
+/// Phi materialization slot for one operand-stack position at a leader
+/// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx
+/// flag/elem temp pairs.
+type PhiPred = (usize, Vec<u32>, Vec<Kind>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhiSlot {
+    One(u32, Kind),
+    Pair(u32, u32, Kind),
+}
+
 struct FnLower {
     consts: Vec<f64>,
     strings: Vec<String>,
@@ -133,6 +144,12 @@ struct FnLower {
     /// Local index -> (flag_slot, elem_slot, elem_kind) for locals
     /// holding a stored ArrIdx (pair copied at StoreLocal, Batch AD).
     local_idx_pairs: HashMap<u32, (u32, u32, Kind)>,
+    /// Leader-merge snapshots: successor block -> (pred block, stack
+    /// values, stack kinds) recorded at branch-outs (Batch AG).
+    phi_preds: HashMap<usize, Vec<PhiPred>>,
+    /// Allocated phi slots per successor block (for later back-edge
+    /// predecessors to append their stores immediately).
+    phi_slots: HashMap<usize, Vec<PhiSlot>>,
 }
 
 impl FnLower {
@@ -263,6 +280,128 @@ impl FnLower {
         self.cur_block = join_b;
         Ok(self.load_local_typed(elem_slot, LTy::F64))
     }
+    fn alloc_tmp_n(&mut self, n: u32) -> Result<u32, String> {
+        if self.tmp_used + n > TEMP_RESERVE {
+            return Err("D1 v0: checked-get temp slots exhausted".into());
+        }
+        let base = self.tmp_base + self.tmp_used;
+        self.tmp_used += n;
+        Ok(base)
+    }
+    /// Record a branch-out snapshot for phi materialization at `target`.
+    /// If phi slots for target already exist (back-edge predecessor),
+    /// emit the copy stores into the predecessor block immediately.
+    fn snapshot(&mut self, target: usize) -> Result<(), String> {
+        if self.stack.is_empty() {
+            return Ok(());
+        }
+        let pred = (self.cur_block, self.stack.clone(), self.kinds.clone());
+        self.phi_preds.entry(target).or_default().push(pred.clone());
+        if self.phi_slots.contains_key(&target) {
+            self.emit_phi_stores(target, &pred)?;
+        }
+        Ok(())
+    }
+    fn emit_phi_stores(&mut self, target: usize, pred: &PhiPred) -> Result<(), String> {
+        let (pred_block, vals, kinds) = pred;
+        let slots = self.phi_slots[&target].clone();
+        if vals.len() != slots.len() {
+            return Err("D1 v0: stack height mismatch at leader merge".into());
+        }
+        let saved = self.cur_block;
+        self.cur_block = *pred_block;
+        for (i, slot) in slots.iter().enumerate() {
+            match (*slot, kinds[i]) {
+                (PhiSlot::One(slot, sk), k) if k == sk => {
+                    self.store_local(slot, vals[i]);
+                }
+                (PhiSlot::Pair(fslot, eslot, sek), Kind::ArrIdx) => {
+                    let (pf, pe, pek) = *self
+                        .idx_results
+                        .get(&vals[i])
+                        .ok_or("D1 internal: ArrIdx without slots")?;
+                    if pek != sek {
+                        return Err("D1 v0: ArrIdx kind mismatch at leader merge".into());
+                    }
+                    let ty = if matches!(pek, Kind::Str | Kind::Arr { .. }) {
+                        LTy::Ptr
+                    } else {
+                        LTy::F64
+                    };
+                    let fv = self.load_local_typed(pf, LTy::I64);
+                    self.store_local(fslot, fv);
+                    let ev = self.load_local_typed(pe, ty);
+                    self.store_local(eslot, ev);
+                }
+                _ => {
+                    self.cur_block = saved;
+                    return Err("D1 v0: stack kind mismatch at leader merge".into());
+                }
+            }
+        }
+        self.cur_block = saved;
+        Ok(())
+    }
+    /// At a leader range start: allocate phi slots from recorded
+    /// predecessors, emit their copy stores, and initialize the
+    /// simulated stack from the phi slots.
+    fn init_phi(&mut self, succ: usize) -> Result<(), String> {
+        let Some(preds) = self.phi_preds.remove(&succ) else {
+            return Ok(());
+        };
+        if preds.is_empty() || preds[0].1.is_empty() {
+            return Ok(());
+        }
+        let h = preds[0].1.len();
+        let mut slots: Vec<PhiSlot> = Vec::new();
+        for i in 0..h {
+            let k0 = preds[0].2[i];
+            for pred in &preds {
+                if pred.1.len() != h {
+                    return Err("D1 v0: stack height mismatch at leader merge".into());
+                }
+                if pred.2[i] != k0 {
+                    return Err("D1 v0: stack kind mismatch at leader merge".into());
+                }
+            }
+            if k0 == Kind::ArrIdx {
+                let ek0 = self.idx_results[&preds[0].1[i]].2;
+                for pred in &preds {
+                    if self.idx_results[&pred.1[i]].2 != ek0 {
+                        return Err("D1 v0: ArrIdx kind mismatch at leader merge".into());
+                    }
+                }
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Pair(base, base + 1, ek0));
+            } else {
+                let base = self.alloc_tmp_n(1)?;
+                slots.push(PhiSlot::One(base, k0));
+            }
+        }
+        self.phi_slots.insert(succ, slots);
+        for pred in &preds {
+            self.emit_phi_stores(succ, pred)?;
+        }
+        for slot in &self.phi_slots[&succ].clone() {
+            match *slot {
+                PhiSlot::One(s, k) => {
+                    let ty = if matches!(k, Kind::Str | Kind::Arr { .. }) {
+                        LTy::Ptr
+                    } else {
+                        LTy::F64
+                    };
+                    let v = self.load_local_typed(s, ty);
+                    self.push_k(v, k);
+                }
+                PhiSlot::Pair(f, e, ek) => {
+                    let dummy = self.alloc();
+                    self.idx_results.insert(dummy, (f, e, ek));
+                    self.push_k(dummy, Kind::ArrIdx);
+                }
+            }
+        }
+        Ok(())
+    }
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
         if matches!(
             k,
@@ -328,6 +467,8 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         resume: None,
         idx_results: HashMap::new(),
         local_idx_pairs: HashMap::new(),
+        phi_preds: HashMap::new(),
+        phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -370,6 +511,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         };
         lo.stack.clear();
         lo.kinds.clear();
+        lo.init_phi(bi + 1)?;
         let mut pc = *leader_pc;
         let mut terminated = false;
         while pc < *end_pc {
@@ -654,8 +796,10 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     lo.push_k(v, Kind::Bool);
                 }
                 ByteInst::Jump(t) => {
+                    let target = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                    lo.snapshot(target)?;
                     lo.blocks[lo.cur_block].term = LTerm::Branch {
-                        block: *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1,
+                        block: target,
                         args: vec![],
                     };
                     terminated = true;
@@ -713,6 +857,8 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     } else {
                         (else_b, then_b)
                     };
+                    lo.snapshot(then_block)?;
+                    lo.snapshot(else_block)?;
                     lo.blocks[lo.cur_block].term = LTerm::CondBranch {
                         cond,
                         then_block,
@@ -1315,6 +1461,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
             // checked-get splits may have moved cur_block to an appended
             // join block past the leader blocks)
             if let Some(next_b) = lo.resume {
+                lo.snapshot(next_b)?;
                 lo.blocks[lo.cur_block].term = LTerm::Branch {
                     block: next_b,
                     args: vec![],
@@ -2409,11 +2556,20 @@ mod tests {
         vm2.call("f", &[]).unwrap();
         let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(got, vec!["20", "30"]);
-        // Plain && in a while condition hits the same pre-existing D1
-        // leader-stack limitation (fallthrough-with-value leader at the
-        // second JumpIfFalse) — pinned Err, see STATUS Batch AF.
+        // Plain && in a while condition works via phi materialization
+        // (Batch AG): the merged bool flows through a temp slot.
         let out = tsn_syntax::parse_source(
             "function f() { let i = 0; while (i < 2 && i >= 0) { i = i + 1; } return i; }\n",
+        );
+        let dynm2 = crate::lower_dyn(&out.module).unwrap();
+        let lir2 = lower_dyn_to_lir(&dynm2).unwrap();
+        let mut vm3 = tsn_lir::RefVm::new(&lir2);
+        let r = vm3.call("f", &[]).unwrap();
+        assert_eq!(f64::from_bits(r as u64), 2.0);
+        // Chained && (ArrIdx vs Bool kinds at the merge) stays an
+        // explicit Err: phi kinds must agree across predecessors.
+        let out = tsn_syntax::parse_source(
+            "function f() { const a = [[10, 20]]; let i = 0; while (i < 1 && a[i][1]) { i = i + 1; } return i; }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
