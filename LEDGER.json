@@ -2516,6 +2516,24 @@
       "value": "tsn-syntax Err surface verified pinned: generator/async (5 forms) and instanceof/in explicit-error tests exist",
       "unit": "bool",
       "source": "tests:generator_async_are_explicit_errors, instanceof_unsupported (tsn-syntax)"
+    },
+    {
+      "name": "d0_big_stack_helper",
+      "value": "on_big_stack: DynVm created inside scoped 256MB-stack thread with depth limit 20000; CLI d0 tier uses it (f(5000) prints 5000); default-thread VMs keep 128 bound",
+      "unit": "bool",
+      "source": "test:d0_big_stack_deep_recursion (tsn-lower-dyn); CLI probe run --tier d0 deep2.ts"
+    },
+    {
+      "name": "d1_stack_underflow_explicit",
+      "value": "D1 sim-stack underflow is an explicit Err (pop_k ok_or), not a panic \u2014 hand-built malformed DynModules Err cleanly",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/d1.rs pop_k (Batch DW audit)"
+    },
+    {
+      "name": "err_message_snapshots",
+      "value": "Cross-tier Err-message substrings pinned (sealed unknown-function, break-outside-loop)",
+      "unit": "bool",
+      "source": "test:err_message_snapshots (tsn-driver test262)"
     }
   ],
   "perf": {

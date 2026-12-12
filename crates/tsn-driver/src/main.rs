@@ -40,11 +40,18 @@ fn main() -> ExitCode {
         }
         return match tsn_lower_dyn::lower_dyn(&outcome.module) {
             Ok(m) => {
-                let mut vm = tsn_lower_dyn::DynVm::new(&m)
-                    .with_host(Box::new(tsn_host::RealHost::allow_all()));
-                match vm.call("main", &[]) {
+                // Big-stack thread: deep recursion (thousands of
+                // frames) works; default-thread VMs stay at the
+                // conservative MAX_CALL_DEPTH (Batch DW).
+                let (output, result) = tsn_lower_dyn::on_big_stack(&m, |vm| {
+                    let mut vm = vm.with_host(Box::new(tsn_host::RealHost::allow_all()));
+                    // Value is !Send (Rc interiors): reduce to () here.
+                    let r = vm.call("main", &[]).map(|_| ());
+                    (vm.output.clone(), r)
+                });
+                match result {
                     Ok(_) => {
-                        for l in &vm.output {
+                        for l in &output {
                             println!("{l}");
                         }
                         ExitCode::SUCCESS

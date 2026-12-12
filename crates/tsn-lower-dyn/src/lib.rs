@@ -2189,6 +2189,7 @@ pub struct DynVm<'m> {
     host: Option<Box<dyn tsn_host::Host>>,
     pub output: Vec<String>,
     depth: usize,
+    depth_limit: usize,
     /// Runtime shape table (cloned from the module; FieldSet may append
     /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
     shapes: RefCell<Vec<Vec<String>>>,
@@ -2662,16 +2663,55 @@ fn unwind(
     }
 }
 
+/// Depth bound used by on_big_stack (256MB native stack:
+/// ~6KB/level worst-case debug frames leave ample headroom).
+pub const BIG_STACK_DEPTH_LIMIT: usize = 20_000;
+pub const BIG_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// Run `f` with a fresh DynVm on a thread with a large native
+/// stack and a raised call-depth limit. The VM is created
+/// inside the thread (DynVm is !Send due to Rc interiors, so a
+/// live VM cannot move across threads; DynModule refs are
+/// shared). CLI entry points use this so ordinary deep
+/// recursion (thousands of frames) works in D0; library
+/// callers on caller-managed threads keep MAX_CALL_DEPTH.
+pub fn on_big_stack<R, F>(module: &DynModule, f: F) -> R
+where
+    F: FnOnce(DynVm<'_>) -> R + Send,
+    R: Send,
+{
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(BIG_STACK_SIZE)
+            .spawn_scoped(scope, move || {
+                let vm = DynVm::new(module).with_depth_limit(BIG_STACK_DEPTH_LIMIT);
+                f(vm)
+            })
+            .expect("spawn big-stack thread")
+            .join()
+            .expect("big-stack thread panicked")
+    })
+}
+
 impl<'m> DynVm<'m> {
     pub fn new(module: &'m DynModule) -> Self {
         Self {
             module,
             output: Vec::new(),
             depth: 0,
+            depth_limit: MAX_CALL_DEPTH,
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
             globals: vec![Value::Tdz; module.globals.len()],
         }
+    }
+
+    /// Override the call-depth bound (default MAX_CALL_DEPTH).
+    /// Only raise this on threads with proportionally large
+    /// stacks (see on_big_stack); the VM recurses natively.
+    pub fn with_depth_limit(mut self, limit: usize) -> Self {
+        self.depth_limit = limit;
+        self
     }
 
     pub fn with_host(mut self, host: Box<dyn tsn_host::Host>) -> Self {
@@ -2757,7 +2797,7 @@ impl<'m> DynVm<'m> {
         }
         // Replacer runs on THIS vm (shared globals/output/shapes):
         // depth is bounded by the caller's json_ser depth guard.
-        if self.depth > MAX_CALL_DEPTH {
+        if self.depth > self.depth_limit {
             return Err("D0 call depth exceeded".into());
         }
         self.depth += 1;
@@ -3027,7 +3067,7 @@ impl<'m> DynVm<'m> {
     }
 
     fn call_dyn(&mut self, name: &str, args: &[Value]) -> Result<Value, DynFlow> {
-        if self.depth > MAX_CALL_DEPTH {
+        if self.depth > self.depth_limit {
             return Err("D0 call depth exceeded".into());
         }
         let f = self
@@ -3131,7 +3171,7 @@ impl<'m> DynVm<'m> {
                         locals2[tmpl.params.len() + k] = c.clone();
                     }
                 }
-                if $slf.depth > MAX_CALL_DEPTH {
+                if $slf.depth > $slf.depth_limit {
                     return Err("D0 call depth exceeded".into());
                 }
                 $slf.depth += 1;
@@ -3544,7 +3584,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > MAX_CALL_DEPTH {
+                    if self.depth > self.depth_limit {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3597,7 +3637,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > MAX_CALL_DEPTH {
+                    if self.depth > self.depth_limit {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3637,7 +3677,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > MAX_CALL_DEPTH {
+                    if self.depth > self.depth_limit {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3670,7 +3710,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > MAX_CALL_DEPTH {
+                    if self.depth > self.depth_limit {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3707,7 +3747,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > MAX_CALL_DEPTH {
+                    if self.depth > self.depth_limit {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -4211,6 +4251,26 @@ mod tests {
         let (_, lines) =
             run("function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(100));\n");
         assert_eq!(lines, vec!["100"]);
+    }
+
+    #[test]
+    fn d0_big_stack_deep_recursion() {
+        // Default thread: depth >128 Errs cleanly (DV pin).
+        // On the big-stack helper the same program recurses
+        // thousands deep and returns the exact count.
+        let out = tsn_syntax::parse_source(
+            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(5000));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let lines: Vec<String> = on_big_stack(&m, |mut vm| {
+            let r = vm.call("main", &[]);
+            let out = vm.output.clone();
+            match r {
+                Ok(_) => out,
+                Err(e) => vec![format!("ERR {e}")],
+            }
+        });
+        assert_eq!(lines, vec!["5000"]);
     }
 
     #[test]

@@ -407,6 +407,30 @@ fn sealed_param_shape_errs() {
 }
 
 #[test]
+fn err_message_snapshots() {
+    // Consolidated Err-message substrings across tiers: sealed
+    // unknown-function and break-outside-loop messages (D0's
+    // break message is pinned in tsn-lower-dyn tests).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r =
+        compile_source("export function f(): number { return nosuchfn(1); }\nconsole.log(f());\n");
+    let e = match r {
+        Err(es) => es.join(";"),
+        Ok(_) => panic!("expected Err"),
+    };
+    assert!(
+        e.contains("unknown function {name}") || e.contains("nosuchfn"),
+        "got: {e}"
+    );
+    let r = compile_source("export function f(): number { break; return 0; }\nconsole.log(f());\n");
+    let e = match r {
+        Err(es) => es.join(";"),
+        Ok(_) => panic!("expected Err"),
+    };
+    assert!(e.contains("break outside loop"), "got: {e}");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).
