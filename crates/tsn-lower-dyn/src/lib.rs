@@ -2353,7 +2353,7 @@ impl<'m> DynVm<'m> {
                     Some(format!(
                         "[\n{}{}\n{}]",
                         inner,
-                        parts.join(&format!("\n{inner}")),
+                        parts.join(&format!(",\n{inner}")),
                         outer
                     ))
                 }
@@ -2377,7 +2377,7 @@ impl<'m> DynVm<'m> {
                     Some(format!(
                         "{{\n{}{}\n{}}}",
                         inner,
-                        parts.join(&format!("\n{inner}")),
+                        parts.join(&format!(",\n{inner}")),
                         outer
                     ))
                 }

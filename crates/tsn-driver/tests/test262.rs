@@ -660,7 +660,7 @@ const D0_CASES: &[(&str, &str)] = &[
     ),
     (
         "d0-stringify-indent",
-        "console.log(JSON.stringify({a: 1, b: [2]}, null, 2));\nconsole.log(JSON.stringify([1], null, \"--\"));\n",
+        "console.log(JSON.stringify({a: 1, b: [2]}, null, 2));\nconsole.log(JSON.stringify([1, 2], null, \"--\"));\nconsole.log(JSON.stringify({a: 1, b: 2}, null, 2));\n",
     ),
     (
         "d0-array-assign",
