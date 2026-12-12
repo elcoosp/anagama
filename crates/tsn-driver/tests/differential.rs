@@ -788,6 +788,23 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "1,2,3,4\n4\n");
 
+    // Stored ArrIdx + NaN condition on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 20]; let x = a[9]; console.log(x); let n = 0 / 0; if (n) { console.log(\"then\"); } else { console.log(\"else\"); } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "undefined\nelse\n");
+
+    // Depth-4 nested arrays on wasm.
+    let (bytes, printed) =
+        d1_wasm("function f() { const a = [[[[10, 20]]], [[[30]]]]; console.log(a); }\n");
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "10,20,30\n");
+
     // Nested checked-get condition + method-result elements on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [[1], []]; if (a[0]) { console.log(\"t0\"); } if (a[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } const s = \"route\"; const b = [s[0], s.toUpperCase()]; console.log(b); }\n",

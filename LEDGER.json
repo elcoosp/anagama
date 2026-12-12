@@ -806,6 +806,24 @@
       "value": "D1 !x now (x==0)||(x!=x) so !NaN is true (was truthiness, inverted); verified all backends",
       "unit": "bool",
       "source": "crates/tsn-lower-dyn/src/d1.rs ByteInst::Not arm"
+    },
+    {
+      "name": "d1_depth6_arrays",
+      "value": "D1 nesting depth cap raised 3->6 (depth is data); depth-7 literal is Err; depth-4/6 prints+gets verified",
+      "unit": "bool",
+      "source": "tests: d1_print_depth4_and_6, d1_print_depth3 (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_arridx_store_load",
+      "value": "ArrIdx persists through locals via flag/elem pair copy at StoreLocal, reconstructed at LoadLocal; loop-carried stores verified",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_arridx_store_load"
+    },
+    {
+      "name": "d1_nan_condition_js",
+      "value": "JumpIfFalse on raw NaN is falsy (JS) via (c!=0)&&(c==c); DynVm divergence recorded",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_jump_false_nan"
     }
   ],
   "perf": {

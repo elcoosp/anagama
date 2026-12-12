@@ -65,7 +65,7 @@ enum Kind {
     /// Result of STR_CHAR_AT: printable like Str, but not indexable.
     IdxStr,
     /// User array from ArrayNew: `depth` nesting levels (1 = flat) over
-    /// a scalar leaf kind. Depth cap is 3 (checked at ArrayNew).
+    /// a scalar leaf kind. Depth cap is 6 (checked at ArrayNew).
     Arr {
         depth: u8,
         leaf: Leaf,
@@ -130,6 +130,9 @@ struct FnLower {
     resume: Option<usize>,
     /// ArrIdx dummy value id -> (flag_slot, elem_slot, elem_kind).
     idx_results: HashMap<u32, (u32, u32, Kind)>,
+    /// Local index -> (flag_slot, elem_slot, elem_kind) for locals
+    /// holding a stored ArrIdx (pair copied at StoreLocal, Batch AD).
+    local_idx_pairs: HashMap<u32, (u32, u32, Kind)>,
 }
 
 impl FnLower {
@@ -324,6 +327,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         tmp_used: 0,
         resume: None,
         idx_results: HashMap::new(),
+        local_idx_pairs: HashMap::new(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -390,6 +394,17 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::LoadLocal(i) => {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
+                    if k == Kind::ArrIdx {
+                        // Reconstruct an ArrIdx handle from the stored pair.
+                        let pair = *lo
+                            .local_idx_pairs
+                            .get(i)
+                            .ok_or("D1 internal: ArrIdx local without pair")?;
+                        let dummy = lo.alloc();
+                        lo.idx_results.insert(dummy, pair);
+                        lo.push_k(dummy, Kind::ArrIdx);
+                        continue;
+                    }
                     let ty = if matches!(k, Kind::Str | Kind::IdxStr | Kind::Arr { .. }) {
                         LTy::Ptr
                     } else {
@@ -401,13 +416,30 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 ByteInst::StoreLocal(i) => {
                     let (v, k) = lo.pop_k()?;
                     if k == Kind::ArrIdx {
-                        return Err(format!(
-                            "D1 v0: checked-get result (ArrIdx) may only be printed, not stored, in {}",
-                            f.name
-                        ));
+                        // Persist the checked-get pair into fresh temp
+                        // slots (snapshot semantics, like a JS value copy).
+                        let (flag_slot, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&v)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let (nf, ne) = lo.alloc_tmp_pair()?;
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        lo.store_local(nf, flag);
+                        let elem = lo.load_local_typed(
+                            elem_slot,
+                            if matches!(ek, Kind::Str | Kind::Arr { .. }) {
+                                LTy::Ptr
+                            } else {
+                                LTy::F64
+                            },
+                        );
+                        lo.store_local(ne, elem);
+                        lo.local_kinds.insert(*i, Kind::ArrIdx);
+                        lo.local_idx_pairs.insert(*i, (nf, ne, ek));
+                    } else {
+                        lo.local_kinds.insert(*i, k);
+                        lo.store_local(*i, v);
                     }
-                    lo.local_kinds.insert(*i, k);
-                    lo.store_local(*i, v);
                 }
                 ByteInst::Dup => {
                     let v = *lo.stack.last().ok_or("D1 dup on empty stack")?;
@@ -659,8 +691,12 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         (falsy, true)
                     } else {
                         lo.no_str("branch condition", kc)?;
+                        // JS truthiness: NaN is falsy. (c != 0) AND (c == c)
+                        // — the second arm is false exactly when c is NaN.
                         let zero = lo.const_f(0.0);
-                        (lo.fresh(op::CMP_F, LTy::I64, c, zero, 0, 0, 1), false)
+                        let ne0 = lo.fresh(op::CMP_F, LTy::I64, c, zero, 0, 0, 1);
+                        let ordered = lo.fresh(op::CMP_F, LTy::I64, c, c, 0, 0, 0);
+                        (lo.fresh(op::AND_I, LTy::I64, ne0, ordered, 0, 0, 0), false)
                     };
                     let (cond, invert) = cond;
                     let then_b = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
@@ -783,7 +819,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             depth: 1,
                             leaf: Leaf::Str,
                         },
-                        Kind::Arr { depth, leaf } if depth < 3 && all_same => Kind::Arr {
+                        Kind::Arr { depth, leaf } if depth < 6 && all_same => Kind::Arr {
                             depth: depth + 1,
                             leaf,
                         },
@@ -2001,8 +2037,8 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "1,2,3,4\n4\nundefined\nt\n"
         );
-        // Depth 4 is an explicit Err.
-        let out = tsn_syntax::parse_source("function f() { const a = [[[[1]]]]; }\n");
+        // Depth beyond the cap (7) is an explicit Err.
+        let out = tsn_syntax::parse_source("function f() { const a = [[[[[[[1]]]]]]]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
     }
@@ -2085,6 +2121,105 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "11\nNaN\nNaN\ntrue\nfalse\n0\n"
         );
+    }
+
+    #[test]
+    fn d1_print_depth4_and_6() {
+        use tsn_cg::Backend as _;
+        // Depth is data now: nesting to depth 6 works end-to-end.
+        let src = "function f() { const a = [[[[10, 20]]], [[[30]]]]; console.log(a); const b = [[[[[[99]]]]]]; console.log(b); console.log(b[0]); if (b[0]) { console.log(\"t\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["10,20,30", "99", "99", "t"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10,20,30\n99\n99\nt\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10,20,30\n99\n99\nt\n");
+    }
+
+    #[test]
+    fn d1_arridx_store_load() {
+        use tsn_cg::Backend as _;
+        // ArrIdx persisted through locals: snapshot copy at store,
+        // reconstruction at load; loop-carried stores rewrite the pair.
+        let src = "function f() { const a = [10, 20]; let x = a[9]; console.log(x); let y = a[1]; console.log(y); for (let i = 0; i < 3; i++) { let z = a[i]; console.log(z); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["undefined", "20", "10", "20", "undefined"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "undefined\n20\n10\n20\nundefined\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "undefined\n20\n10\n20\nundefined\n"
+        );
+    }
+
+    #[test]
+    fn d1_jump_false_nan() {
+        use tsn_cg::Backend as _;
+        // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.
+        // (DynVm itself treats NaN as truthy — stricter skeleton; D1
+        // follows JS here, asserted directly without a D0 oracle.)
+        let src = "function f() { const n = 0 / 0; if (n) { console.log(\"then\"); } else { console.log(\"else\"); } let i = 0; while (n) { i = i + 1; } console.log(i); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["else", "0"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "else\n0\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "else\n0\n");
     }
 
     #[test]
