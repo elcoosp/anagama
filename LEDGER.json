@@ -1265,9 +1265,21 @@
     },
     {
       "name": "capture_snapshot_divergence",
-      "value": "PINNED DIVERGENCE: D0 closures capture by-value snapshots (later assignments invisible); JS live bindings need cell locals \u2014 deferred with design in STATUS",
+      "value": "RESOLVED in Batch BD: captures are live cell bindings (was by-value snapshot pin in BC)",
       "unit": "bool",
       "source": "test:d0_capture_snapshot_divergence (tsn-lower-dyn)"
+    },
+    {
+      "name": "cell_captures_live",
+      "value": "D0 captures are live bindings: captured locals boxed as Value::Cell cells (DynFn.cell_locals parallel flags, LoadCell captures, Load/StoreLocal unwrap/write-through); assignment-after-creation visible (1,2) and counter state persists across calls",
+      "unit": "bool",
+      "source": "tests: d0_capture_live_bindings (tsn-lower-dyn), d0-counter-closure + d0-mutual-cross-block (test262)"
+    },
+    {
+      "name": "d1_closure_err_pin",
+      "value": "closure programs (nested FnDecl) are explicit D1 lowering Errs, pinned by test",
+      "unit": "bool",
+      "source": "test:d1_closure_program_err (tsn-lower-dyn)"
     }
   ],
   "perf": {

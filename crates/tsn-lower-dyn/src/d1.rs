@@ -3919,20 +3919,35 @@ mod tests {
     }
 
     #[test]
-    fn d0_capture_snapshot_divergence() {
-        // PINNED DIVERGENCE (Batch BC): D0 closures capture by-value
-        // snapshots at creation; JS captures bindings (live). The
-        // cell-local representation needed for live bindings is
-        // deferred (see STATUS). This test pins current behavior so
-        // the divergence is explicit, not accidental.
+    fn d0_capture_live_bindings() {
+        // PINNED LIVE BINDINGS (Batch BD, supersedes BC snapshot pin):
+        // captured locals are cells; later assignments are visible.
         let src = "function outer() { let n = 1; function get() { return n; } console.log(get()); n = 2; console.log(get()); }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("outer", &[]).unwrap();
-        // Both prints read the creation-time snapshot (1), whereas
-        // Node prints 1 then 2 (live binding).
-        assert_eq!(d0.output, vec!["1", "1"], "snapshot-capture divergence pin");
+        assert_eq!(d0.output, vec!["1", "2"], "live-binding capture");
+        // Counter: captured state persists across calls (cell).
+        let src = "function make() { let n = 0; function inc() { n = n + 1; return n; } return inc; }\nfunction main2() { const c = make(); console.log(c()); console.log(c()); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main2", &[]).unwrap();
+        assert_eq!(d0.output, vec!["1", "2"], "counter cell persistence");
+    }
+
+    #[test]
+    fn d1_closure_program_err() {
+        // D1 has no closure support (Batch BA NO-GO): programs with
+        // nested fn declarations fail lowering with an explicit Err
+        // (MakeClosure/LoadCell/BindCapture hit the unsupported arm).
+        let src = "function outer() { let n = 1; function get() { return n; } return get(); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("outer", &[]).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

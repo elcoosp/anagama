@@ -416,6 +416,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\n  function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\n  return isEven(10);\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-mutual-cross-block",
+        "function outer() {\n  let n = 7;\n  {\n    function isEven(m) { return m === 0 ? true : isOdd(m - 1); }\n    function isOdd(m) { return m === 0 ? false : isEven(m - 1); }\n    return isOdd(n);\n  }\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-counter-closure",
+        "function make() {\n  let n = 0;\n  function inc() { n = n + 1; return n; }\n  return inc;\n}\nconst c = make();\nconsole.log(c());\nconsole.log(c());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

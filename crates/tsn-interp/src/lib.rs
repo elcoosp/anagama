@@ -34,6 +34,9 @@ pub enum Value {
         shape: Rc<Cell<u32>>,
     },
     Arr(Rc<RefCell<Vec<Value>>>),
+    /// Shared cell for live-binding closure captures (D0). LoadLocal
+    /// unwraps cell locals; cells flow only through capture slots.
+    Cell(Rc<RefCell<Value>>),
     Void,
 }
 
@@ -58,6 +61,7 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join(","),
             Value::Void => "undefined".into(),
+            Value::Cell(c) => c.borrow().to_display(),
         }
     }
     pub fn kind_name(&self) -> &'static str {
@@ -67,6 +71,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::Fn(_) => "function",
             Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) => "object",
+            Value::Cell(_) => "cell",
             Value::Void => "undefined",
         }
     }
