@@ -732,6 +732,30 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let k = lo.kinds.last().copied().unwrap_or(Kind::Num);
                     lo.push_k(v, k);
                 }
+                ByteInst::Dup2 => {
+                    if lo.stack.len() < 2 {
+                        return Err("D1 dup2 stack underflow".into());
+                    }
+                    let (a, ka) = {
+                        let n = lo.stack.len();
+                        (
+                            lo.stack[n - 2],
+                            lo.kinds.get(n - 2).copied().unwrap_or(Kind::Num),
+                        )
+                    };
+                    let (b, kb) = lo.pop_k()?;
+                    lo.push_k(b, kb);
+                    lo.push_k(a, ka);
+                    lo.push_k(b, kb);
+                }
+                ByteInst::Swap => {
+                    if lo.stack.len() < 2 {
+                        return Err("D1 swap stack underflow".into());
+                    }
+                    let n = lo.stack.len();
+                    lo.stack.swap(n - 2, n - 1);
+                    lo.kinds.swap(n - 2, n - 1);
+                }
                 ByteInst::Pop => {
                     lo.pop()?;
                 }
@@ -1319,6 +1343,24 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     };
                     terminated = true;
                 }
+                ByteInst::JumpIfUndefined(_t) => {
+                    // Default-parameter prologues land here. D1
+                    // boxed locals cannot distinguish undefined
+                    // from 0.0 (missing args pad to 0.0, unlike
+                    // DynVm's Void pads), so triggering defaults
+                    // would silently compute wrong values — Err
+                    // explicitly instead (Batch EC).
+                    return Err(format!(
+                        "D1 v0: JumpIfUndefined (default parameters) unsupported in {}",
+                        f.name
+                    ));
+                }
+                ByteInst::TdzThrow => {
+                    return Err(format!(
+                        "D1 v0: TdzThrow (TDZ-guarded default) unsupported in {}",
+                        f.name
+                    ));
+                }
                 ByteInst::JumpIfNullish(t) => {
                     let (_c, kc) = lo.pop_k()?;
                     match kc {
@@ -1638,6 +1680,112 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let n = lo.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
+                }
+                ByteInst::ArraySet | ByteInst::ArraySetKeep | ByteInst::ArraySetDup => {
+                    // Checked store (Batch EC): bounds-split like
+                    // ArrayGet — in-range STORE_ARR, out-of-bounds
+                    // store is SKIPPED (D0 Errs "array index out of
+                    // bounds"; skip-on-OOB is the recorded B3-class
+                    // divergence for D1, cf. docs/checked-array-get.md).
+                    let keep_old = matches!(inst, ByteInst::ArraySetKeep);
+                    let dup_val = matches!(inst, ByteInst::ArraySetDup);
+                    let (val, kval) = lo.pop_k()?;
+                    let (old_v, kold) = if keep_old {
+                        let p = lo.pop_k()?;
+                        (p.0, p.1)
+                    } else {
+                        (0, Kind::Void)
+                    };
+                    let (idx, kidx) = lo.pop_k()?;
+                    let (base, kbase) = lo.pop_k()?;
+                    let Kind::Arr { .. } = kbase else {
+                        return Err(format!(
+                            "D1 v0: array store into kind {kbase:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    if matches!(kidx, Kind::Str | Kind::IdxStr) {
+                        return Err(format!(
+                            "D1 v0: string-index array store (length/prop) unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    if kidx == Kind::PhiBool {
+                        return Err(format!(
+                            "D1 v0: merged-condition array index unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let elem_kind = kbase.elem_kind();
+                    let val_id = if kval == elem_kind
+                        || (elem_kind == Kind::Str && kval == Kind::IdxStr)
+                    {
+                        val
+                    } else if elem_kind == Kind::Num && kval == Kind::ArrIdx {
+                        lo.materialize_arridx(val, &f.name)?
+                    } else {
+                        return Err(format!(
+                            "D1 v0: array store kind mismatch (value {kval:?}, element {elem_kind:?}) unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    let idx_id = if kidx == Kind::ArrIdx {
+                        lo.materialize_arridx(idx, &f.name)?
+                    } else {
+                        idx
+                    };
+                    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, base, 0, 0, 0, 0);
+                    let idx_i = lo.fresh(op::TO_INT_F, LTy::I64, idx_id, 0, 0, 0, 0);
+                    let is_num = lo.fresh(op::CMP_F, LTy::I64, idx_id, idx_id, 0, 0, 0);
+                    let zero = lo.const_i(0);
+                    let ge = lo.fresh(op::CMP_I, LTy::I64, idx_i, zero, 0, 0, 5);
+                    let lt = lo.fresh(op::CMP_I, LTy::I64, idx_i, len_i, 0, 0, 2);
+                    let ge_num = lo.fresh(op::AND_I, LTy::I64, ge, is_num, 0, 0, 0);
+                    let cond = lo.fresh(op::AND_I, LTy::I64, ge_num, lt, 0, 0, 0);
+                    let (in_b, oob_b, join_b) = lo.new_blocks3();
+                    let cur = lo.cur_block;
+                    lo.blocks[cur].term = LTerm::CondBranch {
+                        cond,
+                        then_block: in_b,
+                        then_args: vec![],
+                        else_block: oob_b,
+                        else_args: vec![],
+                    };
+                    lo.cur_block = in_b;
+                    let store_ty = match elem_kind {
+                        Kind::Num => LTy::F64,
+                        Kind::Bool => LTy::I64,
+                        _ => LTy::Ptr,
+                    };
+                    lo.emit(LInst::new(
+                        op::STORE_ARR,
+                        store_ty,
+                        u32::MAX,
+                        base,
+                        idx_i,
+                        val_id,
+                        0,
+                        0,
+                    ));
+                    lo.blocks[in_b].term = LTerm::Branch {
+                        block: join_b,
+                        args: vec![],
+                    };
+                    lo.blocks[oob_b].term = LTerm::Branch {
+                        block: join_b,
+                        args: vec![],
+                    };
+                    lo.cur_block = join_b;
+                    if keep_old {
+                        lo.push_k(old_v, kold);
+                    } else if dup_val {
+                        let vk = if kval == Kind::ArrIdx {
+                            Kind::Num
+                        } else {
+                            kval
+                        };
+                        lo.push_k(val_id, vk);
+                    }
                 }
                 ByteInst::ArrayGet => {
                     let (idx, kidx) = lo.pop_k()?;
@@ -4725,6 +4873,89 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "16\n1024\n");
+    }
+
+    #[test]
+    fn d1_array_set_family() {
+        use tsn_cg::Backend as _;
+        // Checked stores (Batch EC): in-range STORE_ARR visible to
+        // later checked gets; OOB store skips (recorded B3-class
+        // divergence — D0 Errs there); postfix/prefix member
+        // inc-dec exercise Dup2 + ArraySetKeep/ArraySetDup.
+        let src = "function f() { const a = [10, 20]; a[1] = 99; console.log(a[1]); a[9] = 5; console.log(a[9]); console.log(a[0]); const b = a[0]++; console.log(b); console.log(a[0]); const c = ++a[1]; console.log(c); console.log(a[1]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        let r = d0.call("f", &[]);
+        assert!(r.is_err(), "D0 OOB store must Err");
+        assert_eq!(d0.output, vec!["99"]);
+        let src = "function f() { const a = [10, 20]; a[1] = 99; console.log(a[1]); const b = a[0]++; console.log(b); console.log(a[0]); const c = ++a[1]; console.log(c); console.log(a[1]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["99", "10", "11", "100", "100"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "99\n10\n11\n100\n100\n");
+    }
+
+    #[test]
+    fn d1_array_set_errs() {
+        // Length-resize and kind-mismatched stores Err explicitly.
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { const a = [1, 2]; a.length = 5; return a[0]; }\n");
+        assert!(e.contains("FieldSet"), "got: {e}");
+        let e = err_of("function f() { const a = [1, 2]; a[\"length\"] = 5; return a[0]; }\n");
+        assert!(e.contains("string-index"), "got: {e}");
+        let e = err_of("function f() { const a = [\"x\"]; a[0] = 1; return a[0]; }\n");
+        assert!(e.contains("kind mismatch"), "got: {e}");
+        let e = err_of("function f(x = 5) { return x; }\n");
+        assert!(e.contains("JumpIfUndefined"), "got: {e}");
+    }
+
+    #[test]
+    fn d1_swap_handbuilt() {
+        // Swap has no D1-reachable source path yet (only field
+        // logical-assigns emit it, and D1 has no objects) —
+        // exercise the arm with a hand-built DynFn: 1 2 swap sub
+        // must compute 2-1 == 1 (unswapped would be 1-2 == -1).
+        let f = crate::DynFn {
+            name: "f".into(),
+            params: vec![],
+            locals: vec![],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: false,
+            code: vec![
+                crate::ByteInst::ConstNum(1.0),
+                crate::ByteInst::ConstNum(2.0),
+                crate::ByteInst::Swap,
+                crate::ByteInst::BinOp(crate::BinOpKind::Sub),
+                crate::ByteInst::Return,
+            ],
+        };
+        let m = crate::DynModule {
+            functions: vec![f],
+            globals: vec![],
+            shapes: vec![],
+        };
+        let lir = lower_dyn_to_lir(&m).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        let r = vm.call("f", &[]).unwrap();
+        assert_eq!(r, 1.0f64.to_bits() as i64);
     }
 
     #[test]

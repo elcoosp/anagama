@@ -2606,6 +2606,24 @@
       "value": "LEDGER: 426 claims audited, zero duplicates, zero missing sources/units; +2 EB claims = 428 total",
       "unit": "bool",
       "source": "audit 2026-12-12; STATUS Batch EB row 367"
+    },
+    {
+      "name": "d1_dup2_swap",
+      "value": "D1 Dup2/Swap stack ops implemented (sim-stack + kinds); Dup2 exercised via member postfix/prefix inc-dec, Swap via hand-built DynFn (no source path yet \u2014 field logical-assigns only)",
+      "unit": "bool",
+      "source": "tests:d1_array_set_family, d1_swap_handbuilt (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_array_set_family",
+      "value": "D1 ArraySet/ArraySetKeep/ArraySetDup checked stores: in-range STORE_ARR, OOB skip (recorded B3-class divergence vs D0 Err), kind-mismatch and string-index stores explicit Errs",
+      "unit": "bool",
+      "source": "test:d1_array_set_family + d1_array_set_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_jumpifundefined_err",
+      "value": "D1 JumpIfUndefined/TdzThrow explicit Errs with named messages (defaults would silently miscompute: undefined indistinguishable from 0.0 in boxed locals)",
+      "unit": "bool",
+      "source": "test:d1_array_set_errs (tsn-lower-dyn); d1.rs JumpIfUndefined arm"
     }
   ],
   "perf": {
