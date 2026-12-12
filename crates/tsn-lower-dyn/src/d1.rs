@@ -3217,6 +3217,21 @@ mod tests {
     }
 
     #[test]
+    fn d1_str_checked_get_call_arg_err() {
+        // materialize_arridx is f64-only: a string checked-get used
+        // as a call argument Errs explicitly (no silent bit pass).
+        let out = tsn_syntax::parse_source(
+            "function g(s) { return s.length; }\nfunction f() { const a = [\"hi\"]; return g(a[0]); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(
+            e.contains("checked-get result as call argument"),
+            "got: {e}"
+        );
+    }
+
+    #[test]
     fn d1_shift_i32_parity() {
         // JS ToInt32/ToUint32 semantics on D1 bitwise ops (Batch
         // EL/EM) — d1_run also compares against the D0 oracle.

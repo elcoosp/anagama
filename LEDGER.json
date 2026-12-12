@@ -2804,6 +2804,18 @@
       "value": "NO-GO recorded: c ? o : null joins Obj/Null; union values type F64 in LIR vs Ptr/i64 branches (verifier-invalid), and non-null static typing hides null at runtime (segfault probe). Explicit Err pinned; needs tagged unions",
       "unit": "bool",
       "source": "test:sealed_optional_ternary_nogo (test262); probe 2026-12-12"
+    },
+    {
+      "name": "union_f64_assumption_audit",
+      "value": "Root cause of union NO-GOs documented: abi_of(Union)=Boxed -> map_ty F64, while members may be Ptr/I64; joins mixing them are verifier-invalid or bit-reinterpreted",
+      "unit": "bool",
+      "source": "docs/union-tagging.md (Batch EN audit); crates/tsn-repr abi_of, crates/tsn-lir map_ty"
+    },
+    {
+      "name": "d1_str_callarg_err_pin",
+      "value": "ArrIdx(Str) as call argument Errs explicitly in D1 (materialize is f64-only)",
+      "unit": "bool",
+      "source": "test:d1_str_checked_get_call_arg_err (tsn-lower-dyn)"
     }
   ],
   "perf": {

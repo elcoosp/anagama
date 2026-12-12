@@ -11,6 +11,18 @@ explicitly for typeof/eq (CV/CZ pins), and a T0-only runtime
 tag was rejected as tier-divergent (Batch DC). The pair-widening
 sketch below remains the sanctioned path when prioritized.
 
+## Where the F64 assumption lives (Batch EN audit)
+
+`tsn-repr::abi_of(Ty::Any | Ty::Union(_)) = Abi::Boxed`, and
+`tsn-lir::map_ty` maps `Boxed -> LTy::F64`. So every union value
+occupies an F64 LIR slot, while its members may be Ptr (Obj/Arr/
+Str/Null) or I64 (Bool). Joins that mix a Ptr branch with a
+Union-typed slot are verifier-invalid (Clif) or silently
+bit-reinterpret (RefVm) — demonstrated by the optional-pattern
+ternary probe (Batch EM). A tagged representation must either
+widen union slots to a pointer-capable type with a tag word, or
+lower unions as explicit tag+payload pairs (sketch below).
+
 ## Problem
 
 Sealed-tier unions (`Ty::Union`) currently have no runtime tag:
