@@ -1661,12 +1661,29 @@ impl<'m> DynVm<'m> {
                 locals[i] = a.clone();
             }
         }
+        // `arguments` binding (unless shadowed by a parameter slot):
+        // materialize the full argument list as an array.
+        if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
+            && pos >= f.params.len()
+        {
+            locals[pos] = Value::Arr(Rc::new(RefCell::new(args.to_vec())));
+        }
         self.exec_prepared(f, locals)
     }
 
     fn exec_prepared(&mut self, f: &DynFn, mut locals: Vec<Value>) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Void);
+        }
+        // Closure-call path: exec() already materialized the full
+        // `arguments` array; here (params-only slice) fill only if
+        // the slot is still Void.
+        if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
+            && pos >= f.params.len()
+            && matches!(locals[pos], Value::Void)
+        {
+            let arr: Vec<Value> = locals[..f.params.len()].to_vec();
+            locals[pos] = Value::Arr(Rc::new(RefCell::new(arr)));
         }
         // Box cell locals (skip slots that already carry a shared cell).
         for (i, is_cell) in f.cell_locals.iter().enumerate() {

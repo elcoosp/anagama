@@ -488,6 +488,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "let x__s0 = 100;\nlet x = 1;\n{ let x = 2; console.log(x); console.log(x__s0); }\nconsole.log(x);\nconsole.log(x__s0);\n",
     ),
     (
+        "d0-rename-collision-rev",
+        "let x = 1;\n{ let x = 2; let x__s0 = 3; console.log(x); console.log(x__s0); }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-shadow-capture",
+        "function outer() {\n  let n = 1;\n  {\n    let n = 2;\n    function get() { return n; }\n    console.log(get());\n    n = 3;\n    console.log(get());\n  }\n  console.log(n);\n}\nouter();\n",
+    ),
+    (
+        "d0-arguments-obj",
+        "function f(a, b) { return arguments[0] + arguments[1] + arguments.length; }\nconsole.log(f(10, 20));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

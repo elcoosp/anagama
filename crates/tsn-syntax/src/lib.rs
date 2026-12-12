@@ -298,7 +298,14 @@ impl Ctx {
         let shadowed = self.scopes[..self.scopes.len().saturating_sub(1)]
             .iter()
             .any(|s| s.iter().any(|(o, _)| o == name));
-        let unique = if shadowed {
+        // Also rename when `name` collides with an existing UNIQUE
+        // (generated) name in any live scope — e.g. the user writes
+        // `x__s0` after a shadowed `x` was renamed to `x__s0`.
+        let collides_unique = self
+            .scopes
+            .iter()
+            .any(|s| s.iter().any(|(_, uniq)| uniq == name));
+        let unique = if shadowed || collides_unique {
             // Skip suffixes already taken by any original or unique
             // name in scope (a user variable literally named
             // `x__s0` must never collide with a generated rename).

@@ -1424,6 +1424,24 @@
       "value": "failed For conversion pops its scope (closure-wrap single-exit); later uses resolve outer bindings \u2014 regression test pins AST ident",
       "unit": "bool",
       "source": "test:tests::failed_for_does_not_leak_scope (tsn-syntax)"
+    },
+    {
+      "name": "rename_collision_rev",
+      "value": "declare() also renames when the literal name collides with an existing generated unique (user x__s0 declared after shadow-renamed x) \u2014 verified vs Node (2,3,1)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-rename-collision-rev"
+    },
+    {
+      "name": "shadow_capture_cells",
+      "value": "shadowed captured var (renamed inner binding) is a live cell: reads 2, sees assignment 3, outer restored 1 vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-shadow-capture"
+    },
+    {
+      "name": "arguments_object_d0",
+      "value": "`arguments` array materialized in DynVm frames (exec full args; closure path params-only, extras recorded gap); param named arguments shadows correctly",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-obj"
     }
   ],
   "perf": {
