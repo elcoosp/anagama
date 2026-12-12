@@ -2054,6 +2054,24 @@
       "value": "tagged-union representation sketched in docs/union-tagging.md (tag+payload pairs in LIR); implementation deferred, Errs stand",
       "unit": "bool",
       "source": "docs/union-tagging.md"
+    },
+    {
+      "name": "d1_object_is_arridx",
+      "value": "D1 Object.is on checked gets: materialize + OOB flag select (undefined, not NaN) matches D0/Node",
+      "unit": "bool",
+      "source": "test:d1_object_is_arridx (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_union_tagfree_nogo",
+      "value": "NO-GO recorded: tag-free typeof dispatch for mixed unions is unsound (f64 0.0 vs Ptr 0 collide); tagging design in docs/union-tagging.md",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch CX row 273"
+    },
+    {
+      "name": "d1_phibool_typeof_nogo",
+      "value": "NO-GO recorded: PhiBool typeof needs (left,right) origin kinds + runtime select; Err stands (pinned CU)",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch CX row 274"
     }
   ],
   "perf": {

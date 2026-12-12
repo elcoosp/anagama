@@ -956,6 +956,42 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                 ByteInst::ObjectIs => {
                     let (b, kb) = lo.pop_k()?;
                     let (a, ka) = lo.pop_k()?;
+                    // ArrIdx operands materialize to elem-or-NaN first
+                    // (numeric elems only; Batch CX).
+                    let mut arridx_flag_a: Option<u32> = None;
+                    let (a, ka) = if ka == Kind::ArrIdx {
+                        let (flag_slot, _e, ek) = *lo
+                            .idx_results
+                            .get(&a)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        if ek != Kind::Num || kb != Kind::Num {
+                            return Err(format!(
+                                "D1 v0: Object.is ArrIdx elem kind {ek:?} vs {kb:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        arridx_flag_a = Some(flag_slot);
+                        (lo.materialize_arridx(a, &f.name)?, Kind::Num)
+                    } else {
+                        (a, ka)
+                    };
+                    let mut arridx_flag_b: Option<u32> = None;
+                    let (b, kb) = if kb == Kind::ArrIdx {
+                        let (flag_slot, _e, ek) = *lo
+                            .idx_results
+                            .get(&b)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        if ek != Kind::Num || ka != Kind::Num {
+                            return Err(format!(
+                                "D1 v0: Object.is ArrIdx elem kind {ek:?} vs {ka:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        arridx_flag_b = Some(flag_slot);
+                        (lo.materialize_arridx(b, &f.name)?, Kind::Num)
+                    } else {
+                        (b, kb)
+                    };
                     // SameValue by kind pairs (Batch CV).
                     let res = if ka == Kind::Num && kb == Kind::Num {
                         // eq && (!both_zero || signs equal) || both NaN.
@@ -1009,6 +1045,42 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         ));
                     };
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, res, 0, 0, 0, 0);
+                    // OOB checked-get is `undefined`, not NaN: when a
+                    // flag is 0 the result is (other is Void).
+                    let r = if arridx_flag_a.is_some() || arridx_flag_b.is_some() {
+                        let one_f = lo.const_f(1.0);
+                        let zero_f = lo.const_f(0.0);
+                        let mut acc = r;
+                        // a-side OOB: result = (kb == Void) ? 1 : 0 selected by flag.
+                        if let Some(fs) = arridx_flag_a {
+                            let flag = lo.load_local_typed(fs, LTy::I64);
+                            let zero_i = lo.const_i(0);
+                            let flag_n = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 1);
+                            let flag_f = lo.fresh(op::TO_NUM_I, LTy::F64, flag_n, 0, 0, 0, 0);
+                            let oob_v = if kb == Kind::Void { 1.0 } else { 0.0 };
+                            let oob_f = lo.const_f(oob_v);
+                            let not_flag = lo.fresh(op::SUB_F, LTy::F64, one_f, flag_f, 0, 0, 0);
+                            let t1 = lo.fresh(op::MUL_F, LTy::F64, flag_f, acc, 0, 0, 0);
+                            let t2 = lo.fresh(op::MUL_F, LTy::F64, not_flag, oob_f, 0, 0, 0);
+                            acc = lo.fresh(op::ADD_F, LTy::F64, t1, t2, 0, 0, 0);
+                            let _ = zero_f;
+                        }
+                        if let Some(fs) = arridx_flag_b {
+                            let flag = lo.load_local_typed(fs, LTy::I64);
+                            let zero_i = lo.const_i(0);
+                            let flag_n = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 1);
+                            let flag_f = lo.fresh(op::TO_NUM_I, LTy::F64, flag_n, 0, 0, 0, 0);
+                            let oob_v = if ka == Kind::Void { 1.0 } else { 0.0 };
+                            let oob_f = lo.const_f(oob_v);
+                            let not_flag = lo.fresh(op::SUB_F, LTy::F64, one_f, flag_f, 0, 0, 0);
+                            let t1 = lo.fresh(op::MUL_F, LTy::F64, flag_f, acc, 0, 0, 0);
+                            let t2 = lo.fresh(op::MUL_F, LTy::F64, not_flag, oob_f, 0, 0, 0);
+                            acc = lo.fresh(op::ADD_F, LTy::F64, t1, t2, 0, 0, 0);
+                        }
+                        acc
+                    } else {
+                        r
+                    };
                     lo.push_k(r, Kind::Bool);
                 }
                 ByteInst::Typeof => {
@@ -4631,6 +4703,30 @@ mod tests {
         assert_eq!(
             captured.lock().unwrap().as_str(),
             "true\nfalse\ntrue\ntrue\nfalse\nfalse\n"
+        );
+    }
+
+    #[test]
+    fn d1_object_is_arridx() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const a = [10, 0]; console.log(Object.is(a[0], 10)); console.log(Object.is(a[9], 0 / 0)); console.log(Object.is(a[1], -0)); console.log(Object.is(20, a[0])); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["true", "false", "false", "false"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\nfalse\nfalse\nfalse\n"
         );
     }
 
