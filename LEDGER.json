@@ -1439,9 +1439,27 @@
     },
     {
       "name": "arguments_object_d0",
-      "value": "`arguments` array materialized in DynVm frames (exec full args; closure path params-only, extras recorded gap); param named arguments shadows correctly",
+      "value": "RESOLVED closure-path extras in Batch BN (true argc threaded); extras beyond locals vec length still dropped (recorded)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-obj"
+    },
+    {
+      "name": "closure_arguments_extras",
+      "value": "closure-call arguments includes extras beyond declared params (true argc threaded through exec_prepared) vs Node (length 3, arguments[2]=3)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-closure-arguments"
+    },
+    {
+      "name": "arguments_tier_pins",
+      "value": "arguments is explicit Err in D1 (no kind) and sealed tier (env miss) \u2014 both pinned; D0-only feature",
+      "unit": "bool",
+      "source": "tests: arguments_tier_pins (tsn-lower-dyn), arguments_sealed_err (test262)"
+    },
+    {
+      "name": "for_init_tdz",
+      "value": "for-init shadowed self-reference Errs at D0 runtime (TDZ class, Node ReferenceError)",
+      "unit": "bool",
+      "source": "test:arguments_tier_pins (tsn-lower-dyn)"
     }
   ],
   "perf": {

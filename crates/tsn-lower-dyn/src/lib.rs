@@ -1661,28 +1661,25 @@ impl<'m> DynVm<'m> {
                 locals[i] = a.clone();
             }
         }
-        // `arguments` binding (unless shadowed by a parameter slot):
-        // materialize the full argument list as an array.
-        if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
-            && pos >= f.params.len()
-        {
-            locals[pos] = Value::Arr(Rc::new(RefCell::new(args.to_vec())));
-        }
-        self.exec_prepared(f, locals)
+        self.exec_prepared(f, locals, args.len())
     }
 
-    fn exec_prepared(&mut self, f: &DynFn, mut locals: Vec<Value>) -> Result<Value, DynFlow> {
+    fn exec_prepared(
+        &mut self,
+        f: &DynFn,
+        mut locals: Vec<Value>,
+        nargs: usize,
+    ) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Void);
         }
-        // Closure-call path: exec() already materialized the full
-        // `arguments` array; here (params-only slice) fill only if
-        // the slot is still Void.
+        // `arguments` binding (unless a parameter occupies the
+        // name): first nargs slots are the call arguments.
         if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
             && pos >= f.params.len()
-            && matches!(locals[pos], Value::Void)
         {
-            let arr: Vec<Value> = locals[..f.params.len()].to_vec();
+            let n = nargs.min(locals.len());
+            let arr: Vec<Value> = locals[..n].to_vec();
             locals[pos] = Value::Arr(Rc::new(RefCell::new(arr)));
         }
         // Box cell locals (skip slots that already carry a shared cell).
@@ -1892,7 +1889,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2);
+                    let r = self.exec_prepared(&tmpl, locals2, argv.len());
                     self.depth -= 1;
                     match r {
                         Ok(v) => stack.push(v),
@@ -2095,7 +2092,7 @@ impl<'m> DynVm<'m> {
                                 return Err("D0 call depth exceeded".into());
                             }
                             self.depth += 1;
-                            let r = self.exec_prepared(&tmpl, locals2);
+                            let r = self.exec_prepared(&tmpl, locals2, argv.len());
                             self.depth -= 1;
                             match r {
                                 Ok(v) => stack.push(v),
@@ -2164,7 +2161,7 @@ impl<'m> DynVm<'m> {
                                 return Err("D0 call depth exceeded".into());
                             }
                             self.depth += 1;
-                            let r = self.exec_prepared(&tmpl, locals2);
+                            let r = self.exec_prepared(&tmpl, locals2, argv.len());
                             self.depth -= 1;
                             match r {
                                 Ok(v) => stack.push(v),

@@ -155,6 +155,17 @@ fn node_bin() -> Option<String> {
 }
 
 #[test]
+fn arguments_sealed_err() {
+    // Sealed tier has no `arguments` binding (env miss) — explicit
+    // Err pinned (D0 supports it, Batch BM/BN).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(a: number): number { return arguments[0]; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "sealed arguments must Err, got ok");
+}
+
+#[test]
 fn test262_skeleton_subset() {
     unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
     let node = node_bin();
@@ -498,6 +509,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-arguments-obj",
         "function f(a, b) { return arguments[0] + arguments[1] + arguments.length; }\nconsole.log(f(10, 20));\n",
+    ),
+    (
+        "d0-closure-arguments",
+        "function outer() {\n  function inner(a) { return arguments.length + arguments[2]; }\n  return inner(1, 2, 3);\n}\nconsole.log(outer());\n",
     ),
     (
         "d0-array-assign",

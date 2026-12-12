@@ -4012,6 +4012,25 @@ mod tests {
     }
 
     #[test]
+    fn arguments_tier_pins() {
+        // D1: `arguments` has no kind support (local defaults Num,
+        // indexing it Errs) — explicit lowering Err pinned.
+        let src = "function f(a) { return arguments[0]; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[tsn_interp::Value::Num(7.0)]).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        // For-init TDZ: shadowed loop var self-reference in init
+        // Errs at runtime (Node: ReferenceError).
+        let src = "function f() { let i = 5; for (let i = i + 1; i < 8; i++) {} return i; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err(), "for-init TDZ must Err");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.
