@@ -1035,6 +1035,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(typeof (5 && true));\nconsole.log(typeof (0 && true));\nconsole.log(typeof (\"\" && 1));\n",
     ),
     (
+        "d0-union-local-void",
+        "function f() { let x = undefined; x = 5; return x; }\nconsole.log(f());\n",
+    ),
+    (
+        "d0-union-local-null",
+        "function f() { let o = null; o = {x: 1}; return o.x; }\nconsole.log(f());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

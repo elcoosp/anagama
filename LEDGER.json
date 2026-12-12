@@ -2840,6 +2840,24 @@
       "value": "Void->Num and Null->Obj reassignments in one local Err explicitly (union locals); D0 executes. Void-as-sentinel rejected (would silently print later value on the undefined path)",
       "unit": "bool",
       "source": "test:d1_void_null_then_value_errs (tsn-lower-dyn); CLI probes v1/v2"
+    },
+    {
+      "name": "d0_union_local_oracles",
+      "value": "D0_CASES gains the union-local programs (undefined->5, null->obj.x) that D1 pins as Errs: D0 side differential vs Node",
+      "unit": "bool",
+      "source": "test:d0_subset_vs_node (test262) d0-union-local-void/null"
+    },
+    {
+      "name": "d1_num_param_reassign_ok",
+      "value": "Numeric param updated in place stays supported in D1 (add1(41)=42 via RefVm) after the union-local check",
+      "unit": "bool",
+      "source": "test:d1_union_local_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "closeout_counts_refresh",
+      "value": "EB close-out counts refreshed: 113 D0 cases, 47 typed CASES (claim total left to the recount script to avoid drift)",
+      "unit": "bool",
+      "source": "STATUS.md continuation close-out (Batch EQ)"
     }
   ],
   "perf": {

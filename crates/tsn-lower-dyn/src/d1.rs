@@ -3252,11 +3252,18 @@ mod tests {
         assert!(e.contains("union local"), "got: {e}");
         let e = err_of("function f() { let x = 1; x = \"s\"; return x; }\n");
         assert!(e.contains("union local"), "got: {e}");
-        // Same-kind reassignment stays supported.
-        let out =
-            tsn_syntax::parse_source("function f() { let x = 1; x = 2; x = x + 3; return x; }\n");
+        // Same-kind reassignment stays supported, including a
+        // numeric param updated in place.
+        let out = tsn_syntax::parse_source(
+            "function f() { let x = 1; x = 2; x = x + 3; return x; }\nfunction add1(n) { n = n + 1; return n; }\n",
+        );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_ok());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        assert_eq!(
+            vm.call("add1", &[41.0f64.to_bits() as i64]).unwrap(),
+            42.0f64.to_bits() as i64
+        );
     }
 
     #[test]
