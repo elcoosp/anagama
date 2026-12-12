@@ -2420,6 +2420,18 @@
       "value": "Wasm GUARD failure path not sub-process-pinnable in-process (host process::exit kills runner); contract covered by native patch-tier subprocess pin (DJ) + wasm success pin (DO)",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch DP row 328"
+    },
+    {
+      "name": "sealed_array_method_err_pin",
+      "value": "Sealed array methods (push) Err explicitly via M1 member-call subset \u2014 negative pin",
+      "unit": "bool",
+      "source": "test:sealed_array_method_err (tsn-driver test262)"
+    },
+    {
+      "name": "sealed_arity_shape_err_pins",
+      "value": "Sealed explicit Errs pinned: Math.floor wrong arity, Object.is wrong arity, bare JSON.parse without cast, excess property on typed literal",
+      "unit": "bool",
+      "source": "test:sealed_arity_and_shape_errs (tsn-driver test262)"
     }
   ],
   "perf": {

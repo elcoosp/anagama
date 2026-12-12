@@ -285,6 +285,41 @@ fn sealed_string_method_err() {
 }
 
 #[test]
+fn sealed_array_method_err() {
+    // Array methods hit the same M1 member-call Err surface as
+    // string methods (index assignment/length are separate ops).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1]; a.push(2); return a[0]; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed array method must Err explicitly");
+}
+
+#[test]
+fn sealed_arity_and_shape_errs() {
+    // Arity checks (Math.*, Object.is), bare JSON.parse without
+    // schema cast, and excess-property on typed literals are
+    // explicit sealed Errs (tsn-lower surface, Batch DQ).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { return Math.floor(1.5, 2); }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "Math.floor wrong arity must Err");
+    let r = compile_source(
+        "export function f(): number { return Object.is(1) ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "Object.is wrong arity must Err");
+    let r = compile_source(
+        "export function f(): number { const o = JSON.parse(\"{\\\"a\\\":1}\"); return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "bare JSON.parse must Err (add as T)");
+    let r = compile_source(
+        "export type P = {x: number};\nexport function f(): number { const o: P = {x: 1, y: 2}; return o.x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "excess property must Err");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).
