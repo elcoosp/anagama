@@ -63,6 +63,12 @@ pub enum ByteInst {
     IntToStr,
     /// JS ToString(x) via Value::to_display (the `String()` builtin).
     ToString,
+    /// Patch locals[local]'s closure capture[capture] to the closure
+    /// itself (FnDecl self-recursion after hoisted creation).
+    BindSelfCapture {
+        local: u32,
+        capture: u32,
+    },
     /// Pops coll, then idx; pushes the idx-th enumerable key as a
     /// string (array/string: the index; object: the idx-th field
     /// name in shape order). For-in key materialization.
@@ -189,6 +195,55 @@ impl Lower {
             }
         }
     }
+    fn closure_expr(
+        &mut self,
+        params: &[String],
+        body: &[Stmt],
+        self_name: Option<&str>,
+    ) -> Option<u32> {
+        let captures = free_vars(body, params, &self.fn_index);
+        let self_cap =
+            self_name.and_then(|n| captures.iter().position(|c| c == n).map(|i| i as u32));
+        let template_idx = self.next_template.get();
+        self.next_template.set(template_idx + 1);
+        let mut sub_locals: Vec<String> = params.to_vec();
+        sub_locals.extend(captures.iter().cloned());
+        Lower::collect_locals(body, &mut sub_locals);
+        let mut sub = Lower {
+            fn_index: self.fn_index.clone(),
+            shapes: self.shapes.clone(),
+            templates: self.templates.clone(),
+            next_template: self.next_template.clone(),
+            code: Vec::new(),
+            locals: sub_locals,
+            loops: Vec::new(),
+            pending_labels: Vec::new(),
+            errors: Vec::new(),
+            try_depth: 0,
+        };
+        sub.stmts(body);
+        sub.emit(ByteInst::ConstVoid);
+        sub.emit(ByteInst::Return);
+        self.shapes = sub.shapes.clone();
+        self.errors.extend(sub.errors.iter().cloned());
+        let tmpl = DynFn {
+            name: format!("__closure_{template_idx}"),
+            params: params.to_vec(),
+            locals: sub.locals.clone(),
+            code: sub.code,
+        };
+        self.templates.borrow_mut().push((template_idx, tmpl));
+        for cap in &captures {
+            let i = self.local(cap);
+            self.emit(ByteInst::LoadLocal(i));
+        }
+        self.emit(ByteInst::MakeClosure {
+            func: template_idx,
+            ncaptures: captures.len() as u32,
+        });
+        self_cap
+    }
+
     fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Num(n) => {
@@ -403,44 +458,7 @@ impl Lower {
                 });
             }
             Expr::FnExpr { params, body } => {
-                let captures = free_vars(body, params, &self.fn_index);
-                let template_idx = self.next_template.get();
-                self.next_template.set(template_idx + 1);
-                let mut sub_locals: Vec<String> = params.clone();
-                sub_locals.extend(captures.iter().cloned());
-                Lower::collect_locals(body, &mut sub_locals);
-                let mut sub = Lower {
-                    fn_index: self.fn_index.clone(),
-                    shapes: self.shapes.clone(),
-                    templates: self.templates.clone(),
-                    next_template: self.next_template.clone(),
-                    code: Vec::new(),
-                    locals: sub_locals,
-                    loops: Vec::new(),
-                    pending_labels: Vec::new(),
-                    errors: Vec::new(),
-                    try_depth: 0,
-                };
-                sub.stmts(body);
-                sub.emit(ByteInst::ConstVoid);
-                sub.emit(ByteInst::Return);
-                self.shapes = sub.shapes.clone();
-                self.errors.extend(sub.errors.iter().cloned());
-                let tmpl = DynFn {
-                    name: format!("__closure_{template_idx}"),
-                    params: params.clone(),
-                    locals: sub.locals.clone(),
-                    code: sub.code,
-                };
-                self.templates.borrow_mut().push((template_idx, tmpl));
-                for cap in &captures {
-                    let i = self.local(cap);
-                    self.emit(ByteInst::LoadLocal(i));
-                }
-                self.emit(ByteInst::MakeClosure {
-                    func: template_idx,
-                    ncaptures: captures.len() as u32,
-                });
+                self.closure_expr(params, body, None);
             }
             Expr::TypeCast(inner, _) => self.expr(inner),
             Expr::Ternary(c, a, b) => {
@@ -462,13 +480,15 @@ impl Lower {
         // FnDecl before any other statement in this list.
         for s in ss {
             if let StmtKind::FnDecl { name, params, body } = &s.kind {
-                let e = Expr::FnExpr {
-                    params: params.clone(),
-                    body: body.clone(),
-                };
-                self.expr(&e);
+                let self_cap = self.closure_expr(params, body, Some(name));
                 let i = self.local(name);
                 self.emit(ByteInst::StoreLocal(i));
+                if let Some(cap) = self_cap {
+                    self.emit(ByteInst::BindSelfCapture {
+                        local: i,
+                        capture: cap,
+                    });
+                }
             }
         }
         for s in ss {
@@ -489,13 +509,15 @@ impl Lower {
                 // a fresh closure store at the declaration point is
                 // semantically harmless (same template shape).
                 if let StmtKind::FnDecl { name, params, body } = &s.kind {
-                    let e = Expr::FnExpr {
-                        params: params.clone(),
-                        body: body.clone(),
-                    };
-                    self.expr(&e);
+                    let self_cap = self.closure_expr(params, body, Some(name));
                     let i = self.local(name);
                     self.emit(ByteInst::StoreLocal(i));
+                    if let Some(cap) = self_cap {
+                        self.emit(ByteInst::BindSelfCapture {
+                            local: i,
+                            capture: cap,
+                        });
+                    }
                 }
             }
             StmtKind::Assign { target, value } => match target {
@@ -1524,8 +1546,23 @@ impl<'m> DynVm<'m> {
                     caps.reverse();
                     stack.push(Value::Fn(Rc::new(tsn_interp::ClosureVal {
                         func,
-                        captures: caps,
+                        captures: Rc::new(RefCell::new(caps)),
                     })));
+                }
+                ByteInst::BindSelfCapture { local, capture } => {
+                    let v = locals
+                        .get(local as usize)
+                        .cloned()
+                        .ok_or("D0 BindSelfCapture local out of range")?;
+                    if let Value::Fn(cl) = &v {
+                        let mut caps = cl.captures.borrow_mut();
+                        let slot = caps
+                            .get_mut(capture as usize)
+                            .ok_or("D0 BindSelfCapture capture out of range")?;
+                        *slot = v.clone();
+                    } else {
+                        return Err("D0 BindSelfCapture on non-function".into());
+                    }
                 }
                 ByteInst::CallValue { argc } => {
                     let mut argv = Vec::new();
@@ -1544,7 +1581,7 @@ impl<'m> DynVm<'m> {
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = argv.clone();
-                    locals2.extend(cl.captures.iter().cloned());
+                    locals2.extend(cl.captures.borrow().iter().cloned());
                     if self.depth > 4096 {
                         return Err("D0 call depth exceeded".into());
                     }
@@ -1747,7 +1784,7 @@ impl<'m> DynVm<'m> {
                                 })?
                                 .clone();
                             let mut locals2: Vec<Value> = argv.clone();
-                            locals2.extend(cl.captures.iter().cloned());
+                            locals2.extend(cl.captures.borrow().iter().cloned());
                             if self.depth > 4096 {
                                 return Err("D0 call depth exceeded".into());
                             }
@@ -1816,7 +1853,7 @@ impl<'m> DynVm<'m> {
                                 })?
                                 .clone();
                             let mut locals2: Vec<Value> = argv.clone();
-                            locals2.extend(cl.captures.iter().cloned());
+                            locals2.extend(cl.captures.borrow().iter().cloned());
                             if self.depth > 4096 {
                                 return Err("D0 call depth exceeded".into());
                             }

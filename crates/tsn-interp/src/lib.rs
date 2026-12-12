@@ -11,7 +11,10 @@ use tsn_tir::{BinOp, CmpOp, Inst, Module, Op, Terminator, Ty};
 #[derive(Debug, Clone)]
 pub struct ClosureVal {
     pub func: u32,
-    pub captures: Vec<Value>,
+    /// Shared so a hoisted FnDecl closure can patch its own capture
+    /// slot to itself after creation (self-recursion; forms an Rc
+    /// cycle that leaks for the skeleton interpreter's lifetime).
+    pub captures: Rc<std::cell::RefCell<Vec<Value>>>,
 }
 
 #[derive(Debug, Clone)]

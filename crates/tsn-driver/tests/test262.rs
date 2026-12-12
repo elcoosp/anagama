@@ -408,6 +408,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  return inner() + inner2();\n  function inner() { return 20; }\n  function inner2() { return 22; }\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-nested-recursion",
+        "function outer() {\n  function fact(n) { return n < 2 ? 1 : n * fact(n - 1); }\n  return fact(5);\n}\nconsole.log(outer());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

@@ -1223,7 +1223,7 @@
     },
     {
       "name": "fn_decl_recursion_limit",
-      "value": "recursion through a nested decl's own name reads it as a capture of the hoisted value (snapshot semantics); documented limitation, top-level named functions unaffected",
+      "value": "RESOLVED in Batch BB: nested decl recursion works via BindSelfCapture; residual limit is mutual recursion between nested decls (later name captures Void)",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch BA row 135"
     },
@@ -1238,6 +1238,24 @@
       "value": "NO-GO recorded: D1 CallValue/MakeClosure need Fn kind + capture plumbing (template locals are params+captures, call sites must materialize capture args) + indirect-call lowering per backend; closures stay D0-only",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch BA row 137"
+    },
+    {
+      "name": "nested_recursion",
+      "value": "nested FnDecl self-recursion works in D0 via BindSelfCapture patching the hoisted closure's self capture slot (ClosureVal captures now Rc<RefCell<Vec>>; Rc cycle leak noted); mutual recursion between nested decls still captures Void for the later one (recorded)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-recursion"
+    },
+    {
+      "name": "await_yield_audit",
+      "value": "await/yield expressions surface explicit errors (async-flag errors, oxc parse errors, or unsupported-expression) at all converter sites; pinned by test",
+      "unit": "bool",
+      "source": "test:tests::await_yield_are_explicit_errors (tsn-syntax)"
+    },
+    {
+      "name": "sealed_fndecl_nogo",
+      "value": "NO-GO recorded: sealed-tier FnDecl needs TIR function values (FnExpr is already an explicit sealed Err); promoting FnDecl alone would diverge tiers",
+      "unit": "bool",
+      "source": "crates/tsn-lower/src/lib.rs FnExpr arm; STATUS Batch BB row 140"
     }
   ],
   "perf": {

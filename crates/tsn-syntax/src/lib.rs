@@ -1364,6 +1364,21 @@ mod tests {
     }
 
     #[test]
+    fn await_yield_are_explicit_errors() {
+        // Await/yield expressions must surface as errors (parse,
+        // semantic, or unsupported-expression), never silently
+        // convert — at every converter site incl. arguments.
+        for src in [
+            "export function f(): number { const g = async (): Promise<number> => { await 1; return 2; }; return 0; }\n",
+            "export function f(): number { yield 1; }\n",
+            "export function f(): number { return g(await 1); }\n",
+        ] {
+            let out = parse_source(src);
+            assert!(!out.errors.is_empty(), "{src:?} produced no error");
+        }
+    }
+
+    #[test]
     fn parses_and_hashes() {
         let src = "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1); }\n";
         let out = parse_source(src);
