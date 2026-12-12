@@ -4991,6 +4991,18 @@ mod tests {
     }
 
     #[test]
+    fn d1_json_parse_explicit_err() {
+        // Batch DJ NO-GO pin: D1 has no Obj kind / field access and
+        // JSON hosts need a static shape schema (parse keys are
+        // dynamic) — JSON.parse Errs explicitly in D1 (D0 runs).
+        let src = "function f() { const o = JSON.parse(\"{\\\"a\\\": 1}\"); return o.a; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let err = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(err.contains("JsonParse"), "unexpected err: {err}");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

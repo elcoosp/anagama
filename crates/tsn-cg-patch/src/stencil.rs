@@ -1479,6 +1479,32 @@ mod tests {
         );
     }
     #[test]
+    fn guard_copy_through_stencil() {
+        // Number/boolean casts emit GUARD aux 0/2: identity ops on
+        // every backend (no host call; prescan only demands
+        // tsn_guard_check for aux 1/3 Ptr). Execution parity pin.
+        let m = lir(
+            "export function f(x: number): number { const y = x as number; return y + 1; }\nexport function g(x: number): number { const b = (x > 0) as boolean; if (b) { return 1; } return 0; }\n",
+        );
+        let auxes: Vec<u32> = m
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| i.op == tsn_lir::op::GUARD)
+            .map(|i| i.aux)
+            .collect();
+        assert!(auxes.contains(&0), "expected aux-0 GUARD: {auxes:?}");
+        assert!(auxes.contains(&2), "expected aux-2 GUARD: {auxes:?}");
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("f", &[Scalar::F64(41.0)]).unwrap(),
+            Scalar::F64(42.0)
+        );
+        assert_eq!(c.call("g", &[Scalar::F64(5.0)]).unwrap(), Scalar::F64(1.0));
+        assert_eq!(c.call("g", &[Scalar::F64(-5.0)]).unwrap(), Scalar::F64(0.0));
+    }
+    #[test]
     fn hello_stencil() {
         crate::register_host(
             "tsn_print_num",

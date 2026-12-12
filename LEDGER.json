@@ -2306,6 +2306,24 @@
       "value": "NO-GO: serializing registry in driver unnecessary (one module per process); SHAPE_LOCK remains test-only (see Batch DG hash-key NO-GO)",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch DJ row 311"
+    },
+    {
+      "name": "d1_json_parse_err_pin",
+      "value": "D1 JSON.parse explicit Err pinned by unit test (unsupported bytecode JsonParse); D0 executes",
+      "unit": "bool",
+      "source": "test:d1_json_parse_explicit_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "guard_copy_through_aux02",
+      "value": "Sealed number/boolean casts (GUARD aux 0/2) are identity copy-throughs on stencil; LIR auxes asserted, execution parity (42/1/0)",
+      "unit": "bool",
+      "source": "test:guard_copy_through_stencil (tsn-cg-patch)"
+    },
+    {
+      "name": "gate_timings_warm_2026_12_12",
+      "value": "Warm gate segments: fmt 0.2s, clippy 0.8s, lib 6.2s, diff+test262 17.0s, cg-patch wasm-e2e 1.8s, release check 0.7s. Cold clean-target reference remains Batch N row 60 (clippy 10.2s/lib 25.6s/wasm 43.7s); no comparable-condition regression (diff+262 17.0 vs 17.8)",
+      "unit": "bool",
+      "source": "measurement 2026-12-12 (warm incremental caches)"
     }
   ],
   "perf": {
