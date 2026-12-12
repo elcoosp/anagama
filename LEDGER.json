@@ -788,6 +788,24 @@
       "value": "Bare `undefined` ident lowers to ConstVoid in D0 (prints \"undefined\" in D1 via Void kind); shadowed locals unaffected",
       "unit": "bool",
       "source": "crates/tsn-lower-dyn/src/lib.rs Ident arm; d1_checked_get_eq (Void comparisons)"
+    },
+    {
+      "name": "d1_depth_tracked_kinds",
+      "value": "Arr{depth,leaf} replaces 9-variant ladder; depth cap 3 preserved, aux chain codes computed from (depth,leaf); full suite green",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/d1.rs Kind::Arr; tests d1_print_depth3 + all d1 suites"
+    },
+    {
+      "name": "d1_arridx_arithmetic",
+      "value": "ArrIdx in Add/Sub/Mul/Div/Rem/Neg/Not materializes elem-or-NaN (JS semantics); bitwise stays Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_arridx_arithmetic_bridge"
+    },
+    {
+      "name": "d1_not_nan_fix",
+      "value": "D1 !x now (x==0)||(x!=x) so !NaN is true (was truthiness, inverted); verified all backends",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/d1.rs ByteInst::Not arm"
     }
   ],
   "perf": {

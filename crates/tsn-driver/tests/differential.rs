@@ -797,6 +797,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "t0\nf9\nr,ROUTE\n");
 
+    // ArrIdx arithmetic bridge on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [10, 0]; console.log(a[0] + 1); console.log(a[9] + 1); console.log(!a[9]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "11\nNaN\ntrue\n");
+
     // ArrIdx Eq/Ne bridge on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [0, 20]; console.log(a[0] === undefined); console.log(a[9] === undefined); console.log(a[1] === 20); }\n",
@@ -978,7 +987,7 @@ fn wasm_json_decode_into_executes() {
     let file = dir.join("prog.ts");
     std::fs::write(
         &file,
-        "export type Rec = {a: number, b: number, name: string};\nexport function summ(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b; }\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\nexport function g(): number { const o: Rec = {a: 0, b: 0, name: \"\"}; return summ(\"{\\\"a\\\":10,\\\"b\\\":20,\\\"name\\\":\\\"yo\\\"}\", o); }\n",
+        "export type Rec = {a: number, b: number, name: string};\nexport function summ(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b; }\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\nexport function g(): number { const o: Rec = {a: 0, b: 0, name: \"\"}; return summ(\"{\\\"a\\\":10,\\\"b\\\":20,\\\"name\\\":\\\"yo\\\"}\", o); }\nexport function h(): number { const o: Rec = {a: 0, b: 7, name: \"\"}; return summ(\"{\\\"a\\\":5}\", o); }\nconsole.log(f());\nconsole.log(g());\nconsole.log(h());\n",
     )
     .unwrap();
     let outdir = dir.join("out");
@@ -998,7 +1007,7 @@ fn wasm_json_decode_into_executes() {
         String::from_utf8_lossy(&out.stderr)
     );
     let bytes = std::fs::read(outdir.join("prog.wasm")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    // (temp dir removed at end of test, after the clif-tier subprocess run)
 
     fn read_str(data: &[u8], ptr: usize) -> String {
         let len = i64::from_le_bytes(data[ptr..ptr + 8].try_into().unwrap()) as usize;
@@ -1046,7 +1055,7 @@ fn wasm_json_decode_into_executes() {
                 (2, Some(tsn_lir::json::Json::Bool(b))) => {
                     writes.push((slot, (*b as i64).to_le_bytes().to_vec()))
                 }
-                (_, None) => panic!("missing JSON field {name}"),
+                (_, None) => {} // Clif semantics: slot untouched
                 _ => panic!("JSON field {name} type mismatch"),
             }
         }
@@ -1113,6 +1122,37 @@ fn wasm_json_decode_into_executes() {
                     )
                     .unwrap();
             }
+            "tsn_print_num" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, x: f64| {
+                            let s = tsn_lir::fmt_num(x);
+                            caller.data().out.lock().unwrap().push_str(&s);
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_print_str" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
+                            let s = {
+                                let mem = caller
+                                    .get_export("memory")
+                                    .and_then(|e| e.into_memory())
+                                    .expect("exported memory");
+                                let data = mem.data(&caller);
+                                read_str(data, ptr as usize)
+                            };
+                            caller.data().out.lock().unwrap().push_str(&s);
+                        },
+                    )
+                    .unwrap();
+            }
             "tsn_json_decode_into" => {
                 linker
                     .func_wrap(
@@ -1145,4 +1185,26 @@ fn wasm_json_decode_into_executes() {
     assert_eq!(f.call(&mut store, ()).unwrap(), 3.0);
     let g = instance.get_typed_func::<(), f64>(&mut store, "g").unwrap();
     assert_eq!(g.call(&mut store, ()).unwrap(), 30.0);
+    let orig_dir = std::env::temp_dir().join(format!("tsn-wasm-json-{}", std::process::id()));
+    let h = instance.get_typed_func::<(), f64>(&mut store, "h").unwrap();
+    assert_eq!(h.call(&mut store, ()).unwrap(), 12.0);
+
+    // Same program through the clif tier subprocess: identical results
+    // incl. missing-field slot preservation (b stays 7).
+    let run = Command::new(bin)
+        .args([
+            "run",
+            orig_dir.join("prog.ts").to_str().unwrap(),
+            "--tier",
+            "clif",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "clif tier: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "3\n30\n12\n");
+    let _ = std::fs::remove_dir_all(&orig_dir);
 }

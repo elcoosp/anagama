@@ -32,6 +32,31 @@ use std::collections::HashMap;
 use tsn_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
 use tsn_syntax::BinOpKind;
 
+/// Scalar element kind of a (possibly nested) D1 array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Num,
+    Bool,
+    Str,
+}
+
+impl Leaf {
+    fn code(self) -> u32 {
+        match self {
+            Leaf::Num => 0,
+            Leaf::Bool => 1,
+            Leaf::Str => 2,
+        }
+    }
+    fn kind(self) -> Kind {
+        match self {
+            Leaf::Num => Kind::Num,
+            Leaf::Bool => Kind::Bool,
+            Leaf::Str => Kind::Str,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Num,
@@ -39,26 +64,47 @@ enum Kind {
     Str,
     /// Result of STR_CHAR_AT: printable like Str, but not indexable.
     IdxStr,
-    /// User array from ArrayNew with Num elements.
-    ArrNum,
-    /// User array from ArrayNew with Bool elements.
-    ArrBool,
-    /// User array from ArrayNew with string-kind elements.
-    ArrStr,
-    /// Depth-2 arrays (elements are ArrNum/ArrBool/ArrStr arrays).
-    ArrArrNum,
-    ArrArrBool,
-    ArrArrStr,
-    /// Depth-3 arrays (elements are ArrArr* arrays). Depth cap is 3.
-    ArrArrArrNum,
-    ArrArrArrBool,
-    ArrArrArrStr,
+    /// User array from ArrayNew: `depth` nesting levels (1 = flat) over
+    /// a scalar leaf kind. Depth cap is 3 (checked at ArrayNew).
+    Arr {
+        depth: u8,
+        leaf: Leaf,
+    },
     /// Print-only result of a bounds-checked array get (Batch T / B3):
     /// holds (flag_slot, elem_slot, elem_kind) in FnLower::idx_results,
-    /// not an SSA value. May only flow to Print.
+    /// not an SSA value. May only flow to Print / JumpIfFalse / call
+    /// bridge (numeric elems).
     ArrIdx,
     /// JS `undefined` (ConstVoid / locals only ever storing it).
     Void,
+}
+
+impl Kind {
+    /// PRINT_ARR aux chain code for whole-array prints of this kind:
+    /// 3 bits per level (0 num, 1 bool, 2 str, 3 obj, 4 array).
+    fn arr_aux(self) -> u32 {
+        match self {
+            Kind::Arr { depth, leaf } => {
+                let mut aux = 0u32;
+                for i in 0..(depth - 1) {
+                    aux |= 4 << (3 * i);
+                }
+                aux | (leaf.code() << (3 * (depth - 1)))
+            }
+            _ => 0,
+        }
+    }
+    /// Element kind of an Arr kind (depth-1 Arr, or the leaf kind).
+    fn elem_kind(self) -> Kind {
+        match self {
+            Kind::Arr { depth: 1, leaf } => leaf.kind(),
+            Kind::Arr { depth, leaf } => Kind::Arr {
+                depth: depth - 1,
+                leaf,
+            },
+            other => other,
+        }
+    }
 }
 
 const TEMP_RESERVE: u32 = 256;
@@ -182,17 +228,7 @@ impl FnLower {
             .idx_results
             .get(&v)
             .ok_or("D1 internal: ArrIdx without slots")?;
-        if matches!(
-            ek,
-            Kind::Str
-                | Kind::IdxStr
-                | Kind::ArrNum
-                | Kind::ArrBool
-                | Kind::ArrStr
-                | Kind::ArrArrNum
-                | Kind::ArrArrBool
-                | Kind::ArrArrStr
-        ) {
+        if matches!(ek, Kind::Str | Kind::IdxStr | Kind::Arr { .. }) {
             return Err(format!(
                 "D1 v0: string/array checked-get result as call argument unsupported in {fname}"
             ));
@@ -227,18 +263,7 @@ impl FnLower {
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
         if matches!(
             k,
-            Kind::Str
-                | Kind::IdxStr
-                | Kind::ArrNum
-                | Kind::ArrBool
-                | Kind::ArrStr
-                | Kind::ArrArrNum
-                | Kind::ArrArrBool
-                | Kind::ArrArrStr
-                | Kind::ArrArrArrNum
-                | Kind::ArrArrArrBool
-                | Kind::ArrArrArrStr
-                | Kind::ArrIdx
+            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::ArrIdx
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -365,20 +390,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::LoadLocal(i) => {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
-                    let ty = if matches!(
-                        k,
-                        Kind::Str
-                            | Kind::IdxStr
-                            | Kind::ArrNum
-                            | Kind::ArrBool
-                            | Kind::ArrStr
-                            | Kind::ArrArrNum
-                            | Kind::ArrArrBool
-                            | Kind::ArrArrStr
-                            | Kind::ArrArrArrNum
-                            | Kind::ArrArrArrBool
-                            | Kind::ArrArrArrStr
-                    ) {
+                    let ty = if matches!(k, Kind::Str | Kind::IdxStr | Kind::Arr { .. }) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -406,8 +418,8 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     lo.pop()?;
                 }
                 ByteInst::BinOp(binop) => {
-                    let (y, ky) = lo.pop_k()?;
-                    let (x, kx) = lo.pop_k()?;
+                    let (mut y, ky) = lo.pop_k()?;
+                    let (mut x, kx) = lo.pop_k()?;
                     let x_str = matches!(kx, Kind::Str | Kind::IdxStr);
                     let y_str = matches!(ky, Kind::Str | Kind::IdxStr);
                     if x_str && y_str {
@@ -454,6 +466,29 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         None
                     };
                     if let Some((idx_val, other, kother, swapped)) = arridx_side {
+                        if matches!(
+                            binop,
+                            BinOpKind::Add
+                                | BinOpKind::Sub
+                                | BinOpKind::Mul
+                                | BinOpKind::Div
+                                | BinOpKind::Rem
+                        ) {
+                            // Arithmetic bridge (Batch AC): materialize
+                            // ArrIdx operands to elem-or-NaN f64 SSA values
+                            // (in operand order), then plain emit_binop.
+                            // Bitwise/shift ops stay Err (ToInt32(NaN)
+                            // diverges across backends).
+                            if kx == Kind::ArrIdx {
+                                x = lo.materialize_arridx(x, &f.name)?;
+                            }
+                            if ky == Kind::ArrIdx {
+                                y = lo.materialize_arridx(y, &f.name)?;
+                            }
+                            let v = emit_binop(&mut lo, *binop, x, y)?;
+                            lo.push(v);
+                            continue;
+                        }
                         if !matches!(
                             binop,
                             BinOpKind::Eq
@@ -555,15 +590,29 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::Neg => {
                     let (x, kx) = lo.pop_k()?;
-                    lo.no_str("neg operand", kx)?;
+                    let x = if kx == Kind::ArrIdx {
+                        lo.materialize_arridx(x, &f.name)?
+                    } else {
+                        lo.no_str("neg operand", kx)?;
+                        x
+                    };
                     let v = lo.fresh(op::NEG_F, LTy::F64, x, 0, 0, 0, 0);
                     lo.push(v);
                 }
                 ByteInst::Not => {
                     let (x, kx) = lo.pop_k()?;
-                    lo.no_str("not operand", kx)?;
+                    let x = if kx == Kind::ArrIdx {
+                        lo.materialize_arridx(x, &f.name)?
+                    } else {
+                        lo.no_str("not operand", kx)?;
+                        x
+                    };
                     let zero = lo.const_f(0.0);
-                    let v = lo.fresh(op::CMP_F, LTy::I64, x, zero, 0, 0, 1);
+                    // NOT x: (x == 0) OR (x != x) — the unordered arm makes
+                    // !NaN true (JS), which a plain Eq compare misses.
+                    let eq0 = lo.fresh(op::CMP_F, LTy::I64, x, zero, 0, 0, 0);
+                    let nan = lo.fresh(op::CMP_F, LTy::I64, x, x, 0, 0, 1);
+                    let v = lo.fresh(op::OR_I, LTy::I64, eq0, nan, 0, 0, 0);
                     let v = lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0);
                     lo.push_k(v, Kind::Bool);
                 }
@@ -588,18 +637,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let zero_i = lo.const_i(0);
                         let flag = lo.load_local_typed(flag_slot, LTy::I64);
                         let is_undef = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
-                        let elem_falsy = if matches!(
-                            ek,
-                            Kind::ArrNum
-                                | Kind::ArrBool
-                                | Kind::ArrStr
-                                | Kind::ArrArrNum
-                                | Kind::ArrArrBool
-                                | Kind::ArrArrStr
-                                | Kind::ArrArrArrNum
-                                | Kind::ArrArrArrBool
-                                | Kind::ArrArrArrStr
-                        ) {
+                        let elem_falsy = if matches!(ek, Kind::Arr { .. }) {
                             // Arrays are always truthy in JS. The falsy
                             // operand must be an icmp result (i8 on Clif)
                             // to feed OR_I — a plain i64 const mismatches.
@@ -728,43 +766,39 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     }
                     elems.reverse();
                     let elem_kind = elems.first().map(|(_, k)| *k).unwrap_or(Kind::Num);
-                    let nested_kind = match elem_kind {
-                        Kind::ArrNum => Some(Kind::ArrArrNum),
-                        Kind::ArrBool => Some(Kind::ArrArrBool),
-                        Kind::ArrStr => Some(Kind::ArrArrStr),
-                        Kind::ArrArrNum => Some(Kind::ArrArrArrNum),
-                        Kind::ArrArrBool => Some(Kind::ArrArrArrBool),
-                        Kind::ArrArrStr => Some(Kind::ArrArrArrStr),
-                        _ => None,
+                    let all_same = elems.iter().all(|(_, k)| *k == elem_kind);
+                    let all_str = elems
+                        .iter()
+                        .all(|(_, k)| matches!(k, Kind::Str | Kind::IdxStr));
+                    let result_kind = match elem_kind {
+                        Kind::Num if all_same => Kind::Arr {
+                            depth: 1,
+                            leaf: Leaf::Num,
+                        },
+                        Kind::Bool if all_same => Kind::Arr {
+                            depth: 1,
+                            leaf: Leaf::Bool,
+                        },
+                        Kind::Str | Kind::IdxStr if all_str => Kind::Arr {
+                            depth: 1,
+                            leaf: Leaf::Str,
+                        },
+                        Kind::Arr { depth, leaf } if depth < 3 && all_same => Kind::Arr {
+                            depth: depth + 1,
+                            leaf,
+                        },
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: {} array elements unsupported in {}",
+                                if all_same || all_str {
+                                    format!("unsupported element kind {elem_kind:?}")
+                                } else {
+                                    "heterogeneous".to_string()
+                                },
+                                f.name
+                            ));
+                        }
                     };
-                    let is_str_elems = matches!(elem_kind, Kind::Str | Kind::IdxStr)
-                        && elems
-                            .iter()
-                            .all(|(_, k)| matches!(k, Kind::Str | Kind::IdxStr));
-                    if nested_kind.is_some() && elems.iter().any(|(_, k)| *k != elem_kind) {
-                        return Err(format!(
-                            "D1 v0: heterogeneous nested array elements unsupported in {}",
-                            f.name
-                        ));
-                    }
-                    if !matches!(elem_kind, Kind::Num | Kind::Bool)
-                        && !is_str_elems
-                        && nested_kind.is_none()
-                    {
-                        return Err(format!(
-                            "D1 v0: unsupported array element kind {elem_kind:?} in {}",
-                            f.name
-                        ));
-                    }
-                    if nested_kind.is_none()
-                        && !is_str_elems
-                        && elems.iter().any(|(_, k)| *k != elem_kind)
-                    {
-                        return Err(format!(
-                            "D1 v0: heterogeneous array elements unsupported in {}",
-                            f.name
-                        ));
-                    }
                     let arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, *len);
                     for (i, (v, _)) in elems.iter().enumerate() {
                         let ia = lo.const_i(i as i64);
@@ -779,33 +813,11 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             0,
                         ));
                     }
-                    lo.push_k(
-                        arr,
-                        if let Some(nk) = nested_kind {
-                            nk
-                        } else if is_str_elems {
-                            Kind::ArrStr
-                        } else if elem_kind == Kind::Bool {
-                            Kind::ArrBool
-                        } else {
-                            Kind::ArrNum
-                        },
-                    );
+                    lo.push_k(arr, result_kind);
                 }
                 ByteInst::ArrayLen => {
                     let (v, k) = lo.pop_k()?;
-                    if !matches!(
-                        k,
-                        Kind::ArrNum
-                            | Kind::ArrBool
-                            | Kind::ArrStr
-                            | Kind::ArrArrNum
-                            | Kind::ArrArrBool
-                            | Kind::ArrArrStr
-                            | Kind::ArrArrArrNum
-                            | Kind::ArrArrArrBool
-                            | Kind::ArrArrArrStr
-                    ) {
+                    if !matches!(k, Kind::Arr { .. }) {
                         return Err(format!(
                             "D1 v0: length of non-array kind {k:?} unsupported in {}",
                             f.name
@@ -825,34 +837,13 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
                         let v = lo.fresh(op::STR_CHAR_AT, LTy::Ptr, base, ii, 0, 0, 0);
                         lo.push_k(v, Kind::IdxStr);
-                    } else if matches!(
-                        kbase,
-                        Kind::ArrNum
-                            | Kind::ArrBool
-                            | Kind::ArrStr
-                            | Kind::ArrArrNum
-                            | Kind::ArrArrBool
-                            | Kind::ArrArrStr
-                            | Kind::ArrArrArrNum
-                            | Kind::ArrArrArrBool
-                            | Kind::ArrArrArrStr
-                    ) {
+                    } else if matches!(kbase, Kind::Arr { .. }) {
                         // B3 print-only checked get (docs/checked-array-get.md):
                         // bounds-compare splits the block; in-range loads
                         // the element into a temp slot with flag=1, OOB
                         // sets flag=0. The join block continues with an
                         // ArrIdx result usable only at Print.
-                        let elem_kind = match kbase {
-                            Kind::ArrBool => Kind::Bool,
-                            Kind::ArrStr => Kind::Str,
-                            Kind::ArrArrNum => Kind::ArrNum,
-                            Kind::ArrArrBool => Kind::ArrBool,
-                            Kind::ArrArrStr => Kind::ArrStr,
-                            Kind::ArrArrArrNum => Kind::ArrArrNum,
-                            Kind::ArrArrArrBool => Kind::ArrArrBool,
-                            Kind::ArrArrArrStr => Kind::ArrArrStr,
-                            _ => Kind::Num,
-                        };
+                        let elem_kind = kbase.elem_kind();
                         let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
                         let len_i = lo.fresh(op::ARR_LEN, LTy::I64, base, 0, 0, 0, 0);
                         let idx_i = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
@@ -872,16 +863,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         lo.cur_block = in_b;
                         let elem = lo.fresh(
                             op::LOAD_ARR,
-                            if matches!(
-                                elem_kind,
-                                Kind::Str
-                                    | Kind::ArrNum
-                                    | Kind::ArrBool
-                                    | Kind::ArrStr
-                                    | Kind::ArrArrNum
-                                    | Kind::ArrArrBool
-                                    | Kind::ArrArrStr
-                            ) {
+                            if matches!(elem_kind, Kind::Str | Kind::Arr { .. }) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -978,26 +960,8 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                         0,
                                     ));
                                 }
-                                Kind::ArrNum
-                                | Kind::ArrBool
-                                | Kind::ArrStr
-                                | Kind::ArrArrNum
-                                | Kind::ArrArrBool
-                                | Kind::ArrArrStr
-                                | Kind::ArrArrArrNum
-                                | Kind::ArrArrArrBool
-                                | Kind::ArrArrArrStr => {
-                                    let aux = match k {
-                                        Kind::ArrBool => 1,
-                                        Kind::ArrStr => 2,
-                                        Kind::ArrArrNum => 4,
-                                        Kind::ArrArrBool => 4 | (1 << 3),
-                                        Kind::ArrArrStr => 4 | (2 << 3),
-                                        Kind::ArrArrArrNum => 4 | (4 << 3),
-                                        Kind::ArrArrArrBool => 4 | (4 << 3) | (1 << 6),
-                                        Kind::ArrArrArrStr => 4 | (4 << 3) | (2 << 6),
-                                        _ => 0,
-                                    };
+                                Kind::Arr { .. } => {
+                                    let aux = k.arr_aux();
                                     lo.emit(LInst::new(
                                         op::PRINT_ARR,
                                         LTy::Void,
@@ -1044,41 +1008,17 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                     lo.cur_block = in_b;
                                     let elem = lo.load_local_typed(
                                         elem_slot,
-                                        if matches!(
-                                            ek,
-                                            Kind::Str
-                                                | Kind::IdxStr
-                                                | Kind::ArrNum
-                                                | Kind::ArrBool
-                                                | Kind::ArrStr
-                                                | Kind::ArrArrNum
-                                                | Kind::ArrArrBool
-                                                | Kind::ArrArrStr
-                                        ) {
+                                        if matches!(ek, Kind::Str | Kind::IdxStr | Kind::Arr { .. })
+                                        {
                                             LTy::Ptr
                                         } else {
                                             LTy::F64
                                         },
                                     );
-                                    if matches!(
-                                        ek,
-                                        Kind::ArrNum
-                                            | Kind::ArrBool
-                                            | Kind::ArrStr
-                                            | Kind::ArrArrNum
-                                            | Kind::ArrArrBool
-                                            | Kind::ArrArrStr
-                                    ) {
+                                    if matches!(ek, Kind::Arr { .. }) {
                                         // Inner array element: PRINT_ARR with
                                         // the kind-chain code of ek.
-                                        let aux = match ek {
-                                            Kind::ArrBool => 1,
-                                            Kind::ArrStr => 2,
-                                            Kind::ArrArrNum => 4,
-                                            Kind::ArrArrBool => 4 | (1 << 3),
-                                            Kind::ArrArrStr => 4 | (2 << 3),
-                                            _ => 0,
-                                        };
+                                        let aux = ek.arr_aux();
                                         lo.emit(LInst::new(
                                             op::PRINT_ARR,
                                             LTy::Void,
@@ -1191,21 +1131,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::Return => {
                     let v = match lo.pop_k() {
-                        Ok((
-                            _v,
-                            Kind::Str
-                            | Kind::IdxStr
-                            | Kind::ArrNum
-                            | Kind::ArrBool
-                            | Kind::ArrStr
-                            | Kind::ArrArrNum
-                            | Kind::ArrArrBool
-                            | Kind::ArrArrStr
-                            | Kind::ArrArrArrNum
-                            | Kind::ArrArrArrBool
-                            | Kind::ArrArrArrStr
-                            | Kind::ArrIdx,
-                        )) => {
+                        Ok((_v, Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::ArrIdx)) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
                                 f.name
@@ -2127,6 +2053,41 @@ mod tests {
     }
 
     #[test]
+    fn d1_arridx_arithmetic_bridge() {
+        use tsn_cg::Backend as _;
+        // ArrIdx in arithmetic: elem-or-NaN materialization, JS results.
+        let src = "function f() { const a = [10, 0]; console.log(a[0] + 1); console.log(a[9] + 1); console.log(-a[9]); console.log(!a[9]); console.log(!a[0]); console.log(a[1] * 5); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["11", "NaN", "NaN", "true", "false", "0"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "11\nNaN\nNaN\ntrue\nfalse\n0\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "11\nNaN\nNaN\ntrue\nfalse\n0\n"
+        );
+    }
+
+    #[test]
     fn d1_checked_get_strings() {
         use tsn_cg::Backend as _;
         let src = "function f() { const a = [\"hi\", \"yo\"]; console.log(a[1]); console.log(a[2]); console.log(a[0]); }\n";
@@ -2164,9 +2125,8 @@ mod tests {
         let out = tsn_syntax::parse_source("function f() { const a = [1, 2]; return a[0]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
-        let out = tsn_syntax::parse_source("function f() { const a = [1, 2]; return a[0] + 1; }\n");
-        let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        // (a[0] + 1 is allowed via the arithmetic bridge — see
+        // d1_arridx_arithmetic_bridge.)
         let out = tsn_syntax::parse_source(
             "function f() { const a = [1, 2]; let x = a[0]; return x; }\n",
         );
