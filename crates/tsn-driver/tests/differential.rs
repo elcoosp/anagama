@@ -916,6 +916,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "t0\nf9\nr,ROUTE\n");
 
+    // Loop-head ternary IdxStr merge + stored || result on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const s = \"route\"; let i = 0; while (i < 3 ? s[i] : \"\") { console.log(s[i]); i = i + 1; } const a = [10]; let x = a[9] || 43; console.log(x); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "r\no\nu\n43\n");
+
     // ArrIdx arithmetic bridge on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [10, 0]; console.log(a[0] + 1); console.log(a[9] + 1); console.log(!a[9]); }\n",

@@ -348,6 +348,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const n = 0 / 0;\nif (n) { console.log(\"then\"); } else { console.log(\"else\"); }\nlet i = 0;\nwhile (n) { i = i + 1; }\nconsole.log(i);\n",
     ),
     (
+        "d0-and-values",
+        "console.log(0 && 5);\nconsole.log(2 && 5);\nconsole.log(\"\" && 5);\nconsole.log(\"x\" && 5);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

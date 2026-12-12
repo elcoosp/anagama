@@ -1034,6 +1034,24 @@
       "value": "IdxStr+Str ternary merges widen to IdxStr provenance slots (Str pred: sval=self, ival=0); StrCall on merged receivers works",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_str_widening"
+    },
+    {
+      "name": "d1_idxstr_loop_merge",
+      "value": "IdxStr+Str ternary merges in loop heads and loop-carried char locals verified all backends vs D0",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_loop_merge"
+    },
+    {
+      "name": "d1_or_result_values",
+      "value": "|| results stored through locals (Num/Str merges) verified; ArrIdx-vs-Str merge Err pinned; D0 && value semantics case added (24 D0 cases)",
+      "unit": "bool",
+      "source": "tests: d1_or_result_values, test262 d0-and-values"
+    },
+    {
+      "name": "ternary_desugar_audit",
+      "value": "All 8 Ternary construction sites audited: ConditionalExpression order correct x4, ternary_and correct, Or sites fixed in AP",
+      "unit": "bool",
+      "source": "crates/tsn-syntax/src/lib.rs audit 2026-12-12"
     }
   ],
   "perf": {

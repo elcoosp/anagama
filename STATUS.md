@@ -1011,16 +1011,30 @@ toolchain here), self-host gate.
     operand. Fixed to `!a ? b : a`. No prior test exercised || with
     non-boolean operands, which is how it survived.
 
+## Batch AQ rows landed this session
+
+114. **IdxStr merges in loops**: ternary IdxStr+Str merges in loop
+    heads (widened provenance evaluated per iteration) and
+    loop-carried char locals reassigned via ternary merges both
+    verified on all backends vs D0 (r/o/u/r/e sequence).
+115. **|| result values**: stored `||` merges (Num via ArrIdx widening,
+    Str via One slots) print correctly on all backends; mismatched
+    ArrIdx-vs-Str merges stay explicit Errs (pinned).
+116. **Desugar audit**: all 8 Ternary construction sites in
+    tsn-syntax audited — ConditionalExpression order correct at all
+    4 sites, ternary_and correct, clone_boolish is identity. Added
+    D0 `&&` value-semantics case (0&&5, 2&&5, ""&&5, "x"&&5).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **IdxStr+Str widening in loops**: merged char values carried
-   around loop heads (Chars slots + back-edge preds) differential.
-2. **D1 || result values**: `let x = a || b` materialized through phi
-   then stored (mixed Num/Str merges at StoreLocal) — kind must
-   agree or widen; pin Errs for mismatched kinds.
-3. **tsn-syntax desugar audit**: sweep remaining ternary_and/Or and
-   clone_boolish sites for similar inversions (&& verified correct
-   by test262 logical-and; add a booleans-only && differential).
+1. **D1 while(true) with break on checked gets**: break exits from
+   split blocks (Jump targets out of in/oob branches) — verify
+   resume/phi bookkeeping with a break-heavy loop case.
+2. **StrCall on phi-merged Str results**: `s && t` then `.length` /
+   method calls on the merged Str local (One-slot phi values are
+   plain Ptr SSA — verify end-to-end).
+3. **Reserve accounting for phi slots**: measure phi slot usage on
+   &&-heavy programs; raise reserve only if measured need appears.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1047,6 +1061,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AQ landed (continuation "until everything implemented"):
+  IdxStr+Str merges in loop heads and loop-carried char locals work on
+  all backends; || results store/print via phi; tsn-syntax desugars
+  fully audited (only the AP-fixed || inversion was wrong).
 
 - 2026-12-12 Batch AP landed (continuation "until everything implemented"):
   IdxStr+Str merges widen via provenance slots; || works in D1 via
