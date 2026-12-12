@@ -2960,6 +2960,24 @@
       "value": "Checked array store (bounds split + STORE_ARR) executes on wasm through the driver harness (m[1][0] = 9 prints 9)",
       "unit": "bool",
       "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+    },
+    {
+      "name": "d1_nested_shape_param",
+      "value": "Nested-shape Obj param (o.inner.v) works via two-pass inference; probe FieldGet placeholder is Num (fabricated Obj{shape:0} caused 'FieldGet without recorded kinds')",
+      "unit": "bool",
+      "source": "test:d1_nested_shape_param_and_arridx_return_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_arridx_return_err_pin",
+      "value": "Returning a checked-get element Errs explicitly even with inference active",
+      "unit": "bool",
+      "source": "test:d1_nested_shape_param_and_arridx_return_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "wasm_fieldset_keep",
+      "value": "Compound field store (o.x += 41) executes on wasm through the driver harness (42)",
+      "unit": "bool",
+      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
     }
   ],
   "perf": {

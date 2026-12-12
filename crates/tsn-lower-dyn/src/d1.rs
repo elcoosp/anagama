@@ -2335,8 +2335,12 @@ fn lower_fn_full(
                     }
                     if kobj == Kind::Num && lo.probe_obj {
                         lo.probe_used = true;
+                        // Placeholder stays Num: a fabricated
+                        // Obj{shape:0} would claim shape knowledge
+                        // the probe does not have (FieldGet without
+                        // recorded kinds on the next .field).
                         let v = lo.alloc();
-                        lo.push_k(v, Kind::Obj { shape: 0 });
+                        lo.push_k(v, Kind::Num);
                         continue;
                     }
                     let Kind::Obj { shape } = kobj else {
@@ -3471,6 +3475,24 @@ mod tests {
         };
         assert_eq!(d0n, d1);
         d1
+    }
+
+    #[test]
+    fn d1_nested_shape_param_and_arridx_return_err() {
+        // Nested-shape Obj param: read(o) with o.inner.v.
+        let src = "function read(o) { return o.inner.v; }\nfunction f() { const o = {inner: {v: 5}}; console.log(read(o)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["5"]);
+        // Returning a checked-get element stays an explicit Err
+        // even inside the inference loop context.
+        let out = tsn_syntax::parse_source("function g(a) { return a[0]; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("return unsupported"), "got: {e}");
     }
 
     #[test]
