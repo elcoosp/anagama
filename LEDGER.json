@@ -955,7 +955,7 @@
       "name": "d1_phibool_in_if",
       "value": "PhiBool consumed by if conditions (not just loop heads) verified all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phibool_in_if_condition"
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phibool_in_if"
     },
     {
       "name": "d1_and_str_values",
@@ -1099,7 +1099,7 @@
       "name": "desugar_audit_table",
       "value": "Remaining unsupported statements are all explicit ctx.err; for-in since Batch AU parses to ForIn (D0 desugar, TIR Err)",
       "unit": "bool",
-      "source": "audit 2026-12-12; test tests::for_in_is_explicit_unsupported (tsn-syntax)"
+      "source": "audit 2026-12-12; test:for_in_parses_to_forin_stmt (tsn-syntax)"
     },
     {
       "name": "for_in_d0_desugar",
@@ -1267,7 +1267,7 @@
       "name": "capture_snapshot_divergence",
       "value": "RESOLVED in Batch BD: captures are live cell bindings (was by-value snapshot pin in BC)",
       "unit": "bool",
-      "source": "test:d0_capture_snapshot_divergence (tsn-lower-dyn)"
+      "source": "test:d0_capture_live_bindings (tsn-lower-dyn)"
     },
     {
       "name": "cell_captures_live",
@@ -1291,7 +1291,7 @@
       "name": "scope_divergences_pinned",
       "value": "RESOLVED in Batch BG: block shadowing matches Node via converter scope-renaming (pin replaced by d0_block_shadow_resolved + test262 d0-block-shadow)",
       "unit": "bool",
-      "source": "test:d0_scope_divergences_pinned (tsn-lower-dyn)"
+      "source": "test:d0_block_shadow_resolved (tsn-lower-dyn)"
     },
     {
       "name": "d1_cell_eval",
@@ -1597,13 +1597,13 @@
       "name": "global_tdz",
       "value": "let-globals are TDZ until their declaration runs (Value::Tdz sentinel; LoadGlobal Errs ReferenceError-class; capture loads degrade to Void)",
       "unit": "bool",
-      "source": "test:global_tdz_and_sloppy_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
     },
     {
       "name": "sloppy_assign_pin",
       "value": "RESOLVED in Batch BW: undeclared assignment is a lowering error (strict)",
       "unit": "bool",
-      "source": "test:global_tdz_and_sloppy_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
     },
     {
       "name": "strict_undeclared_assign",
@@ -1771,13 +1771,13 @@
       "name": "fieldset_array_pin",
       "value": "RESOLVED in Batch CG: ArrVal props storage (named writes/reads vs Node); length assignment remains Err",
       "unit": "bool",
-      "source": "test:fieldset_array_and_str_index_pins (tsn-lower-dyn)"
+      "source": "test:array_props_and_str_index_pins (tsn-lower-dyn)"
     },
     {
       "name": "string_index_assign_pin",
       "value": "string index assignment Errs in D0 (ArraySet on Str) matching strict-module TypeError class",
       "unit": "bool",
-      "source": "test:fieldset_array_and_str_index_pins (tsn-lower-dyn)"
+      "source": "test:array_props_and_str_index_pins (tsn-lower-dyn)"
     },
     {
       "name": "converter_silent_audit2",
@@ -1829,9 +1829,9 @@
     },
     {
       "name": "length_compound_postinc",
-      "value": "a.length += n resizes vs Node; member PostInc (a.length++) is explicit unsupported-update-target error (pinned)",
+      "value": "a.length += n resizes vs Node; member PostInc (a.length++) is explicit unsupported-update-target error (pinned) SUPERSEDED Batch CJ: member PostInc now implemented (member_postinc_converts)",
       "unit": "bool",
-      "source": "tests: d0-length-compound (test262), member_postinc_unsupported (tsn-syntax)"
+      "source": "tests: d0-length-compound (test262), member_postinc_converts (tsn-syntax)"
     },
     {
       "name": "member_postinc",
@@ -2492,6 +2492,30 @@
       "value": "Consolidated D1 explicit-Err surface pinned: closures, object field access, arguments, delete",
       "unit": "bool",
       "source": "test:d1_err_surface_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "d0_call_depth_bugfix",
+      "value": "BUGFIX: D0 call-depth guard (4096) was above native stack-overflow threshold (process aborted); MAX_CALL_DEPTH=128 at all 8 sites \u2014 deep recursion now Errs cleanly; Node-depth divergence recorded",
+      "unit": "bool",
+      "source": "test:d0_call_depth_and_fuel_pins (tsn-lower-dyn); CLI probe deep recursion exit1 clean"
+    },
+    {
+      "name": "d0_fuel_pin",
+      "value": "D0 step-limit (50M) Err pinned deterministically (infinite loop trips fuel in <1s release)",
+      "unit": "bool",
+      "source": "test:d0_call_depth_and_fuel_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "ledger_stale_sources_fixed",
+      "value": "Claims audit: 244/258 fn-token claims resolve; 7 stale sources remapped to living tests (d1_phibool_in_if, for_in_parses_to_forin_stmt, d0_capture_live_bindings, d0_block_shadow_resolved, global_tdz_and_strict_pins, array_props_and_str_index_pins, member_postinc_converts); length_compound_postinc annotated superseded-by-CJ",
+      "unit": "bool",
+      "source": "audit 2026-12-12; STATUS Batch DV row 348"
+    },
+    {
+      "name": "syntax_err_pins_exist",
+      "value": "tsn-syntax Err surface verified pinned: generator/async (5 forms) and instanceof/in explicit-error tests exist",
+      "unit": "bool",
+      "source": "tests:generator_async_are_explicit_errors, instanceof_unsupported (tsn-syntax)"
     }
   ],
   "perf": {

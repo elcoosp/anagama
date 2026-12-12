@@ -2172,6 +2172,18 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
 
 // ---------------- D0 interpreter ----------------
 
+/// Max D0 call depth. The DynVm recurses in Rust per JS call
+/// (several Rust frames per level), so this bound must stay well
+/// under the smallest native stacks in use: at 4096 the process
+/// aborted with a stack overflow before the guard fired
+/// (measured Batch DV: release main thread overflowed between
+/// depth 3200-4000, debug main thread 1200-1600, and a libtest
+/// thread already overflowed at 512). 128 keeps worst-case
+/// native use small on every embedding; deeper recursion Errs
+/// explicitly (Node allows ~10^4 frames — recorded divergence;
+/// explicit-stack frames are the structural fix, deferred).
+pub const MAX_CALL_DEPTH: usize = 128;
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn tsn_host::Host>>,
@@ -2745,7 +2757,7 @@ impl<'m> DynVm<'m> {
         }
         // Replacer runs on THIS vm (shared globals/output/shapes):
         // depth is bounded by the caller's json_ser depth guard.
-        if self.depth > 4096 {
+        if self.depth > MAX_CALL_DEPTH {
             return Err("D0 call depth exceeded".into());
         }
         self.depth += 1;
@@ -3015,7 +3027,7 @@ impl<'m> DynVm<'m> {
     }
 
     fn call_dyn(&mut self, name: &str, args: &[Value]) -> Result<Value, DynFlow> {
-        if self.depth > 4096 {
+        if self.depth > MAX_CALL_DEPTH {
             return Err("D0 call depth exceeded".into());
         }
         let f = self
@@ -3119,7 +3131,7 @@ impl<'m> DynVm<'m> {
                         locals2[tmpl.params.len() + k] = c.clone();
                     }
                 }
-                if $slf.depth > 4096 {
+                if $slf.depth > MAX_CALL_DEPTH {
                     return Err("D0 call depth exceeded".into());
                 }
                 $slf.depth += 1;
@@ -3532,7 +3544,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > 4096 {
+                    if self.depth > MAX_CALL_DEPTH {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3585,7 +3597,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > 4096 {
+                    if self.depth > MAX_CALL_DEPTH {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3625,7 +3637,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > 4096 {
+                    if self.depth > MAX_CALL_DEPTH {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3658,7 +3670,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > 4096 {
+                    if self.depth > MAX_CALL_DEPTH {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -3695,7 +3707,7 @@ impl<'m> DynVm<'m> {
                             locals2[tmpl.params.len() + k] = c.clone();
                         }
                     }
-                    if self.depth > 4096 {
+                    if self.depth > MAX_CALL_DEPTH {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
@@ -4177,6 +4189,28 @@ mod tests {
             "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(15));\n",
         );
         assert_eq!(lines, vec!["610"]);
+    }
+
+    #[test]
+    fn d0_call_depth_and_fuel_pins() {
+        // Unbounded recursion Errs with call-depth (never a
+        // native stack-overflow abort — Batch DV regression pin:
+        // the guard used to sit above the overflow threshold).
+        let out = tsn_syntax::parse_source("function f() { return f(); }\nconsole.log(f());\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("call depth"), "got: {e}");
+        // Infinite loop trips the step fuel deterministically.
+        let out = tsn_syntax::parse_source("while (true) {}\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("step limit"), "got: {e}");
+        // Depth just under the limit still computes.
+        let (_, lines) =
+            run("function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(100));\n");
+        assert_eq!(lines, vec!["100"]);
     }
 
     #[test]
