@@ -779,6 +779,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "yes\n");
 
+    // IdxStr phi merge + ArrIdx-right && in if on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const s = \"route\"; const c = true ? s[0] : s[9]; console.log(c); const a = [0, 20]; let i = 1; if (i < 2 && a[i]) { console.log(\"yes\"); } }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "r\nyes\n");
+
     // IdxStr condition + && string result on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const s = \"route\"; if (s[0]) { console.log(\"t0\"); } if (s[9]) { console.log(\"t9\"); } else { console.log(\"f9\"); } const r = s && \"yo\"; console.log(r); }\n",

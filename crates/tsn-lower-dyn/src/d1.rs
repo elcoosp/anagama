@@ -124,6 +124,9 @@ enum PhiSlot {
     /// (flag_slot, elem_slot, elem_kind, result_kind): result is ArrIdx
     /// normally, or PhiBool for Bool/ArrIdx mixed merges (Batch AK).
     Pair(u32, u32, Kind, Kind),
+    /// IdxStr provenance pair (string slot, index slot) for ternary
+    /// merges of char-at results (Batch AO).
+    Chars(u32, u32),
 }
 
 struct FnLower {
@@ -335,6 +338,14 @@ impl FnLower {
                     self.store_local(fslot, one);
                     self.store_local(eslot, vals[i]);
                 }
+                (PhiSlot::Chars(sslot, islot), Kind::IdxStr) => {
+                    let (sv, iv) = *self
+                        .charat_sites
+                        .get(&vals[i])
+                        .ok_or("D1 internal: IdxStr without provenance")?;
+                    self.store_local(sslot, sv);
+                    self.store_local(islot, iv);
+                }
                 (PhiSlot::Pair(fslot, eslot, sek, _), Kind::ArrIdx) => {
                     let (pf, pe, pek) = *self
                         .idx_results
@@ -410,6 +421,11 @@ impl FnLower {
                 slots.push(PhiSlot::Pair(base, base + 1, Kind::Num, Kind::ArrIdx));
                 continue;
             }
+            if k0 == Kind::IdxStr {
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Chars(base, base + 1));
+                continue;
+            }
             if k0 == Kind::ArrIdx {
                 let ek0 = self.idx_results[&preds[0].1[i]].2;
                 for pred in &preds {
@@ -443,6 +459,16 @@ impl FnLower {
                     let dummy = self.alloc();
                     self.idx_results.insert(dummy, (f, e, ek));
                     self.push_k(dummy, res);
+                }
+                PhiSlot::Chars(sslot, islot) => {
+                    let sv = self.load_local_typed(sslot, LTy::Ptr);
+                    let iv = self.load_local_typed(islot, LTy::I64);
+                    // The merged IdxStr value is re-materialized from the
+                    // provenance pair (a bare dummy id has no defining
+                    // inst for Print/StrCall consumers to read).
+                    let dummy = self.fresh(op::STR_CHAR_AT, LTy::Ptr, sv, iv, 0, 0, 0);
+                    self.charat_sites.insert(dummy, (sv, iv));
+                    self.push_k(dummy, Kind::IdxStr);
                 }
             }
         }
@@ -3129,6 +3155,72 @@ mod tests {
                 assert!(used <= TEMP_RESERVE, "{name} over reserve: {used}");
             }
         }
+    }
+
+    #[test]
+    fn d1_idxstr_phi_merge() {
+        use tsn_cg::Backend as _;
+        // Ternary merge of two char-at results (same IdxStr kind):
+        // provenance pair flows through phi Chars slots.
+        let src = "function f() { const s = \"route\"; const c = true ? s[0] : s[9]; console.log(c); if (c) { console.log(\"t\"); } const d = false ? s[0] : s[9]; console.log(d); if (d) { console.log(\"t9\"); } else { console.log(\"f9\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["r", "t", "undefined", "f9"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\nt\nundefined\nf9\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\nt\nundefined\nf9\n");
+        // PhiBool compared with === true stays an explicit Err (merged
+        // operand identity is lost; value comparison would diverge).
+        let out = tsn_syntax::parse_source(
+            "function f() { const a = [[10, 20]]; let i = 0; let b = i < 1 && a[i][1]; if (b === true) { console.log(\"y\"); } }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_and_arridx_right_in_if() {
+        use tsn_cg::Backend as _;
+        // Bool && ArrIdx in an if condition (PhiBool at the if merge).
+        let src = "function f() { const a = [0, 20]; let i = 1; if (i < 2 && a[i]) { console.log(\"yes\"); } if (i < 0 && a[i]) { console.log(\"yes2\"); } else { console.log(\"no2\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["yes", "no2"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\nno2\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\nno2\n");
     }
 
     #[test]

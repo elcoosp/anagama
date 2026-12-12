@@ -979,17 +979,30 @@ toolchain here), self-host gate.
     for current program shapes (slot reuse remains deferred per
     Batch AK NO-GO; the exhaustion Err stands as the guard).
 
+## Batch AO rows landed this session
+
+111. **IdxStr phi merges**: ternary merges of two STR_CHAR_AT results
+    flow through Chars phi slots (string/index provenance pair copied
+    per predecessor; successor recomputes STR_CHAR_AT so the merged
+    value has a defining inst for Print/StrCall consumers). Mixed
+    IdxStr+Str merges stay Err (Str has no provenance).
+112. **PhiBool in if conditions**: `i<1 && a[i][1]` at if merges works
+    via PhiBool widening (condition-only consumption), verified on
+    all backends. ArrIdx-left && in ifs likewise covered by the
+    loop-head cases.
+113. **PhiBool vs `true`: recorded NO-GO**: comparing a merged &&
+    condition with `=== true` is an explicit Err — the merge loses
+    which operand produced the value (JS `&&` returns operand
+    values, D1 PhiBool returns only truthiness). Pinned by test.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **PhiBool at BinOpEq**: `b === true` where b is a stored PhiBool —
-   compare via flag/elem (true iff flag=1 AND elem!=0) or record why
-   condition-only values stay out of comparisons.
-2. **IdxStr through phi merges**: ternary of two char gets merging
-   via Pair-style slots (provenance pair per pred) — evaluate with
-   the charat_sites slot machinery from Batch AM.
-3. **D1 && with ArrIdx right operand in if**: `if (x && a[i])` where
-   left is Bool — merge kinds Bool+ArrIdx already widen; add the
-   differential case (if-form of the loop-head test).
+1. **D1 || operator**: short-circuit or materializes like && (phi
+   merges with swapped edges); conditions and result values.
+2. **IdxStr phi across loops**: char-var merging at loop heads via
+   Chars slots (provenance pair carried around the back-edge).
+3. **StrCall on phi-merged IdxStr**: merged char results as method
+   receivers (provenance pairs already flow; verify end-to-end).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1016,6 +1029,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AO landed (continuation "until everything implemented"):
+  IdxStr phi merges via Chars provenance slots (successor recomputes
+  STR_CHAR_AT so merged values are printable); PhiBool in if
+  conditions; PhiBool===true recorded NO-GO (operand identity lost).
 
 - 2026-12-12 Batch AN landed (continuation "until everything implemented"):
   PhiBool persists through locals via stable pairs (loop-carried merged

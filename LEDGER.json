@@ -998,6 +998,24 @@
       "value": "Plain Str and IdxStr call arguments are explicit Errs in D1 (f64-only params)",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_checked_get_call_bridge (pins)"
+    },
+    {
+      "name": "d1_idxstr_phi_merge",
+      "value": "Ternary merges of char-at results materialize via Chars phi slots (recomputed STR_CHAR_AT at successor); print+condition verified all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_phi_merge"
+    },
+    {
+      "name": "d1_phibool_in_if",
+      "value": "Bool-left && with ArrIdx right in if conditions verified (yes/no2) all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_right_in_if"
+    },
+    {
+      "name": "phibool_eq_no_go",
+      "value": "NO-GO: PhiBool === true stays Err (merged operand identity lost; value comparison would diverge from JS)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_phi_merge (pin)"
     }
   ],
   "perf": {
