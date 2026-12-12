@@ -273,6 +273,18 @@ fn sealed_null_err_and_logical_stmt() {
 }
 
 #[test]
+fn sealed_string_method_err() {
+    // Sealed member calls are limited to console.log /
+    // JSON.parse(cast) / Math.* / Object.is — string methods
+    // Err explicitly (tsn-lower M1 subset surface, Batch DP).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const s: string = \"ab\"; const t = s.toUpperCase(); return t === \"AB\" ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed string method must Err explicitly");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).

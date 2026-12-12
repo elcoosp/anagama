@@ -2402,6 +2402,24 @@
       "value": "test262 typed CASES grow 42->44 (math-intrinsics-typed, json-parse-typed) vs Node",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs CASES"
+    },
+    {
+      "name": "sealed_string_method_err_pin",
+      "value": "Sealed string methods Err explicitly (M1 member-call subset: console.log/JSON.parse cast/Math/Object.is only) \u2014 negative pin",
+      "unit": "bool",
+      "source": "test:sealed_string_method_err (tsn-driver test262)"
+    },
+    {
+      "name": "decodeinto_no_node_oracle",
+      "value": "decodeInto typed CASE evaluated impossible: TSN intrinsic absent in Node (node oracle empty); sealed tiers agree 42/42 \u2014 coverage stays in differential recorded-value tests",
+      "unit": "bool",
+      "source": "probe 2026-12-12; STATUS Batch DP row 329"
+    },
+    {
+      "name": "wasm_guard_failure_coverage_split",
+      "value": "Wasm GUARD failure path not sub-process-pinnable in-process (host process::exit kills runner); contract covered by native patch-tier subprocess pin (DJ) + wasm success pin (DO)",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch DP row 328"
     }
   ],
   "perf": {
