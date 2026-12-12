@@ -299,9 +299,20 @@ impl Ctx {
             .iter()
             .any(|s| s.iter().any(|(o, _)| o == name));
         let unique = if shadowed {
-            let u = format!("{name}__s{}", self.scope_seq);
-            self.scope_seq += 1;
-            u
+            // Skip suffixes already taken by any original or unique
+            // name in scope (a user variable literally named
+            // `x__s0` must never collide with a generated rename).
+            loop {
+                let u = format!("{name}__s{}", self.scope_seq);
+                self.scope_seq += 1;
+                let taken = self
+                    .scopes
+                    .iter()
+                    .any(|s| s.iter().any(|(o, uniq)| o == &u || uniq == &u));
+                if !taken {
+                    break u;
+                }
+            }
         } else {
             name.to_string()
         };
@@ -1447,6 +1458,25 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.kind, StmtKind::FnDecl { .. }))
         );
+    }
+
+    #[test]
+    fn failed_for_does_not_leak_scope() {
+        // A For whose init fails to convert must not leak its scope:
+        // a later use of the loop variable name resolves to the
+        // outer binding, not the loop's (renamed) one.
+        let out = parse_source(
+            "export function f(): number { let y: number = 1; for (let y = class {}; false;) {} return y; }\n",
+        );
+        assert!(!out.errors.is_empty(), "expected conversion errors");
+        let f = out.module.function("f").unwrap();
+        let ret = f.body.last().expect("return stmt");
+        match &ret.kind {
+            StmtKind::Return(Some(Expr::Ident(n))) => {
+                assert_eq!(n, "y", "leaked scope renamed outer y: {n}");
+            }
+            other => panic!("expected return ident, got {other:?}"),
+        }
     }
 
     #[test]

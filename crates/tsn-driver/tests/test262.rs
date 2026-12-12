@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "shadow-assign-typed",
+        ts: "export function calc(): number { let x: number = 1; { x = 5; } { let x: number = 2; x = 9; } return x; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "block-shadow-typed",
         ts: "export function calc(): number { let x: number = 1; { let x: number = 2; } return x; }\nconsole.log(calc());\n",
     },
@@ -478,6 +482,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-shadow-callee",
         "function g(x) { return x + 1; }\nfunction outer() {\n  let g = (x) => x * 10;\n  return g(4);\n}\nconsole.log(outer());\nconsole.log(g(1));\n",
+    ),
+    (
+        "d0-rename-collision",
+        "let x__s0 = 100;\nlet x = 1;\n{ let x = 2; console.log(x); console.log(x__s0); }\nconsole.log(x);\nconsole.log(x__s0);\n",
     ),
     (
         "d0-array-assign",

@@ -1406,6 +1406,24 @@
       "value": "typed block shadowing matches Node/T0/Cranelift (returns outer 1) via converter renaming feeding sealed env distinct keys (28 typed CASES)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs block-shadow-typed"
+    },
+    {
+      "name": "sealed_shadow_assign",
+      "value": "typed outer assignment inside block persists (5), inner shadow assignment does not leak (9 discarded) vs Node/T0/Cranelift (29 typed CASES)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs shadow-assign-typed"
+    },
+    {
+      "name": "rename_collision_safe",
+      "value": "declare() skips generated suffixes already taken as original/unique names in any scope; user x__s0 coexists with renamed x vs Node (2,100,1,100)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-rename-collision"
+    },
+    {
+      "name": "scope_leak_regression",
+      "value": "failed For conversion pops its scope (closure-wrap single-exit); later uses resolve outer bindings \u2014 regression test pins AST ident",
+      "unit": "bool",
+      "source": "test:tests::failed_for_does_not_leak_scope (tsn-syntax)"
     }
   ],
   "perf": {
