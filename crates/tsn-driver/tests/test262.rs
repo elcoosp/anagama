@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "object-is-typed",
+        ts: "export function calc(): number { let r: number = 0; if (Object.is(0 / 0, 0 / 0)) { r = r + 1; } if (Object.is(0, -0)) { r = r + 10; } if (Object.is(0, 0)) { r = r + 100; } return r; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "typeof-union-obj-typed",
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; return typeof o === \"object\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -205,7 +209,7 @@ fn sealed_mixed_union_typeof_err() {
     let r = compile_source(
         "export function f(): number { return Object.is(1, 1) ? 1 : 0; }\nconsole.log(f());\n",
     );
-    assert!(r.is_err(), "sealed Object.is must Err (no intrinsic yet)");
+    assert!(r.is_ok(), "sealed Object.is compiles (Batch CW)");
 }
 
 #[test]

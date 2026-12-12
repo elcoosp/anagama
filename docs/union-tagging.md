@@ -1,0 +1,35 @@
+# Sealed union runtime tagging — design sketch (Batch CW, not implemented)
+
+## Problem
+
+Sealed-tier unions (`Ty::Union`) currently have no runtime tag:
+values are raw f64/ptr SSA. `typeof` on a mixed union and
+`=== null` on a union operand therefore cannot be answered
+statically and are explicit compile Errs (Batch CS guard, CV pins).
+Homogeneous object unions fold (typeof always "object", CU).
+
+## Sketch
+
+Represent union values as a pair (tag: i64, payload: i64/f64 bits)
+in LIR: every Union-typed TIR value lowers to a tagged cell or a
+two-word struct. Changes needed:
+
+1. TIR: `Ty::Union` values get `Op::Tag(i64 const)` on construction
+   (each member branch stamps its tag index) and `Op::Untag` on
+   member access (existing FieldGet/ArrayGet paths already know
+   the expected member via type-directed lowering).
+2. LIR: tag+payload as two SSA values threaded through idmap —
+   the conversion layer (`tsn-lir` TIR->LIR) must widen its
+   idmap to pairs for Union-typed ids; every consumer of a union
+   id must project payload (and tag when discriminating).
+3. Backends: no changes (values stay f64/i64/ptr triples in
+   registers/locals arrays — D1 locals array already slots both).
+4. typeof/eq folds become runtime tag switches: tag -> const
+   type-name string; eq vs null compares tag to the null tag id.
+
+## Cost/risk
+
+The idmap widening touches every TIR op conversion arm that can
+produce/consume unions (calls, returns, fields, arrays of unions).
+Estimated 300-500 lines + backend re-validation. Until then:
+homogeneous folds (CU) + explicit Errs (CS) are the honest state.

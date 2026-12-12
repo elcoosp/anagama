@@ -777,6 +777,48 @@ impl<'a> FnLower<'a> {
                     true,
                 ));
             }
+            if m == "is" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
+                if args.len() != 2 {
+                    return Err("Object.is expects 2 args".into());
+                }
+                let ta = self.infer(env, &args[0]);
+                let tb = self.infer(env, &args[1]);
+                let concrete = |t: &Ty| !matches!(t, Ty::Any | Ty::Union(_));
+                if matches!((&ta, &tb), (Ty::Num, Ty::Num)) {
+                    let x = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                    let y = self.lower_expr(env, &args[1], Some(&Ty::Num))?;
+                    return Ok(self.emit(Op::ObjectIsNum(x, y), true));
+                }
+                if matches!((&ta, &tb), (Ty::Str, Ty::Str)) {
+                    let x = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                    let y = self.lower_expr(env, &args[1], Some(&Ty::Str))?;
+                    return Ok(self.emit(Op::StrEq(x, y), true));
+                }
+                if matches!(
+                    (&ta, &tb),
+                    (Ty::Obj(_), Ty::Obj(_)) | (Ty::Arr(_), Ty::Arr(_))
+                ) {
+                    let x = self.lower_expr(env, &args[0], None)?;
+                    let y = self.lower_expr(env, &args[1], None)?;
+                    return Ok(self.emit(Op::PtrEq(x, y), true));
+                }
+                if matches!((&ta, &tb), (Ty::Bool, Ty::Bool)) {
+                    let x = self.lower_expr(env, &args[0], Some(&Ty::Bool))?;
+                    let y = self.lower_expr(env, &args[1], Some(&Ty::Bool))?;
+                    return Ok(self.emit(Op::Cmp(CmpOp::Eq, x, y), true));
+                }
+                if concrete(&ta) && concrete(&tb) {
+                    // Distinct concrete categories (incl. Null/Void
+                    // crosses) are never SameValue.
+                    let _ = self.lower_expr(env, &args[0], None)?;
+                    let _ = self.lower_expr(env, &args[1], None)?;
+                    if matches!((&ta, &tb), (Ty::Null, Ty::Null) | (Ty::Void, Ty::Void)) {
+                        return Ok(self.emit(Op::ConstBool(true), true));
+                    }
+                    return Ok(self.emit(Op::ConstBool(false), true));
+                }
+                return Err("Object.is on union/any operands unsupported in sealed tier".into());
+            }
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }
         if let Expr::Ident(name) = callee {

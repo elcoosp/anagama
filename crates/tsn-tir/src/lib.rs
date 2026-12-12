@@ -113,6 +113,8 @@ pub enum Op {
     ArrayLen(u32),
     StrConcat(u32, u32),
     StrEq(u32, u32),
+    /// Object.is SameValue on f64 operands -> Bool.
+    ObjectIsNum(u32, u32),
     /// Reference identity for objects (Obj === Obj).
     PtrEq(u32, u32),
     /// Runtime guard at a trust boundary (ADR-49): kind = expected type name.
@@ -358,7 +360,8 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::Cmp(_, a, b)
         | Op::StrConcat(a, b)
         | Op::StrEq(a, b)
-        | Op::PtrEq(a, b) => {
+        | Op::PtrEq(a, b)
+        | Op::ObjectIsNum(a, b) => {
             out.push(*a);
             out.push(*b);
         }

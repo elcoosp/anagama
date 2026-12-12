@@ -573,6 +573,13 @@ impl<'m> Vm<'m> {
                 let r = vals[*a as usize].to_display() == vals[*b as usize].to_display();
                 set(Value::Bool(r), vals);
             }
+            Op::ObjectIsNum(a, b) => {
+                let x = vals[*a as usize].as_num()?;
+                let y = vals[*b as usize].as_num()?;
+                let r = (x.is_nan() && y.is_nan())
+                    || (x == y && (x != 0.0 || x.is_sign_positive() == y.is_sign_positive()));
+                set(Value::Bool(r), vals);
+            }
             Op::PtrEq(a, b) => {
                 let (x, y) = (&vals[*a as usize], &vals[*b as usize]);
                 let r = match (x, y) {

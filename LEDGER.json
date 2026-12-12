@@ -2039,9 +2039,21 @@
     },
     {
       "name": "sealed_mixed_union_pins",
-      "value": "sealed mixed-union typeof and Object.is are explicit compile Errs (no tags/intrinsic yet) \u2014 pinned",
+      "value": "UPDATED Batch CW: Object.is part now compiles+runs (35 typed); mixed-union typeof remains explicit Err",
       "unit": "bool",
       "source": "test:sealed_mixed_union_typeof_err (test262)"
+    },
+    {
+      "name": "sealed_object_is",
+      "value": "sealed Object.is via TIR Op::ObjectIsNum (numeric SameValue in T0 + LIR sequence; Str/Bool/Obj/Arr/Null/Void by kind) vs Node (35 typed CASES)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs object-is-typed"
+    },
+    {
+      "name": "union_tagging_sketch",
+      "value": "tagged-union representation sketched in docs/union-tagging.md (tag+payload pairs in LIR); implementation deferred, Errs stand",
+      "unit": "bool",
+      "source": "docs/union-tagging.md"
     }
   ],
   "perf": {

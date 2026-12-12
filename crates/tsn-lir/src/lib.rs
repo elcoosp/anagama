@@ -905,6 +905,42 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
         }
+        T::ObjectIsNum(x, y) => {
+            let (lx, ly) = (a(idmap, *x), a(idmap, *y));
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            // eq && (!both_zero || signs equal) || both_nan, with icmp
+            // results kept i8-safe via TO_NUM_I before CMP_I compares.
+            let mk = |em: &mut LirEmitter, ty: LTy, opcode: u8, a0: u32, b0: u32, aux: u32| {
+                let dst = em.alloc_id();
+                em.emit(Inst::new(opcode, ty, dst, a0, b0, 0, 0, aux));
+                dst
+            };
+            let eq = mk(em, LTy::I64, op::CMP_F, lx, ly, 0);
+            let nan_x = mk(em, LTy::I64, op::CMP_F, lx, lx, 1);
+            let nan_y = mk(em, LTy::I64, op::CMP_F, ly, ly, 1);
+            let both_nan = mk(em, LTy::I64, op::AND_I, nan_x, nan_y, 0);
+            let z = em.const_num(0.0).plain().0;
+            let za = mk(em, LTy::I64, op::CMP_F, lx, z, 0);
+            let zb = mk(em, LTy::I64, op::CMP_F, ly, z, 0);
+            let both_zero = mk(em, LTy::I64, op::AND_I, za, zb, 0);
+            let one = em.const_num(1.0).plain().0;
+            let inv_x = mk(em, LTy::F64, op::DIV_F, one, lx, 0);
+            let inv_y = mk(em, LTy::F64, op::DIV_F, one, ly, 0);
+            let neg_x = mk(em, LTy::I64, op::CMP_F, inv_x, z, 2);
+            let neg_y = mk(em, LTy::I64, op::CMP_F, inv_y, z, 2);
+            let sign_xor = mk(em, LTy::I64, op::XOR_I, neg_x, neg_y, 0);
+            let sx_f = mk(em, LTy::F64, op::TO_NUM_I, sign_xor, 0, 0);
+            let bz_f = mk(em, LTy::F64, op::TO_NUM_I, both_zero, 0, 0);
+            let sign_same = mk(em, LTy::I64, op::CMP_F, sx_f, z, 0);
+            let not_bz = mk(em, LTy::I64, op::CMP_F, bz_f, z, 0);
+            let zero_ok = mk(em, LTy::I64, op::OR_I, sign_same, not_bz, 0);
+            let eq_part = mk(em, LTy::I64, op::AND_I, eq, zero_ok, 0);
+            let res = mk(em, LTy::I64, op::OR_I, eq_part, both_nan, 0);
+            em.emit(Inst::new(op::COPY, LTy::I64, d, res, 0, 0, 0, 0));
+            if inst.dst.is_some() {
+                tymap.insert(d, LTy::I64);
+            }
+        }
         T::PtrEq(x, y) => {
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::I64);
