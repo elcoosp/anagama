@@ -579,6 +579,49 @@ impl FnLower {
 /// execution has no host recursion per JS call. D0 *execution*
 /// (DynVm) is the recursive one — see MAX_CALL_DEPTH and
 /// on_big_stack for its stack guidance.
+/// Unanimous Obj{shape} return kind over CFG-reachable Return sites
+/// (the synthetic trailing Void return is unreachable when every path
+/// returns explicitly and must not block inference, Batch EH).
+fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind> {
+    let mut reachable = vec![false; f.code.len()];
+    let mut work = vec![0usize];
+    while let Some(pc) = work.pop() {
+        if pc >= f.code.len() || reachable[pc] {
+            continue;
+        }
+        reachable[pc] = true;
+        let mut succ: Vec<usize> = Vec::new();
+        match &f.code[pc] {
+            ByteInst::Return | ByteInst::Throw => {}
+            ByteInst::Jump(t) => succ.push(*t as usize),
+            ByteInst::JumpIfFalse(t)
+            | ByteInst::JumpIfNullish(t)
+            | ByteInst::JumpIfUndefined(t) => {
+                succ.push(*t as usize);
+                succ.push(pc + 1);
+            }
+            ByteInst::SetupTry { catch_pc } => {
+                succ.push(*catch_pc as usize);
+                succ.push(pc + 1);
+            }
+            _ => succ.push(pc + 1),
+        }
+        work.extend(succ);
+    }
+    let live: Vec<Kind> = ret_kinds
+        .iter()
+        .filter(|(pc, _)| reachable.get(*pc).copied().unwrap_or(false))
+        .map(|(_, k)| *k)
+        .collect();
+    if !live.is_empty() {
+        let first = live[0];
+        if matches!(first, Kind::Obj { .. }) && live.iter().all(|k| *k == first) {
+            return Some(first);
+        }
+    }
+    None
+}
+
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // Pass A: lower all fns with Num params, merging object
     // shape kinds and collecting named-call arg kinds.
@@ -603,48 +646,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             },
         )?;
         // Return-kind inference (Batch EH): unanimous Obj{shape}
-        // across all CFG-REACHABLE Return sites (the synthetic
-        // trailing Void return is unreachable when every path
-        // returns explicitly, and must not block inference).
-        // Probe-used fns are skipped: their pass-A return kinds
-        // may come from FieldGet placeholders (Batch EI fix).
-        if !probe_used {
-            let mut reachable = vec![false; f.code.len()];
-            let mut work = vec![0usize];
-            while let Some(pc) = work.pop() {
-                if pc >= f.code.len() || reachable[pc] {
-                    continue;
-                }
-                reachable[pc] = true;
-                let mut succ: Vec<usize> = Vec::new();
-                match &f.code[pc] {
-                    ByteInst::Return | ByteInst::Throw => {}
-                    ByteInst::Jump(t) => succ.push(*t as usize),
-                    ByteInst::JumpIfFalse(t)
-                    | ByteInst::JumpIfNullish(t)
-                    | ByteInst::JumpIfUndefined(t) => {
-                        succ.push(*t as usize);
-                        succ.push(pc + 1);
-                    }
-                    ByteInst::SetupTry { catch_pc } => {
-                        succ.push(*catch_pc as usize);
-                        succ.push(pc + 1);
-                    }
-                    _ => succ.push(pc + 1),
-                }
-                work.extend(succ);
-            }
-            let live: Vec<Kind> = ret_kinds
-                .iter()
-                .filter(|(pc, _)| reachable.get(*pc).copied().unwrap_or(false))
-                .map(|(_, k)| *k)
-                .collect();
-            if !live.is_empty() {
-                let first = live[0];
-                if matches!(first, Kind::Obj { .. }) && live.iter().all(|k| *k == first) {
-                    ret_assign.insert(fi as u32, first);
-                }
-            }
+        // across CFG-reachable Return sites. Probe-used fns are
+        // skipped: their pass-A return kinds may come from FieldGet
+        // placeholders (Batch EI fix) — pass B refines them.
+        if !probe_used && let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
+            ret_assign.insert(fi as u32, k);
         }
         if probe_used {
             probe_used_fns.push(f.name.clone());
@@ -668,72 +674,110 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         }
         pass_a.push(func);
     }
-    // Infer Obj params: every call site to a param must pass the
-    // same Obj{shape}; missing/non-Obj args block inference
-    // (recursive-over-obj fns therefore stay Num — recorded).
-    let mut param_assign: Vec<Vec<Kind>> = m
-        .functions
-        .iter()
-        .map(|f| vec![Kind::Num; f.params.len()])
-        .collect();
-    let mut any_obj_param = false;
-    for (fi, slots) in param_assign.iter_mut().enumerate() {
-        for (pi, slot) in slots.iter_mut().enumerate() {
-            // Unanimous-kind inference (Batch EK generalization of
-            // EF Obj params): if every call site passes the same
-            // kind, the param takes it. Missing/mixed sites block.
-            let mut want: Option<Kind> = None;
-            let mut ok = true;
-            let mut seen = false;
-            for (callee, ks, _caller) in &all_sites {
-                if *callee as usize != fi {
-                    continue;
-                }
-                seen = true;
-                match ks.get(pi) {
-                    Some(Kind::ArrIdx | Kind::PhiBool) => {
-                        ok = false;
-                        break;
+    // Unanimous-kind inference (Batch EK/EW): params take the kind
+    // every call site passes; Obj returns are inferred from
+    // CFG-reachable Return sites. Param and return inference feed
+    // each other (a helper returning its Obj param), so iterate to a
+    // fixed point (bounded: at most 3 strict rounds).
+    #[allow(unused_assignments)]
+    let mut functions: Vec<LirFunction> = Vec::new();
+    let mut rounds = 0;
+    loop {
+        let mut param_assign: Vec<Vec<Kind>> = m
+            .functions
+            .iter()
+            .map(|f| vec![Kind::Num; f.params.len()])
+            .collect();
+        let mut any_obj_param = false;
+        for (fi, slots) in param_assign.iter_mut().enumerate() {
+            for (pi, slot) in slots.iter_mut().enumerate() {
+                // Unanimous-kind inference (Batch EK generalization of
+                // EF Obj params): if every call site passes the same
+                // kind, the param takes it. Missing/mixed sites block.
+                let mut want: Option<Kind> = None;
+                let mut ok = true;
+                let mut seen = false;
+                for (callee, ks, _caller) in &all_sites {
+                    if *callee as usize != fi {
+                        continue;
                     }
-                    Some(k) => match want {
-                        None => want = Some(*k),
-                        Some(prev) if prev == *k => {}
-                        Some(_) => {
+                    seen = true;
+                    match ks.get(pi) {
+                        Some(Kind::ArrIdx | Kind::PhiBool) => {
                             ok = false;
                             break;
                         }
-                    },
-                    None => {
-                        ok = false;
-                        break;
+                        Some(k) => match want {
+                            None => want = Some(*k),
+                            Some(prev) if prev == *k => {}
+                            Some(_) => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        None => {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if ok
-                && seen
-                && let Some(k) = want
-            {
-                if k != Kind::Num {
-                    any_obj_param = true;
+                if ok
+                    && seen
+                    && let Some(k) = want
+                {
+                    if k != Kind::Num {
+                        any_obj_param = true;
+                    }
+                    *slot = k;
                 }
-                *slot = k;
             }
         }
-    }
-    // Pass B (only when Obj params inferred): relower with
-    // seeded shape kinds + param kinds; merges must agree with
-    // pass A (same ObjectNew sites, identical recordings).
-    let mut functions: Vec<LirFunction> = Vec::new();
-    if any_obj_param || !ret_assign.is_empty() {
+        if !any_obj_param && ret_assign.is_empty() {
+            if let Some(name) = probe_used_fns.first() {
+                return Err(format!(
+                    "D1 v0: field access on kind Num unsupported in {name}"
+                ));
+            }
+            functions = pass_a;
+            break;
+        }
+        // Strict relower with the current assignments; merges must
+        // agree with pass A (same ObjectNew sites, identical kinds).
+        let callee_params: std::collections::HashMap<u32, Vec<Kind>> = param_assign
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, ks)| (i as u32, ks))
+            .collect();
+        // Collect return kinds under the current seeds BEFORE strict
+        // lowering: a caller may need a callee's inferred return in the
+        // same round (probe pass fills unresolved kinds as placeholders,
+        // and its return kinds are discarded for probe-used fns only at
+        // THE FN level by unanimity: a fn returning its Obj param has a
+        // unanimous Obj return even in probe mode).
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let callee_params: std::collections::HashMap<u32, Vec<Kind>> = param_assign
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, ks)| (i as u32, ks))
-                .collect();
-            let (func, _t, kinds, _s, _r, _p) = lower_fn_full(
+            let (_func, _t, _kinds, _s, ret_kinds, _p) = lower_fn_full(
+                m,
+                f,
+                LowerSeeds {
+                    seed_kinds: &merged,
+                    param_kinds: &param_assign[fi],
+                    probe: true,
+                    call_ret_kinds: &ret_assign,
+                    own_ret_kind: own_ret,
+                    callee_param_kinds: &callee_params,
+                },
+            )?;
+            if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
+                ret_assign.entry(fi as u32).or_insert(k);
+            }
+        }
+        let mut fns: Vec<LirFunction> = Vec::new();
+        let mut new_rets: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
+        for (fi, f) in m.functions.iter().enumerate() {
+            let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
+            let (func, _t, kinds, _s, ret_kinds, _p) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -759,15 +803,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     }
                 }
             }
-            functions.push(func);
+            if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
+                new_rets.insert(fi as u32, k);
+            }
+            fns.push(func);
         }
-    } else {
-        if let Some(name) = probe_used_fns.first() {
-            return Err(format!(
-                "D1 v0: field access on kind Num unsupported in {name}"
-            ));
+        functions = fns;
+        rounds += 1;
+        let mut changed = false;
+        for (k, v) in new_rets {
+            if let std::collections::hash_map::Entry::Vacant(e) = ret_assign.entry(k) {
+                e.insert(v);
+                changed = true;
+            }
         }
-        functions = pass_a;
+        if !changed || rounds >= 3 {
+            break;
+        }
     }
     // LirModule shapes indexed by dyn shape id (ALLOC_OBJ imm):
     // pad unrecorded ids with empty shapes (validate bounds only;
@@ -3422,6 +3474,22 @@ mod tests {
     }
 
     #[test]
+    fn d1_obj_param_return() {
+        // Helper returning a mutated Obj param: param inference then
+        // return inference converge (Batch EW fixed point loop).
+        let src = "function bump(o) { o.x = o.x + 1; return o; }\nfunction f() { const o = {x: 41}; const p = bump(o); console.log(p.x); console.log(o.x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["42", "42"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+    }
+
+    #[test]
     fn d1_nested_store_and_obj_param_mutation() {
         use tsn_cg::Backend as _;
         // m[i][j] = v through the checked-get chain (Batch EV).
@@ -3451,6 +3519,13 @@ mod tests {
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         assert_eq!(vm2.output, vec!["1", "3"]);
+        // Kind-mismatched nested store: explicit Err above the store.
+        let out = tsn_syntax::parse_source(
+            "function f() { const m = [[1]]; m[0][0] = \"s\"; return 0; }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("nested store kind mismatch"), "got: {e}");
         // Obj param mutation: helper writes a field on the passed object.
         let src = "function bump(o) { o.x = o.x + 1; }\nfunction f() { const o = {x: 41}; bump(o); console.log(o.x); }\n";
         let out = tsn_syntax::parse_source(src);

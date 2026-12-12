@@ -874,6 +874,15 @@ f(41);
     f.call(&mut store, 41.0).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\n");
 
+    // Checked array store on wasm (bounds split + STORE_ARR).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const m = [[1, 2], [3, 4]]; m[1][0] = 9; console.log(m[1][0]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "9\n");
+
     // Object print on wasm (PRINT_OBJ host stub).
     let (bytes, printed) = d1_wasm("function f() { const o = {x: 1}; console.log(o); }\n");
     let (mut store, instance) = instantiate(&bytes, printed.clone());

@@ -2942,6 +2942,24 @@
       "value": "Wasm PRINT_OBJ host stub + case: console.log(obj) prints [object Object] through the driver harness",
       "unit": "bool",
       "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+    },
+    {
+      "name": "d1_return_inference_fixpoint",
+      "value": "Param and return inference iterate to a fixed point (probe-collect returns under seeds, then strict relower, <=3 rounds): helper returning its mutated Obj param now works (42/42 on D0/RefVm)",
+      "unit": "bool",
+      "source": "test:d1_obj_param_return (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_nested_store_kind_mismatch_pin",
+      "value": "m[0][0] = string on a Num matrix Errs explicitly (nested store kind mismatch)",
+      "unit": "bool",
+      "source": "test:d1_nested_store_and_obj_param_mutation (tsn-lower-dyn)"
+    },
+    {
+      "name": "wasm_checked_store",
+      "value": "Checked array store (bounds split + STORE_ARR) executes on wasm through the driver harness (m[1][0] = 9 prints 9)",
+      "unit": "bool",
+      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
     }
   ],
   "perf": {
