@@ -320,6 +320,50 @@ fn sealed_arity_and_shape_errs() {
 }
 
 #[test]
+fn sealed_host_call_errs() {
+    // Host intrinsics enforce arity in tsn-lower; unknown
+    // callees Err explicitly (never silently dropped).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const s = readTextFile(); return s.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "readTextFile wrong arity must Err");
+    let r =
+        compile_source("export function f(): number { return nosuchfn(1); }\nconsole.log(f());\n");
+    assert!(r.is_err(), "call to unknown function must Err");
+    let r = compile_source(
+        "export function f(): number { const t: number = nowMs(1); return t; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "nowMs wrong arity must Err");
+}
+
+#[test]
+fn sealed_assign_target_errs() {
+    // Field assignment on non-objects, index assignment on
+    // non-arrays: explicit sealed Errs (tsn-lower targets).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const x: number = 1; x.y = 2; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "field assignment on number must Err");
+    let r = compile_source(
+        "export function f(): number { const x: number = 1; x[0] = 2; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "index assignment on number must Err");
+}
+
+#[test]
+fn sealed_loop_control_errs() {
+    // break/continue outside loops: explicit sealed Errs.
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source("export function f(): number { break; return 0; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "break outside loop must Err");
+    let r =
+        compile_source("export function f(): number { continue; return 0; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "continue outside loop must Err");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).

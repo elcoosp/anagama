@@ -2432,6 +2432,24 @@
       "value": "Sealed explicit Errs pinned: Math.floor wrong arity, Object.is wrong arity, bare JSON.parse without cast, excess property on typed literal",
       "unit": "bool",
       "source": "test:sealed_arity_and_shape_errs (tsn-driver test262)"
+    },
+    {
+      "name": "sealed_host_call_err_pins",
+      "value": "Sealed host-call Errs pinned: readTextFile/nowMs wrong arity, call to unknown function",
+      "unit": "bool",
+      "source": "test:sealed_host_call_errs (tsn-driver test262)"
+    },
+    {
+      "name": "sealed_assign_target_err_pins",
+      "value": "Sealed field-assignment-on-number and index-assignment-on-number Err explicitly",
+      "unit": "bool",
+      "source": "test:sealed_assign_target_errs (tsn-driver test262)"
+    },
+    {
+      "name": "sealed_loop_control_err_pins",
+      "value": "Sealed break/continue outside loops Err explicitly",
+      "unit": "bool",
+      "source": "test:sealed_loop_control_errs (tsn-driver test262)"
     }
   ],
   "perf": {
