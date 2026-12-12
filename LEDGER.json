@@ -2366,6 +2366,24 @@
       "value": "D0 as-any cast executes dynamically (42/number vs recorded Node oracle; Node .mjs cannot parse TS `as`, so pinned as DynVm unit test, not a test262 D0_CASES entry)",
       "unit": "bool",
       "source": "test:d0_as_any_cast (tsn-lower-dyn); oracle: node -e cast-free equivalent 2026-12-12"
+    },
+    {
+      "name": "x86_register_class_audit",
+      "value": "x86_64 stencil emit audit clean: 7 heuristic suspects (CMP_F/TO_INT_F/TO_NUM_I/CALL/HOST_IO/LOAD_ARR/LOAD_SLOT) all verified register-matched; COPY/GUARD/JSON matched by construction",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil_x86.rs emit arms"
+    },
+    {
+      "name": "boundary_masking_audit",
+      "value": "Boundary-masking surface audited: PRINT_* arms load per-class args with no dst store; PRINT_PHIBOOL X0+V0 AAPCS-correct; HOST_CALL/HOST_IO/CALL returns store matched by ty. GUARD copy-through (DL) was the masking-prone site",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil.rs:849-867"
+    },
+    {
+      "name": "status_final_state_refresh",
+      "value": "Final-state section refreshed: skeleton counts 42 typed + 111 D0 cases (was stale 23+15); this-binding recorded implemented, prototypes/instanceof NO-GO; D1 Obj/JSON and union-tagging NO-GOs cross-linked",
+      "unit": "bool",
+      "source": "STATUS.md Final state vs ARCHITECTURE v8 (Batch DN)"
     }
   ],
   "perf": {
