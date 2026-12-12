@@ -132,6 +132,9 @@ type PhiPred = (usize, Vec<u32>, Vec<Kind>);
 /// Dyn shape id -> recorded field kinds (Batch EE).
 type ObjKindMap = HashMap<u32, Vec<Kind>>;
 
+/// Named-call sites for Obj param inference (Batch EF).
+type CallSites = Vec<(u32, Vec<Kind>)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhiSlot {
     One(u32, Kind),
@@ -189,6 +192,15 @@ struct FnLower {
     /// Shape id -> field kinds recorded at ObjectNew sites in
     /// this fn (Batch EE). Conflicting sites Err.
     obj_kinds: ObjKindMap,
+    /// Named-call arg kinds for two-pass Obj param inference
+    /// (Batch EF): (callee fn index, arg kinds in order).
+    call_sites: CallSites,
+    /// Pass-A probe mode (Batch EF): FieldGet/FieldSet on
+    /// Num-kind params yield placeholders so callee bodies
+    /// lower far enough to collect call sites; results are
+    /// discarded when inference fires (pass B strict).
+    probe_obj: bool,
+    probe_used: bool,
 }
 
 impl FnLower {
@@ -539,13 +551,22 @@ impl FnLower {
 /// (DynVm) is the recursive one — see MAX_CALL_DEPTH and
 /// on_big_stack for its stack guidance.
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
-    let mut functions = Vec::new();
+    // Pass A: lower all fns with Num params, merging object
+    // shape kinds and collecting named-call arg kinds.
+    let empty = ObjKindMap::new();
+    let mut pass_a: Vec<LirFunction> = Vec::new();
+    let mut probe_used_fns: Vec<String> = Vec::new();
     let mut merged: ObjKindMap = HashMap::new();
+    let mut all_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
     for f in &m.functions {
-        let (func, _temps, kinds) = lower_fn_full(m, f)?;
-        for (sid, ks) in kinds {
-            match merged.get(&sid) {
-                Some(prev) if *prev != ks => {
+        let params = vec![Kind::Num; f.params.len()];
+        let (func, _temps, kinds, sites, probe_used) = lower_fn_full(m, f, &empty, &params, true)?;
+        if probe_used {
+            probe_used_fns.push(f.name.clone());
+        }
+        for (sid, ks) in &kinds {
+            match merged.get(sid) {
+                Some(prev) if prev != ks => {
                     return Err(format!(
                         "D1 v0: shape kind conflict at shape {sid} in {}",
                         f.name
@@ -553,11 +574,88 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 }
                 Some(_) => {}
                 None => {
-                    merged.insert(sid, ks);
+                    merged.insert(*sid, ks.clone());
                 }
             }
         }
-        functions.push(func);
+        for (callee, ks) in sites {
+            all_sites.push((callee, ks, f.name.clone()));
+        }
+        pass_a.push(func);
+    }
+    // Infer Obj params: every call site to a param must pass the
+    // same Obj{shape}; missing/non-Obj args block inference
+    // (recursive-over-obj fns therefore stay Num — recorded).
+    let mut param_assign: Vec<Vec<Kind>> = m
+        .functions
+        .iter()
+        .map(|f| vec![Kind::Num; f.params.len()])
+        .collect();
+    let mut any_obj_param = false;
+    for (fi, slots) in param_assign.iter_mut().enumerate() {
+        for (pi, slot) in slots.iter_mut().enumerate() {
+            let mut shape: Option<u32> = None;
+            let mut ok = true;
+            let mut seen = false;
+            for (callee, ks, _caller) in &all_sites {
+                if *callee as usize != fi {
+                    continue;
+                }
+                seen = true;
+                match ks.get(pi) {
+                    Some(Kind::Obj { shape: s }) => match shape {
+                        None => shape = Some(*s),
+                        Some(prev) if prev == *s => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok
+                && seen
+                && let Some(s) = shape
+            {
+                *slot = Kind::Obj { shape: s };
+                any_obj_param = true;
+            }
+        }
+    }
+    // Pass B (only when Obj params inferred): relower with
+    // seeded shape kinds + param kinds; merges must agree with
+    // pass A (same ObjectNew sites, identical recordings).
+    let mut functions: Vec<LirFunction> = Vec::new();
+    if any_obj_param {
+        for (fi, f) in m.functions.iter().enumerate() {
+            let (func, _t, kinds, _s, _p) = lower_fn_full(m, f, &merged, &param_assign[fi], false)?;
+            for (sid, ks) in &kinds {
+                match merged.get(sid) {
+                    Some(prev) if prev != ks => {
+                        return Err(format!(
+                            "D1 v0: shape kind conflict at shape {sid} in {}",
+                            f.name
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        merged.insert(*sid, ks.clone());
+                    }
+                }
+            }
+            functions.push(func);
+        }
+    } else {
+        if let Some(name) = probe_used_fns.first() {
+            return Err(format!(
+                "D1 v0: field access on kind Num unsupported in {name}"
+            ));
+        }
+        functions = pass_a;
     }
     // LirModule shapes indexed by dyn shape id (ALLOC_OBJ imm):
     // pad unrecorded ids with empty shapes (validate bounds only;
@@ -616,13 +714,21 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 /// Lowering with temp-slot usage reporting (Batch AN row 3): returns the
 /// module and the max temp slots consumed (of TEMP_RESERVE).
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
-    let (func, temps, _kinds) = lower_fn_full(module, f)?;
+    let empty = ObjKindMap::new();
+    let params = vec![Kind::Num; f.params.len()];
+    let (func, temps, _kinds, _sites, _probe) = lower_fn_full(module, f, &empty, &params, false)?;
     Ok((func, temps))
 }
 
 /// Full lowering returning recorded object-shape kinds for
 /// module-level LShape construction (Batch EE).
-fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, ObjKindMap), String> {
+fn lower_fn_full(
+    module: &DynModule,
+    f: &DynFn,
+    seed_kinds: &ObjKindMap,
+    param_kinds: &[Kind],
+    probe: bool,
+) -> Result<(LirFunction, u32, ObjKindMap, CallSites, bool), String> {
     // leaders: 0, jump targets, instructions after terminators
     let mut leaders: Vec<usize> = vec![0];
     for (i, inst) in f.code.iter().enumerate() {
@@ -663,7 +769,10 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
         local_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
         dyn_shapes: module.shapes.clone(),
-        obj_kinds: HashMap::new(),
+        obj_kinds: seed_kinds.clone(),
+        call_sites: Vec::new(),
+        probe_obj: probe,
+        probe_used: false,
         phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
@@ -677,6 +786,11 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
     lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals + TEMP_RESERVE);
     for (i, _) in f.params.iter().enumerate() {
         lo.store_local(i as u32, i as u32);
+    }
+    for (i, k) in param_kinds.iter().enumerate() {
+        if *k != Kind::Num {
+            lo.local_kinds.insert(i as u32, *k);
+        }
     }
     // first leader block
     let mut ranges: Vec<(usize, usize, usize)> = Vec::new(); // (leader_pc, block_idx, end_pc_exclusive)
@@ -1065,6 +1179,17 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
+                    // Obj === Obj identity (Batch EF): pointer CMP_I.
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && matches!(kx, Kind::Obj { .. })
+                        && matches!(ky, Kind::Obj { .. })
+                    {
+                        let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
+                        let r = lo.fresh(op::CMP_I, LTy::I64, x, y, 0, 0, code);
+                        let res = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
+                        lo.push_k(res, Kind::Bool);
+                        continue;
+                    }
                     lo.no_str("binop operand", kx)?;
                     lo.no_str("binop operand", ky)?;
                     let v = emit_binop(&mut lo, *binop, x, y)?;
@@ -1253,7 +1378,9 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
                         && matches!(kb, Kind::Str | Kind::IdxStr)
                     {
                         lo.fresh(op::STR_EQ, LTy::I64, a, b, 0, 0, 0)
-                    } else if matches!(ka, Kind::Arr { .. }) && matches!(kb, Kind::Arr { .. }) {
+                    } else if matches!(ka, Kind::Arr { .. } | Kind::Obj { .. })
+                        && matches!(kb, Kind::Arr { .. } | Kind::Obj { .. })
+                    {
                         lo.fresh(op::CMP_I, LTy::I64, a, b, 0, 0, 0)
                     } else if ka == Kind::Bool && kb == Kind::Bool {
                         lo.fresh(op::CMP_F, LTy::I64, a, b, 0, 0, 0)
@@ -1569,6 +1696,8 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
                         argvk.push(lo.pop_k()?);
                     }
                     argvk.reverse();
+                    lo.call_sites
+                        .push((*func, argvk.iter().map(|(_, k)| *k).collect()));
                     let mut argv = Vec::new();
                     for (a, ka) in argvk {
                         if ka == Kind::ArrIdx {
@@ -1822,6 +1951,12 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
                 }
                 ByteInst::FieldGet(name) => {
                     let (obj, kobj) = lo.pop_k()?;
+                    if kobj == Kind::Num && lo.probe_obj {
+                        lo.probe_used = true;
+                        let v = lo.alloc();
+                        lo.push_k(v, Kind::Obj { shape: 0 });
+                        continue;
+                    }
                     let Kind::Obj { shape } = kobj else {
                         return Err(format!(
                             "D1 v0: field access on kind {kobj:?} unsupported in {}",
@@ -1867,6 +2002,15 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
                         (0, Kind::Void)
                     };
                     let (obj, kobj) = lo.pop_k()?;
+                    if kobj == Kind::Num && lo.probe_obj {
+                        lo.probe_used = true;
+                        if keep_old {
+                            lo.push_k(old_v, kold);
+                        } else if dup_val {
+                            lo.push_k(val, kval);
+                        }
+                        continue;
+                    }
                     let Kind::Obj { shape } = kobj else {
                         return Err(format!(
                             "D1 v0: field store on kind {kobj:?} unsupported in {}",
@@ -2589,10 +2733,19 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
     }
     let used = lo.tmp_used;
     let obj_kinds = std::mem::take(&mut lo.obj_kinds);
+    let call_sites = std::mem::take(&mut lo.call_sites);
+    let probe_used = lo.probe_used;
     Ok((
         LirFunction {
             name: f.name.clone(),
-            params: vec![LTy::F64; f.params.len()],
+            params: (0..f.params.len())
+                .map(|i| match param_kinds.get(i) {
+                    Some(Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }) => {
+                        LTy::Ptr
+                    }
+                    _ => LTy::F64,
+                })
+                .collect(),
             ret: LTy::F64,
             blocks: lo.blocks,
             consts: lo.consts,
@@ -2602,6 +2755,8 @@ fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, Obj
         },
         used,
         obj_kinds,
+        call_sites,
+        probe_used,
     ))
 }
 
@@ -5229,10 +5384,65 @@ mod tests {
         assert!(e.contains("not in static shape"), "got: {e}");
         let e = err_of("function f() { const o = {x: 1}; o.z = 3; return o.x; }\n");
         assert!(e.contains("not in static shape"), "got: {e}");
-        let e = err_of("function g(o) { return o.x; }\nfunction f() { return g({x: 1}); }\n");
+        // Param inference blocked by a non-object call site:
+        // helper param stays Num-kind, FieldGet Errs.
+        let e = err_of(
+            "function g(o) { return o.x; }\nfunction f() { const a = g({x: 1}); const b = g(2); return a + b; }\n",
+        );
         assert!(e.contains("field access on kind"), "got: {e}");
         let e = err_of("function f() { const o = {x: 1}; o.x = \"s\"; return o.x; }\n");
         assert!(e.contains("kind mismatch"), "got: {e}");
+    }
+
+    #[test]
+    fn d1_object_params() {
+        use tsn_cg::Backend as _;
+        // Obj-through-params (Batch EF): all call sites pass the
+        // same static shape, so the param infers Obj{shape} and
+        // field access lowers in the callee. Two-pass inference.
+        let src = "function getx(o) { return o.x + 1; }\nfunction f() { console.log(getx({x: 41})); console.log(getx({x: 1})); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["42", "2"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n2\n");
+    }
+
+    #[test]
+    fn d1_object_identity() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const o = {x: 1}; const p = o; const q = {x: 1}; console.log(o === p); console.log(o === q); console.log(o !== q); console.log(Object.is(o, p)); console.log(Object.is(o, q)); console.log(o === null); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(
+            d0.output,
+            vec!["true", "false", "true", "true", "false", "false"]
+        );
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\nfalse\ntrue\ntrue\nfalse\nfalse\n"
+        );
     }
 
     #[test]

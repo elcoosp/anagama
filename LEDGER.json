@@ -2648,6 +2648,24 @@
       "value": "Obj slice limits pinned: shape kind conflicts, missing/transition fields, cross-fn param objects, kind-mismatched stores all explicit Errs; LirModule shapes built aligned to dyn shape ids",
       "unit": "bool",
       "source": "test:d1_object_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_object_identity_ef",
+      "value": "Obj ===/!== and Object.is pointer identity in D1 (CMP_I); Obj vs Null folds false via existing Null/Void fold",
+      "unit": "bool",
+      "source": "test:d1_object_identity (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_object_params_ef",
+      "value": "Two-pass Obj param inference: probe pass collects call-site kinds, unanimous Obj{shape} sites seed param kinds + shape table; callee params typed Ptr; mixed/recursive sites stay Num (explicit Err in callee)",
+      "unit": "bool",
+      "source": "test:d1_object_params (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_spread_call_nogo",
+      "value": "NO-GO D1 dynamic CallSpread: runtime arg counts cannot form static CALL arg pools (flattening needs runtime loop materialization); static literal spreads already expand in converter. Recorded",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch EF row 378"
     }
   ],
   "perf": {
