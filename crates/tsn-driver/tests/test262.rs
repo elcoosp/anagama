@@ -352,6 +352,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(0 && 5);\nconsole.log(2 && 5);\nconsole.log(\"\" && 5);\nconsole.log(\"x\" && 5);\n",
     ),
     (
+        "d0-do-while",
+        "let i = 0;\ndo { i = i + 1; } while (i < 3);\nconsole.log(i);\n;;\ndebugger;\nconsole.log(\"after\");\n",
+    ),
+    (
+        "d0-for-of-string",
+        "const s = \"route\";\nfor (const c of s) { console.log(c); }\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

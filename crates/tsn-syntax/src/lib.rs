@@ -723,6 +723,45 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 catch_body,
             }
         }
+        Statement::EmptyStatement(_) => StmtKind::Block(vec![]),
+        Statement::DebuggerStatement(_) => StmtKind::Block(vec![]),
+        Statement::DoWhileStatement(dw) => {
+            // Desugar: body; while (cond) body — only when the body has
+            // no break/continue of its own (those would bind to the
+            // wrong loop in the first copy); otherwise explicit Err.
+            fn binds_own_breaks(stmts: &[Stmt]) -> bool {
+                stmts.iter().any(|s| match &s.kind {
+                    StmtKind::Break | StmtKind::Continue => true,
+                    StmtKind::If { then, els, .. } => {
+                        binds_own_breaks(then) || binds_own_breaks(els)
+                    }
+                    StmtKind::Block(ss) => binds_own_breaks(ss),
+                    StmtKind::TryCatch {
+                        body, catch_body, ..
+                    } => binds_own_breaks(body) || binds_own_breaks(catch_body),
+                    _ => false,
+                })
+            }
+            let body = stmt_as_block(ctx, &dw.body);
+            if binds_own_breaks(&body) {
+                ctx.err("do-while with break/continue unsupported in subset");
+                return None;
+            }
+            let cond = convert_expr(ctx, &dw.test)?;
+            // Convert the body a second time for the loop copy so every
+            // statement gets fresh ids (shared ids would collide in
+            // downstream idmaps).
+            let loop_body = stmt_as_block(ctx, &dw.body);
+            let mut out = body;
+            out.push(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::While {
+                    cond,
+                    body: loop_body,
+                },
+            });
+            StmtKind::Block(out)
+        }
         Statement::BreakStatement(_) => StmtKind::Break,
         Statement::ContinueStatement(_) => StmtKind::Continue,
         other => {
@@ -1226,6 +1265,28 @@ pub fn as_assign(_expr: &Expr) -> Option<(Expr, Expr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn for_in_is_explicit_unsupported() {
+        // for-in has no desugar in the subset (keys are strings; D1 has
+        // no int->string materialization) — it must surface as a parse
+        // error, never a silently dropped statement.
+        let out = parse_source(
+            "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const k in a) { s = s + 1; } return s; }\n",
+        );
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.contains("unsupported statement")),
+            "{:?}",
+            out.errors
+        );
+        // for-of and do-while desugar cleanly with no errors.
+        let out = parse_source(
+            "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const v of a) { s = s + v; } let i = 0; do { i = i + 1; } while (i < 2); return s + i; }\n",
+        );
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+
     #[test]
     fn parses_and_hashes() {
         let src = "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1); }\n";

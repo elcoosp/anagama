@@ -3485,6 +3485,45 @@ mod tests {
     }
 
     #[test]
+    fn d1_for_of_string() {
+        use tsn_cg::Backend as _;
+        // for-of over a string: desugared index loop yields IdxStr
+        // values in D1 (char-at per iteration).
+        let src = "function f() { const s = \"route\"; for (const c of s) { console.log(c); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let hard: Vec<&String> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{hard:?}");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["r", "o", "u", "t", "e"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\no\nu\nt\ne\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "r\no\nu\nt\ne\n");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

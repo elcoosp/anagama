@@ -1050,17 +1050,33 @@ toolchain here), self-host gate.
     re-confirmed): merged && results lose operand identity, so
     `=== true` cannot be soundly materialized from flag/elem alone.
 
+## Batch AT rows landed this session
+
+116. **for-of over strings**: the index-loop desugar works for string
+    collections unchanged (ArrayLen on Str, ArrayGet char reads);
+    D1 yields IdxStr values per iteration (r/o/u/t/e verified vs D0
+    on all backends).
+117. **do-while + empty/debugger desugars**: DoWhileStatement lowers
+    to body-copy + While (fresh stmt ids per copy; bodies containing
+    break/continue stay explicit Errs since they would bind to the
+    wrong loop); EmptyStatement and DebuggerStatement are no-ops.
+118. **Statement audit complete**: remaining unsupported statement
+    forms (for-in, labeled, switch, with, class declarations,
+    nested function declarations) all surface as explicit
+    "unsupported statement" parse errors via the catch-all — no
+    silent drops remain at statement level (for-in pinned by test).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **for-of over strings**: `for (const c of s)` iterates chars —
-   desugar binds Index on Str (ArrayLen on Str works); D1 body with
-   IdxStr values + checked conditions.
-2. **for-in over arrays**: keys are indices as strings in JS —
-   evaluate desugar to index loop with Str index binding, or record
-   NO-GO (D1 has no int->string index materialization op).
-3. **Desugar audit completeness**: sweep remaining tsn-syntax
-   unsupported-statement sites (span errors) and list which JS
-   statement forms still drop silently vs error explicitly.
+1. **for-in for arrays**: desugar to index loop binding the index as
+   a NUMBER (documented divergence from JS string keys, or bind via
+   a to-string materialization op if D1 gains one) — evaluate with
+   a D0-only case first (DynVm keys are strings in JS semantics).
+2. **Switch desugar**: if/else chain over === comparisons in
+   tsn-syntax (fallthrough + break complexities evaluated; strict
+   equality only, no fallthrough case or explicit Err).
+3. **Labeled break/continue**: D0 loop-context labels — evaluate
+   cost in lower_dyn's loop stack (named jump targets).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1087,6 +1103,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AT landed (continuation "until everything implemented"):
+  for-of over strings works end-to-end (IdxStr per iteration);
+  do-while/empty/debugger desugared; statement-support audit complete
+  (remaining forms are explicit parse errors, for-in pinned).
 
 - 2026-12-12 Batch AS landed (continuation "until everything implemented"):
   for-of implemented in tsn-syntax (index-loop desugar; was silently

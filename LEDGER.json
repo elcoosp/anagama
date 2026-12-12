@@ -1082,6 +1082,24 @@
       "value": "for-of over numeric arrays prints elements on RefVm/Cranelift/stencil/wasm (10/20/30)",
       "unit": "bool",
       "source": "tests: d1_for_of_checked (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "for_of_strings",
+      "value": "for-of over strings iterates chars in D0/D1 on all backends (r/o/u/t/e)",
+      "unit": "bool",
+      "source": "tests: d0-for-of-string (test262), d1_for_of_string (tsn-lower-dyn), wasm case (tsn-driver)"
+    },
+    {
+      "name": "do_while_desugar",
+      "value": "do-while desugars to body+while (break/continue bodies stay explicit Err); Empty/Debugger statements are no-ops",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-do-while; crates/tsn-syntax/src/lib.rs DoWhileStatement arm"
+    },
+    {
+      "name": "desugar_audit_table",
+      "value": "Remaining unsupported statements are all explicit ctx.err (for-in, labeled, switch, with, class, nested fn decls); no silent drops remain at statement level",
+      "unit": "bool",
+      "source": "audit 2026-12-12; test tests::for_in_is_explicit_unsupported (tsn-syntax)"
     }
   ],
   "perf": {
