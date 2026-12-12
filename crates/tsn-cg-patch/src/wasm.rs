@@ -1319,7 +1319,9 @@ mod wasm_tests {
                 "tsn_typeof_arridx" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |flag: i64, code: i64| -> i32 {
-                            let s = if flag == 0 {
+                            let s = if flag == 2 {
+                                "boolean"
+                            } else if flag == 0 {
                                 "undefined"
                             } else {
                                 match code {

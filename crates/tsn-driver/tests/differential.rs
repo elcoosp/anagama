@@ -522,6 +522,8 @@ fn d1_executes_on_wasm() {
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, flag: i64, code: i64| -> i32 {
                     let out_text = if flag == 0 {
                         "undefined"
+                    } else if flag == 2 {
+                        "boolean"
                     } else {
                         match code {
                             0 => "number",

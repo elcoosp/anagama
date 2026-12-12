@@ -306,6 +306,8 @@ pub fn str_len_pub(ptr: i64) -> i64 {
 pub extern "C" fn tsn_typeof_arridx(flag: i64, code: i64) -> i64 {
     let s = if flag == 0 {
         b"undefined".as_slice()
+    } else if flag == 2 {
+        b"boolean".as_slice()
     } else {
         match code {
             0 => b"number".as_slice(),

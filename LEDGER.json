@@ -2087,7 +2087,7 @@
     },
     {
       "name": "phibool_typeof_nogo2",
-      "value": "PhiBool typeof remains NO-GO: needs (left,right) origin kinds + runtime select; elem-kind slot alone insufficient \u2014 recorded",
+      "value": "RESOLVED in Batch DB: flag provenance (Bool preds write flag=2) makes typeof recoverable without origin side-table",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch CY row 276"
     },
@@ -2123,9 +2123,21 @@
     },
     {
       "name": "phibool_slots_analysis",
-      "value": "PhiBool slot analysis recorded: Bool preds store flag=1/elem, ArrIdx preds store (arridx_flag, elem) \u2014 Bool-false indistinguishable from ArrIdx-0; origin tracking needs pred-kind side table at merge sites",
+      "value": "SUPERSEDED by Batch DB flag-provenance (Bool preds flag=2) \u2014 typeof PhiBool works in D1",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch DA row 280"
+    },
+    {
+      "name": "phibool_typeof_flags",
+      "value": "D1 typeof PhiBool via flag provenance (Bool preds snapshot flag=2, ArrIdx flag 0/1): boolean/number/undefined select via TYPEOF_ARRIDX host semantics vs Node",
+      "unit": "bool",
+      "source": "test:d1_typeof_arridx PhiBool section (tsn-lower-dyn)"
+    },
+    {
+      "name": "union_dedup_scalar_folds",
+      "value": "resolve_ty dedups homogeneous unions; sealed typeof folds all-Num/all-Str/all-Bool unions; mixed scalar union typeof pinned Err",
+      "unit": "bool",
+      "source": "tests: typeof-degen-union-typed (test262), sealed_mixed_union_typeof_err"
     }
   ],
   "perf": {

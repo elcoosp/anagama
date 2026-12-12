@@ -1627,6 +1627,8 @@ impl<'m> RefVm<'m> {
                 let code = get(vals, inst.b);
                 let s = if flag == 0 {
                     "undefined"
+                } else if flag == 2 {
+                    "boolean"
                 } else {
                     match code {
                         0 => "number",

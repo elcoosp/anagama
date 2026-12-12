@@ -338,6 +338,13 @@ impl FnLower {
                 (PhiSlot::One(slot, sk), k) if k == sk => {
                     self.store_local(slot, vals[i]);
                 }
+                (PhiSlot::Pair(fslot, eslot, _, Kind::PhiBool), Kind::Bool) => {
+                    // Bool predecessor: flag=2 marks "boolean result"
+                    // for typeof (flag 0 = OOB undefined, 1 = number).
+                    let two = self.const_i(2);
+                    self.store_local(fslot, two);
+                    self.store_local(eslot, vals[i]);
+                }
                 (PhiSlot::Pair(fslot, eslot, Kind::Num, _), Kind::Num | Kind::Bool) => {
                     let one = self.const_i(1);
                     self.store_local(fslot, one);
@@ -1135,6 +1142,19 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         };
                         let flag = lo.load_local_typed(flag_slot, LTy::I64);
                         let code_id = lo.const_i(code);
+                        let r = lo.fresh(op::TYPEOF_ARRIDX, LTy::Ptr, flag, code_id, 0, 0, 0);
+                        lo.push_k(r, Kind::Str);
+                        continue;
+                    }
+                    if k == Kind::PhiBool {
+                        // Flag provenance: 0=OOB undefined, 1=number elem,
+                        // 2=boolean pred (Batch DB snapshot marks).
+                        let (flag_slot, _es, _ek) = *lo
+                            .idx_results
+                            .get(&v)
+                            .ok_or("D1 internal: PhiBool without slots")?;
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        let code_id = lo.const_i(0);
                         let r = lo.fresh(op::TYPEOF_ARRIDX, LTy::Ptr, flag, code_id, 0, 0, 0);
                         lo.push_k(r, Kind::Str);
                         continue;
@@ -4701,11 +4721,25 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "number\nundefined\nstring\n"
         );
-        // PhiBool typeof stays Err (merged type is runtime-dependent).
-        let src = "function f() { const a = [1]; console.log(typeof (a[0] && true)); }\n";
+        drop(_guard);
+        // PhiBool typeof via flag provenance (Batch DB): flag 2 =
+        // boolean pred evaluated, flag 1 = numeric elem, 0 = OOB.
+        let src = "function f() { const a = [1]; console.log(typeof (a[0] && true)); console.log(typeof (a[9] && true)); }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["boolean", "undefined"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "boolean\nundefined\n");
     }
 
     #[test]
