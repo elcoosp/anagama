@@ -981,9 +981,9 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         let zero_ok = lo.fresh(op::OR_I, LTy::I64, sign_same, not_bz, 0, 0, 0);
                         let eq_part = lo.fresh(op::AND_I, LTy::I64, eq, zero_ok, 0, 0, 0);
                         lo.fresh(op::OR_I, LTy::I64, eq_part, both_nan, 0, 0, 0)
-                    } else if ka == Kind::Null && kb == Kind::Null {
-                        lo.const_i(1)
-                    } else if ka == Kind::Void && kb == Kind::Void {
+                    } else if (ka == Kind::Null && kb == Kind::Null)
+                        || (ka == Kind::Void && kb == Kind::Void)
+                    {
                         lo.const_i(1)
                     } else if matches!(ka, Kind::Null | Kind::Void)
                         || matches!(kb, Kind::Null | Kind::Void)
