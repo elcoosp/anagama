@@ -2270,6 +2270,24 @@
       "value": "Raw NOP insts skipped (size 0) on both stencils for backend parity; scripted audit: 59/59 LIR consts present in stencil size+emit tables",
       "unit": "bool",
       "source": "test:nop_skipped_on_stencil (tsn-cg-patch); audit 2026-12-12"
+    },
+    {
+      "name": "patch_tier_guard_driver",
+      "value": "CLI --tier patch executes sealed as-cast program (aux-3 + aux-1 GUARDs): prints 7/true",
+      "unit": "bool",
+      "source": "test:patch_tier_guard_executes (tsn-driver differential)"
+    },
+    {
+      "name": "patch_vs_clif_subprocess_timing",
+      "value": "Release subprocess fib(25): clif and patch both ~0.03s wall (seal-dominated, compile diff below noise); in-process compile evidence stands (Batch N: stencil 4.4us vs clif 55.1us)",
+      "unit": "bool",
+      "source": "measurement 2026-12-12 (time -p, 3 runs each, release binary)"
+    },
+    {
+      "name": "x86_ci_coverage",
+      "value": "x86_64 stencil GUARD/JSON tests execute in existing CI matrix (ubuntu-latest = x86_64 Linux, cargo test --workspace); no CI apparatus change needed",
+      "unit": "bool",
+      "source": ".github/workflows/ci.yml matrix job; STATUS Batch DI row 308"
     }
   ],
   "perf": {

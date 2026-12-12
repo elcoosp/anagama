@@ -1332,6 +1332,31 @@ fn patch_tier_json_executes() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n30\n12\n");
 }
 
+#[test]
+fn patch_tier_guard_executes() {
+    // Sealed `as` casts through the CLI patch tier: aux-3 object
+    // and aux-1 string GUARDs via tsn_guard_check host.
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-patch-guard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "export type P = {x: number};\nconst o: P = {x: 7};\nconst p = o as P;\nconsole.log(p.x);\nconst s: string = \"hello\";\nconst t = s as string;\nconsole.log(t === \"hello\");\n",
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "patch"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run --tier patch (guard): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7\ntrue\n");
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_json_decode_into_executes() {
