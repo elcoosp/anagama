@@ -621,6 +621,15 @@ fn lower_inst(
             } else {
                 (lx, ly)
             };
+            // JS shift counts mask &31 (HW masks &63 — normalize here).
+            let (lx, ly) = if matches!(bop, B::Shl | B::Shr | B::UShr) {
+                let cid = em.const_int(31).plain().0;
+                let masked = em.alloc_id();
+                em.emit(Inst::new(op::AND_I, LTy::I64, masked, ly, cid, 0, 0, 0));
+                (lx, masked)
+            } else {
+                (lx, ly)
+            };
             let rty = if matches!(
                 bop,
                 B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr
@@ -1427,8 +1436,8 @@ impl<'m> RefVm<'m> {
                     op::AND_I => x & y,
                     op::OR_I => x | y,
                     op::XOR_I => x ^ y,
-                    op::SHL_I => x << (y as u32 & 63),
-                    op::SHR_I => x >> (y as u32 & 63),
+                    op::SHL_I => x << (y as u32 & 31),
+                    op::SHR_I => x >> (y as u32 & 31),
                     _ => ((x as u64) >> (y as u32 & 63)) as i64,
                 };
                 set(vals, inst, r);

@@ -2270,7 +2270,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::BitXor => Value::Num((as_num(&x)? as i32 ^ as_num(&y)? as i32) as f64),
         B::Shl => Value::Num(((as_num(&x)? as i32) << (as_num(&y)? as u32 & 31)) as f64),
         B::Shr => Value::Num(((as_num(&x)? as i32) >> (as_num(&y)? as u32 & 31)) as f64),
-        B::UShr => Value::Num(((as_num(&x)? as u32) >> (as_num(&y)? as u32 & 31)) as f64),
+        B::UShr => Value::Num((((as_num(&x)? as i32) as u32) >> (as_num(&y)? as u32 & 31)) as f64),
         B::Eq | B::Ne => {
             let eq = match (&x, &y) {
                 (Value::Num(a), Value::Num(b)) => a == b,

@@ -1898,6 +1898,24 @@
       "value": "SHL_I/SHR_I/USHR_I implemented on aarch64 (LSLV/ASRV/LSRV) and x86_64 (shl/shr/sar by cl) stencils \u2014 previously unsupported ops",
       "unit": "bool",
       "source": "test:d1_compound_and_pow stencil phase (tsn-lower-dyn); x86_64-windows-gnu cross-check"
+    },
+    {
+      "name": "d1_delete_pin",
+      "value": "delete is explicit D1 lowering Err (D0-only op), pinned",
+      "unit": "bool",
+      "source": "test:d1_delete_err_and_shift_mask (tsn-lower-dyn)"
+    },
+    {
+      "name": "global_compound_assign",
+      "value": "compound assignment to globals reads/writes shared global slots vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-global-compound"
+    },
+    {
+      "name": "shift_mask_js",
+      "value": "shift counts mask &31 in D1 emit, TIR->LIR conversion, and RefVm (HW &63 normalized at lowering); UShr negative wrap fixed via i32 cast in D0+T0",
+      "unit": "bool",
+      "source": "tests: d0-shift-mask + shift-mask-typed (test262, 32 typed CASES); d1_delete_err_and_shift_mask"
     }
   ],
   "perf": {

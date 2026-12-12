@@ -1785,6 +1785,13 @@ fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, St
         B::BitOr | B::BitAnd | B::BitXor | B::Shl | B::Shr | B::UShr => {
             let xi = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
             let yi = lo.fresh(op::TO_INT_F, LTy::I64, y, 0, 0, 0, 0);
+            // JS shift counts mask &31.
+            let yi = if matches!(op, B::Shl | B::Shr | B::UShr) {
+                let c31 = lo.const_i(31);
+                lo.fresh(op::AND_I, LTy::I64, yi, c31, 0, 0, 0)
+            } else {
+                yi
+            };
             let opcode = match op {
                 B::BitOr => op::OR_I,
                 B::BitAnd => op::AND_I,
@@ -4321,6 +4328,23 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "16\n1024\n");
+    }
+
+    #[test]
+    fn d1_delete_err_and_shift_mask() {
+        // Delete has no D1 lowering (D0-only op) — explicit Err.
+        let src = "function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        // Shift counts mask &31 in D1 (JS semantics) on RefVm.
+        let src = "function f() { console.log(1 << 33); console.log(256 >> 33); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["2", "128"]);
     }
 
     #[test]

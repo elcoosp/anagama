@@ -392,9 +392,9 @@ impl<'m> Vm<'m> {
                     BinOp::Shr => {
                         Value::Num(((x.as_num()? as i32) >> (y.as_num()? as u32 & 31)) as f64)
                     }
-                    BinOp::UShr => {
-                        Value::Num(((x.as_num()? as u32) >> (y.as_num()? as u32 & 31)) as f64)
-                    }
+                    BinOp::UShr => Value::Num(
+                        (((x.as_num()? as i32) as u32) >> (y.as_num()? as u32 & 31)) as f64,
+                    ),
                 };
                 set(r, vals);
             }

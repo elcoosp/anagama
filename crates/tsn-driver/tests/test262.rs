@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "shift-mask-typed",
+        ts: "export function calc(): number { let x: number = 1; x <<= 33; return x; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "pow-typed",
         ts: "export function calc(): number { let x: number = 2; x **= 3; return x + 2 ** 3; }\nconsole.log(calc());\n",
     },
@@ -693,6 +697,14 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-compound-single-eval",
         "let calls = 0;\nconst holder = {n: 1};\nfunction obj() { calls = calls + 1; return holder; }\nobj().n += 5;\nconsole.log(calls);\nconsole.log(holder.n);\n",
+    ),
+    (
+        "d0-global-compound",
+        "let g = 1;\ng += 5;\nconsole.log(g);\ng **= 2;\nconsole.log(g);\n",
+    ),
+    (
+        "d0-shift-mask",
+        "console.log(1 << 33);\nconsole.log(256 >> 33);\nconsole.log(-1 >>> 33);\n",
     ),
     (
         "d0-array-assign",
