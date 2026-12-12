@@ -752,6 +752,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "10\n20\n");
 
+    // Stored IdxStr condition + StrCall on IdxStr receiver on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const s = \"route\"; let c = s[0]; if (c) { console.log(\"t\"); } let d = s[9]; if (d) { console.log(\"t9\"); } else { console.log(\"f9\"); } console.log(s[1].toUpperCase()); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "t\nf9\nO\n");
+
     // Chained && condition (PhiBool widening) on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [[10, 20]]; let i = 0; while (i < 1 && a[i][1]) { console.log(a[i][1]); i = i + 1; } }\n",

@@ -948,15 +948,32 @@ toolchain here), self-host gate.
     slots (Ptr-typed) and prints/stores correctly (yo / "" / len 0);
     ArrayLen now accepts Kind::Str (header length on all backends).
 
+## Batch AM rows landed this session
+
+111. **IdxStr provenance through locals**: char-at (string, index)
+    provenance is copied into stable per-local slots at StoreLocal
+    and reloaded at LoadLocal (same pattern as ArrIdx pairs). The
+    first cut passing SSA identities broke loop-carried values (head
+    read the init iteration's index SSA forever — found via RefVm
+    step-limit); slot-based provenance fixes it. Stored char
+    conditions now work incl. while loops reassigning the char var.
+112. **StrCall on IdxStr receivers**: `s[i].toUpperCase()` chains
+    verified on all backends (receiver already accepted IdxStr).
+113. **ArrIdx as left `&&` operand**: `while (a[i] && i < 2)` merges
+    ArrIdx+Bool via PhiBool widening at the loop-head join; verified
+    on all backends (10/20 output).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **IdxStr provenance through locals**: extend charat_sites to locals
-   (like ArrIdx pairs) so stored char results keep condition support.
-2. **StrCall on IdxStr receivers**: `s[i].toUpperCase()` chains —
-   receiver kind IdxStr at StrCall (currently Str only) with tests.
-3. **D1 && with ArrIdx left operand**: `a[i] && x` merges ArrIdx+Num
-   via Num widening when consumed by JumpIfFalse only (PhiBool-style
-   pair), or record why condition-position widening stays separate.
+1. **PhiBool through locals**: `let b = x && a[i]` stored then used
+   in a later condition — PhiBool store is Err today; evaluate a
+   pair-backed PhiBool local (like ArrIdx pairs) with tests.
+2. **IdxStr at call bridge**: stored char results as call arguments
+   (plain Str SSA already passes as Ptr? — D1 call args are f64;
+   verify Str args Err uniformly and record).
+3. **Reserve accounting v2**: count actual temp usage per test-suite
+   programs and either implement slot reuse for dead phi pairs or
+   record the 1024 budget against measured maxima.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -983,6 +1000,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AM landed (continuation "until everything implemented"):
+  IdxStr provenance flows through per-local slots (loop-carried char
+  conditions fixed); StrCall chains on IdxStr receivers; ArrIdx as
+  left && operand widens to PhiBool at loop heads.
 
 - 2026-12-12 Batch AL landed (continuation "until everything implemented"):
   IdxStr truthiness from char-at provenance (direct results);

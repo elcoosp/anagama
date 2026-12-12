@@ -962,6 +962,24 @@
       "value": "&& string results materialize via phi One slots and print (yo/empty/len 0) all backends; .length on Str locals works",
       "unit": "bool",
       "source": "tests: d1_and_str_result (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_idxstr_stored_conditions",
+      "value": "IdxStr provenance flows through per-local slots (stable pair per local); stored+loop-carried char conditions work on all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_stored_condition"
+    },
+    {
+      "name": "d1_strcall_idxstr_receiver",
+      "value": "s[i].toUpperCase() chains verified on RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_strcall_on_idxstr, d1_executes_on_wasm"
+    },
+    {
+      "name": "d1_and_arridx_left",
+      "value": "ArrIdx as left && operand (PhiBool merge at loop head) verified all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_left"
     }
   ],
   "perf": {

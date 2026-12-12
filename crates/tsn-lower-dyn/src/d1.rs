@@ -151,6 +151,11 @@ struct FnLower {
     /// for IdxStr truthiness recomputation (Batch AL). Direct results
     /// only; stored-then-loaded IdxStr conditions remain Err.
     charat_sites: HashMap<u32, (u32, u32)>,
+    /// Local index -> (string slot, index slot) provenance storage for
+    /// IdxStr locals (Batch AM->AN): the introducing SSA values are
+    /// copied into stable per-local slots at StoreLocal and reloaded
+    /// at LoadLocal, so loop-carried redefinitions stay correct.
+    local_charat: HashMap<u32, (u32, u32)>,
     /// Local index -> (flag_slot, elem_slot, elem_kind) for locals
     /// holding a stored ArrIdx (pair copied at StoreLocal, Batch AD).
     local_idx_pairs: HashMap<u32, (u32, u32, Kind)>,
@@ -508,6 +513,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
         resume: None,
         idx_results: HashMap::new(),
         charat_sites: HashMap::new(),
+        local_charat: HashMap::new(),
         local_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
         phi_slots: HashMap::new(),
@@ -595,6 +601,13 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         LTy::F64
                     };
                     let v = lo.load_local_typed(*i, ty);
+                    if k == Kind::IdxStr
+                        && let Some((sslot, islot)) = lo.local_charat.get(i).copied()
+                    {
+                        let sv = lo.load_local_typed(sslot, LTy::Ptr);
+                        let iv = lo.load_local_typed(islot, LTy::I64);
+                        lo.charat_sites.insert(v, (sv, iv));
+                    }
                     lo.push_k(v, k);
                 }
                 ByteInst::StoreLocal(i) => {
@@ -634,6 +647,20 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     } else {
                         lo.local_kinds.insert(*i, k);
                         lo.store_local(*i, v);
+                        if k == Kind::IdxStr
+                            && let Some((sv, iv)) = lo.charat_sites.get(&v).copied()
+                        {
+                            let (sslot, islot) = match lo.local_charat.get(i) {
+                                Some(p) => *p,
+                                None => {
+                                    let b = lo.alloc_tmp_n(2)?;
+                                    (b, b + 1)
+                                }
+                            };
+                            lo.store_local(sslot, sv);
+                            lo.store_local(islot, iv);
+                            lo.local_charat.insert(*i, (sslot, islot));
+                        }
                     }
                 }
                 ByteInst::Dup => {
@@ -2931,6 +2958,98 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "yo\n\n0\n");
+    }
+
+    #[test]
+    fn d1_idxstr_stored_condition() {
+        use tsn_cg::Backend as _;
+        // IdxStr provenance survives locals (Batch AM): stored char
+        // results keep condition support across stores/loads/loops.
+        let src = "function f() { const s = \"route\"; let c = s[0]; if (c) { console.log(\"t\"); } let d = s[9]; if (d) { console.log(\"t9\"); } else { console.log(\"f9\"); } let i = 0; let e = s[i]; while (e) { console.log(e); i = i + 1; e = s[i]; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["t", "f9", "r", "o", "u", "t", "e"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "t\nf9\nr\no\nu\nt\ne\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "t\nf9\nr\no\nu\nt\ne\n");
+    }
+
+    #[test]
+    fn d1_strcall_on_idxstr() {
+        use tsn_cg::Backend as _;
+        // StrCall receivers may be IdxStr (s[i].toUpperCase()).
+        let src = "function f() { const s = \"route\"; for (let i = 0; i < 3; i++) { console.log(s[i].toUpperCase()); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        assert_eq!(got, vec!["R", "O", "U"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "R\nO\nU\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "R\nO\nU\n");
+    }
+
+    #[test]
+    fn d1_and_arridx_left() {
+        use tsn_cg::Backend as _;
+        // ArrIdx as the LEFT && operand: merge widened via PhiBool,
+        // consumed by the loop-head JumpIfFalse.
+        let src = "function f() { const a = [10, 20, 30]; let i = 0; while (a[i] && i < 2) { console.log(a[i]); i = i + 1; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["10", "20"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
     }
 
     #[test]
