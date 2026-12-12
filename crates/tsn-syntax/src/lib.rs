@@ -1167,7 +1167,16 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::New(Box::new(callee), args))
         }
         Expression::BinaryExpression(b) => {
-            let op = binop_kind(b.operator)?;
+            let op = match binop_kind(b.operator) {
+                Some(o) => o,
+                None => {
+                    ctx.err(format!(
+                        "unsupported binary operator {:?} (instanceof/in are not in the subset)",
+                        b.operator
+                    ));
+                    return None;
+                }
+            };
             let l = convert_expr(ctx, &b.left)?;
             let r = convert_expr(ctx, &b.right)?;
             Some(Expr::BinOp(op, Box::new(l), Box::new(r)))
@@ -1472,11 +1481,23 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
         }
         ArrowFunctionBody::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
         ArrowFunctionBody::Identifier(i) => Some(Expr::Ident(ctx.resolve(&i.name))),
-        ArrowFunctionBody::BinaryExpression(b) => Some(Expr::BinOp(
-            binop_kind(b.operator)?,
-            Box::new(convert_expr(ctx, &b.left)?),
-            Box::new(convert_expr(ctx, &b.right)?),
-        )),
+        ArrowFunctionBody::BinaryExpression(b) => {
+            let op = match binop_kind(b.operator) {
+                Some(o) => o,
+                None => {
+                    ctx.err(format!(
+                        "unsupported binary operator {:?} (instanceof/in are not in the subset)",
+                        b.operator
+                    ));
+                    return None;
+                }
+            };
+            Some(Expr::BinOp(
+                op,
+                Box::new(convert_expr(ctx, &b.left)?),
+                Box::new(convert_expr(ctx, &b.right)?),
+            ))
+        }
         ArrowFunctionBody::CallExpression(c) => {
             let callee = convert_expr(ctx, &c.callee)?;
             let args = convert_call_args(ctx, &c.arguments)?;
@@ -1596,6 +1617,20 @@ mod tests {
             }
             other => panic!("expected return ident, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn instanceof_unsupported() {
+        // No prototype machinery (Batch CC NO-GO): instanceof is an
+        // explicit unsupported-expression parse error.
+        let out = parse_source(
+            "export function f(): number { const o = {}; return o instanceof Object ? 1 : 0; }\n",
+        );
+        assert!(
+            out.errors.iter().any(|e| e.contains("unsupported")),
+            "{:?}",
+            out.errors
+        );
     }
 
     #[test]

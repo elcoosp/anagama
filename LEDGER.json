@@ -1730,6 +1730,24 @@
       "value": "NO-GO recorded: prototype chains/instanceof need shape parent links + proto field walks in FieldGet + constructor.prototype storage \u2014 deferred design in STATUS",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch CC row 218"
+    },
+    {
+      "name": "method_this_binding",
+      "value": "method calls pass the receiver as this (CallValueThis/CallValueThisSpread with Dup+FieldGet; obj-method macro this-aware); detached calls Err on this-deref",
+      "unit": "bool",
+      "source": "tests: d0-method-this (test262), detached_method_this_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "ctor_this_reads",
+      "value": "this reads in constructors (undefined-check false, field stores) match Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-ctor-this-reads"
+    },
+    {
+      "name": "instanceof_unsupported",
+      "value": "instanceof/in are explicit unsupported-binary-operator parse errors (was a silent drop via binop_kind ? \u2014 fixed at both converter sites); pinned",
+      "unit": "bool",
+      "source": "test:tests::instanceof_unsupported (tsn-syntax)"
     }
   ],
   "perf": {

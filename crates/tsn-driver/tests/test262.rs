@@ -619,6 +619,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function Counter() {\n  this.n = 0;\n  const inc = () => { this.n = this.n + 1; };\n  inc();\n  inc();\n}\nconst c = new Counter();\nconsole.log(c.n);\n",
     ),
     (
+        "d0-method-this",
+        "const o = {v: 41};\no.m = function () { return this.v + 1; };\nconsole.log(o.m());\nconsole.log(o.m());\n",
+    ),
+    (
+        "d0-ctor-this-reads",
+        "function F() { console.log(this === undefined); this.x = 3; }\nconst o = new F();\nconsole.log(o.x);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

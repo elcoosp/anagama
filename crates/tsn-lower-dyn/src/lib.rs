@@ -56,6 +56,14 @@ pub enum ByteInst {
     NewCallValue {
         argc: u32,
     },
+    /// Method call callee.member(args): stack = recv, fv, args...
+    CallValueThis {
+        argc: u32,
+    },
+    /// Method call with spreads (recv below fv below arg block).
+    CallValueThisSpread {
+        counts: Vec<u32>,
+    },
     /// console.log with spreads (same stack layout as CallSpread).
     PrintSpread {
         counts: Vec<u32>,
@@ -716,6 +724,34 @@ impl Lower {
                     return;
                 }
                 // Generic callee expression: evaluate to a function value, call it.
+                // Member callees keep the receiver for `this` binding:
+                // obj, Dup, FieldGet -> stack [recv, fv, args...].
+                let member_field = match &**callee {
+                    Expr::Member(obj, field) => Some((obj.as_ref(), field.clone())),
+                    _ => None,
+                };
+                if let Some((obj, field)) = member_field {
+                    self.expr(obj);
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::FieldGet(field));
+                    match &spread_counts {
+                        Some(counts) => {
+                            self.emit_spread_args(args);
+                            self.emit(ByteInst::CallValueThisSpread {
+                                counts: counts.clone(),
+                            });
+                        }
+                        None => {
+                            for a in args {
+                                self.expr(a);
+                            }
+                            self.emit(ByteInst::CallValueThis {
+                                argc: args.len() as u32,
+                            });
+                        }
+                    }
+                    return;
+                }
                 self.expr(callee);
                 match &spread_counts {
                     Some(counts) => {
@@ -2247,7 +2283,7 @@ impl<'m> DynVm<'m> {
         let mut steps: u64 = 0;
         let mut handlers: Vec<(usize, usize)> = Vec::new();
         macro_rules! invoke_obj_method {
-            ($slf:ident, $stack:ident, $method:expr, $argv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
+            ($slf:ident, $stack:ident, $method:expr, $argv:expr, $recv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
                 let names = $slf.shape_names($shape.get());
                 let idx = names
                     .iter()
@@ -2268,8 +2304,14 @@ impl<'m> DynVm<'m> {
                     .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                     .clone();
                 let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
-                for (i, a) in $argv.iter().take(tmpl.params.len()).enumerate() {
-                    locals2[i] = a.clone();
+                if tmpl.this_offset == 1 && !locals2.is_empty() {
+                    locals2[0] = $recv.clone();
+                }
+                let ncopy = $argv
+                    .len()
+                    .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                for i in 0..ncopy {
+                    locals2[tmpl.this_offset + i] = $argv[i].clone();
                 }
                 for (k, c) in cl.captures.borrow().iter().enumerate() {
                     if tmpl.params.len() + k < locals2.len() {
@@ -2639,6 +2681,90 @@ impl<'m> DynVm<'m> {
                         Err(e) => return Err(e),
                     }
                 }
+                ByteInst::CallValueThis { argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    if tmpl.this_offset == 1 && !locals2.is_empty() {
+                        locals2[0] = recv.clone();
+                    }
+                    let ncopy = argv
+                        .len()
+                        .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                    for i in 0..ncopy {
+                        locals2[tmpl.this_offset + i] = argv[i].clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > 4096 {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::CallValueThisSpread { counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    if tmpl.this_offset == 1 && !locals2.is_empty() {
+                        locals2[0] = recv.clone();
+                    }
+                    let ncopy = argv
+                        .len()
+                        .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                    for i in 0..ncopy {
+                        locals2[tmpl.this_offset + i] = argv[i].clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > 4096 {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
                 ByteInst::CallValueSpread { counts } => {
                     let argv = expand_spread_counts(&mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
@@ -2890,7 +3016,7 @@ impl<'m> DynVm<'m> {
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
-                                self, stack, method, argv, shape, fields, handlers, pc
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
                             );
                         }
                         _ => {
@@ -2912,7 +3038,7 @@ impl<'m> DynVm<'m> {
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
-                                self, stack, method, argv, shape, fields, handlers, pc
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
                             );
                         }
                         _ => {
@@ -2951,7 +3077,7 @@ impl<'m> DynVm<'m> {
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
-                                self, stack, method, argv, shape, fields, handlers, pc
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
                             );
                         }
                         _ => {
@@ -2983,7 +3109,7 @@ impl<'m> DynVm<'m> {
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
-                                self, stack, method, argv, shape, fields, handlers, pc
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
                             );
                         }
                         _ => {
