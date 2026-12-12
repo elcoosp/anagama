@@ -344,6 +344,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [1, 2];\nconst b = a.concat([30, 40], 50);\nconsole.log(b.length);\nconsole.log(b[3]);\nconsole.log(b[4]);\nconst c = [[1, 2], [3], 4].flat();\nconsole.log(c.length);\nconsole.log(c.join(\"-\"));\n",
     ),
     (
+        "d0-nan-condition",
+        "const n = 0 / 0;\nif (n) { console.log(\"then\"); } else { console.log(\"else\"); }\nlet i = 0;\nwhile (n) { i = i + 1; }\nconsole.log(i);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

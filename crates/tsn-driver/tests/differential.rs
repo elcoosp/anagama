@@ -788,6 +788,15 @@ fn d1_executes_on_wasm() {
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "1,2,3,4\n4\n");
 
+    // Chained checked gets on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [[[1, 2], [3, 4]], [[5]]]; console.log(a[0][1][0]); console.log(a[9][0]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "3\nundefined\n");
+
     // Stored ArrIdx + NaN condition on wasm.
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [10, 20]; let x = a[9]; console.log(x); let n = 0 / 0; if (n) { console.log(\"then\"); } else { console.log(\"else\"); } }\n",

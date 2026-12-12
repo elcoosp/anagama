@@ -65,7 +65,7 @@ enum Kind {
     /// Result of STR_CHAR_AT: printable like Str, but not indexable.
     IdxStr,
     /// User array from ArrayNew: `depth` nesting levels (1 = flat) over
-    /// a scalar leaf kind. Depth cap is 6 (checked at ArrayNew).
+    /// a scalar leaf kind. Depth cap is 10 (checked at ArrayNew).
     Arr {
         depth: u8,
         leaf: Leaf,
@@ -575,6 +575,11 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             } else {
                                 r
                             }
+                        } else if matches!(ek, Kind::Arr { .. }) {
+                            return Err(format!(
+                                "D1 v0: array checked-get result compared with {binop:?} unsupported in {}",
+                                f.name
+                            ));
                         } else {
                             lo.no_str("eq operand", kother)?;
                             let elem = lo.load_local_typed(elem_slot, LTy::F64);
@@ -819,7 +824,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             depth: 1,
                             leaf: Leaf::Str,
                         },
-                        Kind::Arr { depth, leaf } if depth < 6 && all_same => Kind::Arr {
+                        Kind::Arr { depth, leaf } if depth < 10 && all_same => Kind::Arr {
                             depth: depth + 1,
                             leaf,
                         },
@@ -920,7 +925,14 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         lo.cur_block = oob_b;
                         let z = lo.const_i(0);
                         lo.store_local(flag_slot, z);
-                        let zf = lo.const_f(0.0);
+                        // OOB elem bits: for Str elements store a valid ""
+                        // pointer (later ARR_LEN/STR_EQ on the OOB slot must
+                        // not dereference 0.0-bits-as-pointer); else 0.0.
+                        let zf = if elem_kind == Kind::Str {
+                            lo.const_str("")
+                        } else {
+                            lo.const_f(0.0)
+                        };
                         lo.store_local(elem_slot, zf);
                         lo.blocks[oob_b].term = LTerm::Branch {
                             block: join_b,
@@ -930,6 +942,116 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let dummy = lo.alloc();
                         lo.idx_results
                             .insert(dummy, (flag_slot, elem_slot, elem_kind));
+                        lo.push_k(dummy, Kind::ArrIdx);
+                    } else if kbase == Kind::ArrIdx {
+                        // Chained checked get (Batch AE): base is itself a
+                        // checked get whose element is an array. Outer OOB
+                        // short-circuits to flag=0; outer in-range runs the
+                        // inner bounds-checked get. Result flag = outer AND
+                        // inner (encoded by only setting it in the inner
+                        // in-range block).
+                        let (oflag, oelem, oek) = *lo
+                            .idx_results
+                            .get(&base)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        if !matches!(oek, Kind::Arr { .. }) {
+                            return Err(format!(
+                                "D1 v0: indexing scalar checked-get result (kind {oek:?}) unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let inner_elem_kind = oek.elem_kind();
+                        let (flag_r, elem_r) = lo.alloc_tmp_pair()?;
+                        // Outer flag test in the current block; the inner
+                        // array pointer/length are only touched inside a_b
+                        // (outer OOB leaves elem_o as 0.0 bits — loading
+                        // ARR_LEN from it would dereference null).
+                        let zero = lo.const_i(0);
+                        let flag_o = lo.load_local_typed(oflag, LTy::I64);
+                        let cond_o = lo.fresh(op::CMP_I, LTy::I64, flag_o, zero, 0, 0, 1);
+                        let (a_b, b_b, c_b) = lo.new_blocks3();
+                        let (d_b, e_b, f_b) = lo.new_blocks3();
+                        let cur = lo.cur_block;
+                        lo.blocks[cur].term = LTerm::CondBranch {
+                            cond: cond_o,
+                            then_block: a_b,
+                            then_args: vec![],
+                            else_block: b_b,
+                            else_args: vec![],
+                        };
+                        // Outer in-range: inner bounds check.
+                        lo.cur_block = a_b;
+                        let base2 = lo.load_local_typed(oelem, LTy::Ptr);
+                        let len_i = lo.fresh(op::ARR_LEN, LTy::I64, base2, 0, 0, 0, 0);
+                        let idx_i = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
+                        let ge = lo.fresh(op::CMP_I, LTy::I64, idx_i, zero, 0, 0, 5);
+                        let lt = lo.fresh(op::CMP_I, LTy::I64, idx_i, len_i, 0, 0, 2);
+                        let cond_i = lo.fresh(op::AND_I, LTy::I64, ge, lt, 0, 0, 0);
+                        lo.blocks[a_b].term = LTerm::CondBranch {
+                            cond: cond_i,
+                            then_block: d_b,
+                            then_args: vec![],
+                            else_block: e_b,
+                            else_args: vec![],
+                        };
+                        // Inner in-range: load element, flag=1.
+                        lo.cur_block = d_b;
+                        let elem = lo.fresh(
+                            op::LOAD_ARR,
+                            if matches!(inner_elem_kind, Kind::Str | Kind::Arr { .. }) {
+                                LTy::Ptr
+                            } else {
+                                LTy::F64
+                            },
+                            base2,
+                            idx_i,
+                            0,
+                            0,
+                            0,
+                        );
+                        lo.store_local(elem_r, elem);
+                        let one = lo.const_i(1);
+                        lo.store_local(flag_r, one);
+                        lo.blocks[d_b].term = LTerm::Branch {
+                            block: f_b,
+                            args: vec![],
+                        };
+                        // Inner OOB: flag=0.
+                        lo.cur_block = e_b;
+                        let z = lo.const_i(0);
+                        lo.store_local(flag_r, z);
+                        let zf = if inner_elem_kind == Kind::Str {
+                            lo.const_str("")
+                        } else {
+                            lo.const_f(0.0)
+                        };
+                        lo.store_local(elem_r, zf);
+                        lo.blocks[e_b].term = LTerm::Branch {
+                            block: f_b,
+                            args: vec![],
+                        };
+                        lo.blocks[f_b].term = LTerm::Branch {
+                            block: c_b,
+                            args: vec![],
+                        };
+                        // Outer OOB: flag=0 (no inner load executed).
+                        lo.cur_block = b_b;
+                        let z2 = lo.const_i(0);
+                        lo.store_local(flag_r, z2);
+                        let zf2 = if inner_elem_kind == Kind::Str {
+                            lo.const_str("")
+                        } else {
+                            lo.const_f(0.0)
+                        };
+                        lo.store_local(elem_r, zf2);
+                        lo.blocks[b_b].term = LTerm::Branch {
+                            block: c_b,
+                            args: vec![],
+                        };
+                        lo.cur_block = c_b;
+                        let dummy = lo.alloc();
+                        lo.idx_results
+                            .insert(dummy, (flag_r, elem_r, inner_elem_kind));
                         lo.push_k(dummy, Kind::ArrIdx);
                     } else {
                         return Err(format!(
@@ -2005,7 +2127,7 @@ mod tests {
         use tsn_cg::Backend as _;
         // Depth-3 nested arrays: whole print, checked-get print of an
         // inner array, and depth-3 condition truthiness.
-        let src = "function f() { const a = [[[1, 2], [3]], [[4]]]; console.log(a); console.log(a[1]); console.log(a[9]); if (a[0]) { console.log(\"t\"); } }\n";
+        let src = "function f() { const a = [[[1, 2], [3, 4]], [[5]]]; console.log(a); console.log(a[1]); console.log(a[9]); if (a[0]) { console.log(\"t\"); } }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
@@ -2016,7 +2138,7 @@ mod tests {
         vm2.call("f", &[]).unwrap();
         let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(got, d0.output);
-        assert_eq!(got, vec!["1,2,3,4", "4", "undefined", "t"]);
+        assert_eq!(got, vec!["1,2,3,4,5", "5", "undefined", "t"]);
         let _guard = print_lock();
         let captured = tsn_cg_clif::host::capture_prints();
         let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
@@ -2024,7 +2146,7 @@ mod tests {
         tsn_cg_clif::host::stop_capture();
         assert_eq!(
             captured.lock().unwrap().as_str(),
-            "1,2,3,4\n4\nundefined\nt\n"
+            "1,2,3,4,5\n5\nundefined\nt\n"
         );
         drop(_guard);
         register_stencil_hosts();
@@ -2035,10 +2157,12 @@ mod tests {
         tsn_cg_clif::host::stop_capture();
         assert_eq!(
             captured.lock().unwrap().as_str(),
-            "1,2,3,4\n4\nundefined\nt\n"
+            "1,2,3,4,5\n5\nundefined\nt\n"
         );
-        // Depth beyond the cap (7) is an explicit Err.
-        let out = tsn_syntax::parse_source("function f() { const a = [[[[[[[1]]]]]]]; }\n");
+        // Depth beyond the cap (11) is an explicit Err.
+        let deep11 = "[".repeat(11) + "1" + &"]".repeat(11);
+        let src11 = format!("function f() {{ const a = {deep11}; }}\n");
+        let out = tsn_syntax::parse_source(&src11);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
     }
@@ -2049,12 +2173,12 @@ mod tests {
         // Relational ops on ArrIdx: in-range compares the element,
         // OOB reads false (JS: undefined comparisons are false);
         // operand order respected on both sides.
-        let src = "function f() { const a = [0, 20]; console.log(a[1] > 10); console.log(a[0] < 10); console.log(a[9] < 100); console.log(a[9] >= 0); console.log(20 > a[1]); console.log(10 < a[9]); console.log(a[9] < undefined); console.log(a[1] <= 20); }\n";
-        let out = tsn_syntax::parse_source(src);
-        let dynm = crate::lower_dyn(&out.module).unwrap();
         // No D0-oracle compare here: DynVm errors on Void relational ops
         // (stricter skeleton); expected values are JS semantics verified
         // against Node.
+        let src = "function f() { const a = [0, 20]; console.log(a[1] > 10); console.log(a[0] < 10); console.log(a[9] < 100); console.log(a[9] >= 0); console.log(20 > a[1]); console.log(10 < a[9]); console.log(a[9] < undefined); console.log(a[1] <= 20); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
         let lir = lower_dyn_to_lir(&dynm).unwrap();
         tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
         let mut vm2 = tsn_lir::RefVm::new(&lir);
@@ -2220,6 +2344,55 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "else\n0\n");
+    }
+
+    #[test]
+    fn d1_chained_checked_get() {
+        use tsn_cg::Backend as _;
+        // a[i][j]: outer OOB short-circuits (no inner load), inner OOB
+        // yields undefined, in-range yields the element.
+        let src = "function f() { const a = [[[1, 2], [3, 4]], [[5]]]; console.log(a[0][1][0]); console.log(a[0][9][0]); console.log(a[9][0]); if (a[0][1]) { console.log(\"t\"); } console.log(a[1][0]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        // No D0-oracle compare: JS throws on `undefined[0]`, DynVm Errs
+        // "index on non-array"; the B3 chained get instead yields
+        // undefined (print-only model divergence, recorded in STATUS).
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["3", "undefined", "undefined", "t", "5"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "3\nundefined\nundefined\nt\n5\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "3\nundefined\nundefined\nt\n5\n"
+        );
+        // Depth-10 whole print (cap boundary).
+        let deep = "[".repeat(10) + "7" + &"]".repeat(10);
+        let src = format!("function f() {{ const a = {deep}; console.log(a); }}\n");
+        let out = tsn_syntax::parse_source(&src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["7"]);
     }
 
     #[test]

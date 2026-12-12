@@ -824,6 +824,24 @@
       "value": "JumpIfFalse on raw NaN is falsy (JS) via (c!=0)&&(c==c); DynVm divergence recorded",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_jump_false_nan"
+    },
+    {
+      "name": "d1_chained_checked_get",
+      "value": "a[i][j] composition via nested splits (outer flag gates inner load; inner bounds inside outer-in block) verified all backends; OOB yields undefined (JS would throw - recorded divergence)",
+      "unit": "bool",
+      "source": "tests: d1_chained_checked_get (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_depth10",
+      "value": "D1 nesting cap raised 6->10 (depth is data); depth-10 print works, depth-11 Err",
+      "unit": "bool",
+      "source": "tests: d1_chained_checked_get depth-10 case, d1_print_depth3 depth-11 Err (tsn-lower-dyn)"
+    },
+    {
+      "name": "arridx_null_base_fix",
+      "value": "Chained get no longer dereferences null on outer-OOB (bounds computed inside outer-in block); Str OOB elem slot holds valid \"\" pointer",
+      "unit": "bool",
+      "source": "crates/tsn-lower-dyn/src/d1.rs ArrayGet chained arm + B3 OOB store"
     }
   ],
   "perf": {
