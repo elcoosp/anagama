@@ -518,6 +518,27 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_print_phibool",
+                |caller: wasmtime::Caller<'_, WasmHarness>, flag: i64, elem: f64| {
+                    let s = if flag == 0 {
+                        "undefined".to_string()
+                    } else if flag == 2 {
+                        if elem != 0.0 && !elem.is_nan() {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    } else {
+                        tsn_lir::fmt_num(elem)
+                    };
+                    caller.data().out.lock().unwrap().push_str(&s);
+                    caller.data().out.lock().unwrap().push('\n');
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_typeof_arridx",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, flag: i64, code: i64| -> i32 {
                     let out_text = if flag == 0 {

@@ -47,6 +47,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("tsn_num_to_str", &[LTy::F64], LTy::Ptr),
     ("tsn_bool_to_str", &[LTy::I64], LTy::Ptr),
     ("tsn_print_num", &[LTy::F64], LTy::Void),
+    ("tsn_print_phibool", &[LTy::I64, LTy::F64], LTy::Void),
     ("tsn_print_str", &[LTy::Ptr], LTy::Void),
     ("tsn_print_bool", &[LTy::I64], LTy::Void),
     ("tsn_print_obj", &[LTy::Ptr], LTy::Void),
@@ -103,6 +104,7 @@ fn host_ptr(name: &str) -> usize {
         "tsn_num_to_str" => host::tsn_num_to_str as *const () as usize,
         "tsn_bool_to_str" => host::tsn_bool_to_str as *const () as usize,
         "tsn_print_num" => host::tsn_print_num as *const () as usize,
+        "tsn_print_phibool" => host::tsn_print_phibool as *const () as usize,
         "tsn_print_str" => host::tsn_print_str as *const () as usize,
         "tsn_print_bool" => host::tsn_print_bool as *const () as usize,
         "tsn_print_obj" => host::tsn_print_obj as *const () as usize,
@@ -643,6 +645,9 @@ fn emit_inst<M: ClifModule>(
                 let v = builder.inst_results(r)[0];
                 def!(v, cty(inst.ty()));
             }
+        }
+        op::PRINT_PHIBOOL => {
+            host_call!("tsn_print_phibool", &[va.unwrap(), vb.unwrap()]);
         }
         op::PRINT_NUM => {
             host_call!("tsn_print_num", &[va.unwrap()]);

@@ -182,6 +182,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STORE_ARR | op::LOAD_ARR => 7,
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
+        op::PRINT_PHIBOOL => 6,
         op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
@@ -300,6 +301,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     // Host-address pool (absolute addresses; ADRP range is only +/-4GB).
     let host_names = [
         "tsn_print_num",
+        "tsn_print_phibool",
         "tsn_print_bool",
         "tsn_print_obj",
         "tsn_print_arr",
@@ -345,6 +347,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         match inst.op {
             op::PRINT_NUM => {
                 needed.insert("tsn_print_num");
+            }
+            op::PRINT_PHIBOOL => {
+                needed.insert("tsn_print_phibool");
             }
             op::PRINT_BOOL => {
                 needed.insert("tsn_print_bool");
@@ -738,6 +743,16 @@ fn emit_inst(
             load_val(words, cur, LTy::I64, 0, inst.a);
             push(words, cur, movz_x(1, inst.aux, 0));
             let addr = base + host_pool_off + host_offsets["tsn_print_arr"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+        }
+        op::PRINT_PHIBOOL => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::F64, 0, inst.b);
+            let addr = base + host_pool_off + host_offsets["tsn_print_phibool"];
             let pc = at(cur);
             push(words, cur, adrp(16, pc, addr));
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));

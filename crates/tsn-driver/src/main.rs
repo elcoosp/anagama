@@ -195,6 +195,10 @@ fn main() -> ExitCode {
                             tsn_cg_clif::host::tsn_typeof_arridx as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_print_phibool",
+                            tsn_cg_clif::host::tsn_print_phibool as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_str_concat",
                             tsn_cg_clif::host::tsn_str_concat as *const () as usize,
                         );

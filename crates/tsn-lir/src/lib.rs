@@ -87,6 +87,8 @@ pub mod op {
     pub const POW_F: u8 = 84;
     /// typeof of a checked-get result: a=flag, b=elem-kind code -> Str ptr.
     pub const TYPEOF_ARRIDX: u8 = 85;
+    /// Print a PhiBool merge result: a=flag provenance, b=elem f64.
+    pub const PRINT_PHIBOOL: u8 = 86;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -1745,6 +1747,22 @@ impl<'m> RefVm<'m> {
                 let r = self.call(&callee.name.clone(), &argv)?;
                 set(vals, inst, r);
             }
+            op::PRINT_PHIBOOL => {
+                let flag = get(vals, inst.a);
+                let elem = frombits(get(vals, inst.b));
+                let s = if flag == 0 {
+                    "undefined".to_string()
+                } else if flag == 2 {
+                    if elem != 0.0 && !elem.is_nan() {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                } else {
+                    fmt_num(elem)
+                };
+                self.push_out(&s);
+            }
             op::PRINT_NUM => {
                 let s = fmt_num(frombits(get(vals, inst.a)));
                 self.push_out(&s);
@@ -1934,6 +1952,7 @@ mod tests {
             ("REM_F", op::REM_F),
             ("POW_F", op::POW_F),
             ("TYPEOF_ARRIDX", op::TYPEOF_ARRIDX),
+            ("PRINT_PHIBOOL", op::PRINT_PHIBOOL),
             ("CMP_F", op::CMP_F),
             ("CMP_I", op::CMP_I),
             ("ADD_I", op::ADD_I),
@@ -1983,7 +2002,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 58, "op const added/removed: update this list");
+        assert_eq!(all.len(), 59, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

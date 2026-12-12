@@ -2156,6 +2156,36 @@
       "value": "NO-GO recorded: T0-only runtime typeof for scalar unions would diverge from untagged LIR tiers; needs tagged representation (docs/union-tagging.md)",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch DC row 289"
+    },
+    {
+      "name": "phibool_typeof_stencil",
+      "value": "PhiBool typeof verified on stencil backend (TYPEOF_ARRIDX flag provenance through stencil host call)",
+      "unit": "bool",
+      "source": "test:d1_typeof_arridx stencil phase (tsn-lower-dyn)"
+    },
+    {
+      "name": "string_union_eq_typed",
+      "value": "degenerate string union dedups to Str; sealed === works (37+ typed CASES vs Node)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs string-union-eq-typed"
+    },
+    {
+      "name": "d1_object_is_phibool",
+      "value": "D1 Object.is on PhiBool operands via flag-mask selects (boolean/numeric/undefined domains) vs Node",
+      "unit": "bool",
+      "source": "test:d1_object_is_phibool (tsn-lower-dyn)"
+    },
+    {
+      "name": "print_phibool_op",
+      "value": "LIR PRINT_PHIBOOL (86) prints merged && results by flag provenance on RefVm/Cranelift/stencils/wasm; D1 && merges now printable",
+      "unit": "bool",
+      "source": "tests: d1_num_and_bool_merge (tsn-lower-dyn), d0-logical-assign-expr-adjacent prints via test262"
+    },
+    {
+      "name": "d1_object_is_phibool_stencil_wasm",
+      "value": "Object.is on PhiBool operands verified on stencil (D1 test phase) and wasm (driver harness case)",
+      "unit": "bool",
+      "source": "tests: d1_object_is_phibool stencil phase, d1_executes_on_wasm (tsn-driver)"
     }
   ],
   "perf": {

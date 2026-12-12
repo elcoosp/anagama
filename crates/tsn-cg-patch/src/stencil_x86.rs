@@ -153,6 +153,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             n
         }
         op::PRINT_NUM => 8 + 10 + 3 + 2,
+        op::PRINT_PHIBOOL => 7 + 8 + 10 + 3 + 2,
         op::HOST_IO => match inst.aux as u8 {
             tsn_host::HOST_READ_FILE => 7 + 10 + 3 + 2 + 7,
             tsn_host::HOST_RANDOM => 10 + 3 + 2 + 8,
@@ -263,6 +264,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     }
     let host_names = [
         "tsn_print_num",
+        "tsn_print_phibool",
         "tsn_print_bool",
         "tsn_print_obj",
         "tsn_print_arr",
@@ -309,6 +311,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         match inst.op {
             op::PRINT_NUM => {
                 needed.insert("tsn_print_num");
+            }
+            op::PRINT_PHIBOOL => {
+                needed.insert("tsn_print_phibool");
             }
             op::PRINT_BOOL => {
                 needed.insert("tsn_print_bool");
@@ -824,6 +829,11 @@ fn emit_inst(
             put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
             put!(&CALL_RAX);
             put!(&store_xmm(0, dst));
+        }
+        op::PRINT_PHIBOOL => {
+            put!(&load_reg(7, inst.a)); // rdi = flag
+            put!(&load_xmm(0, inst.b)); // xmm0 = elem
+            host_call!("tsn_print_phibool");
         }
         op::PRINT_NUM => {
             put!(&load_xmm(0, inst.a));

@@ -243,6 +243,7 @@ impl<'m> Emitter<'m> {
                 for inst in &b.insts {
                     match inst.op {
                         op::PRINT_NUM => needed.push("tsn_print_num".into()),
+                        op::PRINT_PHIBOOL => needed.push("tsn_print_phibool".into()),
                         op::PRINT_BOOL => needed.push("tsn_print_bool".into()),
                         op::PRINT_OBJ => needed.push("tsn_print_obj".into()),
                         op::PRINT_ARR => needed.push("tsn_print_arr".into()),
@@ -292,6 +293,7 @@ impl<'m> Emitter<'m> {
         for name in &needed {
             let (params, results): (Vec<ValType>, Vec<ValType>) = match name.as_str() {
                 "tsn_print_num" => (vec![ValType::F64], vec![]),
+                "tsn_print_phibool" => (vec![ValType::I64, ValType::F64], vec![]),
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
                 "tsn_print_obj" => (vec![ValType::I32], vec![]),
                 "tsn_print_arr" => (vec![ValType::I32, ValType::I64], vec![]),
@@ -914,6 +916,13 @@ impl<'m> Emitter<'m> {
                     Instruction::Call(self.import_map["tsn_print_obj"]),
                 ]);
             }
+            op::PRINT_PHIBOOL => {
+                insts.extend([
+                    get!(inst.a),
+                    get!(inst.b),
+                    Instruction::Call(self.import_map["tsn_print_phibool"]),
+                ]);
+            }
             op::PRINT_NUM => {
                 insts.extend([
                     get!(inst.a),
@@ -1283,6 +1292,11 @@ mod wasm_tests {
         for import in module.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_print_phibool" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
+                        .unwrap();
+                }
                 "tsn_print_num" => {
                     let p = printed.clone();
                     linker
@@ -1409,6 +1423,11 @@ mod wasm_e2e_tests {
         for import in imports.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_print_phibool" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
+                        .unwrap();
+                }
                 "tsn_print_num" => {
                     linker
                         .func_wrap(
@@ -1440,6 +1459,11 @@ mod wasm_e2e_tests {
         for import in module.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_print_phibool" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
+                        .unwrap();
+                }
                 "tsn_print_num" => {
                     linker
                         .func_wrap(
@@ -1705,6 +1729,11 @@ mod wasm_e2e_tests {
                         )
                         .unwrap();
                 }
+                "tsn_print_phibool" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
+                        .unwrap();
+                }
                 "tsn_print_num" => {
                     linker
                         .func_wrap(
@@ -1756,6 +1785,11 @@ mod wasm_witness_tests {
         for import in module.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_print_phibool" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
+                        .unwrap();
+                }
                 "tsn_print_num" => {
                     linker
                         .func_wrap(

@@ -188,6 +188,21 @@ pub extern "C" fn tsn_str_eq(a: i64, b: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_print_phibool(flag: i64, elem: f64) {
+    if flag == 0 {
+        emit_print("undefined");
+    } else if flag == 2 {
+        emit_print(if elem != 0.0 && !elem.is_nan() {
+            "true"
+        } else {
+            "false"
+        });
+    } else {
+        emit_print(&tsn_lir::fmt_num(elem));
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tsn_print_num(v: f64) {
     emit_print(&tsn_lir::fmt_num(v));
 }

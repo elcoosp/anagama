@@ -428,8 +428,10 @@ impl FnLower {
             let mixed_bool_widening = preds.iter().all(|p| {
                 matches!(p.2[i], Kind::Bool | Kind::Num)
                     || (p.2[i] == Kind::ArrIdx && self.idx_results[&p.1[i]].2 == Kind::Num)
-            }) && preds.iter().any(|p| p.2[i] == Kind::ArrIdx)
-                && preds.iter().any(|p| p.2[i] == Kind::Bool);
+            }) && preds.iter().any(|p| p.2[i] == Kind::Bool)
+                && preds
+                    .iter()
+                    .any(|p| p.2[i] == Kind::Num || p.2[i] == Kind::ArrIdx);
             let str_widening = preds
                 .iter()
                 .all(|p| matches!(p.2[i], Kind::Str | Kind::IdxStr))
@@ -963,6 +965,75 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                 ByteInst::ObjectIs => {
                     let (b, kb) = lo.pop_k()?;
                     let (a, ka) = lo.pop_k()?;
+                    // PhiBool operand: flag provenance selects the
+                    // comparison domain (2=boolean, 1=numeric elem,
+                    // 0=undefined) — arithmetic mask select (Batch DD).
+                    if ka == Kind::PhiBool || kb == Kind::PhiBool {
+                        let (phi_v, ov, ok) = if ka == Kind::PhiBool {
+                            (a, b, kb)
+                        } else {
+                            (b, a, ka)
+                        };
+                        let (flag_slot, elem_slot, _ek) = *lo
+                            .idx_results
+                            .get(&phi_v)
+                            .ok_or("D1 internal: PhiBool without slots")?;
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        let elem = lo.load_local_typed(elem_slot, LTy::F64);
+                        let zero_i = lo.const_i(0);
+                        let one_i = lo.const_i(1);
+                        let two_i = lo.const_i(2);
+                        let zf = lo.const_f(0.0);
+                        let is2 = lo.fresh(op::CMP_I, LTy::I64, flag, two_i, 0, 0, 0);
+                        let is2f = lo.fresh(op::TO_NUM_I, LTy::F64, is2, 0, 0, 0, 0);
+                        let is1 = lo.fresh(op::CMP_I, LTy::I64, flag, one_i, 0, 0, 0);
+                        let is1f = lo.fresh(op::TO_NUM_I, LTy::F64, is1, 0, 0, 0, 0);
+                        let is0 = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
+                        let is0f = lo.fresh(op::TO_NUM_I, LTy::F64, is0, 0, 0, 0, 0);
+                        let bool_part = if ok == Kind::Bool {
+                            let c = lo.fresh(op::CMP_F, LTy::I64, elem, ov, 0, 0, 0);
+                            lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                        } else {
+                            zf
+                        };
+                        let num_part = if ok == Kind::Num {
+                            let eq = lo.fresh(op::CMP_F, LTy::I64, elem, ov, 0, 0, 0);
+                            let nan_e = lo.fresh(op::CMP_F, LTy::I64, elem, elem, 0, 0, 1);
+                            let nan_o = lo.fresh(op::CMP_F, LTy::I64, ov, ov, 0, 0, 1);
+                            let both_nan = lo.fresh(op::AND_I, LTy::I64, nan_e, nan_o, 0, 0, 0);
+                            let za = lo.fresh(op::CMP_F, LTy::I64, elem, zf, 0, 0, 0);
+                            let zb = lo.fresh(op::CMP_F, LTy::I64, ov, zf, 0, 0, 0);
+                            let both_zero = lo.fresh(op::AND_I, LTy::I64, za, zb, 0, 0, 0);
+                            let one_f = lo.const_f(1.0);
+                            let inv_e = lo.fresh(op::DIV_F, LTy::F64, one_f, elem, 0, 0, 0);
+                            let inv_o = lo.fresh(op::DIV_F, LTy::F64, one_f, ov, 0, 0, 0);
+                            let neg_e = lo.fresh(op::CMP_F, LTy::I64, inv_e, zf, 0, 0, 2);
+                            let neg_o = lo.fresh(op::CMP_F, LTy::I64, inv_o, zf, 0, 0, 2);
+                            let sign_xor = lo.fresh(op::XOR_I, LTy::I64, neg_e, neg_o, 0, 0, 0);
+                            let sx_f = lo.fresh(op::TO_NUM_I, LTy::F64, sign_xor, 0, 0, 0, 0);
+                            let bz_f = lo.fresh(op::TO_NUM_I, LTy::F64, both_zero, 0, 0, 0, 0);
+                            let sign_same = lo.fresh(op::CMP_F, LTy::I64, sx_f, zf, 0, 0, 0);
+                            let not_bz = lo.fresh(op::CMP_F, LTy::I64, bz_f, zf, 0, 0, 0);
+                            let zero_ok = lo.fresh(op::OR_I, LTy::I64, sign_same, not_bz, 0, 0, 0);
+                            let eq_part = lo.fresh(op::AND_I, LTy::I64, eq, zero_ok, 0, 0, 0);
+                            let any = lo.fresh(op::OR_I, LTy::I64, eq_part, both_nan, 0, 0, 0);
+                            lo.fresh(op::TO_NUM_I, LTy::F64, any, 0, 0, 0, 0)
+                        } else {
+                            zf
+                        };
+                        let oob_part = if ok == Kind::Void {
+                            lo.const_f(1.0)
+                        } else {
+                            zf
+                        };
+                        let t2 = lo.fresh(op::MUL_F, LTy::F64, is2f, bool_part, 0, 0, 0);
+                        let t1 = lo.fresh(op::MUL_F, LTy::F64, is1f, num_part, 0, 0, 0);
+                        let t0 = lo.fresh(op::MUL_F, LTy::F64, is0f, oob_part, 0, 0, 0);
+                        let s01 = lo.fresh(op::ADD_F, LTy::F64, t2, t1, 0, 0, 0);
+                        let r = lo.fresh(op::ADD_F, LTy::F64, s01, t0, 0, 0, 0);
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
                     // ArrIdx(Str) vs Str: STR_EQ guarded by the get flag
                     // (OOB is undefined, never equal to a string).
                     if (ka == Kind::ArrIdx && matches!(kb, Kind::Str | Kind::IdxStr))
@@ -1838,9 +1909,21 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                                     ));
                                 }
                                 Kind::PhiBool => {
-                                    return Err(format!(
-                                        "D1 v0: printing a merged && condition (PhiBool) unsupported in {}",
-                                        f.name
+                                    let (flag_slot, elem_slot, _ek) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: PhiBool without slots")?;
+                                    let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                                    let elem = lo.load_local_typed(elem_slot, LTy::F64);
+                                    lo.emit(LInst::new(
+                                        op::PRINT_PHIBOOL,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        flag,
+                                        elem,
+                                        0,
+                                        0,
+                                        0,
                                     ));
                                 }
                                 Kind::ArrIdx => {
@@ -2194,6 +2277,10 @@ mod tests {
             (
                 "tsn_typeof_arridx",
                 h::tsn_typeof_arridx as *const () as usize,
+            ),
+            (
+                "tsn_print_phibool",
+                h::tsn_print_phibool as *const () as usize,
             ),
             ("tsn_str_char_at", h::tsn_str_char_at as *const () as usize),
             ("tsn_str_concat", h::tsn_str_concat as *const () as usize),
@@ -3313,12 +3400,16 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "20\n");
-        // Printing or storing the merged condition is an explicit Err.
+        // Printing the merged condition works via PRINT_PHIBOOL
+        // flag provenance (Batch DD; was explicit Err pre-DD).
         let out = tsn_syntax::parse_source(
             "function f() { const a = [[10, 20]]; let i = 0; console.log(i < 1 && a[i][1]); }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["20"]);
         let out = tsn_syntax::parse_source(
             "function f() { const a = [[10, 20]]; let i = 0; let b = i < 1 && a[i][1]; return i; }\n",
         );
@@ -4740,6 +4831,14 @@ mod tests {
         let _ = cc.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "boolean\nundefined\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "boolean\nundefined\n");
     }
 
     #[test]
@@ -4826,6 +4925,60 @@ mod tests {
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         assert_eq!(vm2.output, d0.output);
+    }
+
+    #[test]
+    fn d1_object_is_phibool() {
+        use tsn_cg::Backend as _;
+        // PhiBool vs Bool (boolean result), vs Num (numeric elem),
+        // OOB vs undefined — all via flag provenance masks.
+        let src = "function f() { const a = [1]; console.log(Object.is(a[0] && true, true)); console.log(Object.is(a[0] && true, 1)); console.log(Object.is(a[9] && true, undefined)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["true", "false", "true"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\ntrue\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\ntrue\n");
+    }
+
+    #[test]
+    fn d1_num_and_bool_merge() {
+        use tsn_cg::Backend as _;
+        // Num && Bool merges widen to PhiBool (Batch DE): typeof
+        // selects by flag provenance (1=number elem, 2=boolean).
+        let src = "function f() { console.log(5 && true); console.log(typeof (5 && true)); console.log(typeof (0 && true)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["true", "boolean", "number"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nboolean\nnumber\n");
     }
 
     #[test]
