@@ -1712,6 +1712,24 @@
       "value": "Array.prototype.includes with SameValueZero (NaN found) in D0; indexOf stays strict; string includes routed via ArrCall Str delegate",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-array-includes"
+    },
+    {
+      "name": "constructor_override",
+      "value": "new return-override: object results win, primitive results yield the new object vs Node; arrow templates Err (non_constructible)",
+      "unit": "bool",
+      "source": "tests: d0-constructor-override (test262), arrow_new_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "arrow_this_capture",
+      "value": "arrow functions capture lexical this (no own this slot; this joins captures) vs Node (Counter inc x2 = 2)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-arrow-this-capture"
+    },
+    {
+      "name": "prototype_nogo",
+      "value": "NO-GO recorded: prototype chains/instanceof need shape parent links + proto field walks in FieldGet + constructor.prototype storage \u2014 deferred design in STATUS",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch CC row 218"
     }
   ],
   "perf": {

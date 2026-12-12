@@ -4212,6 +4212,18 @@ mod tests {
     }
 
     #[test]
+    fn arrow_new_errs() {
+        // `new` on an arrow function is a TypeError (not a
+        // constructor) — D0 Errs via non_constructible templates.
+        let src =
+            "function outer() { const F = () => { return 1; }; const o = new F(); return o; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("outer", &[]).is_err());
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

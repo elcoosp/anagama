@@ -109,6 +109,8 @@ pub enum Expr {
         body: Vec<Stmt>,
         rest: Option<usize>,
         defaults: Vec<Option<Expr>>,
+        /// True for arrow functions (lexical `this`, not constructible).
+        arrow: bool,
     },
 }
 
@@ -1342,6 +1344,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 body,
                 rest,
                 defaults,
+                arrow: false,
             })
         }
         Expression::ArrowFunctionExpression(a) => {
@@ -1371,6 +1374,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 body,
                 rest,
                 defaults,
+                arrow: true,
             })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),

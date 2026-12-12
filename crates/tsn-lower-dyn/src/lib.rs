@@ -168,6 +168,8 @@ pub struct DynFn {
     /// 1 when locals[0] is the implicit `this` slot (constructor
     /// templates whose body references `this`); params includes it.
     pub this_offset: usize,
+    /// Arrow templates cannot be used with `new`.
+    pub non_constructible: bool,
     pub code: Vec<ByteInst>,
 }
 
@@ -325,11 +327,12 @@ impl Lower {
         body: &[Stmt],
         rest: Option<usize>,
         defaults: &[Option<Expr>],
+        arrow: bool,
         self_name: Option<&str>,
     ) -> Vec<String> {
         let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
         let _ = self_name;
-        let has_this = captures.iter().any(|c| c == "this");
+        let has_this = !arrow && captures.iter().any(|c| c == "this");
         if has_this {
             captures.retain(|c| c != "this");
         }
@@ -390,6 +393,7 @@ impl Lower {
                 .collect(),
             rest_index: rest.map(|r| r + this_offset),
             this_offset,
+            non_constructible: arrow,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -800,8 +804,9 @@ impl Lower {
                 body,
                 rest,
                 defaults,
+                arrow,
             } => {
-                self.closure_expr(params, body, *rest, defaults, None);
+                self.closure_expr(params, body, *rest, defaults, *arrow, None);
             }
             Expr::TypeCast(inner, _) => self.expr(inner),
             Expr::Ternary(c, a, b) => {
@@ -871,7 +876,7 @@ impl Lower {
                 defaults,
             } = &s.kind
             {
-                let captures = self.closure_expr(params, body, *rest, defaults, Some(name));
+                let captures = self.closure_expr(params, body, *rest, defaults, false, Some(name));
                 let i = self.local(name);
                 self.emit(ByteInst::StoreLocalDecl(i));
                 hoisted.push((name.clone(), i, captures));
@@ -919,7 +924,8 @@ impl Lower {
                     defaults,
                 } = &s.kind
                 {
-                    let captures = self.closure_expr(params, body, *rest, defaults, Some(name));
+                    let captures =
+                        self.closure_expr(params, body, *rest, defaults, false, Some(name));
                     let i = self.local(name);
                     self.emit(ByteInst::StoreLocalDecl(i));
                     if let Some(cap) = captures.iter().position(|c| c == name) {
@@ -1328,6 +1334,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             params: tmpl_params,
             rest_index: rest_index.map(|r| r + this_offset),
             this_offset,
+            non_constructible: false,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -2593,6 +2600,9 @@ impl<'m> DynVm<'m> {
                         .get(cl.func as usize)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
+                    if tmpl.non_constructible {
+                        return Err("TypeError: arrow function is not a constructor".into());
+                    }
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = obj.clone();
@@ -3082,6 +3092,7 @@ mod tests {
                 cell_locals: vec![],
                 rest_index: None,
                 this_offset: 0,
+                non_constructible: false,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -3099,6 +3110,7 @@ mod tests {
                 cell_locals: vec![],
                 rest_index: None,
                 this_offset: 0,
+                non_constructible: false,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -3121,6 +3133,7 @@ mod tests {
                 cell_locals: vec![],
                 rest_index: None,
                 this_offset: 0,
+                non_constructible: false,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

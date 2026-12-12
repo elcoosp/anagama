@@ -75,6 +75,7 @@ pub fn emit_expr(e: &Expr) -> String {
             body,
             rest,
             defaults,
+            ..
         } => {
             let mut inner = String::new();
             emit_stmts(body, 1, &mut inner);

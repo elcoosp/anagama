@@ -611,6 +611,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [1, 0 / 0, 3];\nconsole.log(a.includes(0 / 0));\nconsole.log(a.includes(3));\nconsole.log(a.includes(9));\nconsole.log(a.indexOf(0 / 0));\n",
     ),
     (
+        "d0-constructor-override",
+        "function F() { this.x = 1; return {y: 2}; }\nconst o = new F();\nconsole.log(o.y);\nconsole.log(o.x === undefined);\nfunction G() { this.x = 7; return 5; }\nconst g2 = new G();\nconsole.log(g2.x);\n",
+    ),
+    (
+        "d0-arrow-this-capture",
+        "function Counter() {\n  this.n = 0;\n  const inc = () => { this.n = this.n + 1; };\n  inc();\n  inc();\n}\nconst c = new Counter();\nconsole.log(c.n);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
