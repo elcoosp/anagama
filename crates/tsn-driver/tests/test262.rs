@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "pow-typed",
+        ts: "export function calc(): number { let x: number = 2; x **= 3; return x + 2 ** 3; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "array-identity-typed",
         ts: "export function calc(): number { const a: number[] = [1]; const b: number[] = a; const c: number[] = [1]; return (a === b ? 10 : 0) + (a === c ? 1 : 0); }\nconsole.log(calc());\n",
     },
@@ -681,6 +685,14 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-replacer-state",
         "let calls = 0;\nconsole.log(JSON.stringify({a: 1}, (k, v) => { calls = calls + 1; return v; }));\nconsole.log(calls);\n",
+    ),
+    (
+        "d0-delete-op",
+        "const o = {a: 1, b: 2};\nconsole.log(delete o.a);\nconsole.log(o.a === undefined);\nconsole.log(o.b);\nconst arr = [1, 2];\ndelete arr[0];\nconsole.log(arr[0] === undefined);\nconsole.log(arr.length);\n",
+    ),
+    (
+        "d0-compound-single-eval",
+        "let calls = 0;\nconst holder = {n: 1};\nfunction obj() { calls = calls + 1; return holder; }\nobj().n += 5;\nconsole.log(calls);\nconsole.log(holder.n);\n",
     ),
     (
         "d0-array-assign",

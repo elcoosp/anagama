@@ -58,6 +58,15 @@ fn orr_x(rd: u32, rn: u32, rm: u32) -> u32 {
 fn eor_x(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCA00_0000 | (rm << 16) | (rn << 5) | rd
 }
+fn lslv_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_2000 | (rm << 16) | (rn << 5) | rd
+}
+fn asrv_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_2800 | (rm << 16) | (rn << 5) | rd
+}
+fn lsrv_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_3000 | (rm << 16) | (rn << 5) | rd
+}
 fn mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
     // MADD rd, rn, rm, xzr
     0x9B00_0000 | (rm << 16) | (31 << 10) | (rn << 5) | rd
@@ -157,7 +166,15 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
             }
         }
         op::CMP_I => 5,
-        op::ADD_I | op::SUB_I | op::MUL_I | op::AND_I | op::OR_I | op::XOR_I => 4,
+        op::ADD_I
+        | op::SUB_I
+        | op::MUL_I
+        | op::AND_I
+        | op::OR_I
+        | op::XOR_I
+        | op::SHL_I
+        | op::SHR_I
+        | op::USHR_I => 4,
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
@@ -628,7 +645,15 @@ fn emit_inst(
             push(words, cur, cset_x(0, cond_code(inst.aux)));
             push(words, cur, str_x(0, X19, slot(dst)));
         }
-        op::ADD_I | op::SUB_I | op::MUL_I | op::AND_I | op::OR_I | op::XOR_I => {
+        op::ADD_I
+        | op::SUB_I
+        | op::MUL_I
+        | op::AND_I
+        | op::OR_I
+        | op::XOR_I
+        | op::SHL_I
+        | op::SHR_I
+        | op::USHR_I => {
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);
             let w = match inst.op {
@@ -637,6 +662,9 @@ fn emit_inst(
                 op::AND_I => and_x(0, 0, 1),
                 op::OR_I => orr_x(0, 0, 1),
                 op::XOR_I => eor_x(0, 0, 1),
+                op::SHL_I => lslv_x(0, 0, 1),
+                op::SHR_I => asrv_x(0, 0, 1),
+                op::USHR_I => lsrv_x(0, 0, 1),
                 _ => mul_x(0, 0, 1),
             };
             push(words, cur, w);

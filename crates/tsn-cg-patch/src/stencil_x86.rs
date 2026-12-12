@@ -119,6 +119,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::CMP_F => 8 + 8 + 4 + 3 + 3 + 3 + 2 + 5 + 7,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
+        op::SHL_I | op::SHR_I | op::USHR_I => 7 + 7 + 3 + 7,
         op::MUL_I => 7 + 8 + 7,
         op::TO_INT_F => 8 + 5 + 7,
         op::TO_NUM_I => 7 + 5 + 8,
@@ -709,6 +710,17 @@ fn emit_inst(
             put!(&b); // cmp rax,[slot b]
             put!(&[0x0F, 0x90 + cc_of(inst.aux), 0xC0]);
             put!(&[0x0F, 0xB6, 0xC0]);
+            put!(&store_reg(0, dst));
+        }
+        op::SHL_I | op::SHR_I | op::USHR_I => {
+            put!(&load_reg(0, inst.a));
+            put!(&load_reg(1, inst.b)); // rcx = shift count (cl)
+            let opcode: [u8; 3] = match inst.op {
+                op::SHL_I => [0x48, 0xD3, 0xE0],
+                op::SHR_I => [0x48, 0xD3, 0xF8],
+                _ => [0x48, 0xD3, 0xE8],
+            };
+            put!(&opcode);
             put!(&store_reg(0, dst));
         }
         op::ADD_I | op::SUB_I | op::MUL_I | op::AND_I | op::OR_I | op::XOR_I => {

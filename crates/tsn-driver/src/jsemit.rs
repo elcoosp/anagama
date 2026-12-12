@@ -57,6 +57,7 @@ pub fn emit_expr(e: &Expr) -> String {
             }
         }
         Expr::Spread(inner) => format!("...{}", emit_expr(inner)),
+        Expr::Delete(inner) => format!("delete {}", emit_expr(inner)),
         Expr::IncDecMember {
             obj,
             key,

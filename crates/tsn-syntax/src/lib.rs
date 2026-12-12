@@ -112,6 +112,8 @@ pub enum Expr {
     Spread(Box<Expr>),
     /// `new callee(args)` — user constructors (D0).
     New(Box<Expr>, Vec<Expr>),
+    /// `delete expr` (D0).
+    Delete(Box<Expr>),
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     ObjectLit(Vec<(String, Expr)>),
@@ -658,9 +660,52 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         return None;
                     }
                 };
+                // Single-eval temps for member targets: obj/index
+                // expressions evaluate once into temporaries.
+                let (pre_stmts, target) = match &target {
+                    Expr::Member(obj, f) => {
+                        let tmp = format!("__tmp_obj_{}", ctx.id());
+                        (
+                            vec![Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    name: tmp.clone(),
+                                    ty: None,
+                                    init: (**obj).clone(),
+                                },
+                            }],
+                            Expr::Member(Box::new(Expr::Ident(tmp)), f.clone()),
+                        )
+                    }
+                    Expr::Index(obj, idx) => {
+                        let tmp_o = format!("__tmp_obj_{}", ctx.id());
+                        let tmp_i = format!("__tmp_idx_{}", ctx.id());
+                        (
+                            vec![
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::VarDecl {
+                                        name: tmp_o.clone(),
+                                        ty: None,
+                                        init: (**obj).clone(),
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::VarDecl {
+                                        name: tmp_i.clone(),
+                                        ty: None,
+                                        init: (**idx).clone(),
+                                    },
+                                },
+                            ],
+                            Expr::Index(Box::new(Expr::Ident(tmp_o)), Box::new(Expr::Ident(tmp_i))),
+                        )
+                    }
+                    _ => (Vec::new(), target.clone()),
+                };
                 let value = convert_expr(ctx, &a.right)?;
-                // Logical assignments desugar to a conditional assign
-                // (member targets evaluate obj/index twice — recorded).
+                // Logical assignments desugar to a conditional assign.
                 let logical_cond = match a.operator {
                     AssignmentOperator::LogicalAnd => Some(target.clone()),
                     AssignmentOperator::LogicalOr => Some(Expr::UnaryNot(Box::new(target.clone()))),
@@ -680,7 +725,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     _ => None,
                 };
                 if let Some(cond) = logical_cond {
-                    return Some(Stmt {
+                    let if_stmt = Stmt {
                         id,
                         kind: StmtKind::If {
                             cond,
@@ -690,6 +735,16 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                             }],
                             els: Vec::new(),
                         },
+                    };
+                    return Some(if pre_stmts.is_empty() {
+                        if_stmt
+                    } else {
+                        let mut block = pre_stmts;
+                        block.push(if_stmt);
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Block(block),
+                        }
                     });
                 }
                 let op = match a.operator {
@@ -715,9 +770,19 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     None => value,
                     Some(op) => Expr::BinOp(op, Box::new(target.clone()), Box::new(value)),
                 };
-                return Some(Stmt {
+                let assign_stmt = Stmt {
                     id,
                     kind: StmtKind::Assign { target, value },
+                };
+                return Some(if pre_stmts.is_empty() {
+                    assign_stmt
+                } else {
+                    let mut block = pre_stmts;
+                    block.push(assign_stmt);
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(block),
+                    }
                 });
             }
             StmtKind::ExprStmt(convert_expr(ctx, &e.expression)?)
@@ -1274,6 +1339,7 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         }
         Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::Delete => Some(Expr::Delete(Box::new(convert_expr(ctx, &u.argument)?))),
             UnaryOperator::UnaryNegation => {
                 Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
             }

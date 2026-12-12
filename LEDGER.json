@@ -1880,6 +1880,24 @@
       "value": "stringify replacer runs on the same DynVm (globals/output shared; depth-guarded) vs Node",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-replacer-state"
+    },
+    {
+      "name": "compound_single_eval",
+      "value": "member/index compound and logical assignments evaluate obj/index once via __tmp locals (side-effect count verified vs Node)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-compound-single-eval"
+    },
+    {
+      "name": "delete_operator_d0",
+      "value": "delete operator in D0 (field removal with shape transition, array holes, props removal, length TypeError) vs Node; sealed explicit Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-delete-op"
+    },
+    {
+      "name": "stencil_shifts",
+      "value": "SHL_I/SHR_I/USHR_I implemented on aarch64 (LSLV/ASRV/LSRV) and x86_64 (shl/shr/sar by cl) stencils \u2014 previously unsupported ops",
+      "unit": "bool",
+      "source": "test:d1_compound_and_pow stencil phase (tsn-lower-dyn); x86_64-windows-gnu cross-check"
     }
   ],
   "perf": {

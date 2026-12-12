@@ -172,6 +172,8 @@ pub enum ByteInst {
     FieldGet(String),
     FieldSet(String),
     FieldSetKeep(String),
+    DeleteField(String),
+    DeleteIndex,
     ArraySetKeep,
     FieldSetDup(String),
     ArraySetDup,
@@ -490,6 +492,22 @@ impl Lower {
                 self.expr(x);
                 self.emit(ByteInst::Not);
             }
+            Expr::Delete(inner) => match &**inner {
+                Expr::Member(obj, f) => {
+                    self.expr(obj);
+                    self.emit(ByteInst::DeleteField(f.clone()));
+                }
+                Expr::Index(obj, idx) => {
+                    self.expr(obj);
+                    self.expr(idx);
+                    self.emit(ByteInst::DeleteIndex);
+                }
+                _ => {
+                    self.errors
+                        .push("D0: delete of non-member target unsupported".into());
+                    self.emit(ByteInst::ConstBool(true));
+                }
+            },
             Expr::IncDecMember {
                 obj,
                 key,
@@ -1576,6 +1594,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(a, bound, free, fn_index)
             }
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
+            Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
             Expr::IncDecMember { obj, key, .. } => {
                 walk_expr(obj, bound, free, fn_index);
                 if let tsn_syntax::MemberKey::Index(idx) = key {
@@ -1754,6 +1773,7 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
     fn walk_expr(e: &Expr, acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
+            Expr::Delete(e) => walk_expr(e, acc, fn_index),
             Expr::IncDecMember { obj, key, .. } => {
                 walk_expr(obj, acc, fn_index);
                 if let tsn_syntax::MemberKey::Index(idx) = key {
@@ -2564,6 +2584,61 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    fn dyn_delete_field(&mut self, obj: &Value, name: &str) -> Result<(), DynFlow> {
+        match obj {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                if let Some(idx) = names.iter().position(|n| n == name) {
+                    let mut new_names = names.clone();
+                    new_names.remove(idx);
+                    let id = {
+                        let mut shapes = self.shapes.borrow_mut();
+                        match shapes.iter().position(|s| *s == new_names) {
+                            Some(i) => i as u32,
+                            None => {
+                                shapes.push(new_names);
+                                (shapes.len() - 1) as u32
+                            }
+                        }
+                    };
+                    shape.set(id);
+                    fields.borrow_mut().remove(idx);
+                }
+                Ok(())
+            }
+            Value::Arr(a) => {
+                if name == "length" {
+                    return Err("TypeError: Cannot delete property 'length' of array".into());
+                }
+                a.borrow_mut().props.retain(|(n, _)| n != name);
+                Ok(())
+            }
+            Value::Str(_) => Ok(()),
+            _ => Err("D0 delete on unsupported value".into()),
+        }
+    }
+    fn dyn_delete_index(&mut self, obj: &Value, idx: &Value) -> Result<(), DynFlow> {
+        match (obj, idx) {
+            (Value::Arr(a), Value::Num(n)) => {
+                let i = *n as usize;
+                let mut b = a.borrow_mut();
+                if i < b.elems.len() && *n >= 0.0 && *n == n.trunc() {
+                    b.elems[i] = Value::Void;
+                }
+                Ok(())
+            }
+            (Value::Arr(a), Value::Str(name)) => {
+                if name == "length" {
+                    return Err("TypeError: Cannot delete property 'length' of array".into());
+                }
+                a.borrow_mut().props.retain(|(n, _)| n != name);
+                Ok(())
+            }
+            (Value::Obj { .. }, Value::Str(name)) => self.dyn_delete_field(obj, name),
+            (Value::Str(_), _) => Ok(()),
+            _ => Err("D0 delete index on unsupported value".into()),
+        }
+    }
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
         let Value::Arr(a) = arr else {
             return Err("D0 index-set on non-array".into());
@@ -3659,6 +3734,17 @@ impl<'m> DynVm<'m> {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
                     self.dyn_field_set(&obj, &name, val)?;
+                }
+                ByteInst::DeleteField(name) => {
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_delete_field(&obj, &name)?;
+                    stack.push(Value::Bool(true));
+                }
+                ByteInst::DeleteIndex => {
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_delete_index(&obj, &idx)?;
+                    stack.push(Value::Bool(true));
                 }
                 ByteInst::FieldSetKeep(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
