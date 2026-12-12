@@ -516,6 +516,11 @@ fn d1_executes_on_wasm() {
             )
             .unwrap();
         linker
+            .func_wrap("tsn", "tsn_guard_check", |ptr: i64, kind: i64| -> i64 {
+                tsn_cg_clif::host::tsn_guard_check(ptr, kind)
+            })
+            .unwrap();
+        linker
             .func_wrap(
                 "tsn",
                 "tsn_print_phibool",

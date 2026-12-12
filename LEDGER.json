@@ -2384,6 +2384,24 @@
       "value": "Final-state section refreshed: skeleton counts 42 typed + 111 D0 cases (was stale 23+15); this-binding recorded implemented, prototypes/instanceof NO-GO; D1 Obj/JSON and union-tagging NO-GOs cross-linked",
       "unit": "bool",
       "source": "STATUS.md Final state vs ARCHITECTURE v8 (Batch DN)"
+    },
+    {
+      "name": "wasm_guard_parity",
+      "value": "Wasm emitter calls tsn_guard_check for aux-1/3 Ptr GUARDs (native parity); sealed cast program executes under wasmtime printing 7/true; driver harness registers real host fn",
+      "unit": "bool",
+      "source": "test:guard_casts_under_wasmtime (tsn-cg-patch wasm-e2e)"
+    },
+    {
+      "name": "clif_guard_any_pin",
+      "value": "Clif aux-4 GUARD copy-through pinned in-process (f(41)=42, aux asserted in LIR)",
+      "unit": "bool",
+      "source": "test:guard_any_cast_jit (tsn-cg-clif)"
+    },
+    {
+      "name": "typed_cases_44",
+      "value": "test262 typed CASES grow 42->44 (math-intrinsics-typed, json-parse-typed) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs CASES"
     }
   ],
   "perf": {

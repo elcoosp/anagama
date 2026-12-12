@@ -19,6 +19,14 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        name: "math-intrinsics-typed",
+        ts: "export function calc(): number { return Math.floor(3.7) + Math.abs(-5) + Math.min(2, 9) + Math.max(4, 1) + Math.sqrt(16); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "json-parse-typed",
+        ts: "export type Rec = {a: number, b: number};\nexport function calc(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":20,\\\"b\\\":22}\") as Rec; return o.a + o.b; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "arith-precedence",
         ts: "export function calc(): number { return 2 + 3 * 4 - 10 / 5; }\nconsole.log(calc());\n",
     },

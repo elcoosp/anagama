@@ -244,6 +244,11 @@ impl<'m> Emitter<'m> {
                     match inst.op {
                         op::PRINT_NUM => needed.push("tsn_print_num".into()),
                         op::PRINT_PHIBOOL => needed.push("tsn_print_phibool".into()),
+                        op::GUARD => {
+                            if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                                needed.push("tsn_guard_check".into());
+                            }
+                        }
                         op::PRINT_BOOL => needed.push("tsn_print_bool".into()),
                         op::PRINT_OBJ => needed.push("tsn_print_obj".into()),
                         op::PRINT_ARR => needed.push("tsn_print_arr".into()),
@@ -294,6 +299,7 @@ impl<'m> Emitter<'m> {
             let (params, results): (Vec<ValType>, Vec<ValType>) = match name.as_str() {
                 "tsn_print_num" => (vec![ValType::F64], vec![]),
                 "tsn_print_phibool" => (vec![ValType::I64, ValType::F64], vec![]),
+                "tsn_guard_check" => (vec![ValType::I64, ValType::I64], vec![ValType::I64]),
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
                 "tsn_print_obj" => (vec![ValType::I32], vec![]),
                 "tsn_print_arr" => (vec![ValType::I32, ValType::I64], vec![]),
@@ -1264,7 +1270,18 @@ impl<'m> Emitter<'m> {
                 set_dst!();
             }
             op::GUARD => {
-                insts.extend([get!(inst.a)]);
+                if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
+                    // Parity with native backends: aux-1/3 Ptr casts
+                    // call tsn_guard_check; failure semantics (fatal
+                    // exit) belong to the host, as on native tiers.
+                    insts.extend([
+                        get!(inst.a),
+                        Instruction::I64Const(inst.aux as i64),
+                        Instruction::Call(self.import_map["tsn_guard_check"]),
+                    ]);
+                } else {
+                    insts.extend([get!(inst.a)]);
+                }
                 set_dst!();
             }
             other => return Err(format!("wasm v0 unsupported op {other} in fn {}", f.name)),
@@ -1292,6 +1309,11 @@ mod wasm_tests {
         for import in module.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_guard_check" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |ptr: i64, _kind: i64| -> i64 { ptr })
+                        .unwrap();
+                }
                 "tsn_print_phibool" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
@@ -1419,13 +1441,17 @@ mod wasm_e2e_tests {
         engine: &wasmtime::Engine,
         imports: &wasmtime::Module,
     ) -> wasmtime::Linker<Harness> {
+        // Capturing linker for tests that assert printed output.
+        // tsn_guard_check is identity here (success path only;
+        // failure semantics belong to the embedding host, and
+        // the driver harness registers the real host fn).
         let mut linker = wasmtime::Linker::new(engine);
         for import in imports.imports() {
             let name = import.name().to_string();
             match name.as_str() {
-                "tsn_print_phibool" => {
+                "tsn_guard_check" => {
                     linker
-                        .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
+                        .func_wrap("tsn", name.as_str(), |ptr: i64, _kind: i64| -> i64 { ptr })
                         .unwrap();
                 }
                 "tsn_print_num" => {
@@ -1433,16 +1459,123 @@ mod wasm_e2e_tests {
                         .func_wrap(
                             "tsn",
                             name.as_str(),
-                            |_c: wasmtime::Caller<'_, Harness>, x: f64| {
-                                let _ = x;
+                            |mut caller: wasmtime::Caller<'_, Harness>, x: f64| {
+                                let s = if x == x.trunc() && x.abs() < 1e15 {
+                                    format!("{}", x as i64)
+                                } else {
+                                    format!("{x}")
+                                };
+                                caller.data_mut().out.lock().unwrap().push_str(&s);
                             },
                         )
                         .unwrap();
                 }
-                _ => {}
+                "tsn_print_bool" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, x: i32| {
+                                caller.data_mut().out.lock().unwrap().push_str(if x != 0 {
+                                    "true"
+                                } else {
+                                    "false"
+                                });
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_print_str" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, ptr: i32| {
+                                let s = read_wasm_string(&mut caller, ptr);
+                                caller.data_mut().out.lock().unwrap().push_str(&s);
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_alloc_obj" | "tsn_alloc_arr" => {
+                    let is_arr = name == "tsn_alloc_arr";
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            move |mut caller: wasmtime::Caller<'_, Harness>, n: i32| -> i32 {
+                                let ptr = caller.data().bump;
+                                let adv = if is_arr {
+                                    8 + (n as u32) * 8
+                                } else {
+                                    (n as u32) * 8
+                                };
+                                caller.data_mut().bump += adv;
+                                if is_arr {
+                                    let mem =
+                                        caller.get_export("memory").unwrap().into_memory().unwrap();
+                                    let v = (n as i64).to_le_bytes();
+                                    mem.write(&mut caller, ptr as usize, &v).unwrap();
+                                }
+                                ptr as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "tsn_str_eq" => {
+                    linker
+                        .func_wrap(
+                            "tsn",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, a: i32, b: i32| -> i32 {
+                                let sa = read_wasm_string(&mut caller, a);
+                                let sb = read_wasm_string(&mut caller, b);
+                                (sa == sb) as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                other => panic!("unexpected import {other}"),
             }
         }
         linker
+    }
+
+    #[test]
+    fn guard_casts_under_wasmtime() {
+        // Sealed `as` casts (aux-3 object + aux-1 string) emit
+        // tsn_guard_check calls in wasm (Batch DO parity with
+        // native stencils/clif); success path prints 7/true.
+        let src = "export type P = {x: number};\nconst o: P = {x: 7};\nconst p = o as P;\nconsole.log(p.x);\nconst s: string = \"hello\";\nconst t = s as string;\nconsole.log(t === \"hello\");\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        assert!(
+            module
+                .imports()
+                .any(|i| i.module() == "tsn" && i.name() == "tsn_guard_check"),
+            "expected tsn_guard_check import"
+        );
+        let linker = harness_linker(&engine, &module);
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Harness {
+                bump: 8192,
+                out: Arc::new(Mutex::new(String::new())),
+                files: HashMap::new(),
+            },
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let main = instance
+            .get_typed_func::<(), ()>(&mut store, "main")
+            .unwrap();
+        main.call(&mut store, ()).unwrap();
+        let out = store.data().out.lock().unwrap().clone();
+        assert_eq!(out, "7\ntrue\n");
     }
 
     #[test]
@@ -1459,6 +1592,11 @@ mod wasm_e2e_tests {
         for import in module.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_guard_check" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |ptr: i64, _kind: i64| -> i64 { ptr })
+                        .unwrap();
+                }
                 "tsn_print_phibool" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
@@ -1729,6 +1867,11 @@ mod wasm_e2e_tests {
                         )
                         .unwrap();
                 }
+                "tsn_guard_check" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |ptr: i64, _kind: i64| -> i64 { ptr })
+                        .unwrap();
+                }
                 "tsn_print_phibool" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})
@@ -1785,6 +1928,11 @@ mod wasm_witness_tests {
         for import in module.imports() {
             let name = import.name().to_string();
             match name.as_str() {
+                "tsn_guard_check" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |ptr: i64, _kind: i64| -> i64 { ptr })
+                        .unwrap();
+                }
                 "tsn_print_phibool" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |_flag: i64, _x: f64| {})

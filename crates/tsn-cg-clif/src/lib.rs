@@ -977,6 +977,26 @@ mod tests {
         assert_eq!(r, Scalar::F64(610.0));
     }
     #[test]
+    fn guard_any_cast_jit() {
+        // `as any` (GUARD aux 4) is a copy-through on clif too:
+        // f(41) == 42 (mirrors stencil guard_any_stencil).
+        let lir = pipeline(
+            "export function f(x: number): number { const y = x as any; return y + 1; }\n",
+        );
+        assert!(
+            lir.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.op == tsn_lir::op::GUARD && i.aux == 4),
+            "expected aux-4 GUARD: {}",
+            lir.to_text()
+        );
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        let r = compiled.call("f", &[Scalar::F64(41.0)]).unwrap();
+        assert_eq!(r, Scalar::F64(42.0));
+    }
+    #[test]
     fn hello_and_objects_jit() {
         let lir = pipeline(
             "export type P = {x: number, y: number};\nexport function sum(p: P): number { return p.x + p.y; }\nconsole.log(sum({x: 20, y: 22}));\n",
