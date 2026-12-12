@@ -2858,6 +2858,24 @@
       "value": "EB close-out counts refreshed: 113 D0 cases, 47 typed CASES (claim total left to the recount script to avoid drift)",
       "unit": "bool",
       "source": "STATUS.md continuation close-out (Batch EQ)"
+    },
+    {
+      "name": "ledger_wellformed_test",
+      "value": "Unit test: LEDGER.json parses, every claim has non-empty name/value/unit/source (value may be scalar), no duplicate names",
+      "unit": "bool",
+      "source": "test:ledger_claims_well_formed (tsn-driver test262)"
+    },
+    {
+      "name": "d1_str_param_inference",
+      "value": "Unanimous Str call sites infer a Str param; string methods lower on it (up('ab')/up('cd') -> AB/CD). Probe pass now placeholders StrCall on Num receivers",
+      "unit": "bool",
+      "source": "test:d1_str_param_inference (tsn-lower-dyn)"
+    },
+    {
+      "name": "wasm_obj_array_print_driver",
+      "value": "Driver wasm case: array of objects whole print ([object Object],[object Object]) through the CLI-shaped harness",
+      "unit": "bool",
+      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
     }
   ],
   "perf": {

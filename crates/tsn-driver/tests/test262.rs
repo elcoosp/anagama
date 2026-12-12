@@ -300,6 +300,36 @@ fn sealed_mixed_ternary_err() {
 }
 
 #[test]
+fn ledger_claims_well_formed() {
+    // No tooling: a plain unit test over the committed LEDGER.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .to_path_buf();
+    let text = std::fs::read_to_string(root.join("LEDGER.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let claims = v["claims"].as_array().unwrap();
+    assert!(!claims.is_empty());
+    for c in claims {
+        for k in ["name", "value", "unit", "source"] {
+            // `value` may be a JSON scalar (bool/number) for
+            // measured claims; everything must be present.
+            let present = match &c[k] {
+                serde_json::Value::String(s) => !s.is_empty(),
+                v => !v.is_null(),
+            };
+            assert!(present, "claim missing {k}: {c}");
+        }
+    }
+    let mut names: Vec<&str> = claims.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    let n = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), n, "duplicate claim names");
+}
+
+#[test]
 fn sealed_optional_ternary_nogo() {
     // `c ? o : null` joins Obj with Null: LIR typing cannot represent
     // the union (F64 vs Ptr/i64 slots) and a non-null static type would

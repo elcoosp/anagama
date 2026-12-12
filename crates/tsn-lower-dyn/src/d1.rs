@@ -1984,6 +1984,14 @@ fn lower_fn_full(
                     argvk.reverse();
                     let (recv, kbase) = lo.pop_k()?;
                     if !matches!(kbase, Kind::Str | Kind::IdxStr) {
+                        if lo.probe_obj {
+                            // Probe pass (Batch ER): a Str param looks
+                            // Num until call sites are collected.
+                            lo.probe_used = true;
+                            let dummy = lo.alloc();
+                            lo.push_k(dummy, Kind::Str);
+                            continue;
+                        }
                         return Err(format!(
                             "D1 v0: string method {method} on non-string kind {kbase:?} in {}",
                             f.name
@@ -5980,6 +5988,22 @@ mod tests {
         let _ = cc.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "1\n2\n[object Object]\n");
+    }
+
+    #[test]
+    fn d1_str_param_inference() {
+        // Str param (Batch EK generalization) passes through and
+        // string methods lower on it.
+        let src = "function up(s) { console.log(s.toUpperCase()); }\nfunction f() { up(\"ab\"); up(\"cd\"); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["AB", "CD"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
     }
 
     #[test]

@@ -853,6 +853,20 @@ fn d1_executes_on_wasm() {
         "[object Object],[object Object]\n"
     );
 
+    // Array-of-objects whole print on wasm (PRINT_ARR Obj leaf).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [{x: 1}, {x: 2}]; console.log(a); }
+",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(
+        printed.lock().unwrap().as_str(),
+        "[object Object],[object Object]
+"
+    );
+
     // Static-shape object field store/get on wasm (Batch EH).
     let (bytes, printed) =
         d1_wasm("function f() { const o = {x: 1}; o.x = 41; console.log(o.x + 1); }\n");
