@@ -80,6 +80,14 @@ enum Kind {
     /// JS null (ConstNull): numeric value 0.0; == undefined in D1
     /// numeric compares (recorded divergence), typeof folds object.
     Null,
+    /// Object with a static DynModule shape (Batch EE slice):
+    /// created by ObjectNew in this fn; field kinds recorded at
+    /// the creation site (conflicting sites Err). Cross-function
+    /// object flow (params) is not tracked — params are Num-kind,
+    /// so FieldGet on them Errs explicitly.
+    Obj {
+        shape: u32,
+    },
     /// Merged && condition result (Bool pred + ArrIdx pred widened to a
     /// flag/elem pair, Batch AK). Usable ONLY at JumpIfFalse; printing,
     /// storing, returning or operating on it is an explicit Err.
@@ -120,6 +128,9 @@ const TEMP_RESERVE: u32 = 1024;
 /// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx
 /// flag/elem temp pairs.
 type PhiPred = (usize, Vec<u32>, Vec<Kind>);
+
+/// Dyn shape id -> recorded field kinds (Batch EE).
+type ObjKindMap = HashMap<u32, Vec<Kind>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhiSlot {
@@ -173,6 +184,11 @@ struct FnLower {
     /// Allocated phi slots per successor block (for later back-edge
     /// predecessors to append their stores immediately).
     phi_slots: HashMap<usize, Vec<PhiSlot>>,
+    /// DynModule shape field names by shape id (for ObjectNew).
+    dyn_shapes: Vec<Vec<String>>,
+    /// Shape id -> field kinds recorded at ObjectNew sites in
+    /// this fn (Batch EE). Conflicting sites Err.
+    obj_kinds: ObjKindMap,
 }
 
 impl FnLower {
@@ -524,16 +540,73 @@ impl FnLower {
 /// on_big_stack for its stack guidance.
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut functions = Vec::new();
+    let mut merged: ObjKindMap = HashMap::new();
     for f in &m.functions {
-        functions.push(lower_fn(m, f)?);
+        let (func, _temps, kinds) = lower_fn_full(m, f)?;
+        for (sid, ks) in kinds {
+            match merged.get(&sid) {
+                Some(prev) if *prev != ks => {
+                    return Err(format!(
+                        "D1 v0: shape kind conflict at shape {sid} in {}",
+                        f.name
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    merged.insert(sid, ks);
+                }
+            }
+        }
+        functions.push(func);
     }
-    Ok(LirModule {
-        shapes: vec![LShape {
+    // LirModule shapes indexed by dyn shape id (ALLOC_OBJ imm):
+    // pad unrecorded ids with empty shapes (validate bounds only;
+    // allocators use aux field counts). Index 0 keeps the dummy
+    // when no dyn shape 0 was recorded.
+    let max_id = merged.keys().max().copied().unwrap_or(0);
+    let mut shapes: Vec<LShape> = Vec::new();
+    for sid in 0..=max_id {
+        if let Some(ks) = merged.get(&sid) {
+            let names = m.shapes.get(sid as usize).cloned().unwrap_or_default();
+            let fields = names
+                .iter()
+                .zip(ks.iter())
+                .map(|(n, k)| {
+                    (
+                        n.clone(),
+                        match k {
+                            Kind::Bool => tsn_lir::LTy::I64,
+                            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. } => {
+                                tsn_lir::LTy::Ptr
+                            }
+                            _ => tsn_lir::LTy::F64,
+                        },
+                    )
+                })
+                .collect();
+            shapes.push(LShape {
+                name: format!("d1-obj-{sid}"),
+                fields,
+            });
+        } else if sid == 0 {
+            shapes.push(LShape {
+                name: "d1-locals".into(),
+                fields: vec![],
+            });
+        } else {
+            shapes.push(LShape {
+                name: format!("d1-obj-{sid}"),
+                fields: vec![],
+            });
+        }
+    }
+    if shapes.is_empty() {
+        shapes.push(LShape {
             name: "d1-locals".into(),
             fields: vec![],
-        }],
-        functions,
-    })
+        });
+    }
+    Ok(LirModule { shapes, functions })
 }
 
 pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
@@ -542,7 +615,14 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 
 /// Lowering with temp-slot usage reporting (Batch AN row 3): returns the
 /// module and the max temp slots consumed (of TEMP_RESERVE).
-pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
+pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
+    let (func, temps, _kinds) = lower_fn_full(module, f)?;
+    Ok((func, temps))
+}
+
+/// Full lowering returning recorded object-shape kinds for
+/// module-level LShape construction (Batch EE).
+fn lower_fn_full(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32, ObjKindMap), String> {
     // leaders: 0, jump targets, instructions after terminators
     let mut leaders: Vec<usize> = vec![0];
     for (i, inst) in f.code.iter().enumerate() {
@@ -582,6 +662,8 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
         local_charat: HashMap::new(),
         local_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
+        dyn_shapes: module.shapes.clone(),
+        obj_kinds: HashMap::new(),
         phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
@@ -665,7 +747,10 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         lo.push_k(dummy, k);
                         continue;
                     }
-                    let ty = if matches!(k, Kind::Str | Kind::IdxStr | Kind::Arr { .. }) {
+                    let ty = if matches!(
+                        k,
+                        Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. }
+                    ) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -1269,6 +1354,7 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         Kind::Arr { .. } => "object",
                         Kind::Void => "undefined",
                         Kind::Null => "object",
+                        Kind::Obj { .. } => "object",
                         _ => {
                             return Err(format!(
                                 "D1 v0: typeof of kind {k:?} unsupported in {}",
@@ -1293,6 +1379,11 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                 }
                 ByteInst::Not => {
                     let (x, kx) = lo.pop_k()?;
+                    if matches!(kx, Kind::Obj { .. }) {
+                        let v = lo.const_f(0.0);
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
                     if kx == Kind::IdxStr {
                         let (sval, ival) = *lo
                             .charat_sites
@@ -1431,6 +1522,10 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         let ge = lo.fresh(op::CMP_I, LTy::I64, ival, zero_i, 0, 0, 5);
                         let lt = lo.fresh(op::CMP_I, LTy::I64, ival, len, 0, 0, 2);
                         (lo.fresh(op::AND_I, LTy::I64, ge, lt, 0, 0, 0), false)
+                    } else if matches!(kc, Kind::Obj { .. }) {
+                        // Objects are always truthy in JS.
+                        let z = lo.const_i(0);
+                        (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
                     } else if kc == Kind::Str {
                         // String truthiness: non-empty. (IdxStr stays Err:
                         // its OOB "undefined" string is indistinguishable
@@ -1680,6 +1775,149 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let n = lo.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
+                }
+                ByteInst::ObjectNew { shape } => {
+                    // Static-shape object creation (Batch EE):
+                    // field kinds recorded at this site; a second
+                    // site with different kinds for the same shape
+                    // Errs (monomorphic-shapes-only slice).
+                    let names = lo
+                        .dyn_shapes
+                        .get(*shape as usize)
+                        .cloned()
+                        .ok_or("D1 internal: ObjectNew bad shape")?;
+                    let n = names.len();
+                    let mut vals: Vec<(u32, Kind)> = Vec::new();
+                    for _ in 0..n {
+                        vals.push(lo.pop_k()?);
+                    }
+                    vals.reverse();
+                    let kinds: Vec<Kind> = vals.iter().map(|(_, k)| *k).collect();
+                    match lo.obj_kinds.get(shape) {
+                        Some(prev) if *prev != kinds => {
+                            return Err(format!(
+                                "D1 v0: shape kind conflict at shape {shape} in {}",
+                                f.name
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            lo.obj_kinds.insert(*shape, kinds);
+                        }
+                    }
+                    let obj = lo.fresh(op::ALLOC_OBJ, LTy::Ptr, 0, 0, 0, *shape as i64, n as u32);
+                    for (i, (v, _)) in vals.iter().enumerate() {
+                        lo.emit(LInst::new(
+                            op::STORE_SLOT,
+                            LTy::Void,
+                            u32::MAX,
+                            obj,
+                            *v,
+                            0,
+                            0,
+                            i as u32,
+                        ));
+                    }
+                    lo.push_k(obj, Kind::Obj { shape: *shape });
+                }
+                ByteInst::FieldGet(name) => {
+                    let (obj, kobj) = lo.pop_k()?;
+                    let Kind::Obj { shape } = kobj else {
+                        return Err(format!(
+                            "D1 v0: field access on kind {kobj:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    let names = lo
+                        .dyn_shapes
+                        .get(shape as usize)
+                        .ok_or("D1 internal: FieldGet bad shape")?;
+                    let Some(slot) = names.iter().position(|n| n == name) else {
+                        return Err(format!(
+                            "D1 v0: field {name} not in static shape {shape} in {}",
+                            f.name
+                        ));
+                    };
+                    let fk = lo
+                        .obj_kinds
+                        .get(&shape)
+                        .and_then(|ks| ks.get(slot).copied())
+                        .ok_or("D1 internal: FieldGet without recorded kinds")?;
+                    let ty = match fk {
+                        Kind::Num | Kind::Bool => LTy::F64,
+                        _ => LTy::Ptr,
+                    };
+                    let v = lo.fresh(op::LOAD_SLOT, ty, obj, 0, 0, 0, slot as u32);
+                    lo.push_k(v, fk);
+                }
+                ByteInst::FieldSet(_) | ByteInst::FieldSetKeep(_) | ByteInst::FieldSetDup(_) => {
+                    let dup_val = matches!(inst, ByteInst::FieldSetDup(_));
+                    let keep_old = matches!(inst, ByteInst::FieldSetKeep(_));
+                    let fname = match inst {
+                        ByteInst::FieldSet(n)
+                        | ByteInst::FieldSetKeep(n)
+                        | ByteInst::FieldSetDup(n) => n.clone(),
+                        _ => unreachable!(),
+                    };
+                    let (val, kval) = lo.pop_k()?;
+                    let (old_v, kold) = if keep_old {
+                        let p = lo.pop_k()?;
+                        (p.0, p.1)
+                    } else {
+                        (0, Kind::Void)
+                    };
+                    let (obj, kobj) = lo.pop_k()?;
+                    let Kind::Obj { shape } = kobj else {
+                        return Err(format!(
+                            "D1 v0: field store on kind {kobj:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    let names = lo
+                        .dyn_shapes
+                        .get(shape as usize)
+                        .ok_or("D1 internal: FieldSet bad shape")?;
+                    let Some(slot) = names.iter().position(|n| &fname == n) else {
+                        return Err(format!(
+                            "D1 v0: store field {fname} not in static shape {shape} in {}",
+                            f.name
+                        ));
+                    };
+                    let fk = *lo
+                        .obj_kinds
+                        .get(&shape)
+                        .and_then(|ks| ks.get(slot))
+                        .ok_or("D1 internal: FieldSet without recorded kinds")?;
+                    let val_id = if kval == fk || (fk == Kind::Str && kval == Kind::IdxStr) {
+                        val
+                    } else if fk == Kind::Num && kval == Kind::ArrIdx {
+                        lo.materialize_arridx(val, &f.name)?
+                    } else {
+                        return Err(format!(
+                            "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    lo.emit(LInst::new(
+                        op::STORE_SLOT,
+                        LTy::Void,
+                        u32::MAX,
+                        obj,
+                        val_id,
+                        0,
+                        0,
+                        slot as u32,
+                    ));
+                    if keep_old {
+                        lo.push_k(old_v, kold);
+                    } else if dup_val {
+                        let vk = if kval == Kind::ArrIdx {
+                            Kind::Num
+                        } else {
+                            kval
+                        };
+                        lo.push_k(val_id, vk);
+                    }
                 }
                 ByteInst::Intrinsic(code) => {
                     // Math.* intrinsics (Batch ED): HOST_CALL with
@@ -2254,6 +2492,18 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                                     lo.cur_block = join_b;
                                     skip_nl = true;
                                 }
+                                Kind::Obj { .. } => {
+                                    lo.emit(LInst::new(
+                                        op::PRINT_OBJ,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        v,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
                                 Kind::Bool => {
                                     let iv = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
                                     lo.emit(LInst::new(
@@ -2338,6 +2588,7 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
         }
     }
     let used = lo.tmp_used;
+    let obj_kinds = std::mem::take(&mut lo.obj_kinds);
     Ok((
         LirFunction {
             name: f.name.clone(),
@@ -2350,6 +2601,7 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
             value_count: lo.next_id,
         },
         used,
+        obj_kinds,
     ))
 }
 
@@ -4932,6 +5184,58 @@ mod tests {
     }
 
     #[test]
+    fn d1_object_slice() {
+        use tsn_cg::Backend as _;
+        // Static-shape objects (Batch EE): literal creation,
+        // field gets/stores, typeof/truthiness — D0 oracle.
+        let src = "function f() { const o = {x: 1, y: 2, s: \"hi\"}; console.log(o.x + o.y); o.x = 10; console.log(o.x); console.log(o.s); console.log(typeof o); if (o) { console.log(1); } console.log(!o); const p = {inner: {v: 5}}; console.log(p.inner.v); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(
+            d0.output,
+            vec!["3", "10", "hi", "object", "1", "false", "5"]
+        );
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "3\n10\nhi\nobject\n1\nfalse\n5\n"
+        );
+    }
+
+    #[test]
+    fn d1_object_errs() {
+        // Slice limits Err explicitly: shape kind conflicts,
+        // transition-added fields, missing-field reads (D0
+        // yields undefined — recorded divergence), cross-fn
+        // param objects, and kind-mismatched stores.
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { const a = {x: 1}; const b = {x: \"s\"}; return a.x; }\n");
+        assert!(e.contains("shape kind conflict"), "got: {e}");
+        let e = err_of("function f() { const o = {x: 1}; return o.z; }\n");
+        assert!(e.contains("not in static shape"), "got: {e}");
+        let e = err_of("function f() { const o = {x: 1}; o.z = 3; return o.x; }\n");
+        assert!(e.contains("not in static shape"), "got: {e}");
+        let e = err_of("function g(o) { return o.x; }\nfunction f() { return g({x: 1}); }\n");
+        assert!(e.contains("field access on kind"), "got: {e}");
+        let e = err_of("function f() { const o = {x: 1}; o.x = \"s\"; return o.x; }\n");
+        assert!(e.contains("kind mismatch"), "got: {e}");
+    }
+
+    #[test]
     fn d1_intrinsic_math() {
         use tsn_cg::Backend as _;
         let src = "function f() { console.log(Math.floor(3.7) + Math.abs(-5) + Math.min(2, 9) + Math.sqrt(16)); }\n";
@@ -5011,7 +5315,7 @@ mod tests {
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
         let e = err_of("function f() { const a = [1, 2]; a.length = 5; return a[0]; }\n");
-        assert!(e.contains("FieldSet"), "got: {e}");
+        assert!(e.contains("field store on kind"), "got: {e}");
         let e = err_of("function f() { const a = [1, 2]; a[\"length\"] = 5; return a[0]; }\n");
         assert!(e.contains("string-index"), "got: {e}");
         let e = err_of("function f() { const a = [\"x\"]; a[0] = 1; return a[0]; }\n");
@@ -5336,9 +5640,13 @@ mod tests {
         // Closures (MakeClosure) — D1 closure calls are NO-GO (BA).
         let e = err_of("function f() { let x = 1; const g = () => x; return g(); }\n");
         assert!(!e.is_empty(), "closure program must Err in D1");
-        // Object field access (no Obj kind in D1).
-        let e = err_of("function f() { const o = {a: 1}; return o.a; }\n");
-        assert!(!e.is_empty(), "object field access must Err in D1");
+        // Constructors (`new` -> NewCallValue) remain unsupported
+        // in D1 (plain object literals are Batch EE; `this` flow
+        // through constructor calls is not tracked).
+        let e = err_of(
+            "function C() { this.x = 1; }\nfunction f() { const o = new C(); return o.x; }\n",
+        );
+        assert!(!e.is_empty(), "constructor call must Err in D1");
         // arguments object.
         let e = err_of("function f() { return arguments.length; }\n");
         assert!(!e.is_empty(), "arguments must Err in D1");

@@ -1,9 +1,9 @@
 # D1 Obj kind — design sketch (not implemented)
 
-Status: design note only (Batch DL row 317). No code change is
-proposed or scheduled by this note; it records what a minimal
-object slice in D1 would require so the DJ NO-GO (JSON.parse in
-D1) can be revisited against concrete costs.
+Status: IMPLEMENTED IN PART — steps 1-3 landed in Batch EE
+(ObjectNew/FieldGet/FieldSet with recorded field kinds).
+Step 4 (schema'd JSON) and cross-function params remain open.
+Original sketch follows.
 
 ## Current state
 

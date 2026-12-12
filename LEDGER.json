@@ -2636,6 +2636,18 @@
       "value": "D1 nowMs/random (HOST_IO Num) + readTextFile (HOST_IO Str path, non-string path explicit Err); typeof folds verified with SimHost",
       "unit": "bool",
       "source": "test:d1_host_io_types (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_obj_slice_step1",
+      "value": "D1 Kind::Obj static-shape slice: ObjectNew (recorded field kinds, ALLOC_OBJ+STORE_SLOT), FieldGet (LOAD_SLOT), FieldSet/Keep/Dup same-kind stores, typeof object, truthiness, PRINT_OBJ; verified RefVm+Clif vs D0 incl nested objects",
+      "unit": "bool",
+      "source": "test:d1_object_slice (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_obj_slice_limits",
+      "value": "Obj slice limits pinned: shape kind conflicts, missing/transition fields, cross-fn param objects, kind-mismatched stores all explicit Errs; LirModule shapes built aligned to dyn shape ids",
+      "unit": "bool",
+      "source": "test:d1_object_errs (tsn-lower-dyn)"
     }
   ],
   "perf": {
