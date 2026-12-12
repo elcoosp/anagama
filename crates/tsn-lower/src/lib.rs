@@ -96,9 +96,7 @@ fn resolve_ty(
                     }
                 }
                 Ty::Obj(sb.intern("union", merged))
-            } else if tys.len() == 1 {
-                tys.into_iter().next().unwrap()
-            } else if tys.iter().all(|t| t == &tys[0]) {
+            } else if tys.len() == 1 || tys.iter().all(|t| t == &tys[0]) {
                 tys.into_iter().next().unwrap()
             } else {
                 Ty::Union(tys)
