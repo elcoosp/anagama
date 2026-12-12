@@ -1946,6 +1946,24 @@
       "value": "distinct Value::Null (typeof null=object, null!==undefined, JSON null round-trip); D1 null literal is Err (recorded)",
       "unit": "bool",
       "source": "tests: d0-typeof + d0-json-parse (test262)"
+    },
+    {
+      "name": "d1_null_kind",
+      "value": "D1 ConstNull kind (prints null, typeof folds object); null==undefined numeric conflation in D1 recorded",
+      "unit": "bool",
+      "source": "test:d1_null_and_logical_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_null_pin",
+      "value": "sealed null literal is explicit Err (no Null type yet); sealed statement logical-assign compiles via converter desugar",
+      "unit": "bool",
+      "source": "test:sealed_null_err_and_logical_stmt (test262)"
+    },
+    {
+      "name": "d1_logical_assign",
+      "value": "Ident logical assign works in D1 via generic jumps; nullish expression form Errs (JumpIfNullish unsupported) \u2014 pinned",
+      "unit": "bool",
+      "source": "test:d1_null_and_logical_pins (tsn-lower-dyn)"
     }
   ],
   "perf": {

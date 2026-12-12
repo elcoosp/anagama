@@ -77,6 +77,9 @@ enum Kind {
     ArrIdx,
     /// JS `undefined` (ConstVoid / locals only ever storing it).
     Void,
+    /// JS null (ConstNull): numeric value 0.0; == undefined in D1
+    /// numeric compares (recorded divergence), typeof folds object.
+    Null,
     /// Merged && condition result (Bool pred + ArrIdx pred widened to a
     /// flag/elem pair, Batch AK). Usable ONLY at JumpIfFalse; printing,
     /// storing, returning or operating on it is an explicit Err.
@@ -620,6 +623,10 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let v = lo.const_f(0.0);
                     lo.push_k(v, Kind::Void);
                 }
+                ByteInst::ConstNull => {
+                    let v = lo.const_f(0.0);
+                    lo.push_k(v, Kind::Null);
+                }
                 ByteInst::ConstBool(b) => {
                     let v = lo.const_f(if *b { 1.0 } else { 0.0 });
                     lo.push_k(v, Kind::Bool);
@@ -935,6 +942,7 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         Kind::Str | Kind::IdxStr => "string",
                         Kind::Arr { .. } => "object",
                         Kind::Void => "undefined",
+                        Kind::Null => "object",
                         _ => {
                             return Err(format!(
                                 "D1 v0: typeof of kind {k:?} unsupported in {}",
@@ -1540,6 +1548,19 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                                         LTy::Void,
                                         u32::MAX,
                                         und,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
+                                Kind::Null => {
+                                    let nul = lo.const_str("null");
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        nul,
                                         0,
                                         0,
                                         0,
@@ -4364,6 +4385,39 @@ mod tests {
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         assert_eq!(vm2.output, vec!["2", "128"]);
+    }
+
+    #[test]
+    fn d1_null_and_logical_pins() {
+        use tsn_cg::Backend as _;
+        // D1 null: typeof folds "object", prints "null".
+        let src = "function f() { console.log(typeof null); console.log(null); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["object", "null"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "object\nnull\n");
+        drop(_guard);
+        // Ident logical assign rides generic jumps in D1 (works);
+        // the nullish form needs JumpIfNullish -> explicit Err.
+        let src = "function f() { let x = 0; x ||= 5; console.log(x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["5"]);
+        let src = "function f() { let x = undefined; return x ??= 5; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

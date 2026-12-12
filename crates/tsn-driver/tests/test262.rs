@@ -175,6 +175,23 @@ fn node_bin() -> Option<String> {
 }
 
 #[test]
+fn sealed_null_err_and_logical_stmt() {
+    // Sealed tier: null literal and logical assignment expressions
+    // are explicit Errs (D0-only features, recorded Batch CQ).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const x = null; return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed null must Err");
+    // Statement-level logical assignment desugars to If+Assign in
+    // the converter, which the sealed tier handles.
+    let r = compile_source(
+        "export function f(): number { let x: number = 0; x ||= 5; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed stmt logical assign compiles via desugar");
+}
+
+#[test]
 fn arguments_sealed_err() {
     // Sealed tier has no `arguments` binding (env miss) — explicit
     // Err pinned (D0 supports it, Batch BM/BN).
