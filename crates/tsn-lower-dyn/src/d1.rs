@@ -909,6 +909,25 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
+                    // Null/Void equality folds (Batch CS): kinds are
+                    // known statically — null===null, void===void, cross false.
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && (matches!(kx, Kind::Null | Kind::Void)
+                            || matches!(ky, Kind::Null | Kind::Void))
+                        && !matches!(kx, Kind::ArrIdx | Kind::PhiBool)
+                        && !matches!(ky, Kind::ArrIdx | Kind::PhiBool)
+                    {
+                        let eq = (kx == Kind::Null && ky == Kind::Null)
+                            || (kx == Kind::Void && ky == Kind::Void);
+                        let v = if (*binop == BinOpKind::Eq) == eq {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let r = lo.const_f(v);
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
                     // Arr === Arr identity (Batch CB): pointer CMP_I.
                     if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
                         && matches!(kx, Kind::Arr { .. })
@@ -4440,6 +4459,27 @@ mod tests {
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_null_eq_folds() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { console.log(null === null); console.log(null === undefined); console.log(undefined === undefined); console.log(null !== undefined); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["true", "false", "true", "true"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\nfalse\ntrue\ntrue\n"
+        );
     }
 
     #[test]

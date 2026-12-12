@@ -179,6 +179,17 @@ fn node_bin() -> Option<String> {
 }
 
 #[test]
+fn sealed_union_null_err() {
+    // Null comparison on a union-typed operand is an explicit
+    // sealed Err (no tag discrimination yet) — never a wrong fold.
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type U = number | null;\nexport function f(x: U): number { return x === null ? 1 : 0; }\nconsole.log(f(null));\n",
+    );
+    assert!(r.is_err(), "sealed union-null comparison must Err");
+}
+
+#[test]
 fn sealed_null_err_and_logical_stmt() {
     // Sealed null literal now compiles (TIR Null, Batch CR);
     // logical assignment expressions Err (stmt form desugars).
@@ -746,6 +757,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-typeof",
         "console.log(typeof 1);\nconsole.log(typeof \"s\");\nconsole.log(typeof true);\nconsole.log(typeof undefined);\nconsole.log(typeof null);\nconsole.log(typeof [1]);\nconst o = {};\nconsole.log(typeof o);\nfunction f() {}\nconsole.log(typeof f);\n",
+    ),
+    (
+        "d0-typeof-captured-null",
+        "function outer() {\n  let x = null;\n  function get() { return typeof x; }\n  return get();\n}\nconsole.log(outer());\n",
     ),
     (
         "d0-array-assign",

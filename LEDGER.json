@@ -1976,6 +1976,24 @@
       "value": "D1 JumpIfNullish lowering (Void/Null unconditional jump, others fallthrough, ArrIdx Err) \u2014 nullish logical assign now works in D1",
       "unit": "bool",
       "source": "test:d1_null_and_logical_pins (tsn-lower-dyn, updated to success path where applicable)"
+    },
+    {
+      "name": "d1_null_eq_folds",
+      "value": "D1 null/void equality folds by kind (null===null, void===void, cross false) on RefVm+Cranelift",
+      "unit": "bool",
+      "source": "test:d1_null_eq_folds (tsn-lower-dyn)"
+    },
+    {
+      "name": "typeof_captured_null",
+      "value": "typeof captured null local is object (Cell contents Null arm) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-typeof-captured-null"
+    },
+    {
+      "name": "sealed_union_null_nogo",
+      "value": "sealed null comparison on union-typed operands is explicit Err (no tag discrimination); pinned. Union+Null runtime tagging deferred",
+      "unit": "bool",
+      "source": "test:sealed_union_null_err (test262)"
     }
   ],
   "perf": {

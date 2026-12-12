@@ -612,6 +612,9 @@ impl<'a> FnLower<'a> {
                 let a_null = ta == Ty::Null;
                 let b_null = tb == Ty::Null;
                 if a_null || b_null {
+                    if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
+                        return Err("null comparison on union unsupported in sealed tier".into());
+                    }
                     let _ = self.lower_expr(env, a, None)?;
                     let _ = self.lower_expr(env, b, None)?;
                     let eq = a_null && b_null;
