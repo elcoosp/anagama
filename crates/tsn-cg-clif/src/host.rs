@@ -157,6 +157,11 @@ pub extern "C" fn tsn_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_bool_to_str(n: i64) -> i64 {
+    alloc_str_bytes(if n != 0 { b"true" } else { b"false" })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tsn_num_to_str(n: f64) -> i64 {
     // Mirrors tsn_interp::Value::to_display for Num (integral
     // |n| < 1e15 prints plain, else Rust Display).

@@ -227,6 +227,10 @@ fn main() -> ExitCode {
                             tsn_cg_clif::host::tsn_num_to_str as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_bool_to_str",
+                            tsn_cg_clif::host::tsn_bool_to_str as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_math_abs",
                             tsn_cg_clif::host::tsn_math_abs as *const () as usize,
                         );

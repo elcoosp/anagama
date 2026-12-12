@@ -169,6 +169,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STR_INCLUDES => 7,
         op::INT_TO_STR => 6,
         op::NUM_TO_STR => 6,
+        op::BOOL_TO_STR => 6,
         op::STR_SLICE => 8,
         op::HOST_CALL => {
             let kind =
@@ -297,6 +298,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_str_slice",
         "tsn_int_to_str",
         "tsn_num_to_str",
+        "tsn_bool_to_str",
         "tsn_math_abs",
         "tsn_math_floor",
         "tsn_math_ceil",
@@ -373,6 +375,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::NUM_TO_STR => {
                 needed.insert("tsn_num_to_str");
+            }
+            op::BOOL_TO_STR => {
+                needed.insert("tsn_bool_to_str");
             }
             op::HOST_CALL => {
                 if let Some(k) = tsn_std::IntrinsicKind::from_code(inst.aux as u8) {
@@ -749,6 +754,16 @@ fn emit_inst(
         op::NUM_TO_STR => {
             load_val(words, cur, LTy::F64, 0, inst.a);
             let addr = base + host_pool_off + host_offsets["tsn_num_to_str"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::BOOL_TO_STR => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            let addr = base + host_pool_off + host_offsets["tsn_bool_to_str"];
             let pc = at(cur);
             push(words, cur, adrp(16, pc, addr));
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));

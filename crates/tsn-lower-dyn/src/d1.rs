@@ -756,6 +756,11 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                                     let m = lo.materialize_arridx(v, &f.name)?;
                                     Ok(lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0))
                                 }
+                                Kind::Bool => {
+                                    let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                                    Ok(lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0))
+                                }
+                                Kind::Void => Ok(lo.const_str("undefined")),
                                 _ => Err(format!(
                                     "D1 v0: mixed concat with kind {k:?} unsupported in {}",
                                     f.name
@@ -1208,6 +1213,15 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                             lo.push_k(s, Kind::Str);
                         }
                         Kind::Str | Kind::IdxStr => lo.push_k(v, Kind::Str),
+                        Kind::Bool => {
+                            let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                            let s = lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
+                            lo.push_k(s, Kind::Str);
+                        }
+                        Kind::Void => {
+                            let s = lo.const_str("undefined");
+                            lo.push_k(s, Kind::Str);
+                        }
                         Kind::ArrIdx => {
                             let m = lo.materialize_arridx(v, &f.name)?;
                             let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0);
@@ -1251,7 +1265,7 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
                 }
-                ByteInst::ArrayLen => {
+                ByteInst::ArrayLen | ByteInst::MemberLength => {
                     let (v, k) = lo.pop_k()?;
                     if !matches!(k, Kind::Arr { .. } | Kind::Str) {
                         return Err(format!(
@@ -1885,6 +1899,7 @@ mod tests {
             ("tsn_str_slice", h::tsn_str_slice as *const () as usize),
             ("tsn_int_to_str", h::tsn_int_to_str as *const () as usize),
             ("tsn_num_to_str", h::tsn_num_to_str as *const () as usize),
+            ("tsn_bool_to_str", h::tsn_bool_to_str as *const () as usize),
             ("tsn_print_arr", h::tsn_print_arr as *const () as usize),
         ] {
             tsn_cg_patch::register_host(name, addr);
@@ -3788,10 +3803,77 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "42\n1.5\nn=42\n7!\n/3\n");
-        // String(bool) stays an explicit D1 Err (no bool->string op).
-        let out = tsn_syntax::parse_source("function f() { return String(true); }\n");
+        drop(_guard);
+        // String(bool) + String(undefined) via BOOL_TO_STR / const.
+        let src = "function f() { console.log(String(true)); console.log(String(1 < 2)); console.log(String(undefined)); console.log(\"b=\" + false); }\n";
+        let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["true", "true", "undefined", "b=false"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\ntrue\nundefined\nb=false\n"
+        );
+        drop(_guard);
+        // Template literals desugar to concat chains in tsn-syntax.
+        let src = "function f() { const n = 42; const s = \"route\"; console.log(`v=${n} s=${s}!`); console.log(`plain`); console.log(`${n}`); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let hard: Vec<&String> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{hard:?}");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["v=42 s=route!", "plain", "42"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "v=42 s=route!\nplain\n42\n"
+        );
+    }
+
+    #[test]
+    fn d1_member_length() {
+        use tsn_cg::Backend as _;
+        // .length on arrays/strings via MemberLength on all backends.
+        let src = "function f() { const a = [10, 20, 30]; console.log(a.length); console.log(\"route\".length); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["3", "5"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "3\n5\n");
+        drop(_guard);
     }
 
     #[test]

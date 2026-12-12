@@ -920,10 +920,45 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
     })
 }
 
+fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
+    // Desugar to a Str-concat chain: `a${x}b${y}c` =>
+    // "a" + x + "b" + y + "c" (D0 coerces via ToString
+    // semantics in Add; D1 via NUM_TO_STR mixed concat;
+    // sealed tier Errs on Str+non-Str, as before).
+    let mut quasi = |el: &TemplateElement<'_>| -> Option<String> {
+        match &el.value.cooked {
+            Some(c) => Some(c.as_str().unwrap_or("").to_string()),
+            None => {
+                ctx.err("template literal with invalid escape unsupported");
+                None
+            }
+        }
+    };
+    let mut quasis = Vec::new();
+    for el in t.quasis.iter() {
+        quasis.push(quasi(el)?);
+    }
+    let mut acc = Expr::Str(quasis.first().cloned().unwrap_or_default());
+    for (i, sub) in t.expressions.iter().enumerate() {
+        let v = convert_expr(ctx, sub)?;
+        acc = Expr::BinOp(BinOpKind::Add, Box::new(acc), Box::new(v));
+        let tail = quasis.get(i + 1).cloned().unwrap_or_default();
+        if !tail.is_empty() {
+            acc = Expr::BinOp(BinOpKind::Add, Box::new(acc), Box::new(Expr::Str(tail)));
+        }
+    }
+    Some(acc)
+}
+
 pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     match e {
         Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
         Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
+        Expression::TemplateLiteral(t) => convert_template(ctx, t),
+        Expression::TaggedTemplateExpression(_) => {
+            ctx.err("tagged template literals unsupported in subset");
+            None
+        }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
         Expression::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
         Expression::BinaryExpression(b) => {
@@ -1130,6 +1165,7 @@ pub(crate) fn convert_argument(ctx: &mut Ctx, a: &Argument<'_>) -> Option<Expr> 
         Argument::NumericLiteral(n) => Some(Expr::Num(n.value)),
         Argument::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
         Argument::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        Argument::TemplateLiteral(t) => convert_template(ctx, t),
         Argument::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
         Argument::BinaryExpression(b) => Some(Expr::BinOp(
             binop_kind(b.operator)?,
@@ -1232,6 +1268,7 @@ pub(crate) fn convert_array_element(
             Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
         }
         ArrayExpressionElement::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        ArrayExpressionElement::TemplateLiteral(t) => convert_template(ctx, t),
         ArrayExpressionElement::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
         ArrayExpressionElement::BinaryExpression(b) => Some(Expr::BinOp(
             binop_kind(b.operator)?,

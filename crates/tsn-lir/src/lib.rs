@@ -81,6 +81,8 @@ pub mod op {
     /// Number -> decimal string (JS Number::toString as spec'd by
     /// Value::to_display: integral |n|<1e15 plain, else Display).
     pub const NUM_TO_STR: u8 = 79;
+    /// Bool (i64 0/1) -> "true"/"false" string ptr (String(bool)).
+    pub const BOOL_TO_STR: u8 = 83;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -1544,6 +1546,13 @@ impl<'m> RefVm<'m> {
             op::INT_TO_STR => {
                 let n = get(vals, inst.a);
                 let id = self.alloc(HeapObj::Str(n.to_string()));
+                set(vals, inst, id);
+            }
+            op::BOOL_TO_STR => {
+                let n = get(vals, inst.a);
+                let id = self.alloc(HeapObj::Str(
+                    if n != 0 { "true" } else { "false" }.to_string(),
+                ));
                 set(vals, inst, id);
             }
             op::NUM_TO_STR => {

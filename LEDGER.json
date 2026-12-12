@@ -1154,6 +1154,30 @@
       "value": "pre-existing D0 bug fixed: Num+Str concat swapped operands (7+\"!\" printed \"!7\"); caught by Batch AW tests",
       "unit": "bool",
       "source": "crates/tsn-lower-dyn/src/lib.rs binop Add arm"
+    },
+    {
+      "name": "template_literals",
+      "value": "Template literals desugar in tsn-syntax to Str-concat chains (all 3 converter sites via convert_template); tagged templates explicit Err; D0/D1 execute, sealed tier Errs on Str+Num as before",
+      "unit": "bool",
+      "source": "tests: d0-template-literal (test262), template section of d1_num_to_str_and_mixed_concat (tsn-lower-dyn), wasm case (tsn-driver)"
+    },
+    {
+      "name": "bool_to_str_op",
+      "value": "LIR op 83 BOOL_TO_STR + tsn_bool_to_str host on all backends; D1 String(Bool) via TO_INT_F+BOOL_TO_STR, String(undefined) const, mixed concat Bool/Void sides",
+      "unit": "bool",
+      "source": "tests: d1_num_to_str_and_mixed_concat (tsn-lower-dyn), wasm case (tsn-driver)"
+    },
+    {
+      "name": "member_length",
+      "value": "ByteInst::MemberLength: .length on Arr/Str is length, on Obj reads own length field (missing -> undefined); D1 lowers as ArrayLen for Arr/Str kinds",
+      "unit": "bool",
+      "source": "tests: d0-obj-length (test262), d1_member_length (tsn-lower-dyn)"
+    },
+    {
+      "name": "bool_to_str_opcode_note",
+      "value": "BOOL_TO_STR initially assigned opcode 80 colliding with CALL (unreachable-pattern warnings + wasm mismatch caught it); renumbered to free slot 83",
+      "unit": "bool",
+      "source": "crates/tsn-lir/src/lib.rs op consts"
     }
   ],
   "perf": {

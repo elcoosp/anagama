@@ -56,6 +56,9 @@ pub enum ByteInst {
     ArrayGet,
     ArraySet,
     ArrayLen,
+    /// `.length` member access: Arr/Str -> length; Obj -> own
+    /// "length" field (missing reads undefined, as in JS).
+    MemberLength,
     /// Integer-to-string materialization for for-in key bindings.
     IntToStr,
     /// JS ToString(x) via Value::to_display (the `String()` builtin).
@@ -361,7 +364,7 @@ impl Lower {
             Expr::Member(obj, field) => {
                 self.expr(obj);
                 if field == "length" {
-                    self.emit(ByteInst::ArrayLen);
+                    self.emit(ByteInst::MemberLength);
                 } else {
                     self.emit(ByteInst::FieldGet(field.clone()));
                 }
@@ -1605,6 +1608,22 @@ impl<'m> DynVm<'m> {
                         _ => return Err("D0 length on non-array/string".into()),
                     };
                     stack.push(Value::Num(n));
+                }
+                ByteInst::MemberLength => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    match &v {
+                        Value::Arr(a) => stack.push(Value::Num(a.borrow().len() as f64)),
+                        Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
+                        Value::Obj { shape, fields } => {
+                            let names = self.shape_names(shape.get());
+                            match names.iter().position(|n| n == "length") {
+                                Some(i) => stack
+                                    .push(fields.borrow().get(i).cloned().unwrap_or(Value::Void)),
+                                None => stack.push(Value::Void),
+                            }
+                        }
+                        _ => return Err("D0 .length on unsupported value".into()),
+                    }
                 }
                 ByteInst::ToString => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;

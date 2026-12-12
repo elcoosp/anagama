@@ -384,6 +384,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(String(42));\nconsole.log(String(1.5));\nconsole.log(\"n=\" + 42);\nconsole.log(String(true));\nconsole.log(7 + \"!\");\n",
     ),
     (
+        "d0-template-literal",
+        "const n = 42;\nconsole.log(`v=${n}!`);\nconsole.log(`plain`);\n",
+    ),
+    (
+        "d0-obj-length",
+        "const o = {length: 42};\nconsole.log(o.length);\nconst p = {a: 1};\nconsole.log(p.length);\nconst arr = [1, 2, 3];\nconsole.log(arr.length);\nconsole.log(\"route\".length);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
