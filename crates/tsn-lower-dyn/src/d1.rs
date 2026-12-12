@@ -2396,6 +2396,74 @@ mod tests {
     }
 
     #[test]
+    fn d1_chained_get_in_loop_condition() {
+        use tsn_cg::Backend as _;
+        // Chained ArrIdx in a while condition: splits live in the head
+        // range, back-edge jumps intact, temps rewritten per iteration.
+        let src = "function f() { const a = [[10, 20], [0, 30]]; let i = 0; while (a[i][1]) { console.log(a[i][1]); i = i + 1; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["20", "30"]);
+        // Plain && in a while condition hits the same pre-existing D1
+        // leader-stack limitation (fallthrough-with-value leader at the
+        // second JumpIfFalse) — pinned Err, see STATUS Batch AF.
+        let out = tsn_syntax::parse_source(
+            "function f() { let i = 0; while (i < 2 && i >= 0) { i = i + 1; } return i; }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "20\n30\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "20\n30\n");
+        // ArrIdx-of-ArrIdx as a call argument stays an explicit Err
+        // (array elements have no f64 materialization; Batch AE NO-GO
+        // for the bridge with array-kind elements).
+        let out = tsn_syntax::parse_source(
+            "function g(x) { return x; }\nfunction f() { const a = [[1]]; return g(a[0]); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_temp_reserve_exhaustion() {
+        // Temp pairs are allocated per checked-get site at lowering
+        // time: 100 sites fit the 256-slot reserve (200 slots), 200
+        // sites exceed it with an explicit Err (not silent truncation).
+        let prog = |n: usize| {
+            let mut s = String::from("function f() { const a = [1]; ");
+            for _ in 0..n {
+                s.push_str("console.log(a[0]); ");
+            }
+            s.push_str("}\n");
+            s
+        };
+        let out = tsn_syntax::parse_source(&prog(100));
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_ok());
+        let out = tsn_syntax::parse_source(&prog(200));
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let err = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(err.contains("temp slots exhausted"), "{err}");
+    }
+
+    #[test]
     fn d1_checked_get_strings() {
         use tsn_cg::Backend as _;
         let src = "function f() { const a = [\"hi\", \"yo\"]; console.log(a[1]); console.log(a[2]); console.log(a[0]); }\n";

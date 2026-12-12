@@ -842,6 +842,24 @@
       "value": "Chained get no longer dereferences null on outer-OOB (bounds computed inside outer-in block); Str OOB elem slot holds valid \"\" pointer",
       "unit": "bool",
       "source": "crates/tsn-lower-dyn/src/d1.rs ArrayGet chained arm + B3 OOB store"
+    },
+    {
+      "name": "d1_chained_get_loop_cond",
+      "value": "Chained checked get in while condition (splits in head range, back-edge intact) verified all backends",
+      "unit": "bool",
+      "source": "tests: d1_chained_get_in_loop_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_and_condition_limitation",
+      "value": "Pre-existing D1 limitation pinned: && in while conditions underflows leader stack simulation (fallthrough-with-value leader needs phi materialization) - explicit Err from lowering",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (plain && pin)"
+    },
+    {
+      "name": "d1_temp_reserve_behavior",
+      "value": "100 checked-get sites fit 256-slot temp reserve; 200 sites give explicit 'temp slots exhausted' Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_reserve_exhaustion"
     }
   ],
   "perf": {
