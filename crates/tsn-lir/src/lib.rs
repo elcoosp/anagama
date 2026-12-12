@@ -1827,6 +1827,76 @@ fn cmp_op(aux: u32, eq: bool, ne: bool, lt: bool, le: bool, gt: bool, ge: bool) 
 mod tests {
     use super::*;
     #[test]
+    fn op_consts_are_unique() {
+        // Guard (Batch AY): every LIR opcode const must be distinct.
+        // (BOOL_TO_STR once took CALL's value 80; only downstream
+        // unreachable-pattern warnings caught it.)
+        let all: &[(&str, u8)] = &[
+            ("CONST_NUM", op::CONST_NUM),
+            ("CONST_INT", op::CONST_INT),
+            ("CONST_STR", op::CONST_STR),
+            ("ADD_F", op::ADD_F),
+            ("SUB_F", op::SUB_F),
+            ("MUL_F", op::MUL_F),
+            ("DIV_F", op::DIV_F),
+            ("REM_F", op::REM_F),
+            ("CMP_F", op::CMP_F),
+            ("CMP_I", op::CMP_I),
+            ("ADD_I", op::ADD_I),
+            ("SUB_I", op::SUB_I),
+            ("MUL_I", op::MUL_I),
+            ("AND_I", op::AND_I),
+            ("OR_I", op::OR_I),
+            ("XOR_I", op::XOR_I),
+            ("SHL_I", op::SHL_I),
+            ("SHR_I", op::SHR_I),
+            ("USHR_I", op::USHR_I),
+            ("NEG_F", op::NEG_F),
+            ("NOT_I", op::NOT_I),
+            ("TO_INT_F", op::TO_INT_F),
+            ("TO_NUM_I", op::TO_NUM_I),
+            ("GUARD", op::GUARD),
+            ("COPY", op::COPY),
+            ("LOAD_SLOT", op::LOAD_SLOT),
+            ("STORE_SLOT", op::STORE_SLOT),
+            ("ALLOC_OBJ", op::ALLOC_OBJ),
+            ("ALLOC_ARR", op::ALLOC_ARR),
+            ("LOAD_ARR", op::LOAD_ARR),
+            ("STORE_ARR", op::STORE_ARR),
+            ("ARR_LEN", op::ARR_LEN),
+            ("STR_CONCAT", op::STR_CONCAT),
+            ("STR_EQ", op::STR_EQ),
+            ("STR_CHAR_AT", op::STR_CHAR_AT),
+            ("STR_UPPER", op::STR_UPPER),
+            ("STR_LOWER", op::STR_LOWER),
+            ("STR_TRIM", op::STR_TRIM),
+            ("STR_INCLUDES", op::STR_INCLUDES),
+            ("STR_SLICE", op::STR_SLICE),
+            ("INT_TO_STR", op::INT_TO_STR),
+            ("NUM_TO_STR", op::NUM_TO_STR),
+            ("BOOL_TO_STR", op::BOOL_TO_STR),
+            ("CALL", op::CALL),
+            ("CALL_INDIRECT", op::CALL_INDIRECT),
+            ("CONST_FN", op::CONST_FN),
+            ("PRINT_NUM", op::PRINT_NUM),
+            ("PRINT_STR", op::PRINT_STR),
+            ("PRINT_BOOL", op::PRINT_BOOL),
+            ("PRINT_OBJ", op::PRINT_OBJ),
+            ("PRINT_ARR", op::PRINT_ARR),
+            ("JSON_PARSE", op::JSON_PARSE),
+            ("JSON_DECODE_INTO", op::JSON_DECODE_INTO),
+            ("HOST_CALL", op::HOST_CALL),
+            ("HOST_IO", op::HOST_IO),
+            ("NOP", op::NOP),
+        ];
+        assert_eq!(all.len(), 56, "op const added/removed: update this list");
+        let mut seen = std::collections::HashSet::new();
+        for (name, v) in all {
+            assert!(seen.insert(*v), "duplicate opcode {v} ({name})");
+        }
+    }
+
+    #[test]
     fn inst_is_32_bytes() {
         assert_eq!(std::mem::size_of::<Inst>(), 32);
     }

@@ -392,6 +392,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const o = {length: 42};\nconsole.log(o.length);\nconst p = {a: 1};\nconsole.log(p.length);\nconst arr = [1, 2, 3];\nconsole.log(arr.length);\nconsole.log(\"route\".length);\n",
     ),
     (
+        "d0-arg-forms",
+        "function sum(a) { return a[0] + a[1]; }\nconsole.log(sum([1, 2]));\nfunction get(o) { return o.x; }\nconsole.log(get({x: 9}));\nconsole.log(true ? 1 : 2);\nconsole.log([3, 4][1]);\n",
+    ),
+    (
+        "d0-tagged-template",
+        "function tag(s, v) { return s[0] + v + s[1]; }\nconsole.log(tag`a${42}b`);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

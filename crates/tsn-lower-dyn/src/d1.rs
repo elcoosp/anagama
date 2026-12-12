@@ -3877,6 +3877,48 @@ mod tests {
     }
 
     #[test]
+    fn d1_arg_forms_and_tagged() {
+        // Richer call-argument forms now route through convert_expr
+        // (ternary args work in D1; array-literal args and tagged
+        // templates are D0-executable, D1 pins below record actuals).
+        let src = "function g(x) { return x + 1; }\nfunction f() { console.log(true ? 1 : 2); console.log(g(1 < 2 ? 40 : 0)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["1", "41"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        // Array-literal argument: D0 fine.
+        let out = tsn_syntax::parse_source(
+            "function get(o) { return o[0]; }\nfunction f() { console.log(get([10, 20])); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["10"]);
+        assert!(
+            lower_dyn_to_lir(&dynm).is_err(),
+            "array-arg D1 is Err (params are Num)"
+        );
+        // Tagged template: D0 fine.
+        let out = tsn_syntax::parse_source(
+            "function tag(s, v) { return s[0] + v + s[1]; }\nfunction f() { console.log(tag`a${42}b`); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["a42b"]);
+        assert!(
+            lower_dyn_to_lir(&dynm).is_err(),
+            "tagged D1 is Err (params are Num)"
+        );
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

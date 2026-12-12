@@ -920,11 +920,7 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
     })
 }
 
-fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
-    // Desugar to a Str-concat chain: `a${x}b${y}c` =>
-    // "a" + x + "b" + y + "c" (D0 coerces via ToString
-    // semantics in Add; D1 via NUM_TO_STR mixed concat;
-    // sealed tier Errs on Str+non-Str, as before).
+fn template_quasis(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Vec<String>> {
     let mut quasi = |el: &TemplateElement<'_>| -> Option<String> {
         match &el.value.cooked {
             Some(c) => Some(c.as_str().unwrap_or("").to_string()),
@@ -934,10 +930,19 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
             }
         }
     };
-    let mut quasis = Vec::new();
+    let mut out = Vec::new();
     for el in t.quasis.iter() {
-        quasis.push(quasi(el)?);
+        out.push(quasi(el)?);
     }
+    Some(out)
+}
+
+fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
+    // Desugar to a Str-concat chain: `a${x}b${y}c` =>
+    // "a" + x + "b" + y + "c" (D0 coerces via ToString
+    // semantics in Add; D1 via NUM_TO_STR mixed concat;
+    // sealed tier Errs on Str+non-Str, as before).
+    let quasis = template_quasis(ctx, t)?;
     let mut acc = Expr::Str(quasis.first().cloned().unwrap_or_default());
     for (i, sub) in t.expressions.iter().enumerate() {
         let v = convert_expr(ctx, sub)?;
@@ -955,9 +960,20 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
         Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
         Expression::TemplateLiteral(t) => convert_template(ctx, t),
-        Expression::TaggedTemplateExpression(_) => {
-            ctx.err("tagged template literals unsupported in subset");
-            None
+        Expression::TaggedTemplateExpression(tt) => {
+            // Desugar: tag`a${x}b` => tag(["a", "b"], x). The strings
+            // array carries cooked values only (`raw` unsupported);
+            // D0 executes tag calls, D1/sealed reject array args.
+            let tag = convert_expr(ctx, &tt.tag)?;
+            let strs: Vec<Expr> = template_quasis(ctx, &tt.quasi)?
+                .into_iter()
+                .map(Expr::Str)
+                .collect();
+            let mut args = vec![Expr::ArrayLit(strs)];
+            for sub in tt.quasi.expressions.iter() {
+                args.push(convert_expr(ctx, sub)?);
+            }
+            Some(Expr::Call(Box::new(tag), args))
         }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
         Expression::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
@@ -1127,133 +1143,29 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     }
 }
 
-pub(crate) fn convert_object(ctx: &mut Ctx, o: &ObjectExpression<'_>) -> Option<Expr> {
-    let mut fields = Vec::new();
-    for p in &o.properties {
-        match p {
-            ObjectPropertyKind::ObjectProperty(prop) => {
-                let key = match &prop.key {
-                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                    PropertyKey::StaticStringLiteral(s) => {
-                        s.value.as_str().unwrap_or("").to_string()
-                    }
-                    _ => {
-                        ctx.err("unsupported object literal key");
-                        return None;
-                    }
-                };
-                fields.push((key, convert_expr(ctx, &prop.value)?));
-            }
-            ObjectPropertyKind::SpreadProperty(_) => {
-                ctx.err("spread in object literal unsupported");
-                return None;
-            }
-            ObjectPropertyKind::MethodProperty(_) => {
-                ctx.err("method in object literal unsupported");
-                return None;
-            }
-        }
-    }
-    Some(Expr::ObjectLit(fields))
-}
 pub(crate) fn convert_argument(ctx: &mut Ctx, a: &Argument<'_>) -> Option<Expr> {
+    // Batch AY: delegate to convert_expr (full expression subset)
+    // instead of the former hand-rolled sub-subset, which silently
+    // lagged behind (ternary/object/array/call args all Err'd).
     match a {
         Argument::SpreadElement(_) => {
             ctx.err("spread call unsupported");
             None
         }
-        Argument::NumericLiteral(n) => Some(Expr::Num(n.value)),
-        Argument::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
-        Argument::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        Argument::TemplateLiteral(t) => convert_template(ctx, t),
-        Argument::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
-        Argument::BinaryExpression(b) => Some(Expr::BinOp(
-            binop_kind(b.operator)?,
-            Box::new(convert_expr(ctx, &b.left)?),
-            Box::new(convert_expr(ctx, &b.right)?),
-        )),
-        Argument::UnaryExpression(u) => match u.operator {
-            UnaryOperator::UnaryNegation => {
-                Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
-            }
-            UnaryOperator::LogicalNot => {
-                Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
-            }
-            _ => {
-                ctx.err("unsupported unary operator");
+        other => match other.as_expression() {
+            Some(e) => convert_expr(ctx, e),
+            None => {
+                ctx.err("unsupported argument");
                 None
             }
         },
-        Argument::LogicalExpression(l) => match l.operator {
-            LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
-            LogicalOperator::Or => {
-                let x = convert_expr(ctx, &l.left)?;
-                let y = convert_expr(ctx, &l.right)?;
-                let n = Expr::UnaryNot(Box::new(x.clone()));
-                // `x || y` == !x ? y : x (value semantics).
-                Some(Expr::Ternary(Box::new(n), Box::new(y), Box::new(x)))
-            }
-            _ => {
-                ctx.err("unsupported logical operator");
-                None
-            }
-        },
-        Argument::StaticMemberExpression(m) => Some(Expr::Member(
-            Box::new(convert_expr(ctx, &m.object)?),
-            m.property.name.to_string(),
-        )),
-        Argument::ComputedMemberExpression(m) => Some(Expr::Index(
-            Box::new(convert_expr(ctx, &m.object)?),
-            Box::new(convert_expr(ctx, &m.expression)?),
-        )),
-        Argument::TSAsExpression(a2) => Some(Expr::TypeCast(
-            Box::new(convert_expr(ctx, &a2.expression)?),
-            convert_ty(ctx, &a2.type_annotation),
-        )),
-        Argument::ConditionalExpression(c) => Some(Expr::Ternary(
-            Box::new(convert_expr(ctx, &c.test)?),
-            Box::new(convert_expr(ctx, &c.consequent)?),
-            Box::new(convert_expr(ctx, &c.alternate)?),
-        )),
-        Argument::ParenthesizedExpression(p2) => convert_expr(ctx, &p2.expression),
-        Argument::CallExpression(c) => {
-            let callee = convert_expr(ctx, &c.callee)?;
-            let mut args = Vec::new();
-            for a2 in &c.arguments {
-                args.push(convert_argument(ctx, a2)?);
-            }
-            Some(Expr::Call(Box::new(callee), args))
-        }
-        Argument::ObjectExpression(o) => convert_object(ctx, o),
-        Argument::ArrayExpression(a2) => {
-            let mut elems = Vec::new();
-            for el in &a2.elements {
-                elems.push(convert_array_element(ctx, el)?);
-            }
-            Some(Expr::ArrayLit(elems))
-        }
-        Argument::UpdateExpression(u) => {
-            let name = match &u.argument {
-                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    id.name.to_string()
-                }
-                _ => {
-                    ctx.err("unsupported update target");
-                    return None;
-                }
-            };
-            Some(Expr::PostInc(name))
-        }
-        other => {
-            ctx.err(format!("unsupported argument {other:?}"));
-            None
-        }
     }
 }
 pub(crate) fn convert_array_element(
     ctx: &mut Ctx,
     el: &ArrayExpressionElement<'_>,
 ) -> Option<Expr> {
+    // Batch AY: delegate to convert_expr (see convert_argument).
     match el {
         ArrayExpressionElement::SpreadElement(_) => {
             ctx.err("spread in array literal unsupported");
@@ -1263,94 +1175,13 @@ pub(crate) fn convert_array_element(
             ctx.err("array holes unsupported");
             None
         }
-        ArrayExpressionElement::NumericLiteral(n) => Some(Expr::Num(n.value)),
-        ArrayExpressionElement::StringLiteral(s) => {
-            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
-        }
-        ArrayExpressionElement::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        ArrayExpressionElement::TemplateLiteral(t) => convert_template(ctx, t),
-        ArrayExpressionElement::Identifier(id) => Some(Expr::Ident(id.name.to_string())),
-        ArrayExpressionElement::BinaryExpression(b) => Some(Expr::BinOp(
-            binop_kind(b.operator)?,
-            Box::new(convert_expr(ctx, &b.left)?),
-            Box::new(convert_expr(ctx, &b.right)?),
-        )),
-        ArrayExpressionElement::UnaryExpression(u) => match u.operator {
-            UnaryOperator::UnaryNegation => {
-                Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
-            }
-            UnaryOperator::LogicalNot => {
-                Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
-            }
-            _ => {
-                ctx.err("unsupported unary operator");
+        other => match other.as_expression() {
+            Some(e) => convert_expr(ctx, e),
+            None => {
+                ctx.err("unsupported array element");
                 None
             }
         },
-        ArrayExpressionElement::LogicalExpression(l) => match l.operator {
-            LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
-            LogicalOperator::Or => {
-                let x = convert_expr(ctx, &l.left)?;
-                let y = convert_expr(ctx, &l.right)?;
-                let n = Expr::UnaryNot(Box::new(x.clone()));
-                // `x || y` == !x ? y : x (value semantics).
-                Some(Expr::Ternary(Box::new(n), Box::new(y), Box::new(x)))
-            }
-            _ => {
-                ctx.err("unsupported logical operator");
-                None
-            }
-        },
-        ArrayExpressionElement::StaticMemberExpression(m) => Some(Expr::Member(
-            Box::new(convert_expr(ctx, &m.object)?),
-            m.property.name.to_string(),
-        )),
-        ArrayExpressionElement::ComputedMemberExpression(m) => Some(Expr::Index(
-            Box::new(convert_expr(ctx, &m.object)?),
-            Box::new(convert_expr(ctx, &m.expression)?),
-        )),
-        ArrayExpressionElement::TSAsExpression(a2) => Some(Expr::TypeCast(
-            Box::new(convert_expr(ctx, &a2.expression)?),
-            convert_ty(ctx, &a2.type_annotation),
-        )),
-        ArrayExpressionElement::ConditionalExpression(c) => Some(Expr::Ternary(
-            Box::new(convert_expr(ctx, &c.test)?),
-            Box::new(convert_expr(ctx, &c.consequent)?),
-            Box::new(convert_expr(ctx, &c.alternate)?),
-        )),
-        ArrayExpressionElement::ParenthesizedExpression(p2) => convert_expr(ctx, &p2.expression),
-        ArrayExpressionElement::CallExpression(c) => {
-            let callee = convert_expr(ctx, &c.callee)?;
-            let mut args = Vec::new();
-            for a2 in &c.arguments {
-                args.push(convert_argument(ctx, a2)?);
-            }
-            Some(Expr::Call(Box::new(callee), args))
-        }
-        ArrayExpressionElement::ObjectExpression(o) => convert_object(ctx, o),
-        ArrayExpressionElement::ArrayExpression(inner) => {
-            let mut elems = Vec::new();
-            for el in &inner.elements {
-                elems.push(convert_array_element(ctx, el)?);
-            }
-            Some(Expr::ArrayLit(elems))
-        }
-        ArrayExpressionElement::UpdateExpression(u) => {
-            let name = match &u.argument {
-                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    id.name.to_string()
-                }
-                _ => {
-                    ctx.err("unsupported update target");
-                    return None;
-                }
-            };
-            Some(Expr::PostInc(name))
-        }
-        other => {
-            ctx.err(format!("unsupported array element {other:?}"));
-            None
-        }
     }
 }
 

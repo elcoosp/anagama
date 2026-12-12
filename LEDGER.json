@@ -1178,6 +1178,24 @@
       "value": "BOOL_TO_STR initially assigned opcode 80 colliding with CALL (unreachable-pattern warnings + wasm mismatch caught it); renumbered to free slot 83",
       "unit": "bool",
       "source": "crates/tsn-lir/src/lib.rs op consts"
+    },
+    {
+      "name": "op_consts_unique",
+      "value": "test asserts all 56 LIR opcode consts distinct (count-pinned list)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lir/src/lib.rs op_consts_are_unique"
+    },
+    {
+      "name": "converter_delegation",
+      "value": "convert_argument/convert_array_element delegate to convert_expr via oxc as_expression(); ternary/object/array/call/member/template args and elements now convert (were explicit Errs); dead duplicate convert_object removed",
+      "unit": "bool",
+      "source": "crates/tsn-syntax/src/lib.rs; tests: d0-arg-forms (test262), d1_arg_forms_and_tagged (tsn-lower-dyn)"
+    },
+    {
+      "name": "tagged_templates_d0",
+      "value": "tagged templates desugar to tag([cooked...], ...values) calls in tsn-syntax; D0 executes (a42b); strings.raw unsupported (cooked only); D1 explicit Err (params are Num kind)",
+      "unit": "bool",
+      "source": "tests: d0-tagged-template (test262), d1_arg_forms_and_tagged (tsn-lower-dyn)"
     }
   ],
   "perf": {
