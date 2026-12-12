@@ -872,6 +872,24 @@
       "value": "Chained get outer-OOB no longer dereferences null elem pointer on Clif (inner bounds computed only in outer-in block); Str OOB elem slot holds valid \"\" pointer",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_checked_get (Clif phase)"
+    },
+    {
+      "name": "d1_and_if_phi",
+      "value": "Plain && in if conditions lowers+runs in D1 via phi materialization (yes/no2 case) on all backends",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_in_if_condition"
+    },
+    {
+      "name": "arridx_pair_stability_fix",
+      "value": "ArrIdx locals use one stable flag/elem pair per local (loop-carried stores rewrite same slots); per-site allocation caused stale-pair infinite loop, found+fixed",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_arridx_store_load (loop-carried while)"
+    },
+    {
+      "name": "mixed_phi_kind_no_go",
+      "value": "NO-GO: ArrIdx-vs-Bool phi merges (chained &&) stay explicit Err - unified pair representation would misprint merged bools as numbers",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (chained && pin)"
     }
   ],
   "perf": {

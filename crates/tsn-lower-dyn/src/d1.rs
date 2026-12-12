@@ -564,7 +564,12 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             .idx_results
                             .get(&v)
                             .ok_or("D1 internal: ArrIdx without slots")?;
-                        let (nf, ne) = lo.alloc_tmp_pair()?;
+                        // Pair slots are stable per local: loops re-store
+                        // into the same slots the head/load already read.
+                        let (nf, ne) = match lo.local_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
                         let flag = lo.load_local_typed(flag_slot, LTy::I64);
                         lo.store_local(nf, flag);
                         let elem = lo.load_local_typed(
@@ -2431,7 +2436,7 @@ mod tests {
         use tsn_cg::Backend as _;
         // ArrIdx persisted through locals: snapshot copy at store,
         // reconstruction at load; loop-carried stores rewrite the pair.
-        let src = "function f() { const a = [10, 20]; let x = a[9]; console.log(x); let y = a[1]; console.log(y); for (let i = 0; i < 3; i++) { let z = a[i]; console.log(z); } }\n";
+        let src = "function f() { const a = [10, 20]; let x = a[9]; console.log(x); let y = a[1]; console.log(y); for (let i = 0; i < 3; i++) { let z = a[i]; console.log(z); } let j = 0; let w = a[j]; while (w) { console.log(w); j = j + 1; w = a[j]; } }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let lir = lower_dyn_to_lir(&dynm).unwrap();
@@ -2439,7 +2444,10 @@ mod tests {
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
-        assert_eq!(got, vec!["undefined", "20", "10", "20", "undefined"]);
+        assert_eq!(
+            got,
+            vec!["undefined", "20", "10", "20", "undefined", "10", "20"]
+        );
         let _guard = print_lock();
         let captured = tsn_cg_clif::host::capture_prints();
         let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
@@ -2447,7 +2455,7 @@ mod tests {
         tsn_cg_clif::host::stop_capture();
         assert_eq!(
             captured.lock().unwrap().as_str(),
-            "undefined\n20\n10\n20\nundefined\n"
+            "undefined\n20\n10\n20\nundefined\n10\n20\n"
         );
         drop(_guard);
         register_stencil_hosts();
@@ -2458,8 +2466,37 @@ mod tests {
         tsn_cg_clif::host::stop_capture();
         assert_eq!(
             captured.lock().unwrap().as_str(),
-            "undefined\n20\n10\n20\nundefined\n"
+            "undefined\n20\n10\n20\nundefined\n10\n20\n"
         );
+    }
+
+    #[test]
+    fn d1_and_in_if_condition() {
+        use tsn_cg::Backend as _;
+        // Plain && in an if condition lowers via phi materialization.
+        let src = "function f() { let i = 1; if (i < 2 && i >= 0) { console.log(\"yes\"); } else { console.log(\"no\"); } if (i < 0 && i >= 0) { console.log(\"yes2\"); } else { console.log(\"no2\"); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["yes", "no2"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\nno2\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\nno2\n");
     }
 
     #[test]
