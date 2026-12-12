@@ -2624,6 +2624,18 @@
       "value": "D1 JumpIfUndefined/TdzThrow explicit Errs with named messages (defaults would silently miscompute: undefined indistinguishable from 0.0 in boxed locals)",
       "unit": "bool",
       "source": "test:d1_array_set_errs (tsn-lower-dyn); d1.rs JumpIfUndefined arm"
+    },
+    {
+      "name": "d1_intrinsic_slice",
+      "value": "D1 Math.* intrinsics via HOST_CALL pool args (sealed encoding parity): floor/abs/min/sqrt = 14 on RefVm+Clif vs D0",
+      "unit": "bool",
+      "source": "test:d1_intrinsic_math (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_hostio_slice",
+      "value": "D1 nowMs/random (HOST_IO Num) + readTextFile (HOST_IO Str path, non-string path explicit Err); typeof folds verified with SimHost",
+      "unit": "bool",
+      "source": "test:d1_host_io_types (tsn-lower-dyn)"
     }
   ],
   "perf": {

@@ -1681,6 +1681,62 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
                 }
+                ByteInst::Intrinsic(code) => {
+                    // Math.* intrinsics (Batch ED): HOST_CALL with
+                    // pool args, mirroring the sealed TIR encoding.
+                    let kind =
+                        tsn_std::IntrinsicKind::from_code(*code).ok_or("D1 bad intrinsic kind")?;
+                    let argc = kind.arity();
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        let (v, k) = lo.pop_k()?;
+                        let v = match k {
+                            Kind::Num | Kind::Bool => v,
+                            Kind::ArrIdx => lo.materialize_arridx(v, &f.name)?,
+                            _ => {
+                                return Err(format!(
+                                    "D1 v0: intrinsic arg kind {k:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                        };
+                        argv.push(v);
+                    }
+                    argv.reverse();
+                    let start = lo.pool.len() as i64;
+                    lo.pool.extend(argv.iter().copied());
+                    let v = lo.fresh(
+                        op::HOST_CALL,
+                        LTy::F64,
+                        0,
+                        0,
+                        argc as u32,
+                        start,
+                        kind.code() as u32,
+                    );
+                    lo.push_k(v, Kind::Num);
+                }
+                ByteInst::HostIo(kind) => match *kind {
+                    tsn_host::HOST_NOW_MS | tsn_host::HOST_RANDOM => {
+                        let start = lo.pool.len() as i64;
+                        let v = lo.fresh(op::HOST_IO, LTy::F64, 0, 0, 0, start, *kind as u32);
+                        lo.push_k(v, Kind::Num);
+                    }
+                    tsn_host::HOST_READ_FILE => {
+                        let (v, k) = lo.pop_k()?;
+                        if !matches!(k, Kind::Str | Kind::IdxStr) {
+                            return Err(format!(
+                                "D1 v0: readTextFile path kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let start = lo.pool.len() as i64;
+                        lo.pool.push(v);
+                        let r = lo.fresh(op::HOST_IO, LTy::Ptr, 0, 0, 1, start, *kind as u32);
+                        lo.push_k(r, Kind::Str);
+                    }
+                    other => return Err(format!("D1 v0: bad host io kind {other} in {}", f.name)),
+                },
                 ByteInst::ArraySet | ByteInst::ArraySetKeep | ByteInst::ArraySetDup => {
                     // Checked store (Batch EC): bounds-split like
                     // ArrayGet — in-range STORE_ARR, out-of-bounds
@@ -4873,6 +4929,45 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "16\n1024\n");
+    }
+
+    #[test]
+    fn d1_intrinsic_math() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { console.log(Math.floor(3.7) + Math.abs(-5) + Math.min(2, 9) + Math.sqrt(16)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["14"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "14\n");
+    }
+
+    #[test]
+    fn d1_host_io_types() {
+        // nowMs()/random() are Num in D1 (HOST_IO); typeof folds
+        // deterministic. readTextFile needs a Str path arg kind.
+        let src = "function f() { const t = nowMs(); console.log(typeof t); const r = random(); console.log(typeof r); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir).with_host(Box::new(tsn_host::SimHost::new(42)));
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["number", "number"]);
+        // Non-string path is an explicit lowering Err.
+        let out = tsn_syntax::parse_source("function f() { return readTextFile(42); }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("readTextFile path kind"), "got: {e}");
     }
 
     #[test]
