@@ -1,5 +1,5 @@
 ---
-milestone: rustdoc stack contracts + sealed deep-AST probe + warm timing refresh
+milestone: continuation close-out (summary + cold sign-off + LEDGER recount 428)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -308,6 +308,42 @@ npm run, PGO/BOLT, Verus proofs (no toolchain here), self-host gate.
 Stencil backend now covers all 59 LIR ops incl. JSON/GUARD/NOT_I/NOP
 (Batches DF/DH audits); wasm emitter likewise (JSON via data-segment
 shape tables).
+
+## Continuation close-out (2026-12-12, Batches A-EA + EB sign-off)
+
+Cold-reader summary of the continuation work beyond the M0/M1/Q2
+baseline above. Detail lives in the per-batch row sections and
+LEDGER claims (428 claims, all sourced).
+
+Landed:
+- **D0 breadth** (vs Node): live-binding cell captures,
+  per-iteration loop cells, converter scope-renaming, globals +
+  TDZ/strict assignment, rest/default/spread parameters,
+  user constructors + `this` binding, JSON.parse/stringify,
+  delete, compound/logical assignment, member ++/--, typeof +
+  distinct null, Object.is — 111 D0 skeleton cases.
+- **D1**: checked (bounds-split) array/string gets with
+  call/arithmetic/relational/Object.is bridges, depth-10
+  arrays, phi materialization, PhiBool flag-provenance typeof
+  + PRINT_PHIBOOL, locals snapshot pairs — verified on
+  RefVm/Cranelift/both stencils/wasm.
+- **Backend parity**: all 59 LIR ops on every backend
+  (stencil JSON/GUARD/NOT_I/NOP landed this continuation;
+  wasm GUARD host-check parity); sealed tier Null/ObjectIs/
+  PtrEq + homogeneous-union folds (44 typed skeleton cases).
+- **Robustness**: D0 MAX_CALL_DEPTH=128 + on_big_stack CLI
+  helper (deep recursion works via CLI), converter nesting
+  guard 512, CLI big-stack entry (parser-depth), D1 explicit
+  underflow Errs — every probed overflow now Errs cleanly.
+- **Err-surface completeness**: tsn-lower, D0 lowering, D1,
+  and tsn-syntax explicit-Err sites all pin-tested.
+
+Recorded NO-GO / deferred (not faked): Forge-IR + LLVM crates
+(external/gated), prototypes/instanceof, D1 closures/objects/
+JSON.parse (no Obj kind — docs/d1-obj-kind.md), sealed scalar
+union runtime tagging (docs/union-tagging.md), hash-keyed JSON
+registry, D1 TDZ tracking, full test262/top-1000, PGO/BOLT,
+Verus, self-host gate. See Final state section above.
 
 ## Batch G rows landed this session
 
@@ -2338,15 +2374,27 @@ shape tables).
     wasm-e2e 2.4s, release check 1.0s. Comparable segment
     (diff+262) stable vs DK (17.0s) and Batch N cold (17.8s).
 
+## Batch EB rows landed this session
+
+365. **Continuation close-out summary** added after the
+    Final-state section (cold-reader summary of Batches
+    A-EA: D0 breadth, D1 checked gets/PhiBool, 59-op backend
+    parity, robustness guards, Err-surface completeness;
+    NO-GO list cross-linked).
+366. **Cold sign-off**: fresh CARGO_TARGET_DIR — clippy
+    -D warnings clean (7.0s), workspace lib 25 suites green.
+367. **Final LEDGER recount**: 426 claims (+2 EB = 428),
+    zero duplicates, zero missing sources/units.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Continuation close-out summary**: STATUS section
-   summarizing continuation Batches A-EA (what landed, what
-   remains NO-GO/deferred) for a cold reader.
-2. **Final full-gate + cold spot check**: fresh-target
-   clippy+lib (DL method) as the continuation sign-off.
-3. **LEDGER final recount**: claims total after EA + dup/
-   source audit rerun.
+1. **(continuation complete)** No further rows pre-pinned:
+   remaining work items are the recorded NO-GO/deferred list
+   (Final state vs ARCHITECTURE v8) awaiting external gates
+   (Forge artifact, ADR-11, tagged representations) or new
+   user direction. Suggested first new rows if resumed:
+   D1 Obj-kind slice per docs/d1-obj-kind.md, or stamped
+   scalar-union tagging per docs/union-tagging.md.
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -2375,6 +2423,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch EB landed (continuation "until everything implemented"):
+  close-out summary written; fresh-target cold sign-off green
+  (clippy 7.0s, lib 25 suites); LEDGER recount 426 claims clean.
+  Continuation rows exhausted — remaining items are recorded
+  NO-GO/deferred awaiting external gates or new direction.
 
 - 2026-12-12 Batch EA landed (continuation "until everything implemented"):
   caller-stack contracts documented on parse_source and

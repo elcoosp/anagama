@@ -2594,6 +2594,18 @@
       "value": "500-term binop chain sealed-lowers + validates on a libtest thread without abort (small-stack probe)",
       "unit": "bool",
       "source": "test:deep_binop_chain_lowers_on_test_thread (tsn-lower)"
+    },
+    {
+      "name": "cold_signoff_eb",
+      "value": "Fresh CARGO_TARGET_DIR sign-off: clippy -D warnings clean 7.0s, workspace lib 25 suites green",
+      "unit": "bool",
+      "source": "measurement 2026-12-12 (target tsn-cold-eb)"
+    },
+    {
+      "name": "ledger_final_recount_eb",
+      "value": "LEDGER: 426 claims audited, zero duplicates, zero missing sources/units; +2 EB claims = 428 total",
+      "unit": "bool",
+      "source": "audit 2026-12-12; STATUS Batch EB row 367"
     }
   ],
   "perf": {
