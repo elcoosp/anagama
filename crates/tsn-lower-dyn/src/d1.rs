@@ -3245,6 +3245,27 @@ mod tests {
     }
 
     #[test]
+    fn d1_mixed_phi_and_arridx_store_errs() {
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        // Bool + Obj phi merge: no widening, explicit Err.
+        let e = err_of(
+            "function f(c) { const x = c ? {a: 1} : true; return 0; }
+",
+        );
+        assert!(e.contains("kind mismatch"), "got: {e}");
+        // Field store through a checked get: explicit Err.
+        let e = err_of(
+            "function f() { const a = [{x: 1}]; a[0].x = 5; return a[0].x; }
+",
+        );
+        assert!(e.contains("field store on kind ArrIdx"), "got: {e}");
+    }
+
+    #[test]
     fn d1_chained_get_oob_guard_err() {
         // a[i].x with i out of range: the GUARD on the (null) elem
         // pointer traps in RefVm instead of reading garbage.

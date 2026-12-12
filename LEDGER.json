@@ -2894,6 +2894,18 @@
       "value": "on_big_stack depth bounds: f(15000) prints 15000, f(25000) Errs 'D0 call depth exceeded' (limit 20000)",
       "unit": "bool",
       "source": "test:d0_big_stack_deep_recursion (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_mixed_phi_arridx_store_errs",
+      "value": "Bool+Obj phi merge Errs (kind mismatch); field store through checked get (a[0].x = 5) Errs explicitly ('field store on kind ArrIdx') while D0 executes",
+      "unit": "bool",
+      "source": "test:d1_mixed_phi_and_arridx_store_errs (tsn-lower-dyn); CLI probes"
+    },
+    {
+      "name": "wasm_guard_aux02_identity",
+      "value": "Number cast (GUARD aux 0) on wasm is identity with no guard import; executes (42) through the driver harness",
+      "unit": "bool",
+      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
     }
   ],
   "perf": {

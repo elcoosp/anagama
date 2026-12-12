@@ -853,6 +853,19 @@ fn d1_executes_on_wasm() {
         "[object Object],[object Object]\n"
     );
 
+    // Number cast (GUARD aux 0) on wasm: identity, no guard import.
+    let (bytes, printed) = d1_wasm(
+        "function f(x) { const y = x as any as number; console.log(y + 1); }
+f(41);
+",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance
+        .get_typed_func::<f64, f64>(&mut store, "f")
+        .unwrap();
+    f.call(&mut store, 41.0).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\n");
+
     // Array-of-objects whole print on wasm (PRINT_ARR Obj leaf).
     let (bytes, printed) = d1_wasm(
         "function f() { const a = [{x: 1}, {x: 2}]; console.log(a); }
