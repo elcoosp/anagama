@@ -1601,9 +1601,27 @@
     },
     {
       "name": "sloppy_assign_pin",
-      "value": "PINNED DIVERGENCE: assignment to undeclared name creates a frame local in D0 (Node modules throw ReferenceError); strict creation deferred",
+      "value": "RESOLVED in Batch BW: undeclared assignment is a lowering error (strict)",
       "unit": "bool",
       "source": "test:global_tdz_and_sloppy_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "strict_undeclared_assign",
+      "value": "assignment/PostInc to undeclared names is a D0 lowering error (strict-module ReferenceError class); resolved from BV pin",
+      "unit": "bool",
+      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "local_tdz_slots",
+      "value": "frame locals start as Tdz (exec/resize/ReboxLocal); LoadLocal of a non-param TDZ slot Errs (params exempt so missing args still read undefined and defaults trigger)",
+      "unit": "bool",
+      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "arguments_props_pin",
+      "value": "arguments.foo Errs (FieldGet on array); arguments.length/indexing remain the supported surface",
+      "unit": "bool",
+      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
     }
   ],
   "perf": {

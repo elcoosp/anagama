@@ -436,6 +436,10 @@ impl Lower {
                 self.emit(ByteInst::Not);
             }
             Expr::PostInc(n) => {
+                if self.global_slot(n).is_none() && !self.locals.iter().any(|x| x == n) {
+                    self.errors
+                        .push(format!("D0: increment of undeclared name {n} (strict)"));
+                }
                 if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
                     self.emit(ByteInst::Dup);
@@ -878,6 +882,10 @@ impl Lower {
                     if let Some(gi) = self.global_slot(n) {
                         self.emit(ByteInst::StoreGlobal(gi));
                     } else {
+                        if !self.locals.iter().any(|x| x == n) {
+                            self.errors
+                                .push(format!("D0: assignment to undeclared name {n} (strict)"));
+                        }
                         let i = self.local(n);
                         self.emit(ByteInst::StoreLocal(i));
                     }
@@ -2049,7 +2057,7 @@ impl<'m> DynVm<'m> {
     }
 
     fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
-        let mut locals: Vec<Value> = vec![Value::Void; f.locals.len()];
+        let mut locals: Vec<Value> = vec![Value::Tdz; f.locals.len()];
         for (i, a) in args.iter().enumerate() {
             // Extra arguments beyond the declared locals are ignored
             // (JS-like); never index past the locals vec.
@@ -2067,7 +2075,7 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
-            locals.resize(f.locals.len(), Value::Void);
+            locals.resize(f.locals.len(), Value::Tdz);
         }
         // `arguments` binding (unless a parameter occupies the
         // name): the full argv slice, extras included.
@@ -2166,11 +2174,17 @@ impl<'m> DynVm<'m> {
                     } else {
                         v
                     };
+                    if matches!(v, Value::Tdz) && (i as usize) >= f.params.len() {
+                        return Err(
+                            "ReferenceError: cannot access before initialization (local TDZ)"
+                                .into(),
+                        );
+                    }
                     stack.push(v);
                 }
                 ByteInst::JumpIfUndefined(target) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    if matches!(v, Value::Void) {
+                    if matches!(v, Value::Void | Value::Tdz) {
                         pc = target as usize;
                     }
                 }
@@ -2222,7 +2236,7 @@ impl<'m> DynVm<'m> {
                     let slot = locals
                         .get_mut(i as usize)
                         .ok_or("D0 local index out of bounds")?;
-                    *slot = Value::Cell(Rc::new(RefCell::new(Value::Void)));
+                    *slot = Value::Cell(Rc::new(RefCell::new(Value::Tdz)));
                 }
                 ByteInst::ReboxLocalKeep(i) => {
                     let slot = locals

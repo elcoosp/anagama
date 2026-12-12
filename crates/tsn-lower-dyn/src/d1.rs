@@ -4087,7 +4087,7 @@ mod tests {
     }
 
     #[test]
-    fn global_tdz_and_sloppy_pins() {
+    fn global_tdz_and_strict_pins() {
         // Global TDZ: reading a let-global before its declaration
         // executes Errs (Node ReferenceError class).
         let src = "function f() { return g; }\nconsole.log(f());\nlet g = 5;\n";
@@ -4095,15 +4095,24 @@ mod tests {
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         assert!(d0.call("main", &[]).is_err());
-        // PINNED DIVERGENCE: assignment to an undeclared name
-        // silently creates a frame local in D0 (Node modules throw
-        // ReferenceError). Strict globals creation is future work.
+        // RESOLVED (Batch BW): assignment to an undeclared name is
+        // a lowering error (strict modules throw ReferenceError).
         let src = "function f() { y = 42; return y; }\n";
+        let out = tsn_syntax::parse_source(src);
+        assert!(crate::lower_dyn(&out.module).is_err());
+        // Local TDZ: reading a let before its declaration executes
+        // Errs (slots start Tdz; params exempt).
+        let src = "function f() { return x; let x = 5; }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
-        let r = d0.call("f", &[]).unwrap();
-        assert_eq!(r.to_display(), "42", "sloppy-assign divergence pin");
+        assert!(d0.call("f", &[]).is_err(), "local TDZ read must Err");
+        // arguments.foo is not a honored property (FieldGet on Arr).
+        let src = "function f() { return arguments.foo; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(d0.call("f", &[]).is_err());
     }
 
     #[test]
