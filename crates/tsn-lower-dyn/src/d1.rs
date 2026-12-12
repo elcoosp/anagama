@@ -4074,6 +4074,19 @@ mod tests {
     }
 
     #[test]
+    fn spread_non_iterable_errs() {
+        // Iterator protocol beyond arrays/strings is NOT-GO for now:
+        // spreading a plain object Errs (no Symbol.iterator surface).
+        let src =
+            "function f(xs) { return xs; }\nfunction g() { const o = {a: 1}; return f(...o); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        let r = d0.call("g", &[]);
+        assert!(r.is_err(), "spread of plain object must Err: {r:?}");
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

@@ -1550,6 +1550,24 @@
       "value": "default referencing self/later param emits TdzThrow on the default path (Node ReferenceError class); resolved from BR pin",
       "unit": "bool",
       "source": "test:d0_default_later_param_pin (tsn-lower-dyn)"
+    },
+    {
+      "name": "method_spreads",
+      "value": "spread in method/host calls (ArrCall/StrCall/Intrinsic/HostIo spread variants) vs Node; JS push made variadic; object-method fallback shared via invoke_obj_method macro",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-method-spreads"
+    },
+    {
+      "name": "iterator_spread_nogo",
+      "value": "spread of non-array/string iterables (plain objects, generators) is Err in D0 \u2014 no Symbol.iterator surface; pinned",
+      "unit": "bool",
+      "source": "test:spread_non_iterable_errs (tsn-lower-dyn)"
+    },
+    {
+      "name": "default_eval_order",
+      "value": "defaults evaluate in order at frame entry (side-effect g() once, later default reads earlier param; captured cells visible) vs Node; defaults free vars join capture computation (fn_free_vars)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-default-order"
     }
   ],
   "perf": {

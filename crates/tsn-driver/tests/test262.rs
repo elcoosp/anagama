@@ -551,6 +551,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function cat5(a, b, c, d, e) { return a + b + c + d + e; }\nconst xs = [1, 2];\nconst ys = [3];\nconsole.log(cat5(...xs, ...ys, 4, 5));\nconsole.log(...[1, 2, 3]);\n",
     ),
     (
+        "d0-method-spreads",
+        "const a = [3];\na.push(...[1, 2]);\nconsole.log(a[0] + a[1] + a[2] + a.length);\nconsole.log(Math.max(...[1, 9, 4]));\nconst s = \"route\";\nconsole.log(s.indexOf(...[\"ou\"]));\nconsole.log([1, 2].concat(...[[3], [4]])[3]);\n",
+    ),
+    (
+        "d0-default-order",
+        "function outer() {\n  let calls = 0;\n  function g() { calls = calls + 1; return 10; }\n  function f(a = g(), b = a + 1) { return a + b + calls; }\n  return f() * 100 + f(20);\n}\nconsole.log(outer());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
