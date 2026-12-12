@@ -1334,6 +1334,24 @@
       "value": "for-in key captures are per-iteration (fresh cell per key) matching Node (\"ab\")",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-forin-key-cells"
+    },
+    {
+      "name": "tdz_declare_order",
+      "value": "VarDecl/For-init declare before initializer conversion: shadowed self-reference reads the fresh slot and numeric use Errs in D0 (Node: ReferenceError \u2014 same error class, different message)",
+      "unit": "bool",
+      "source": "test:d0_tdz_order_pin (tsn-lower-dyn)"
+    },
+    {
+      "name": "param_shadow",
+      "value": "parameter shadowing an outer local renames correctly end-to-end vs Node (inner(x)=x+1, outer x preserved: 43)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-param-shadow"
+    },
+    {
+      "name": "scope_stack_no_leak",
+      "value": "For/ForIn conversion arms single-exit via closure wrap (pop always runs); TryCatch pops before early return \u2014 no scope leaks on ? paths",
+      "unit": "bool",
+      "source": "crates/tsn-syntax/src/lib.rs ForStatement/ForIn/TryStatement arms"
     }
   ],
   "perf": {

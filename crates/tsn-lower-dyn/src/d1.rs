@@ -3963,6 +3963,22 @@ mod tests {
     }
 
     #[test]
+    fn d0_tdz_order_pin() {
+        // `let x = x` in an inner block: Node throws ReferenceError
+        // (TDZ). Ours declares before init conversion, so the init
+        // reads the fresh (Void) slot and numeric use Errs in D0.
+        // Error-vs-value class matches; messages differ (recorded).
+        let src = "function f() { let x = 5; { let x = x + 1; } return x; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(
+            d0.call("f", &[]).is_err(),
+            "TDZ self-init must Err, not read outer x"
+        );
+    }
+
+    #[test]
     fn d1_jump_false_nan() {
         use tsn_cg::Backend as _;
         // Raw NaN conditions are falsy (JS): if/while on 0/0 never taken.

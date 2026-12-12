@@ -448,6 +448,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function outer() {\n  const fs = [];\n  const o = {a: 1, b: 2};\n  for (const k in o) {\n    function g() { return k; }\n    fs.push(g);\n  }\n  return fs[0]() + fs[1]();\n}\nconsole.log(outer());\n",
     ),
     (
+        "d0-param-shadow",
+        "function outer(x) {\n  function inner(x) { return x + 1; }\n  return inner(41) + x;\n}\nconsole.log(outer(1));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

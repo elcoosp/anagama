@@ -616,6 +616,11 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 .type_annotation
                 .as_ref()
                 .map(|a| convert_ty(ctx, &a.type_annotation));
+            // Declare BEFORE converting the initializer: a shadowed
+            // name in the init resolves to the new binding (TDZ slot,
+            // reads Void -> runtime error on numeric use, matching
+            // Node's ReferenceError class; no silent outer read).
+            let name = ctx.declare(&name);
             let init = match &d.init {
                 Some(e) => convert_expr(ctx, e)?,
                 None => {
@@ -623,7 +628,6 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     return None;
                 }
             };
-            let name = ctx.declare(&name);
             StmtKind::VarDecl { name, ty, init }
         }
         Statement::ReturnStatement(r) => {
@@ -647,59 +651,62 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         },
         Statement::ForStatement(forst) => {
             ctx.push_scope();
-            let init_s = match &forst.init {
-                Some(ForStatementInit::VariableDeclaration(v)) => {
-                    let d = v.declarations.first()?;
-                    let name = match &d.id {
-                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                        _ => return None,
-                    };
-                    let ty = d
-                        .type_annotation
-                        .as_ref()
-                        .map(|a| convert_ty(ctx, &a.type_annotation));
-                    let init_e = convert_expr(ctx, d.init.as_ref()?)?;
-                    let name = ctx.declare(&name);
-                    Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::VarDecl {
-                            name,
-                            ty,
-                            init: init_e,
-                        },
+            let r: Option<StmtKind> = (|| {
+                let init_s = match &forst.init {
+                    Some(ForStatementInit::VariableDeclaration(v)) => {
+                        let d = v.declarations.first()?;
+                        let name = match &d.id {
+                            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                            _ => return None,
+                        };
+                        let ty = d
+                            .type_annotation
+                            .as_ref()
+                            .map(|a| convert_ty(ctx, &a.type_annotation));
+                        let name = ctx.declare(&name);
+                        let init_e = convert_expr(ctx, d.init.as_ref()?)?;
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name,
+                                ty,
+                                init: init_e,
+                            },
+                        }
                     }
-                }
-                Some(other) => {
-                    ctx.err(format!("unsupported for-init {other:?}"));
-                    Stmt {
+                    Some(other) => {
+                        ctx.err(format!("unsupported for-init {other:?}"));
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Block(vec![]),
+                        }
+                    }
+                    None => Stmt {
                         id: ctx.id(),
                         kind: StmtKind::Block(vec![]),
-                    }
-                }
-                None => Stmt {
+                    },
+                };
+                let update_s = Stmt {
                     id: ctx.id(),
-                    kind: StmtKind::Block(vec![]),
-                },
-            };
-            let update_s = Stmt {
-                id: ctx.id(),
-                kind: StmtKind::ExprStmt(match &forst.update {
+                    kind: StmtKind::ExprStmt(match &forst.update {
+                        Some(e) => convert_expr(ctx, e)?,
+                        None => Expr::Num(0.0),
+                    }),
+                };
+                let cond_e = match &forst.test {
                     Some(e) => convert_expr(ctx, e)?,
-                    None => Expr::Num(0.0),
-                }),
-            };
-            let cond_e = match &forst.test {
-                Some(e) => convert_expr(ctx, e)?,
-                None => Expr::Bool(true),
-            };
-            let body_s = stmt_as_block(ctx, &forst.body);
+                    None => Expr::Bool(true),
+                };
+                let body_s = stmt_as_block(ctx, &forst.body);
+                Some(StmtKind::For {
+                    init: Box::new(init_s),
+                    cond: cond_e,
+                    update: Box::new(update_s),
+                    body: body_s,
+                })
+            })();
             ctx.pop_scope();
-            StmtKind::For {
-                init: Box::new(init_s),
-                cond: cond_e,
-                update: Box::new(update_s),
-                body: body_s,
-            }
+            r?
         }
         Statement::ForOfStatement(f) => {
             if f.r#await {
@@ -784,31 +791,34 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         }
         Statement::ForInStatement(f) => {
             ctx.push_scope();
-            let name = match &f.left {
-                ForStatementLeft::VariableDeclaration(v) => {
-                    let d = v.declarations.first()?;
-                    match &d.id {
-                        BindingPattern::BindingIdentifier(mi) => ctx.declare(&mi.name),
-                        _ => {
-                            ctx.err("unsupported for-in binding pattern");
-                            return None;
+            let r: Option<StmtKind> = (|| {
+                let name = match &f.left {
+                    ForStatementLeft::VariableDeclaration(v) => {
+                        let d = v.declarations.first()?;
+                        match &d.id {
+                            BindingPattern::BindingIdentifier(mi) => ctx.declare(&mi.name),
+                            _ => {
+                                ctx.err("unsupported for-in binding pattern");
+                                return None;
+                            }
                         }
                     }
-                }
-                ForStatementLeft::AssignmentTargetIdentifier(id) => ctx.resolve(&id.name),
-                _ => {
-                    ctx.err("unsupported for-in left");
-                    return None;
-                }
-            };
-            let coll_e = convert_expr(ctx, &f.right)?;
-            let body_s = stmt_as_block(ctx, &f.body);
+                    ForStatementLeft::AssignmentTargetIdentifier(id) => ctx.resolve(&id.name),
+                    _ => {
+                        ctx.err("unsupported for-in left");
+                        return None;
+                    }
+                };
+                let coll_e = convert_expr(ctx, &f.right)?;
+                let body_s = stmt_as_block(ctx, &f.body);
+                Some(StmtKind::ForIn {
+                    name,
+                    coll: Box::new(coll_e),
+                    body: body_s,
+                })
+            })();
             ctx.pop_scope();
-            StmtKind::ForIn {
-                name,
-                coll: Box::new(coll_e),
-                body: body_s,
-            }
+            r?
         }
         Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
         Statement::TryStatement(tr) => {
@@ -822,6 +832,7 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Some(BindingPattern::BindingIdentifier(id)) => Some(ctx.declare(&id.name)),
                     Some(_) => {
                         ctx.err("unsupported catch binding pattern");
+                        ctx.pop_scope();
                         return None;
                     }
                     None => None,
