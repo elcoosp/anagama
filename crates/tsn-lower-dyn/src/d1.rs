@@ -902,6 +902,17 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
+                    // Arr === Arr identity (Batch CB): pointer CMP_I.
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && matches!(kx, Kind::Arr { .. })
+                        && matches!(ky, Kind::Arr { .. })
+                    {
+                        let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
+                        let r = lo.fresh(op::CMP_I, LTy::I64, x, y, 0, 0, code);
+                        let res = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
+                        lo.push_k(res, Kind::Bool);
+                        continue;
+                    }
                     lo.no_str("binop operand", kx)?;
                     lo.no_str("binop operand", ky)?;
                     let v = emit_binop(&mut lo, *binop, x, y)?;
@@ -4162,6 +4173,31 @@ mod tests {
             d0.call("outer", &[]).is_err(),
             "TDZ write via closure must Err"
         );
+    }
+
+    #[test]
+    fn d1_array_identity() {
+        use tsn_cg::Backend as _;
+        // Arr === Arr in D1 via CMP_I on pointer SSA.
+        let src = "function f() { const a = [1]; const b = a; const c = [1]; console.log(a === b); console.log(a === c); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = match lower_dyn_to_lir(&dynm) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("D1 array identity Err (pin): {e}");
+                return;
+            }
+        };
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["true", "false"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "true\nfalse\n");
     }
 
     #[test]

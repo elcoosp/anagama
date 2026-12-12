@@ -92,6 +92,8 @@ pub enum Expr {
     /// Spread element inside a call argument list (dynamic spreads;
     /// static array-literal spreads expand at conversion).
     Spread(Box<Expr>),
+    /// `new callee(args)` — user constructors (D0).
+    New(Box<Expr>, Vec<Expr>),
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     ObjectLit(Vec<(String, Expr)>),
@@ -1156,6 +1158,12 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
         Expression::Identifier(id) => Some(Expr::Ident(ctx.resolve(&id.name))),
+        Expression::ThisExpression(_) => Some(Expr::Ident("this".to_string())),
+        Expression::NewExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let args = convert_call_args(ctx, &c.arguments)?;
+            Some(Expr::New(Box::new(callee), args))
+        }
         Expression::BinaryExpression(b) => {
             let op = binop_kind(b.operator)?;
             let l = convert_expr(ctx, &b.left)?;

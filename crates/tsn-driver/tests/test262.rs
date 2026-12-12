@@ -603,6 +603,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "function make() {\n  function g() { return 1; }\n  return g;\n}\nconst a = make();\nconst b = make();\nconsole.log(a === a);\nconsole.log(a === b);\nconsole.log(a !== b);\n",
     ),
     (
+        "d0-constructor-new",
+        "function Point(x, y) { this.x = x; this.y = y; }\nconst p = new Point(3, 4);\nconsole.log(p.x + p.y);\nconsole.log(p.x * p.y);\nfunction Counter() { this.n = 0; }\nconst c = new Counter();\nc.n = c.n + 5;\nconsole.log(c.n);\n",
+    ),
+    (
+        "d0-array-includes",
+        "const a = [1, 0 / 0, 3];\nconsole.log(a.includes(0 / 0));\nconsole.log(a.includes(3));\nconsole.log(a.includes(9));\nconsole.log(a.indexOf(0 / 0));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

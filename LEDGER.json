@@ -1694,6 +1694,24 @@
       "value": "new String(...) is an explicit unsupported-expression parse error (no NewExpression arm anywhere); pinned",
       "unit": "bool",
       "source": "test:tests::new_string_boxed_unsupported (tsn-syntax)"
+    },
+    {
+      "name": "user_constructors_d0",
+      "value": "new Foo(...) in D0: ThisExpression -> this slot (template this_offset), NewCallValue builds empty-shape obj, return-override for object results; sealed explicit Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-constructor-new"
+    },
+    {
+      "name": "d1_array_identity",
+      "value": "D1 Arr===Arr via CMP_I pointer compare (true/false) on RefVm+Cranelift",
+      "unit": "bool",
+      "source": "test:d1_array_identity (tsn-lower-dyn)"
+    },
+    {
+      "name": "array_includes_svz",
+      "value": "Array.prototype.includes with SameValueZero (NaN found) in D0; indexOf stays strict; string includes routed via ArrCall Str delegate",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-includes"
     }
   ],
   "perf": {

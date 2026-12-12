@@ -52,6 +52,10 @@ pub enum ByteInst {
     CallValueSpread {
         counts: Vec<u32>,
     },
+    /// `new fv(args)`: stack = fv, args..., obj (ObjectNew on top).
+    NewCallValue {
+        argc: u32,
+    },
     /// console.log with spreads (same stack layout as CallSpread).
     PrintSpread {
         counts: Vec<u32>,
@@ -161,6 +165,9 @@ pub struct DynFn {
     pub cell_locals: Vec<bool>,
     /// Index of the rest parameter in locals, if any.
     pub rest_index: Option<usize>,
+    /// 1 when locals[0] is the implicit `this` slot (constructor
+    /// templates whose body references `this`); params includes it.
+    pub this_offset: usize,
     pub code: Vec<ByteInst>,
 }
 
@@ -274,10 +281,16 @@ impl Lower {
     /// if the slot is still undefined, evaluate and store. A default
     /// referencing itself or a later param is a TDZ error (Node
     /// ReferenceError): emit TdzThrow on that path instead.
-    fn emit_defaults(&mut self, defaults: &[Option<Expr>], param_names: &[String]) {
+    fn emit_defaults(
+        &mut self,
+        defaults: &[Option<Expr>],
+        param_names: &[String],
+        this_offset: usize,
+    ) {
         for (i, d) in defaults.iter().enumerate() {
             if let Some(e) = d {
-                self.emit(ByteInst::LoadLocal(i as u32));
+                let li = (i + this_offset) as u32;
+                self.emit(ByteInst::LoadLocal(li));
                 let jf = self.emit(ByteInst::JumpIfUndefined(u32::MAX));
                 let j = self.emit(ByteInst::Jump(u32::MAX));
                 let def_start = self.code.len() as u32;
@@ -298,10 +311,11 @@ impl Lower {
                     self.emit(ByteInst::TdzThrow);
                 } else {
                     self.expr(e);
-                    self.emit(ByteInst::StoreLocal(i as u32));
+                    self.emit(ByteInst::StoreLocal(li));
                 }
                 let end = self.code.len() as u32;
                 self.code[j] = ByteInst::Jump(end);
+                let _ = li;
             }
         }
     }
@@ -313,11 +327,23 @@ impl Lower {
         defaults: &[Option<Expr>],
         self_name: Option<&str>,
     ) -> Vec<String> {
-        let captures = fn_free_vars(body, params, defaults, &self.fn_index);
+        let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
         let _ = self_name;
+        let has_this = captures.iter().any(|c| c == "this");
+        if has_this {
+            captures.retain(|c| c != "this");
+        }
+        let this_offset = if has_this { 1 } else { 0 };
+        let tmpl_params: Vec<String> = if has_this {
+            let mut v = vec!["this".to_string()];
+            v.extend(params.iter().cloned());
+            v
+        } else {
+            params.to_vec()
+        };
         let template_idx = self.next_template.get();
         self.next_template.set(template_idx + 1);
-        let mut sub_locals: Vec<String> = params.to_vec();
+        let mut sub_locals: Vec<String> = tmpl_params.clone();
         sub_locals.extend(captures.iter().cloned());
         Lower::collect_locals(body, &mut sub_locals);
         // Template cell locals: names captured by closures nested in
@@ -347,7 +373,7 @@ impl Lower {
             errors: Vec::new(),
             try_depth: 0,
         };
-        sub.emit_defaults(defaults, params);
+        sub.emit_defaults(defaults, params, this_offset);
         sub.stmts(body);
         sub.emit(ByteInst::ConstVoid);
         sub.emit(ByteInst::Return);
@@ -355,14 +381,15 @@ impl Lower {
         self.errors.extend(sub.errors.iter().cloned());
         let tmpl = DynFn {
             name: format!("__closure_{template_idx}"),
-            params: params.to_vec(),
+            params: tmpl_params.clone(),
             locals: sub.locals.clone(),
             cell_locals: sub
                 .locals
                 .iter()
                 .map(|n| sub.cell_names.contains(n))
                 .collect(),
-            rest_index: rest,
+            rest_index: rest.map(|r| r + this_offset),
+            this_offset,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -702,6 +729,31 @@ impl Lower {
                         });
                     }
                 }
+            }
+            Expr::New(callee, args) => {
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.errors
+                        .push("D0: spread in new expressions unsupported".into());
+                    self.emit(ByteInst::ConstVoid);
+                    return;
+                }
+                self.expr(callee);
+                for a in args {
+                    self.expr(a);
+                }
+                let empty_idx = match self.shapes.iter().position(|s| s.is_empty()) {
+                    Some(i) => i,
+                    None => {
+                        self.shapes.push(Vec::new());
+                        self.shapes.len() - 1
+                    }
+                };
+                self.emit(ByteInst::ObjectNew {
+                    shape: empty_idx as u32,
+                });
+                self.emit(ByteInst::NewCallValue {
+                    argc: args.len() as u32,
+                });
             }
             Expr::Member(obj, field) => {
                 self.expr(obj);
@@ -1231,7 +1283,18 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                          body: &[Stmt],
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
-        let mut locals: Vec<String> = params.clone();
+        let has_this = fn_free_vars(body, &params, &defaults, fn_index)
+            .iter()
+            .any(|c| c == "this");
+        let this_offset = if has_this { 1 } else { 0 };
+        let tmpl_params: Vec<String> = if has_this {
+            let mut v = vec!["this".to_string()];
+            v.extend(params.iter().cloned());
+            v
+        } else {
+            params.clone()
+        };
+        let mut locals: Vec<String> = tmpl_params.clone();
         Lower::collect_locals(body, &mut locals);
         let cell_names = captured_names(body, fn_index);
         let declared: Vec<String> = locals
@@ -1254,7 +1317,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             errors: Vec::new(),
             try_depth: 0,
         };
-        lo.emit_defaults(&defaults, &params.clone());
+        lo.emit_defaults(&defaults, &params, this_offset);
         lo.stmts(body);
         all_shapes = lo.shapes.clone();
         errors.extend(lo.errors.iter().cloned());
@@ -1262,8 +1325,9 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         lo.emit(ByteInst::Return);
         DynFn {
             name: name.to_string(),
-            params: params.clone(),
-            rest_index,
+            params: tmpl_params,
+            rest_index: rest_index.map(|r| r + this_offset),
+            this_offset,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -1376,6 +1440,12 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(c, bound, free, fn_index);
             }
             Expr::Spread(e) => walk_expr(e, bound, free, fn_index),
+            Expr::New(c, args) => {
+                walk_expr(c, bound, free, fn_index);
+                for a in args {
+                    walk_expr(a, bound, free, fn_index);
+                }
+            }
             Expr::FnExpr {
                 params,
                 body,
@@ -1515,6 +1585,12 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
     fn walk_expr(e: &Expr, acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
+            Expr::New(c, args) => {
+                walk_expr(c, acc, fn_index);
+                for a in args {
+                    walk_expr(a, acc, fn_index);
+                }
+            }
             Expr::FnExpr {
                 params,
                 body,
@@ -1741,6 +1817,17 @@ fn arr_method_value(
                 Some(i) => i as f64,
                 None => -1.0,
             }))
+        }
+        "includes" => {
+            if args.len() != 1 {
+                return Err("D0 array includes bad arity".into());
+            }
+            // SameValueZero: NaN matches NaN (unlike indexOf).
+            let found = a.borrow().iter().any(|v| {
+                matches!((v, &args[0]), (Value::Num(x), Value::Num(y)) if x.is_nan() && y.is_nan())
+                    || dyn_eq(v, &args[0])
+            });
+            Ok(Value::Bool(found))
         }
         "concat" => {
             let mut out: Vec<Value> = a.borrow().clone();
@@ -2128,12 +2215,14 @@ impl<'m> DynVm<'m> {
         {
             locals[pos] = Value::Arr(Rc::new(RefCell::new(argv.to_vec())));
         }
-        // Rest parameter: trailing argv as an array.
+        // Rest parameter: trailing argv as an array (rest_index is
+        // a locals index; argv excludes any `this` slot).
         if let Some(ri) = f.rest_index
             && ri < locals.len()
         {
-            let tail: Vec<Value> = if ri < argv.len() {
-                argv[ri..].to_vec()
+            let ai = ri.saturating_sub(f.this_offset);
+            let tail: Vec<Value> = if ai < argv.len() {
+                argv[ai..].to_vec()
             } else {
                 Vec::new()
             };
@@ -2487,6 +2576,59 @@ impl<'m> DynVm<'m> {
                         Err(e) => return Err(e),
                     }
                 }
+                ByteInst::NewCallValue { argc } => {
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 new on non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    if tmpl.this_offset == 1 && !locals2.is_empty() {
+                        locals2[0] = obj.clone();
+                    }
+                    let ncopy = argv
+                        .len()
+                        .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                    for i in 0..ncopy {
+                        locals2[tmpl.this_offset + i] = argv[i].clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > 4096 {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => {
+                            let is_obj = matches!(
+                                v,
+                                Value::Obj { .. }
+                                    | Value::ObjRt { .. }
+                                    | Value::Arr(_)
+                                    | Value::Fn(_)
+                            );
+                            stack.push(if is_obj { v } else { obj });
+                        }
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
                 ByteInst::CallValueSpread { counts } => {
                     let argv = expand_spread_counts(&mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
@@ -2733,6 +2875,9 @@ impl<'m> DynVm<'m> {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
+                        Value::Arr(a) if method == "includes" || method == "indexOf" => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
+                        }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
                                 self, stack, method, argv, shape, fields, handlers, pc
@@ -2751,6 +2896,9 @@ impl<'m> DynVm<'m> {
                     match &recv {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
+                        }
+                        Value::Arr(a) if method == "includes" || method == "indexOf" => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
@@ -2774,6 +2922,9 @@ impl<'m> DynVm<'m> {
                     match &recv {
                         Value::Arr(a) => {
                             stack.push(arr_method_value(a, &method, &argv)?);
+                        }
+                        Value::Str(s) if method == "includes" => {
+                            stack.push(str_method_value(s, &method, &argv)?);
                         }
                         Value::Str(s) if method == "indexOf" => {
                             if argv.len() != 1 {
@@ -2930,6 +3081,7 @@ mod tests {
                 locals: vec![],
                 cell_locals: vec![],
                 rest_index: None,
+                this_offset: 0,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -2946,6 +3098,7 @@ mod tests {
                 locals: vec!["x".into()],
                 cell_locals: vec![],
                 rest_index: None,
+                this_offset: 0,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -2967,6 +3120,7 @@ mod tests {
                 locals: vec!["x".into()],
                 cell_locals: vec![],
                 rest_index: None,
+                this_offset: 0,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

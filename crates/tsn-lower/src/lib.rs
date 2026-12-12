@@ -328,6 +328,7 @@ impl<'a> FnLower<'a> {
             }
             Expr::Ternary(_, a, _) => self.infer(env, a),
             Expr::Spread(_) => Ty::Any,
+            Expr::New(_, _) => Ty::Any,
             Expr::FnExpr { .. } => Ty::Any,
         }
     }
@@ -376,6 +377,7 @@ impl<'a> FnLower<'a> {
             Expr::Spread(_) => {
                 Err("spread expressions unsupported in sealed tier (D0 only)".into())
             }
+            Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
             Expr::FnExpr { .. } => {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
             }
