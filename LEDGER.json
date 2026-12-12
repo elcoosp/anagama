@@ -980,6 +980,24 @@
       "value": "ArrIdx as left && operand (PhiBool merge at loop head) verified all backends",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_left"
+    },
+    {
+      "name": "d1_phibool_through_local",
+      "value": "PhiBool persists through locals via stable flag/elem pairs (loop-carried merged conditions verified all backends)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phibool_through_local"
+    },
+    {
+      "name": "d1_temp_usage_measured",
+      "value": "Temp usage by program: fib 0/1024, &&-while 1/1024, chained gets 10/1024, nested print 0/1024",
+      "unit": "slots",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
+    },
+    {
+      "name": "d1_str_arg_pins",
+      "value": "Plain Str and IdxStr call arguments are explicit Errs in D1 (f64-only params)",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_checked_get_call_bridge (pins)"
     }
   ],
   "perf": {

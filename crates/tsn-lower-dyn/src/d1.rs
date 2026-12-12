@@ -476,7 +476,13 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     })
 }
 
-fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
+pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
+    Ok(lower_fn_report(_module, f)?.0)
+}
+
+/// Lowering with temp-slot usage reporting (Batch AN row 3): returns the
+/// module and the max temp slots consumed (of TEMP_RESERVE).
+pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     // leaders: 0, jump targets, instructions after terminators
     let mut leaders: Vec<usize> = vec![0];
     for (i, inst) in f.code.iter().enumerate() {
@@ -584,15 +590,15 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::LoadLocal(i) => {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
-                    if k == Kind::ArrIdx {
-                        // Reconstruct an ArrIdx handle from the stored pair.
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                        // Reconstruct an ArrIdx/PhiBool handle from the stored pair.
                         let pair = *lo
                             .local_idx_pairs
                             .get(i)
                             .ok_or("D1 internal: ArrIdx local without pair")?;
                         let dummy = lo.alloc();
                         lo.idx_results.insert(dummy, pair);
-                        lo.push_k(dummy, Kind::ArrIdx);
+                        lo.push_k(dummy, k);
                         continue;
                     }
                     let ty = if matches!(k, Kind::Str | Kind::IdxStr | Kind::Arr { .. }) {
@@ -612,13 +618,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::StoreLocal(i) => {
                     let (v, k) = lo.pop_k()?;
-                    if k == Kind::PhiBool {
-                        return Err(format!(
-                            "D1 v0: merged && condition (PhiBool) may only feed a branch, not be stored, in {}",
-                            f.name
-                        ));
-                    }
-                    if k == Kind::ArrIdx {
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
                         // Persist the checked-get pair into fresh temp
                         // slots (snapshot semantics, like a JS value copy).
                         let (flag_slot, elem_slot, ek) = *lo
@@ -642,7 +642,7 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             },
                         );
                         lo.store_local(ne, elem);
-                        lo.local_kinds.insert(*i, Kind::ArrIdx);
+                        lo.local_kinds.insert(*i, k);
                         lo.local_idx_pairs.insert(*i, (nf, ne, ek));
                     } else {
                         lo.local_kinds.insert(*i, k);
@@ -1610,16 +1610,20 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
             }
         }
     }
-    Ok(LirFunction {
-        name: f.name.clone(),
-        params: vec![LTy::F64; f.params.len()],
-        ret: LTy::F64,
-        blocks: lo.blocks,
-        consts: lo.consts,
-        strings: lo.strings,
-        arg_pool: lo.pool,
-        value_count: lo.next_id,
-    })
+    let used = lo.tmp_used;
+    Ok((
+        LirFunction {
+            name: f.name.clone(),
+            params: vec![LTy::F64; f.params.len()],
+            ret: LTy::F64,
+            blocks: lo.blocks,
+            consts: lo.consts,
+            strings: lo.strings,
+            arg_pool: lo.pool,
+            value_count: lo.next_id,
+        },
+        used,
+    ))
 }
 
 fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, String> {
@@ -2267,6 +2271,16 @@ mod tests {
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
+        // Plain Str and IdxStr call arguments: explicit Errs (params are
+        // f64-only in D1).
+        for src in [
+            "function g(x) { return x; }\nfunction f() { return g(\"hi\"); }\n",
+            "function g(x) { return x; }\nfunction f() { const s = \"hi\"; return g(s[0]); }\n",
+        ] {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            assert!(lower_dyn_to_lir(&dynm).is_err(), "{src}");
+        }
     }
 
     #[test]
@@ -2861,7 +2875,9 @@ mod tests {
             "function f() { const a = [[10, 20]]; let i = 0; let b = i < 1 && a[i][1]; return i; }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        // Storing PhiBool now works via pair-backed locals (Batch AN);
+        // execution covered by d1_phibool_through_local below.
+        assert!(lower_dyn_to_lir(&dynm).is_ok());
     }
 
     #[test]
@@ -3050,6 +3066,69 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
+    }
+
+    #[test]
+    fn d1_phibool_through_local() {
+        use tsn_cg::Backend as _;
+        // PhiBool persisted through a local (pair-backed): stored merged
+        // condition drives later branches incl. loop-carried re-stores.
+        let src = "function f() { const a = [[10, 20], [0, 30]]; let i = 0; let b = i < 1 && a[i][1]; if (b) { console.log(\"yes\"); } while (b) { console.log(a[i][1]); i = i + 1; b = i < 2 && a[i][1]; } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["yes", "20", "30"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\n20\n30\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "yes\n20\n30\n");
+    }
+
+    #[test]
+    fn d1_temp_usage_report() {
+        // Reserve accounting (Batch AN): report temp consumption for
+        // representative programs; all must fit TEMP_RESERVE (1024).
+        let progs: &[(&str, &str)] = &[
+            (
+                "fib",
+                "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\n",
+            ),
+            (
+                "while_and",
+                "function f() { let i = 0; while (i < 2 && i >= 0) { i = i + 1; } return i; }\n",
+            ),
+            (
+                "chained",
+                "function f() { const a = [[[1, 2], [3, 4]], [[5]]]; console.log(a[0][1][0]); console.log(a[9][0]); }\n",
+            ),
+            (
+                "nested_print",
+                "function f() { const a = [[[[1, 2]]]]; console.log(a); }\n",
+            ),
+        ];
+        for (name, src) in progs {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            for f in &dynm.functions {
+                let (_m, used) = lower_fn_report(&dynm, f).unwrap();
+                eprintln!("temp usage {name}/{}: {used}/{TEMP_RESERVE}", f.name);
+                assert!(used <= TEMP_RESERVE, "{name} over reserve: {used}");
+            }
+        }
     }
 
     #[test]

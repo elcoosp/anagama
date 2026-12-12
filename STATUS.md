@@ -963,17 +963,33 @@ toolchain here), self-host gate.
     ArrIdx+Bool via PhiBool widening at the loop-head join; verified
     on all backends (10/20 output).
 
+## Batch AN rows landed this session
+
+111. **PhiBool through locals**: merged && conditions persist through
+    locals via stable flag/elem pairs (same machinery as ArrIdx
+    locals, kind preserved). Loop-carried PhiBool re-stores verified
+    (yes/20/30 sequence on all backends). Printing/storing semantics
+    unchanged otherwise (print of PhiBool still Err).
+112. **Str/IdxStr call arguments pinned Err**: plain strings and char
+    results as call arguments are explicit lowering Errs (D1 params
+    are f64-only; materialize bridge is numeric-elem only).
+113. **Temp-reserve accounting**: lower_fn_report exposes per-function
+    temp usage; measured fib=0, &&-while=1, chained gets=10,
+    nested print=0 of 1024 — the reserve is not a practical limit
+    for current program shapes (slot reuse remains deferred per
+    Batch AK NO-GO; the exhaustion Err stands as the guard).
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **PhiBool through locals**: `let b = x && a[i]` stored then used
-   in a later condition — PhiBool store is Err today; evaluate a
-   pair-backed PhiBool local (like ArrIdx pairs) with tests.
-2. **IdxStr at call bridge**: stored char results as call arguments
-   (plain Str SSA already passes as Ptr? — D1 call args are f64;
-   verify Str args Err uniformly and record).
-3. **Reserve accounting v2**: count actual temp usage per test-suite
-   programs and either implement slot reuse for dead phi pairs or
-   record the 1024 budget against measured maxima.
+1. **PhiBool at BinOpEq**: `b === true` where b is a stored PhiBool —
+   compare via flag/elem (true iff flag=1 AND elem!=0) or record why
+   condition-only values stay out of comparisons.
+2. **IdxStr through phi merges**: ternary of two char gets merging
+   via Pair-style slots (provenance pair per pred) — evaluate with
+   the charat_sites slot machinery from Batch AM.
+3. **D1 && with ArrIdx right operand in if**: `if (x && a[i])` where
+   left is Bool — merge kinds Bool+ArrIdx already widen; add the
+   differential case (if-form of the loop-head test).
 
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -1000,6 +1016,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
 
 ## Handoff log
+
+- 2026-12-12 Batch AN landed (continuation "until everything implemented"):
+  PhiBool persists through locals via stable pairs (loop-carried merged
+  conditions); Str/IdxStr call args pinned Err; temp-reserve usage
+  measured (max 10/1024 on representative programs).
 
 - 2026-12-12 Batch AM landed (continuation "until everything implemented"):
   IdxStr provenance flows through per-local slots (loop-carried char
