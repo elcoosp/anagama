@@ -953,6 +953,64 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                     };
                     lo.push_k(v, rk);
                 }
+                ByteInst::ObjectIs => {
+                    let (b, kb) = lo.pop_k()?;
+                    let (a, ka) = lo.pop_k()?;
+                    // SameValue by kind pairs (Batch CV).
+                    let res = if ka == Kind::Num && kb == Kind::Num {
+                        // eq && (!both_zero || signs equal) || both NaN.
+                        let eq = lo.fresh(op::CMP_F, LTy::I64, a, b, 0, 0, 0);
+                        let nan_a = lo.fresh(op::CMP_F, LTy::I64, a, a, 0, 0, 1);
+                        let nan_b = lo.fresh(op::CMP_F, LTy::I64, b, b, 0, 0, 1);
+                        let both_nan = lo.fresh(op::AND_I, LTy::I64, nan_a, nan_b, 0, 0, 0);
+                        let z = lo.const_f(0.0);
+                        let za = lo.fresh(op::CMP_F, LTy::I64, a, z, 0, 0, 0);
+                        let zb = lo.fresh(op::CMP_F, LTy::I64, b, z, 0, 0, 0);
+                        let both_zero = lo.fresh(op::AND_I, LTy::I64, za, zb, 0, 0, 0);
+                        let one_f = lo.const_f(1.0);
+                        let inv_a = lo.fresh(op::DIV_F, LTy::F64, one_f, a, 0, 0, 0);
+                        let inv_b = lo.fresh(op::DIV_F, LTy::F64, one_f, b, 0, 0, 0);
+                        let neg_a = lo.fresh(op::CMP_F, LTy::I64, inv_a, z, 0, 0, 2);
+                        let neg_b = lo.fresh(op::CMP_F, LTy::I64, inv_b, z, 0, 0, 2);
+                        let sign_xor = lo.fresh(op::XOR_I, LTy::I64, neg_a, neg_b, 0, 0, 0);
+                        // icmp results are i8 on Clif: compare via f64.
+                        let sx_f = lo.fresh(op::TO_NUM_I, LTy::F64, sign_xor, 0, 0, 0, 0);
+                        let bz_f = lo.fresh(op::TO_NUM_I, LTy::F64, both_zero, 0, 0, 0, 0);
+                        let sign_same = lo.fresh(op::CMP_F, LTy::I64, sx_f, z, 0, 0, 0);
+                        let not_bz = lo.fresh(op::CMP_F, LTy::I64, bz_f, z, 0, 0, 0);
+                        let zero_ok = lo.fresh(op::OR_I, LTy::I64, sign_same, not_bz, 0, 0, 0);
+                        let eq_part = lo.fresh(op::AND_I, LTy::I64, eq, zero_ok, 0, 0, 0);
+                        lo.fresh(op::OR_I, LTy::I64, eq_part, both_nan, 0, 0, 0)
+                    } else if ka == Kind::Null && kb == Kind::Null {
+                        lo.const_i(1)
+                    } else if ka == Kind::Void && kb == Kind::Void {
+                        lo.const_i(1)
+                    } else if matches!(ka, Kind::Null | Kind::Void)
+                        || matches!(kb, Kind::Null | Kind::Void)
+                    {
+                        lo.const_i(0)
+                    } else if matches!(ka, Kind::Str | Kind::IdxStr)
+                        && matches!(kb, Kind::Str | Kind::IdxStr)
+                    {
+                        lo.fresh(op::STR_EQ, LTy::I64, a, b, 0, 0, 0)
+                    } else if matches!(ka, Kind::Arr { .. }) && matches!(kb, Kind::Arr { .. }) {
+                        lo.fresh(op::CMP_I, LTy::I64, a, b, 0, 0, 0)
+                    } else if ka == Kind::Bool && kb == Kind::Bool {
+                        lo.fresh(op::CMP_F, LTy::I64, a, b, 0, 0, 0)
+                    } else if !matches!(ka, Kind::ArrIdx | Kind::PhiBool)
+                        && !matches!(kb, Kind::ArrIdx | Kind::PhiBool)
+                    {
+                        // Different concrete categories are never SameValue.
+                        lo.const_i(0)
+                    } else {
+                        return Err(format!(
+                            "D1 v0: Object.is on kinds {ka:?}/{kb:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    let r = lo.fresh(op::TO_NUM_I, LTy::F64, res, 0, 0, 0, 0);
+                    lo.push_k(r, Kind::Bool);
+                }
                 ByteInst::Typeof => {
                     let (v, k) = lo.pop_k()?;
                     if k == Kind::ArrIdx {
@@ -4547,6 +4605,33 @@ mod tests {
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_object_is() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { console.log(Object.is(0 / 0, 0 / 0)); console.log(Object.is(0, -0)); console.log(Object.is(0, 0)); console.log(Object.is(\"a\", \"a\")); console.log(Object.is(null, undefined)); console.log(Object.is(1, \"1\")); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(
+            d0.output,
+            vec!["true", "false", "true", "true", "false", "false"]
+        );
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "true\nfalse\ntrue\ntrue\nfalse\nfalse\n"
+        );
     }
 
     #[test]

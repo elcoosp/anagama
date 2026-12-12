@@ -194,6 +194,21 @@ fn sealed_union_null_err() {
 }
 
 #[test]
+fn sealed_mixed_union_typeof_err() {
+    // Mixed unions have no static typeof (no runtime tags yet):
+    // explicit sealed Err, never a wrong fold (Batch CV).
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type U = number | {x: number};\nexport function f(v: U): number { return typeof v === \"number\" ? 1 : 0; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "sealed mixed-union typeof must Err");
+    let r = compile_source(
+        "export function f(): number { return Object.is(1, 1) ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed Object.is must Err (no intrinsic yet)");
+}
+
+#[test]
 fn sealed_null_err_and_logical_stmt() {
     // Sealed null literal now compiles (TIR Null, Batch CR);
     // logical assignment expressions Err (stmt form desugars).

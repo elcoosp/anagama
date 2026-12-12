@@ -2030,6 +2030,18 @@
       "value": "sealed typeof folds homogeneous Obj/Arr/Null unions to object; Named null/undefined resolve to Ty::Null/Ty::Void (34 typed CASES)",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs typeof-union-obj-typed"
+    },
+    {
+      "name": "d1_object_is",
+      "value": "D1 Object.is SameValue by kind pairs (numeric NaN/sign logic, StrEq, Arr CMP_I, Null/Void folds, cross-category false) on RefVm+Cranelift",
+      "unit": "bool",
+      "source": "test:d1_object_is (tsn-lower-dyn)"
+    },
+    {
+      "name": "sealed_mixed_union_pins",
+      "value": "sealed mixed-union typeof and Object.is are explicit compile Errs (no tags/intrinsic yet) \u2014 pinned",
+      "unit": "bool",
+      "source": "test:sealed_mixed_union_typeof_err (test262)"
     }
   ],
   "perf": {
