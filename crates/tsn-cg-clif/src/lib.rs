@@ -64,6 +64,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ),
     ("tsn_rem_f", &[LTy::F64, LTy::F64], LTy::F64),
     ("tsn_pow_f", &[LTy::F64, LTy::F64], LTy::F64),
+    ("tsn_typeof_arridx", &[LTy::I64, LTy::I64], LTy::Ptr),
     ("tsn_math_abs", &[LTy::F64], LTy::F64),
     ("tsn_now_ms", &[], LTy::I64),
     ("tsn_random_f64", &[], LTy::F64),
@@ -111,6 +112,7 @@ fn host_ptr(name: &str) -> usize {
         "tsn_json_parse_shape" => tsn_json_parse_shape as *const () as usize,
         "tsn_rem_f" => host::tsn_rem_f as *const () as usize,
         "tsn_pow_f" => host::tsn_pow_f as *const () as usize,
+        "tsn_typeof_arridx" => host::tsn_typeof_arridx as *const () as usize,
         "tsn_json_decode_into" => host::tsn_json_decode_into as *const () as usize,
         "tsn_math_abs" => host::tsn_math_abs as *const () as usize,
         "tsn_now_ms" => host::tsn_now_ms as *const () as usize,
@@ -367,6 +369,11 @@ fn emit_inst<M: ClifModule>(
             let r = host_call!("tsn_rem_f", &[va.unwrap(), vb.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, cranelift_codegen::ir::types::F64);
+        }
+        op::TYPEOF_ARRIDX => {
+            let r = host_call!("tsn_typeof_arridx", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
         }
         op::POW_F => {
             let r = host_call!("tsn_pow_f", &[va.unwrap(), vb.unwrap()]);

@@ -85,6 +85,8 @@ pub mod op {
     pub const BOOL_TO_STR: u8 = 83;
     /// f64 pow (host/libm on CG tiers).
     pub const POW_F: u8 = 84;
+    /// typeof of a checked-get result: a=flag, b=elem-kind code -> Str ptr.
+    pub const TYPEOF_ARRIDX: u8 = 85;
     pub const CALL: u8 = 80;
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
@@ -1584,6 +1586,22 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(n.to_string()));
                 set(vals, inst, id);
             }
+            op::TYPEOF_ARRIDX => {
+                let flag = get(vals, inst.a);
+                let code = get(vals, inst.b);
+                let s = if flag == 0 {
+                    "undefined"
+                } else {
+                    match code {
+                        0 => "number",
+                        1 => "boolean",
+                        2 => "string",
+                        _ => "object",
+                    }
+                };
+                let id = self.alloc(HeapObj::Str(s.to_string()));
+                set(vals, inst, id);
+            }
             op::BOOL_TO_STR => {
                 let n = get(vals, inst.a);
                 let id = self.alloc(HeapObj::Str(
@@ -1877,6 +1895,7 @@ mod tests {
             ("DIV_F", op::DIV_F),
             ("REM_F", op::REM_F),
             ("POW_F", op::POW_F),
+            ("TYPEOF_ARRIDX", op::TYPEOF_ARRIDX),
             ("CMP_F", op::CMP_F),
             ("CMP_I", op::CMP_I),
             ("ADD_I", op::ADD_I),
@@ -1926,7 +1945,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 57, "op const added/removed: update this list");
+        assert_eq!(all.len(), 58, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

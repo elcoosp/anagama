@@ -255,6 +255,7 @@ impl<'m> Emitter<'m> {
                         }
                         op::REM_F => needed.push("tsn_rem_f".into()),
                         op::POW_F => needed.push("tsn_pow_f".into()),
+                        op::TYPEOF_ARRIDX => needed.push("tsn_typeof_arridx".into()),
                         op::STR_CONCAT => needed.push("tsn_str_concat".into()),
                         op::STR_EQ => needed.push("tsn_str_eq".into()),
                         op::STR_CHAR_AT => needed.push("tsn_str_char_at".into()),
@@ -315,6 +316,7 @@ impl<'m> Emitter<'m> {
                 "tsn_read_file" => (vec![ValType::I32], vec![ValType::I32]),
                 "tsn_rem_f" => (vec![ValType::F64, ValType::F64], vec![ValType::F64]),
                 "tsn_pow_f" => (vec![ValType::F64, ValType::F64], vec![ValType::F64]),
+                "tsn_typeof_arridx" => (vec![ValType::I64, ValType::I64], vec![ValType::I32]),
                 "tsn_str_concat" | "tsn_str_eq" => {
                     (vec![ValType::I32, ValType::I32], vec![ValType::I32])
                 }
@@ -1011,6 +1013,15 @@ impl<'m> Emitter<'m> {
                 ]);
                 set_dst!();
             }
+            op::TYPEOF_ARRIDX => {
+                insts.extend([
+                    get!(inst.a),
+                    get!(inst.b),
+                    Instruction::Call(self.import_map["tsn_typeof_arridx"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
             op::POW_F => {
                 insts.extend([
                     get!(inst.a),
@@ -1305,6 +1316,27 @@ mod wasm_tests {
                         .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a.powf(b))
                         .unwrap();
                 }
+                "tsn_typeof_arridx" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |flag: i64, code: i64| -> i32 {
+                            let s = if flag == 0 {
+                                "undefined"
+                            } else {
+                                match code {
+                                    0 => "number",
+                                    1 => "boolean",
+                                    2 => "string",
+                                    _ => "object",
+                                }
+                            };
+                            // stub harness: return a dangling-free constant
+                            // (tests using typeof-arridx go through the
+                            // driver harness writer instead)
+                            let _ = s;
+                            0
+                        })
+                        .unwrap();
+                }
                 n if n.starts_with("tsn_math_") => {
                     let kind = tsn_std::IntrinsicKind::from_code(
                         [
@@ -1528,6 +1560,27 @@ mod wasm_e2e_tests {
                 "tsn_pow_f" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a.powf(b))
+                        .unwrap();
+                }
+                "tsn_typeof_arridx" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |flag: i64, code: i64| -> i32 {
+                            let s = if flag == 0 {
+                                "undefined"
+                            } else {
+                                match code {
+                                    0 => "number",
+                                    1 => "boolean",
+                                    2 => "string",
+                                    _ => "object",
+                                }
+                            };
+                            // stub harness: return a dangling-free constant
+                            // (tests using typeof-arridx go through the
+                            // driver harness writer instead)
+                            let _ = s;
+                            0
+                        })
                         .unwrap();
                 }
                 n if n.starts_with("tsn_math_") => {
@@ -1760,6 +1813,27 @@ mod wasm_witness_tests {
                 "tsn_pow_f" => {
                     linker
                         .func_wrap("tsn", name.as_str(), |a: f64, b: f64| a.powf(b))
+                        .unwrap();
+                }
+                "tsn_typeof_arridx" => {
+                    linker
+                        .func_wrap("tsn", name.as_str(), |flag: i64, code: i64| -> i32 {
+                            let s = if flag == 0 {
+                                "undefined"
+                            } else {
+                                match code {
+                                    0 => "number",
+                                    1 => "boolean",
+                                    2 => "string",
+                                    _ => "object",
+                                }
+                            };
+                            // stub harness: return a dangling-free constant
+                            // (tests using typeof-arridx go through the
+                            // driver harness writer instead)
+                            let _ = s;
+                            0
+                        })
                         .unwrap();
                 }
                 "tsn_now_ms" => {

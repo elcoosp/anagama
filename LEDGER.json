@@ -1994,6 +1994,24 @@
       "value": "sealed null comparison on union-typed operands is explicit Err (no tag discrimination); pinned. Union+Null runtime tagging deferred",
       "unit": "bool",
       "source": "test:sealed_union_null_err (test262)"
+    },
+    {
+      "name": "d1_typeof_arridx",
+      "value": "D1 typeof on checked gets via LIR TYPEOF_ARRIDX (op 85, flag+elem-kind host) on RefVm/Cranelift/stencil/wasm vs Node",
+      "unit": "bool",
+      "source": "tests: d1_typeof_arridx (tsn-lower-dyn), wasm case (tsn-driver)"
+    },
+    {
+      "name": "sealed_union_tagging_nogo",
+      "value": "NO-GO recorded: sealed union runtime tagging (typeof/eq discrimination) needs tagged union representation across TIR/LIR/backends \u2014 explicit Errs stand",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch CT row 262"
+    },
+    {
+      "name": "sealed_json_null_missing",
+      "value": "sealed JSON decode distinguishes present null (Null-typed field -> Null) from missing field (Void/undefined)",
+      "unit": "bool",
+      "source": "test:decode_null_vs_missing (tsn-interp)"
     }
   ],
   "perf": {

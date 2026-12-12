@@ -116,6 +116,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::NEG_F => 8 + 4 + 4 + 8,
         op::REM_F => 8 + 8 + 10 + 3 + 2 + 8,
         op::POW_F => 8 + 8 + 10 + 3 + 2 + 8,
+        op::TYPEOF_ARRIDX => 7 + 7 + 10 + 3 + 2 + 7,
         op::CMP_F => 8 + 8 + 4 + 3 + 3 + 3 + 2 + 5 + 7,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
@@ -270,6 +271,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_alloc_obj",
         "tsn_rem_f",
         "tsn_pow_f",
+        "tsn_typeof_arridx",
         "tsn_str_concat",
         "tsn_str_eq",
         "tsn_str_char_at",
@@ -332,6 +334,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             op::POW_F => {
                 needed.insert("tsn_pow_f");
             }
+            op::TYPEOF_ARRIDX => {
+                needed.insert("tsn_typeof_arridx");
+            }
             op::STR_CONCAT => {
                 needed.insert("tsn_str_concat");
             }
@@ -361,6 +366,12 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             op::NUM_TO_STR => {
                 put!(&load_xmm(0, inst.a)); // xmm0 = arg0 (SysV FP)
                 host_call!("tsn_num_to_str");
+                put!(&store_reg(0, dst));
+            }
+            op::TYPEOF_ARRIDX => {
+                put!(&load_reg(7, inst.a));
+                put!(&load_reg(6, inst.b));
+                host_call!("tsn_typeof_arridx");
                 put!(&store_reg(0, dst));
             }
             op::INT_TO_STR => {

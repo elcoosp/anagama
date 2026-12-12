@@ -749,8 +749,15 @@ pub fn decode_json(text: &str, shape: u32, module: &Module) -> Result<Value, Str
     let sh = module.shapes.get(shape as usize).ok_or("bad shape")?;
     let mut fields = Vec::new();
     for (name, ty) in &sh.fields {
-        let v = obj.get(name).cloned().unwrap_or(Json::Void);
+        // Missing field -> undefined (Void); present JSON null ->
+        // Null only for Null-typed fields (distinguished Batch CT).
+        let v = match obj.get(name) {
+            None => Json::Void,
+            Some(jv) => jv.clone(),
+        };
+        let present = obj.contains_key(name);
         let val = match (ty, &v) {
+            (_, _) if !present => Value::Void,
             (Ty::Num, Json::Num(n)) => Value::Num(*n),
             (Ty::Str, Json::Str(s)) => Value::Str(s.clone()),
             (Ty::Bool, Json::Bool(b)) => Value::Bool(*b),
@@ -1080,6 +1087,29 @@ mod tests {
         );
         assert_eq!(lines, vec!["610"]);
     }
+    #[test]
+    fn decode_null_vs_missing() {
+        // Present JSON null into a Null field -> Null; missing field
+        // -> Void (undefined). Distinct in the sealed decode path.
+        let module = tsn_tir::Module {
+            shapes: vec![tsn_tir::Shape {
+                name: "R".into(),
+                fields: vec![("v".into(), tsn_tir::Ty::Null)],
+            }],
+            functions: vec![],
+        };
+        let present = decode_json("{\"v\":null}", 0, &module).unwrap();
+        let Value::Obj { fields, .. } = &present else {
+            panic!("expected object");
+        };
+        assert!(matches!(fields.borrow()[0], Value::Null));
+        let missing = decode_json("{}", 0, &module).unwrap();
+        let Value::Obj { fields, .. } = &missing else {
+            panic!("expected object");
+        };
+        assert!(matches!(fields.borrow()[0], Value::Void));
+    }
+
     #[test]
     fn wedge_decode_into_no_alloc_cert() {
         let src = "export type Rec = {a: number, b: number, c: number};\nexport function handleOne(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b + o.c; }\nlet total: number = 0;\nconst scratch: Rec = {a: 0, b: 0, c: 0};\nfor (let i: number = 0; i < 100; i++) { total = total + handleOne(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"c\\\":3}\", scratch); }\nconsole.log(total);\nconsole.log(scratch.a);\n";

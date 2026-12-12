@@ -955,6 +955,31 @@ pub fn lower_fn_report(_module: &DynModule, f: &DynFn) -> Result<(LirFunction, u
                 }
                 ByteInst::Typeof => {
                     let (v, k) = lo.pop_k()?;
+                    if k == Kind::ArrIdx {
+                        // typeof a[i]: "undefined" when OOB, else the
+                        // element kind (TYPEOF_ARRIDX flag+code).
+                        let (flag_slot, _elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&v)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let code: i64 = match ek {
+                            Kind::Num => 0,
+                            Kind::Bool => 1,
+                            Kind::Str | Kind::IdxStr => 2,
+                            Kind::Arr { .. } => 3,
+                            _ => {
+                                return Err(format!(
+                                    "D1 v0: typeof ArrIdx elem kind {ek:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                        };
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        let code_id = lo.const_i(code);
+                        let r = lo.fresh(op::TYPEOF_ARRIDX, LTy::Ptr, flag, code_id, 0, 0, 0);
+                        lo.push_k(r, Kind::Str);
+                        continue;
+                    }
                     let s = match k {
                         Kind::Num => "number",
                         Kind::Bool => "boolean",
@@ -1987,6 +2012,10 @@ mod tests {
             ("tsn_alloc_obj", h::tsn_alloc_obj as *const () as usize),
             ("tsn_rem_f", h::tsn_rem_f as *const () as usize),
             ("tsn_pow_f", h::tsn_pow_f as *const () as usize),
+            (
+                "tsn_typeof_arridx",
+                h::tsn_typeof_arridx as *const () as usize,
+            ),
             ("tsn_str_char_at", h::tsn_str_char_at as *const () as usize),
             ("tsn_str_concat", h::tsn_str_concat as *const () as usize),
             ("tsn_str_eq", h::tsn_str_eq as *const () as usize),
@@ -4479,6 +4508,39 @@ mod tests {
         assert_eq!(
             captured.lock().unwrap().as_str(),
             "true\nfalse\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn d1_typeof_arridx() {
+        use tsn_cg::Backend as _;
+        // typeof a[i]: element kind in-range, undefined OOB.
+        let src = "function f() { const a = [10, 20]; console.log(typeof a[0]); console.log(typeof a[9]); const s = [\"x\"]; console.log(typeof s[0]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["number", "undefined", "string"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "number\nundefined\nstring\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "number\nundefined\nstring\n"
         );
     }
 
