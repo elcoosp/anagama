@@ -2582,6 +2582,18 @@
       "value": "No todo!/unimplemented! anywhere in crates/; zero panic! in shipped code (all panic! sites inside #[cfg(test)] helpers across audited crates)",
       "unit": "bool",
       "source": "grep audit 2026-12-12; STATUS Batch DZ row 361"
+    },
+    {
+      "name": "stack_contract_rustdoc",
+      "value": "parse_source/lower_dyn_to_lir rustdoc stack contracts: converter caps nesting at 512, parser recursion is caller-stack bound, D1 iterative over bytecode",
+      "unit": "bool",
+      "source": "crates/tsn-syntax/src/lib.rs parse_source doc; crates/tsn-lower-dyn/src/d1.rs lower_dyn_to_lir doc (Batch EA)"
+    },
+    {
+      "name": "sealed_deep_on_test_thread",
+      "value": "500-term binop chain sealed-lowers + validates on a libtest thread without abort (small-stack probe)",
+      "unit": "bool",
+      "source": "test:deep_binop_chain_lowers_on_test_thread (tsn-lower)"
     }
   ],
   "perf": {

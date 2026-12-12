@@ -1499,6 +1499,23 @@ mod tests {
         assert!(m.to_text().contains("Call"));
     }
     #[test]
+    fn deep_binop_chain_lowers_on_test_thread() {
+        // 500-term binop chain (just under the syntax converter
+        // guard): sealed lowering recurses over the converted
+        // tree on this libtest thread without aborting, and the
+        // TIR validates (Batch EA small-stack probe).
+        let src = format!(
+            "export function f(): number {{ return {}; }}\n",
+            "1+".repeat(500) + "1"
+        );
+        let out = tsn_syntax::parse_source(&src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let m = lower_module(&out.module, &resolved).unwrap();
+        tsn_tir::validate(&m).unwrap();
+    }
+
+    #[test]
     fn obj_and_union_lower() {
         let m = lower(
             "export type U = {kind: string, v: number} | {kind: string, w: number};\nexport function get(u: U): number { if (u.kind === \"a\") { return u.v; } return u.w; }\nconsole.log(get({kind: \"a\", v: 3}));\n",

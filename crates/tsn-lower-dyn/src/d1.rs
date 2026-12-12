@@ -514,6 +514,14 @@ impl FnLower {
     }
 }
 
+/// Lower a DynModule to LIR (D1 boxed AOT subset).
+///
+/// Stack contract: lowering itself is iterative over bytecode
+/// (explicit sim-stack); recursion is bounded by converted-AST
+/// depth upstream (tsn-syntax caps nesting at 512). Compiled
+/// execution has no host recursion per JS call. D0 *execution*
+/// (DynVm) is the recursive one — see MAX_CALL_DEPTH and
+/// on_big_stack for its stack guidance.
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut functions = Vec::new();
     for f in &m.functions {

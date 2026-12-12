@@ -387,6 +387,16 @@ impl Ctx {
     }
 }
 
+/// Parse + convert TS/JS source to the syntax IR.
+///
+/// Stack contract: the oxc parser and this converter recurse
+/// with AST nesting depth. The converter Errs cleanly past
+/// 512 nesting levels (MAX_NESTING_DEPTH), but the parser runs
+/// first — extremely deep nesting (10^4+ parens) can overflow
+/// small caller threads before conversion starts. Callers on
+/// constrained threads should run parsing on a thread with a
+/// large stack (the CLI does; see tsn_lower_dyn::on_big_stack
+/// for the D0 execution analogue).
 pub fn parse_source(source: &str) -> ParseOutcome {
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
