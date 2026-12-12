@@ -2324,6 +2324,30 @@
       "value": "Warm gate segments: fmt 0.2s, clippy 0.8s, lib 6.2s, diff+test262 17.0s, cg-patch wasm-e2e 1.8s, release check 0.7s. Cold clean-target reference remains Batch N row 60 (clippy 10.2s/lib 25.6s/wasm 43.7s); no comparable-condition regression (diff+262 17.0 vs 17.8)",
       "unit": "bool",
       "source": "measurement 2026-12-12 (warm incremental caches)"
+    },
+    {
+      "name": "stencil_guard_copythrough_bugfix",
+      "value": "BUGFIX: aarch64 GUARD copy-through stored X0 after F64 load into V0 (patch printed 1 vs clif 42 for as-any); store now register-class matched (str_d for F64). Found via aux-4 probe through main CALL",
+      "unit": "bool",
+      "source": "test:guard_any_stencil (tsn-cg-patch); CLI --tier patch now prints 42"
+    },
+    {
+      "name": "stencil_print_lock",
+      "value": "All printing stencil tests serialized via PRINT_LOCK (process-global capture sink); cold-target run exposed exact-assert capture races in new guard tests",
+      "unit": "bool",
+      "source": "crates/tsn-cg-patch/src/stencil.rs tests PRINT_LOCK"
+    },
+    {
+      "name": "d1_obj_kind_design_note",
+      "value": "docs/d1-obj-kind.md: minimal Obj-kind slice sketch (static shapes, LOAD_SLOT, schema'd JSON only); not implemented, revisit triggers recorded",
+      "unit": "bool",
+      "source": "docs/d1-obj-kind.md"
+    },
+    {
+      "name": "cold_target_spot_check_dl",
+      "value": "Fresh CARGO_TARGET_DIR: clippy -D warnings 7.2s clean, workspace lib suites green (under load ~9 contention from unrelated builds)",
+      "unit": "bool",
+      "source": "measurement 2026-12-12, target tsn-cold-dl"
     }
   ],
   "perf": {

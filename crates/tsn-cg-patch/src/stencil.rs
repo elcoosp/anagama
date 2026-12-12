@@ -794,8 +794,13 @@ fn emit_inst(
                 push(words, cur, blr_xn(16));
                 push(words, cur, str_x(0, X19, slot(dst)));
             } else {
+                // Copy-through must store with the load's register
+                // class (F64 lives in V regs; str_x would store X0).
                 load_val(words, cur, inst.ty(), 0, inst.a);
-                push(words, cur, str_x(0, X19, slot(dst)));
+                match inst.ty() {
+                    LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                    _ => push(words, cur, str_x(0, X19, slot(dst))),
+                }
             }
         }
         op::JSON_PARSE => {
@@ -1297,6 +1302,9 @@ mod tests {
     // registry (keyed by module-local shape index): serialize
     // compile+call so a parallel compile cannot swap shapes mid-call.
     static SHAPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Print capture is process-global: capture-using tests must
+    // serialize (exact-string asserts otherwise race each other).
+    static PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn lir(src: &str) -> LirModule {
         let out = tsn_syntax::parse_source(src);
         let resolved = tsn_types::from_syntax(&out.module, "test");
@@ -1480,6 +1488,7 @@ mod tests {
     }
     #[test]
     fn guard_copy_through_stencil() {
+        let _plock = PRINT_LOCK.lock().unwrap();
         // Number/boolean casts emit GUARD aux 0/2: identity ops on
         // every backend (no host call; prescan only demands
         // tsn_guard_check for aux 1/3 Ptr). Execution parity pin.
@@ -1503,9 +1512,62 @@ mod tests {
         );
         assert_eq!(c.call("g", &[Scalar::F64(5.0)]).unwrap(), Scalar::F64(1.0));
         assert_eq!(c.call("g", &[Scalar::F64(-5.0)]).unwrap(), Scalar::F64(0.0));
+        // Through main CALLs too (boundary calls can mask
+        // register-class bugs in copy-through emits).
+        crate::register_host(
+            "tsn_print_num",
+            tsn_cg_clif::host::tsn_print_num as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_str",
+            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+        );
+        let m2 = lir(
+            "export function f(x: number): number { const y = x as number; return y + 1; }\nexport function g(x: number): number { const b = (x > 0) as boolean; if (b) { return 1; } return 0; }\nconsole.log(f(41));\nconsole.log(g(5));\nconsole.log(g(-5));\n",
+        );
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c2 = PatchBackend.compile(&m2).unwrap();
+        c2.call("main", &[]).unwrap();
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n1\n0\n");
     }
     #[test]
+    fn guard_any_stencil() {
+        let _plock = PRINT_LOCK.lock().unwrap();
+        // `as any` (aux 4) copy-through through a main->f CALL:
+        // prints 42. (Regression: the aarch64 GUARD copy-through
+        // stored X0 after an F64 load into V0 — boundary calls
+        // masked it via register coincidence; CALL path did not.)
+        crate::register_host(
+            "tsn_print_num",
+            tsn_cg_clif::host::tsn_print_num as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_print_str",
+            tsn_cg_clif::host::tsn_print_str as *const () as usize,
+        );
+        let m = lir(
+            "export function f(x: number): number { const y = x as any; return y + 1; }\nconsole.log(f(41));\n",
+        );
+        assert!(
+            m.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.op == tsn_lir::op::GUARD && i.aux == 4),
+            "expected aux-4 GUARD in LIR: {}",
+            m.to_text()
+        );
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = PatchBackend.compile(&m).unwrap();
+        c.call("main", &[]).unwrap();
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n");
+    }
+
+    #[test]
     fn hello_stencil() {
+        let _plock = PRINT_LOCK.lock().unwrap();
         crate::register_host(
             "tsn_print_num",
             tsn_cg_clif::host::tsn_print_num as *const () as usize,
@@ -1524,6 +1586,7 @@ mod tests {
     }
     #[test]
     fn print_arr_stencil() {
+        let _plock = PRINT_LOCK.lock().unwrap();
         crate::register_host(
             "tsn_print_arr",
             tsn_cg_clif::host::tsn_print_arr as *const () as usize,
@@ -1554,6 +1617,7 @@ mod tests {
     #[test]
     fn print_obj_stencil() {
         let _guard = SHAPE_LOCK.lock().unwrap();
+        let _plock = PRINT_LOCK.lock().unwrap();
         // console.log(object) must lower to PRINT_OBJ (tir_ty tracking in
         // tsn-lir) and dispatch to tsn_print_obj on the stencil backend.
         crate::register_host(
@@ -1575,6 +1639,7 @@ mod tests {
     #[test]
     fn witness_demo_on_stencil() {
         let _guard = SHAPE_LOCK.lock().unwrap();
+        let _plock = PRINT_LOCK.lock().unwrap();
         crate::register_host(
             "tsn_print_num",
             tsn_cg_clif::host::tsn_print_num as *const () as usize,
