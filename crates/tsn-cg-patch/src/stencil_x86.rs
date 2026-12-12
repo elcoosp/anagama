@@ -1268,6 +1268,34 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn guard_any_exec_x86() {
+        // Capture is process-global; serialize capturing tests.
+        static PRINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _plock = PRINT_LOCK.lock().unwrap();
+        for (name, addr) in [
+            (
+                "tsn_print_num",
+                tsn_cg_clif::host::tsn_print_num as *const () as usize,
+            ),
+            (
+                "tsn_print_str",
+                tsn_cg_clif::host::tsn_print_str as *const () as usize,
+            ),
+        ] {
+            crate::register_host(name, addr);
+        }
+        let m = lir(
+            "export function f(x: number): number { const y = x as any; return y + 1; }\nconsole.log(f(41));\n",
+        );
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = compile(&m).unwrap();
+        c.call("main", &[]).unwrap();
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\n");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn fib_exec_x86() {
         let m = lir(
             "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",

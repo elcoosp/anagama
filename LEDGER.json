@@ -2348,6 +2348,24 @@
       "value": "Fresh CARGO_TARGET_DIR: clippy -D warnings 7.2s clean, workspace lib suites green (under load ~9 contention from unrelated builds)",
       "unit": "bool",
       "source": "measurement 2026-12-12, target tsn-cold-dl"
+    },
+    {
+      "name": "register_class_sweep",
+      "value": "Aarch64 emit sweep: all 26 str_x(dst) sites verified X0-producing (movz/cset/shifts/eor/fcvtzs/host ptr returns/len); 14 str_d sites F64-matched; STORE_ARR/STORE_SLOT bit-preserving via X regs. GUARD (DL) was the only mismatch",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil.rs emit arms"
+    },
+    {
+      "name": "x86_guard_any_mirror",
+      "value": "Main-based aux-4 GUARD execution test added for x86_64 stencil (CI-executed on ubuntu-latest; type-checked by inspection on arm host)",
+      "unit": "bool",
+      "source": "test:guard_any_exec_x86 (tsn-cg-patch stencil_x86)"
+    },
+    {
+      "name": "d0_as_any_case",
+      "value": "D0 as-any cast executes dynamically (42/number vs recorded Node oracle; Node .mjs cannot parse TS `as`, so pinned as DynVm unit test, not a test262 D0_CASES entry)",
+      "unit": "bool",
+      "source": "test:d0_as_any_cast (tsn-lower-dyn); oracle: node -e cast-free equivalent 2026-12-12"
     }
   ],
   "perf": {

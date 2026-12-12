@@ -4178,4 +4178,17 @@ mod tests {
         );
         assert_eq!(lines, vec!["610"]);
     }
+
+    #[test]
+    fn d0_as_any_cast() {
+        // TS `as any` casts convert away in tsn-syntax; D0 then
+        // executes the underlying value dynamically. (Node .mjs
+        // cannot parse `as`, so this pin is DynVm vs recorded
+        // oracle; oracle verified via node -e on the cast-free
+        // equivalent: 42 / number.)
+        let (_, lines) = run(
+            "function f() { const x = 41 as any; console.log(x + 1); console.log(typeof x); }\nconsole.log(f());\n",
+        );
+        assert_eq!(lines, vec!["42", "number", "undefined"]);
+    }
 }
