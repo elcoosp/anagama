@@ -1676,6 +1676,24 @@
       "value": "NaN !== NaN, indexOf(NaN) = -1, +0 === -0, indexOf(-0) finds +0 slot vs Node",
       "unit": "bool",
       "source": "test:crates/tsn-driver/tests/test262.rs d0-nan-negzero-eq"
+    },
+    {
+      "name": "sealed_array_identity",
+      "value": "sealed Arr identity via PtrEq (T0 Arr ptr_eq arm added; Clif CMP_I) vs Node (31 typed CASES)",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs array-identity-typed"
+    },
+    {
+      "name": "function_identity_d0",
+      "value": "closure identity by Rc ptr_eq in D0 (same creation true, distinct creations false) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-function-identity"
+    },
+    {
+      "name": "boxed_string_pin",
+      "value": "new String(...) is an explicit unsupported-expression parse error (no NewExpression arm anywhere); pinned",
+      "unit": "bool",
+      "source": "test:tests::new_string_boxed_unsupported (tsn-syntax)"
     }
   ],
   "perf": {

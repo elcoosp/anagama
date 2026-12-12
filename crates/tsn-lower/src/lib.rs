@@ -543,8 +543,8 @@ impl<'a> FnLower<'a> {
                 });
             }
             if op == BinOpKind::Eq || op == BinOpKind::Ne {
-                let a_obj = matches!(ta, Ty::Obj(_));
-                let b_obj = matches!(tb, Ty::Obj(_));
+                let a_obj = matches!(ta, Ty::Obj(_) | Ty::Arr(_));
+                let b_obj = matches!(tb, Ty::Obj(_) | Ty::Arr(_));
                 if a_obj && b_obj {
                     let x = self.lower_expr(env, a, None)?;
                     let y = self.lower_expr(env, b, None)?;

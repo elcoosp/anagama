@@ -1587,6 +1587,20 @@ mod tests {
     }
 
     #[test]
+    fn new_string_boxed_unsupported() {
+        // `new String(...)` (boxed primitives) has no converter arm:
+        // explicit unsupported-expression error, never silent.
+        let out = parse_source(
+            "export function f(): number { const s = new String(\"x\"); return 0; }\n",
+        );
+        assert!(
+            out.errors.iter().any(|e| e.contains("unsupported")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
     fn export_list_is_explicit_error() {
         // Module-registration audit (Batch BK): `export {}` lists are
         // explicit errors (no silent name registration gaps);

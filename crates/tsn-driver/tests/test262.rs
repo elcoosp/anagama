@@ -123,6 +123,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "array-identity-typed",
+        ts: "export function calc(): number { const a: number[] = [1]; const b: number[] = a; const c: number[] = [1]; return (a === b ? 10 : 0) + (a === c ? 1 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "object-identity-typed",
         ts: "export type P = {x: number};\nexport function calc(): number { const o: P = {x: 1}; const p: P = o; const q: P = {x: 1}; return (o === p ? 10 : 0) + (o === q ? 1 : 0); }\nconsole.log(calc());\n",
     },
@@ -593,6 +597,10 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-nan-negzero-eq",
         "console.log(0 / 0 === 0 / 0);\nconst a = [0 / 0];\nconsole.log(a.indexOf(0 / 0));\nconsole.log(0 === -0);\nconst b = [0];\nconsole.log(b.indexOf(-0));\n",
+    ),
+    (
+        "d0-function-identity",
+        "function make() {\n  function g() { return 1; }\n  return g;\n}\nconst a = make();\nconst b = make();\nconsole.log(a === a);\nconsole.log(a === b);\nconsole.log(a !== b);\n",
     ),
     (
         "d0-array-assign",

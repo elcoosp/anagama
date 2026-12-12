@@ -550,6 +550,7 @@ impl<'m> Vm<'m> {
                             fields: f2,
                         },
                     ) => std::rc::Rc::ptr_eq(s1, s2) && std::rc::Rc::ptr_eq(f1, f2),
+                    (Value::Arr(a), Value::Arr(b)) => std::rc::Rc::ptr_eq(a, b),
                     _ => false,
                 };
                 set(Value::Bool(r), vals);
