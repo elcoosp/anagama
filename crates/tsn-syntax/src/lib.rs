@@ -877,6 +877,33 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 },
             ])
         }
+        Statement::FunctionDeclaration(f) => {
+            // Nested function declaration -> VarDecl(FnExpr). No
+            // hoisting: the binding is assigned at the declaration
+            // point (calling it earlier reads the undefined local
+            // slot) — recorded divergence from JS hoisting.
+            let name = match &f.id {
+                Some(id) => id.name.to_string(),
+                None => {
+                    ctx.err("anonymous nested function declaration unsupported");
+                    return None;
+                }
+            };
+            let params = fn_param_names(ctx, &f.params);
+            let body = match &f.body {
+                Some(b) => b
+                    .statements
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect(),
+                None => Vec::new(),
+            };
+            StmtKind::VarDecl {
+                name,
+                ty: None,
+                init: Expr::FnExpr { params, body },
+            }
+        }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
             label: l.label.name.to_string(),
             body: Box::new(convert_stmt(ctx, &l.body)?),

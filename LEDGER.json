@@ -1196,6 +1196,24 @@
       "value": "tagged templates desugar to tag([cooked...], ...values) calls in tsn-syntax; D0 executes (a42b); strings.raw unsupported (cooked only); D1 explicit Err (params are Num kind)",
       "unit": "bool",
       "source": "tests: d0-tagged-template (test262), d1_arg_forms_and_tagged (tsn-lower-dyn)"
+    },
+    {
+      "name": "nested_fn_decl",
+      "value": "nested function declarations convert to VarDecl(FnExpr) in tsn-syntax; D0 executes incl closure capture; no hoisting (binding assigned at declaration point, recorded divergence); anonymous nested decl is parse Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-fn-decl"
+    },
+    {
+      "name": "d1_param_kinds_nogo",
+      "value": "NO-GO recorded: kind-tracked D1 params would need whole-program call-site unification (one fn called with Num and Arr at different sites has no sound single kind) plus LIR param-type changes; array-arg/tagged programs stay D0-only in D1",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch AZ row 133"
+    },
+    {
+      "name": "strings_raw_defer",
+      "value": "DEFERRED: strings.raw for tagged templates needs arrays-with-properties in D0 (Arr is a plain Vec<Value> today) or a new ArrayLitRaw form; cooked-only divergence stands",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch AZ row 134"
     }
   ],
   "perf": {

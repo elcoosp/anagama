@@ -400,6 +400,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function tag(s, v) { return s[0] + v + s[1]; }\nconsole.log(tag`a${42}b`);\n",
     ),
     (
+        "d0-nested-fn-decl",
+        "function outer() {\n  function inner(x) { return x + 1; }\n  return inner(41);\n}\nconsole.log(outer());\nfunction outer2() {\n  let n = 41;\n  function inner2() { return n + 1; }\n  return inner2();\n}\nconsole.log(outer2());\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
