@@ -2534,6 +2534,24 @@
       "value": "Cross-tier Err-message substrings pinned (sealed unknown-function, break-outside-loop)",
       "unit": "bool",
       "source": "test:err_message_snapshots (tsn-driver test262)"
+    },
+    {
+      "name": "d1_recursion_analysis",
+      "value": "D1 needs no big-stack: lowering recursion is AST-depth bounded (parser class); compiled execution has no host recursion per JS call",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch DX row 353"
+    },
+    {
+      "name": "max_call_depth_audit",
+      "value": "MAX_CALL_DEPTH referenced only at field init + comments; all guard sites use per-VM depth_limit",
+      "unit": "bool",
+      "source": "grep audit 2026-12-12; STATUS Batch DX row 354"
+    },
+    {
+      "name": "d0_deep_recursion_node_conformance",
+      "value": "CLI d0 (big-stack) vs Node at depth 5000: identical stdout (5000)",
+      "unit": "bool",
+      "source": "test:d0_deep_recursion_matches_node (tsn-driver differential)"
     }
   ],
   "perf": {

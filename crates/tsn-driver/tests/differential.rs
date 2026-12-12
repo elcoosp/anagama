@@ -1396,6 +1396,44 @@ fn sealed_read_text_file_positive() {
 }
 
 #[test]
+fn d0_deep_recursion_matches_node() {
+    // CLI d0 tier (big-stack) vs Node at recursion depth 5000:
+    // identical stdout (Batch DX conformance pin).
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-deep-rec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(5000));\n",
+    )
+    .unwrap();
+    let ours = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d0"])
+        .output()
+        .unwrap();
+    assert!(
+        ours.status.success(),
+        "d0 deep recursion: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    let node = Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .unwrap();
+    let node_bin = String::from_utf8_lossy(&node.stdout).trim().to_string();
+    if !node_bin.is_empty() {
+        let theirs = Command::new(&node_bin)
+            .arg(file.to_str().unwrap())
+            .output()
+            .unwrap();
+        assert!(theirs.status.success(), "node deep recursion failed");
+        assert_eq!(ours.stdout, theirs.stdout);
+    }
+    assert_eq!(String::from_utf8_lossy(&ours.stdout), "5000\n");
+}
+
+#[test]
 fn patch_tier_guard_failure_exits_3() {
     // Sealed cast of null through the CLI patch tier: the aux-3
     // GUARD host exits the process with code 3 (fatal-exit guard
