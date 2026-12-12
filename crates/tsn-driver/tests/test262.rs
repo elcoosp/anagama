@@ -707,6 +707,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(1 << 33);\nconsole.log(256 >> 33);\nconsole.log(-1 >>> 33);\n",
     ),
     (
+        "d0-bitwise-coerce",
+        "console.log(\"12\" | 0);\nconsole.log(\"0x10\" | 0);\nconsole.log([5] | 0);\nconsole.log([1, 2] | 0);\nconsole.log(undefined | 0);\nconsole.log(\"\" | 0);\nconsole.log(1 << -1);\nconsole.log(1 << 1.5);\nconsole.log(8 >> -1);\n",
+    ),
+    (
+        "d0-assign-expr",
+        "let x = 1;\nconsole.log(x = 42);\nconsole.log(x);\nconsole.log(x += 8);\nconsole.log(x &&= 7);\nconsole.log(x ||= 9);\nlet y = undefined;\nconsole.log(y ??= 3);\nconst o = {n: 1};\nconsole.log(o.n = 5);\nconsole.log(o.n);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

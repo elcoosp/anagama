@@ -114,6 +114,8 @@ pub enum Expr {
     New(Box<Expr>, Vec<Expr>),
     /// `delete expr` (D0).
     Delete(Box<Expr>),
+    /// Assignment as an expression: target = value (value result).
+    AssignVal(Box<Expr>, Box<Expr>),
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     ObjectLit(Vec<(String, Expr)>),
@@ -1391,13 +1393,87 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         }
         Expression::AssignmentExpression(a) => {
-            // Assignments as expressions desugar at statement level in lower via ExprStmt handling;
-            // here represent as Call to synthetic? Instead lower handles AssignExpr by rewriting:
-            // We encode as BinOp Add with special? Keep: return PostInc-like via Ident? Not possible.
-            // Encode assignment-expr as Ternary-free marker: use Call(Ident "__assign_<target>") - lower rejects.
-            ctx.err("assignment expression nested unsupported; use statement assignment");
-            let _ = a;
-            None
+            let target = match &a.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    Expr::Ident(ctx.resolve(&id.name))
+                }
+                AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
+                    Box::new(convert_expr(ctx, &m.object)?),
+                    m.property.name.to_string(),
+                ),
+                AssignmentTarget::ComputedMemberExpression(m) => Expr::Index(
+                    Box::new(convert_expr(ctx, &m.object)?),
+                    Box::new(convert_expr(ctx, &m.expression)?),
+                ),
+                other => {
+                    ctx.err(format!("unsupported assignment target {other:?}"));
+                    return None;
+                }
+            };
+            let value = convert_expr(ctx, &a.right)?;
+            let assign = |ctx: &mut Ctx, target: Expr, value: Expr| {
+                let _ = ctx;
+                Expr::AssignVal(Box::new(target), Box::new(value))
+            };
+            match a.operator {
+                AssignmentOperator::Assign => Some(assign(ctx, target, value)),
+                AssignmentOperator::Addition
+                | AssignmentOperator::Subtraction
+                | AssignmentOperator::Multiplication
+                | AssignmentOperator::Division
+                | AssignmentOperator::Remainder
+                | AssignmentOperator::Exponential
+                | AssignmentOperator::ShiftLeft
+                | AssignmentOperator::ShiftRight
+                | AssignmentOperator::ShiftRightZeroFill
+                | AssignmentOperator::BitwiseOR
+                | AssignmentOperator::BitwiseXOR
+                | AssignmentOperator::BitwiseAnd => {
+                    let op = match a.operator {
+                        AssignmentOperator::Addition => BinOpKind::Add,
+                        AssignmentOperator::Subtraction => BinOpKind::Sub,
+                        AssignmentOperator::Multiplication => BinOpKind::Mul,
+                        AssignmentOperator::Division => BinOpKind::Div,
+                        AssignmentOperator::Remainder => BinOpKind::Rem,
+                        AssignmentOperator::Exponential => BinOpKind::Pow,
+                        AssignmentOperator::ShiftLeft => BinOpKind::Shl,
+                        AssignmentOperator::ShiftRight => BinOpKind::Shr,
+                        AssignmentOperator::ShiftRightZeroFill => BinOpKind::UShr,
+                        AssignmentOperator::BitwiseOR => BinOpKind::BitOr,
+                        AssignmentOperator::BitwiseXOR => BinOpKind::BitXor,
+                        _ => BinOpKind::BitAnd,
+                    };
+                    let combined = Expr::BinOp(op, Box::new(target.clone()), Box::new(value));
+                    Some(assign(ctx, target, combined))
+                }
+                AssignmentOperator::LogicalAnd => Some(Expr::Ternary(
+                    Box::new(target.clone()),
+                    Box::new(assign(ctx, target.clone(), value)),
+                    Box::new(target),
+                )),
+                AssignmentOperator::LogicalOr => Some(Expr::Ternary(
+                    Box::new(target.clone()),
+                    Box::new(target.clone()),
+                    Box::new(assign(ctx, target, value)),
+                )),
+                AssignmentOperator::LogicalNullish => Some(Expr::Ternary(
+                    Box::new(Expr::BinOp(
+                        BinOpKind::Eq,
+                        Box::new(target.clone()),
+                        Box::new(Expr::Ident("null".to_string())),
+                    )),
+                    Box::new(assign(ctx, target.clone(), value.clone())),
+                    Box::new(Expr::Ternary(
+                        Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(target.clone()),
+                            Box::new(Expr::Ident("undefined".to_string())),
+                        )),
+                        Box::new(assign(ctx, target.clone(), value)),
+                        Box::new(target),
+                    )),
+                )),
+            }
         }
         Expression::CallExpression(c) => {
             let callee = convert_expr(ctx, &c.callee)?;

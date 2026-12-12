@@ -1916,6 +1916,18 @@
       "value": "shift counts mask &31 in D1 emit, TIR->LIR conversion, and RefVm (HW &63 normalized at lowering); UShr negative wrap fixed via i32 cast in D0+T0",
       "unit": "bool",
       "source": "tests: d0-shift-mask + shift-mask-typed (test262, 32 typed CASES); d1_delete_err_and_shift_mask"
+    },
+    {
+      "name": "bitwise_coercion",
+      "value": "JS ToInt32 coercion for bitwise/shift ops in D0 (strings parsed JS-style, arrays via comma-join, bool/null/undefined -> 0/1, wrapping mod 2^32) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-bitwise-coerce"
+    },
+    {
+      "name": "assign_expressions",
+      "value": "assignment expressions (plain, compound, &&=/||=/??=) as values in D0 via Expr::AssignVal; member targets double-evaluate in logical forms (recorded); sealed explicit Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-assign-expr"
     }
   ],
   "perf": {

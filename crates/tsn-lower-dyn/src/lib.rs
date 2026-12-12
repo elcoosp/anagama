@@ -492,6 +492,42 @@ impl Lower {
                 self.expr(x);
                 self.emit(ByteInst::Not);
             }
+            Expr::AssignVal(target, value) => match &**target {
+                Expr::Ident(n) => {
+                    self.expr(value);
+                    if let Some(gi) = self.global_slot(n) {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    } else {
+                        if !self.locals.iter().any(|x| x == n) {
+                            self.errors
+                                .push(format!("D0: assignment to undeclared name {n} (strict)"));
+                        }
+                        self.emit(ByteInst::Dup);
+                        let i = self.local(n);
+                        self.emit(ByteInst::StoreLocal(i));
+                    }
+                }
+                Expr::Member(obj, f) => {
+                    self.expr(obj);
+                    self.expr(value);
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::FieldSetKeep(f.clone()));
+                }
+                Expr::Index(obj, idx) => {
+                    self.expr(obj);
+                    self.expr(idx);
+                    self.expr(value);
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::ArraySetKeep);
+                }
+                other => {
+                    let _ = other;
+                    self.errors
+                        .push("D0: assignment-expression target unsupported".into());
+                    self.emit(ByteInst::ConstVoid);
+                }
+            },
             Expr::Delete(inner) => match &**inner {
                 Expr::Member(obj, f) => {
                     self.expr(obj);
@@ -1595,6 +1631,10 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             }
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
             Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
+            Expr::AssignVal(t, v) => {
+                walk_expr(t, bound, free, fn_index);
+                walk_expr(v, bound, free, fn_index);
+            }
             Expr::IncDecMember { obj, key, .. } => {
                 walk_expr(obj, bound, free, fn_index);
                 if let tsn_syntax::MemberKey::Index(idx) = key {
@@ -1774,6 +1814,10 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
             Expr::Delete(e) => walk_expr(e, acc, fn_index),
+            Expr::AssignVal(t, v) => {
+                walk_expr(t, acc, fn_index);
+                walk_expr(v, acc, fn_index);
+            }
             Expr::IncDecMember { obj, key, .. } => {
                 walk_expr(obj, acc, fn_index);
                 if let tsn_syntax::MemberKey::Index(idx) = key {
@@ -1966,6 +2010,70 @@ fn json_quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// JS ToInt32: ToNumber(value) mod 2^32 into signed range;
+/// non-finite/NaN -> 0. Strings parse JS-style; arrays stringify
+/// (comma join) first; objects/functions -> NaN -> 0.
+fn to_int32_js(v: &Value) -> i32 {
+    fn num_to_i32(n: f64) -> i32 {
+        if !n.is_finite() {
+            return 0;
+        }
+        let m = n % 4294967296.0;
+        let m = if m >= 2147483648.0 {
+            m - 4294967296.0
+        } else if m < -2147483648.0 {
+            m + 4294967296.0
+        } else {
+            m
+        };
+        m as i32
+    }
+    fn str_to_num(s: &str) -> f64 {
+        let t = s.trim();
+        if t.is_empty() {
+            return 0.0;
+        }
+        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            return i64::from_str_radix(hex, 16)
+                .map(|v| v as f64)
+                .unwrap_or(f64::NAN);
+        }
+        if t == "Infinity" || t == "+Infinity" {
+            return f64::INFINITY;
+        }
+        if t == "-Infinity" {
+            return f64::NEG_INFINITY;
+        }
+        t.parse::<f64>().unwrap_or(f64::NAN)
+    }
+    match v {
+        Value::Num(n) => num_to_i32(*n),
+        Value::Bool(b) => {
+            if *b {
+                1
+            } else {
+                0
+            }
+        }
+        Value::Str(s) => num_to_i32(str_to_num(s)),
+        Value::Arr(a) => {
+            let joined = a
+                .borrow()
+                .elems
+                .iter()
+                .map(|e| match e {
+                    Value::Void => String::new(),
+                    other => other.to_display(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            num_to_i32(str_to_num(&joined))
+        }
+        Value::Cell(c) => to_int32_js(&c.borrow().clone()),
+        _ => 0,
+    }
 }
 
 fn as_num(v: &Value) -> Result<f64, String> {
@@ -2265,12 +2373,12 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Div => Value::Num(as_num(&x)? / as_num(&y)?),
         B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
         B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
-        B::BitOr => Value::Num((as_num(&x)? as i32 | as_num(&y)? as i32) as f64),
-        B::BitAnd => Value::Num((as_num(&x)? as i32 & as_num(&y)? as i32) as f64),
-        B::BitXor => Value::Num((as_num(&x)? as i32 ^ as_num(&y)? as i32) as f64),
-        B::Shl => Value::Num(((as_num(&x)? as i32) << (as_num(&y)? as u32 & 31)) as f64),
-        B::Shr => Value::Num(((as_num(&x)? as i32) >> (as_num(&y)? as u32 & 31)) as f64),
-        B::UShr => Value::Num((((as_num(&x)? as i32) as u32) >> (as_num(&y)? as u32 & 31)) as f64),
+        B::BitOr => Value::Num((to_int32_js(&x) | to_int32_js(&y)) as f64),
+        B::BitAnd => Value::Num((to_int32_js(&x) & to_int32_js(&y)) as f64),
+        B::BitXor => Value::Num((to_int32_js(&x) ^ to_int32_js(&y)) as f64),
+        B::Shl => Value::Num((to_int32_js(&x) << (to_int32_js(&y) as u32 & 31)) as f64),
+        B::Shr => Value::Num((to_int32_js(&x) >> (to_int32_js(&y) as u32 & 31)) as f64),
+        B::UShr => Value::Num(((to_int32_js(&x) as u32) >> (to_int32_js(&y) as u32 & 31)) as f64),
         B::Eq | B::Ne => {
             let eq = match (&x, &y) {
                 (Value::Num(a), Value::Num(b)) => a == b,

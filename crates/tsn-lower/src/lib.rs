@@ -330,6 +330,7 @@ impl<'a> FnLower<'a> {
             Expr::Spread(_) => Ty::Any,
             Expr::IncDecMember { .. } => Ty::Any,
             Expr::Delete(_) => Ty::Bool,
+            Expr::AssignVal(..) => Ty::Any,
             Expr::New(_, _) => Ty::Any,
             Expr::FnExpr { .. } => Ty::Any,
         }
@@ -392,6 +393,9 @@ impl<'a> FnLower<'a> {
                 Err("member inc/dec unsupported in sealed tier (D0 only)".into())
             }
             Expr::Delete(_) => Err("delete operator unsupported in sealed tier (D0 only)".into()),
+            Expr::AssignVal(..) => {
+                Err("assignment expressions unsupported in sealed tier (D0 only)".into())
+            }
             Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
             Expr::FnExpr { .. } => {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
