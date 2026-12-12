@@ -526,32 +526,40 @@ fn d1_executes_on_wasm() {
                             .and_then(|e| e.into_memory())
                             .expect("exported memory");
                         let data = mem.data(&caller);
-                        let rd = |off: usize| -> i64 {
-                            i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
-                        };
-                        let len = rd(ptr as usize) as usize;
-                        let read_str = |off: usize| -> String {
-                            let l = rd(off) as usize;
-                            String::from_utf8_lossy(&data[off + 8..off + 8 + l]).into_owned()
-                        };
-                        (0..len)
-                            .map(|i| {
-                                let v = rd(ptr as usize + 8 + i * 8);
-                                match kind {
-                                    1 => {
-                                        if v != 0 {
-                                            "true".to_string()
-                                        } else {
-                                            "false".to_string()
+                        fn fmt_arr(data: &[u8], ptr: usize, kind: i64) -> String {
+                            let rd = |off: usize| -> i64 {
+                                i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+                            };
+                            let len = rd(ptr) as usize;
+                            let level = kind & 7;
+                            let rest = kind >> 3;
+                            (0..len)
+                                .map(|i| {
+                                    let v = rd(ptr + 8 + i * 8);
+                                    match level {
+                                        4 => fmt_arr(data, v as usize, rest),
+                                        1 => {
+                                            if v != 0 {
+                                                "true".to_string()
+                                            } else {
+                                                "false".to_string()
+                                            }
                                         }
+                                        2 => {
+                                            let l = rd(v as usize) as usize;
+                                            String::from_utf8_lossy(
+                                                &data[v as usize + 8..v as usize + 8 + l],
+                                            )
+                                            .into_owned()
+                                        }
+                                        3 => "[object Object]".to_string(),
+                                        _ => tsn_lir::fmt_num(f64::from_bits(v as u64)),
                                     }
-                                    2 => read_str(v as usize),
-                                    3 => "[object Object]".to_string(),
-                                    _ => tsn_lir::fmt_num(f64::from_bits(v as u64)),
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(",")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                        fmt_arr(data, ptr as usize, kind)
                     };
                     caller.data().out.lock().unwrap().push_str(&text);
                 },
@@ -743,6 +751,24 @@ fn d1_executes_on_wasm() {
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "10\n20\n");
+
+    // Call bridge (ArrIdx -> elem-or-NaN argument) on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function g(x) { return x + 1; }\nfunction f() { const a = [41]; console.log(g(a[0])); console.log(g(a[9])); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\nNaN\n");
+
+    // Nested array printing on wasm (depth-2 PRINT_ARR).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const a = [[10, 20], [30]]; console.log(a); console.log(a[1]); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "10,20,30\n30\n");
 }
 
 #[test]
@@ -905,4 +931,182 @@ fn wasm_build_concat_executes_under_wasmtime() {
         .unwrap();
     main.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\nabcd\n");
+}
+
+#[cfg(feature = "wasm-e2e")]
+#[test]
+fn wasm_json_decode_into_executes() {
+    let bin = env!("CARGO_BIN_EXE_tsn");
+    let dir = std::env::temp_dir().join(format!("tsn-wasm-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "export type Rec = {a: number, b: number, name: string};\nexport function summ(s: string, o: Rec): number { decodeInto(s, o); return o.a + o.b; }\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\nexport function g(): number { const o: Rec = {a: 0, b: 0, name: \"\"}; return summ(\"{\\\"a\\\":10,\\\"b\\\":20,\\\"name\\\":\\\"yo\\\"}\", o); }\n",
+    )
+    .unwrap();
+    let outdir = dir.join("out");
+    let out = Command::new(bin)
+        .args([
+            "build",
+            file.to_str().unwrap(),
+            "--out",
+            outdir.to_str().unwrap(),
+            "--wasm",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build --wasm: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(outdir.join("prog.wasm")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    fn read_str(data: &[u8], ptr: usize) -> String {
+        let len = i64::from_le_bytes(data[ptr..ptr + 8].try_into().unwrap()) as usize;
+        String::from_utf8_lossy(&data[ptr + 8..ptr + 8 + len]).into_owned()
+    }
+    fn read_i64(data: &[u8], off: usize) -> i64 {
+        i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+    }
+    fn decode_into(
+        caller: &mut wasmtime::Caller<'_, WasmHarness>,
+        src_ptr: i32,
+        names: i32,
+        types: i32,
+        n: i32,
+        obj: i32,
+    ) -> i32 {
+        let mem = caller
+            .get_export("memory")
+            .and_then(|e| e.into_memory())
+            .expect("exported memory");
+        let data = mem.data(&*caller).to_vec();
+        let text = read_str(&data, src_ptr as usize);
+        let obj_json = match tsn_lir::json::parse_json(&text).unwrap() {
+            tsn_lir::json::Json::Obj(m) => m,
+            _ => panic!("JSON root not object"),
+        };
+        let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut bump = caller.data().bump;
+        for i in 0..n as usize {
+            let name = read_str(&data, read_i64(&data, names as usize + i * 8) as usize);
+            let ty = read_i64(&data, types as usize + i * 8);
+            let slot = (obj as usize) + i * 8;
+            match (ty, obj_json.get(&name)) {
+                (0, Some(tsn_lir::json::Json::Num(x))) => {
+                    writes.push((slot, x.to_bits().to_le_bytes().to_vec()))
+                }
+                (1, Some(tsn_lir::json::Json::Str(s))) => {
+                    let mut buf = (s.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(s.as_bytes());
+                    let p = bump;
+                    bump += (buf.len() as u32).div_ceil(8) * 8;
+                    writes.push((p as usize, buf));
+                    writes.push((slot, (p as i64).to_le_bytes().to_vec()));
+                }
+                (2, Some(tsn_lir::json::Json::Bool(b))) => {
+                    writes.push((slot, (*b as i64).to_le_bytes().to_vec()))
+                }
+                (_, None) => panic!("missing JSON field {name}"),
+                _ => panic!("JSON field {name} type mismatch"),
+            }
+        }
+        caller.data_mut().bump = bump;
+        for (addr, bytes) in writes {
+            mem.write(&mut *caller, addr, &bytes).unwrap();
+        }
+        obj
+    }
+
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+    let mut linker = wasmtime::Linker::new(&engine);
+    for import in module.imports() {
+        let name = import.name().to_string();
+        match name.as_str() {
+            "tsn_alloc_obj" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i32| -> i32 {
+                            let ptr = caller.data().bump;
+                            caller.data_mut().bump += (n as u32) * 8;
+                            ptr as i32
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_alloc_arr" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i32| -> i32 {
+                            let ptr = caller.data().bump;
+                            caller.data_mut().bump += (n as u32) * 8 + 8;
+                            let mem = caller
+                                .get_export("memory")
+                                .and_then(|e| e.into_memory())
+                                .expect("exported memory");
+                            mem.write(&mut caller, ptr as usize, &(n as i64).to_le_bytes())
+                                .unwrap();
+                            ptr as i32
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_json_parse" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>,
+                         src: i32,
+                         names: i32,
+                         types: i32,
+                         n: i32|
+                         -> i32 {
+                            let obj = caller.data().bump as i32;
+                            caller.data_mut().bump += (n as u32) * 8;
+                            decode_into(&mut caller, src, names, types, n, obj)
+                        },
+                    )
+                    .unwrap();
+            }
+            "tsn_json_decode_into" => {
+                linker
+                    .func_wrap(
+                        "tsn",
+                        name.as_str(),
+                        |mut caller: wasmtime::Caller<'_, WasmHarness>,
+                         src: i32,
+                         names: i32,
+                         types: i32,
+                         n: i32,
+                         obj: i32|
+                         -> i32 {
+                            decode_into(&mut caller, src, names, types, n, obj)
+                        },
+                    )
+                    .unwrap();
+            }
+            other => panic!("unexpected import {other}"),
+        }
+    }
+    let mut store = wasmtime::Store::new(
+        &engine,
+        WasmHarness {
+            bump: 8192,
+            out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+        },
+    );
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    assert_eq!(f.call(&mut store, ()).unwrap(), 3.0);
+    let g = instance.get_typed_func::<(), f64>(&mut store, "g").unwrap();
+    assert_eq!(g.call(&mut store, ()).unwrap(), 30.0);
 }

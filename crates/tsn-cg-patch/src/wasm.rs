@@ -70,6 +70,9 @@ struct Emitter<'m> {
     imports: Vec<(String, String, u32)>, // (module, name, type_idx)
     import_map: HashMap<String, u32>,
     defined_funcs: Vec<u32>,
+    pool_end: u32,
+    json_tables: HashMap<u32, (u32, u32)>, // shape idx -> (names_addr, types_addr)
+    extra_data: Vec<(u32, Vec<u8>)>,
 }
 
 pub fn compile_wasm(module: &LirModule) -> Result<Vec<u8>, String> {
@@ -83,6 +86,9 @@ pub fn compile_wasm(module: &LirModule) -> Result<Vec<u8>, String> {
         str_offsets: HashMap::new(),
         fn_table_bases: HashMap::new(),
         table_slots_total: 0,
+        pool_end: 1024,
+        json_tables: HashMap::new(),
+        extra_data: Vec::new(),
     };
     e.run()
 }
@@ -137,6 +143,97 @@ impl<'m> Emitter<'m> {
             if next_addr > 65536 {
                 return Err("wasm v0: string pool exceeds first memory page".into());
             }
+            self.pool_end = next_addr;
+        }
+        // JSON shape tables (docs/json-wasm-abi.md): per used shape, a
+        // names array (i64 string pointers) and a types array (kind
+        // codes 0=num, 1=str, 2=bool) as static data segments after the
+        // string pool. Field-name strings reuse pool entries when present.
+        {
+            let mut used_shapes: Vec<u32> = Vec::new();
+            for f in &self.module.functions {
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        if matches!(inst.op, op::JSON_PARSE | op::JSON_DECODE_INTO)
+                            && !used_shapes.contains(&inst.aux)
+                        {
+                            used_shapes.push(inst.aux);
+                        }
+                    }
+                }
+            }
+            used_shapes.sort_unstable();
+            if !used_shapes.is_empty() {
+                let mut by_content: HashMap<String, u32> = HashMap::new();
+                for f in &self.module.functions {
+                    for (i, s) in f.strings.iter().enumerate() {
+                        by_content
+                            .entry(s.clone())
+                            .or_insert(self.str_offsets[&(f.name.clone(), i as u32)]);
+                    }
+                }
+                let mut next_addr = self.pool_end;
+                for shape_idx in used_shapes {
+                    let shape = self
+                        .module
+                        .shapes
+                        .get(shape_idx as usize)
+                        .ok_or_else(|| format!("wasm: JSON shape {shape_idx} out of range"))?;
+                    let mut name_ptrs: Vec<i64> = Vec::new();
+                    let mut type_codes: Vec<i64> = Vec::new();
+                    for (fname, fty) in &shape.fields {
+                        let code = match fty {
+                            LTy::F64 => 0i64,
+                            LTy::Ptr => 1,
+                            LTy::I64 => 2,
+                            _ => {
+                                return Err(format!(
+                                    "wasm v0: JSON shape field {fname:?} kind {fty:?} unsupported"
+                                ));
+                            }
+                        };
+                        type_codes.push(code);
+                        let addr = match by_content.get(fname) {
+                            Some(a) => *a,
+                            None => {
+                                let a = next_addr;
+                                next_addr += 8 + (fname.len() as u32).div_ceil(8) * 8;
+                                let mut bytes: Vec<u8> =
+                                    (fname.len() as i64).to_le_bytes().to_vec();
+                                bytes.extend_from_slice(fname.as_bytes());
+                                while !bytes.len().is_multiple_of(8) {
+                                    bytes.push(0);
+                                }
+                                self.extra_data.push((a, bytes));
+                                by_content.insert(fname.clone(), a);
+                                a
+                            }
+                        };
+                        name_ptrs.push(addr as i64);
+                    }
+                    let names_addr = next_addr;
+                    next_addr += (name_ptrs.len() as u32) * 8;
+                    let mut nbytes: Vec<u8> = Vec::new();
+                    for p in &name_ptrs {
+                        nbytes.extend_from_slice(&p.to_le_bytes());
+                    }
+                    self.extra_data.push((names_addr, nbytes));
+                    let types_addr = next_addr;
+                    next_addr += (type_codes.len() as u32) * 8;
+                    let mut tbytes: Vec<u8> = Vec::new();
+                    for c in &type_codes {
+                        tbytes.extend_from_slice(&c.to_le_bytes());
+                    }
+                    self.extra_data.push((types_addr, tbytes));
+                    self.json_tables.insert(shape_idx, (names_addr, types_addr));
+                }
+                if next_addr > 65536 {
+                    return Err(
+                        "wasm v0: string pool + JSON tables exceed first memory page".into(),
+                    );
+                }
+                self.pool_end = next_addr;
+            }
         }
         // Pre-scan imports needed.
         let mut needed: Vec<String> = Vec::new();
@@ -149,6 +246,8 @@ impl<'m> Emitter<'m> {
                         op::PRINT_BOOL => needed.push("tsn_print_bool".into()),
                         op::PRINT_OBJ => needed.push("tsn_print_obj".into()),
                         op::PRINT_ARR => needed.push("tsn_print_arr".into()),
+                        op::JSON_PARSE => needed.push("tsn_json_parse".into()),
+                        op::JSON_DECODE_INTO => needed.push("tsn_json_decode_into".into()),
                         op::HOST_CALL => {
                             let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)
                                 .ok_or("bad intrinsic kind")?;
@@ -191,6 +290,20 @@ impl<'m> Emitter<'m> {
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
                 "tsn_print_obj" => (vec![ValType::I32], vec![]),
                 "tsn_print_arr" => (vec![ValType::I32, ValType::I64], vec![]),
+                "tsn_json_parse" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                    vec![ValType::I32],
+                ),
+                "tsn_json_decode_into" => (
+                    vec![
+                        ValType::I32,
+                        ValType::I32,
+                        ValType::I32,
+                        ValType::I32,
+                        ValType::I32,
+                    ],
+                    vec![ValType::I32],
+                ),
                 "tsn_now_ms" => (vec![], vec![ValType::I64]),
                 "tsn_random_f64" => (vec![], vec![ValType::F64]),
                 "tsn_print_str" => (vec![ValType::I32], vec![]),
@@ -357,14 +470,18 @@ impl<'m> Emitter<'m> {
                     seen.entry(addr).or_insert_with(|| s.clone());
                 }
             }
-            let mut items: Vec<(u32, String)> = seen.into_iter().collect();
-            items.sort();
-            for (addr, s) in items {
+            let mut segments: Vec<(u32, Vec<u8>)> = Vec::new();
+            for (addr, s) in seen {
                 let mut bytes: Vec<u8> = (s.len() as i64).to_le_bytes().to_vec();
                 bytes.extend_from_slice(s.as_bytes());
                 while !bytes.len().is_multiple_of(8) {
                     bytes.push(0);
                 }
+                segments.push((addr, bytes));
+            }
+            segments.extend(self.extra_data.iter().cloned());
+            segments.sort();
+            for (addr, bytes) in segments {
                 data.active(0, &ConstExpr::i32_const(addr as i32), bytes);
             }
             module.section(&data);
@@ -1035,6 +1152,36 @@ impl<'m> Emitter<'m> {
                     Some(ValType::F64) => insts.extend([Instruction::F64Store(memarg)]),
                     _ => insts.extend([Instruction::I64Store(memarg)]),
                 }
+            }
+            op::JSON_PARSE => {
+                let (names_addr, types_addr) = self.json_tables[&inst.aux];
+                let n = self.module.shapes[inst.aux as usize].fields.len() as i32;
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::I32Const(names_addr as i32),
+                    Instruction::I32Const(types_addr as i32),
+                    Instruction::I32Const(n),
+                    Instruction::Call(self.import_map["tsn_json_parse"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::JSON_DECODE_INTO => {
+                let (names_addr, types_addr) = self.json_tables[&inst.aux];
+                let n = self.module.shapes[inst.aux as usize].fields.len() as i32;
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::I32Const(names_addr as i32),
+                    Instruction::I32Const(types_addr as i32),
+                    Instruction::I32Const(n),
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    Instruction::Call(self.import_map["tsn_json_decode_into"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
             }
             op::HOST_IO => {
                 match inst.aux as u8 {
@@ -1954,5 +2101,123 @@ mod wasm_bitwise_tests {
             .unwrap();
         main.call(&mut store, ()).unwrap();
         assert!(printed.lock().unwrap().contains("[object Object]"));
+    }
+}
+
+#[cfg(all(test, feature = "wasm-e2e"))]
+mod wasm_json_tests {
+    // JSON_PARSE / JSON_DECODE_INTO over wasm: harness hosts mirror the
+    // Clif host ABI (names/types pointer tables in linear memory).
+    fn read_str(data: &[u8], ptr: usize) -> String {
+        let len = i64::from_le_bytes(data[ptr..ptr + 8].try_into().unwrap()) as usize;
+        String::from_utf8_lossy(&data[ptr + 8..ptr + 8 + len]).into_owned()
+    }
+    fn read_i64(data: &[u8], off: usize) -> i64 {
+        i64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn json_parse_under_wasmtime() {
+        let src = "export type Rec = {a: number, b: number, name: string};\nexport function f(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":1,\\\"b\\\":2,\\\"name\\\":\\\"hi\\\"}\") as Rec; return o.a + o.b; }\n";
+        let out = tsn_syntax::parse_source(src);
+        let resolved = tsn_types::from_syntax(&out.module, "test");
+        let tir = tsn_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = tsn_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+
+        fn decode_into(
+            caller: &mut wasmtime::Caller<'_, u32>,
+            src_ptr: i32,
+            names: i32,
+            types: i32,
+            n: i32,
+            obj: i32,
+        ) -> i32 {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let data = mem.data(&*caller).to_vec();
+            let text = read_str(&data, src_ptr as usize);
+            let obj_json = match tsn_lir::json::parse_json(&text).unwrap() {
+                tsn_lir::json::Json::Obj(m) => m,
+                _ => panic!("JSON root not object"),
+            };
+            let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
+            let mut bump = *caller.data();
+            for i in 0..n as usize {
+                let name = read_str(&data, read_i64(&data, names as usize + i * 8) as usize);
+                let ty = read_i64(&data, types as usize + i * 8);
+                let slot = (obj as usize) + i * 8;
+                match (ty, obj_json.get(&name)) {
+                    (0, Some(tsn_lir::json::Json::Num(x))) => {
+                        writes.push((slot, x.to_bits().to_le_bytes().to_vec()))
+                    }
+                    (1, Some(tsn_lir::json::Json::Str(s))) => {
+                        let mut buf = (s.len() as i64).to_le_bytes().to_vec();
+                        buf.extend_from_slice(s.as_bytes());
+                        let p = bump;
+                        bump += (buf.len() as u32).div_ceil(8) * 8;
+                        writes.push((p as usize, buf));
+                        writes.push((slot, (p as i64).to_le_bytes().to_vec()));
+                    }
+                    (2, Some(tsn_lir::json::Json::Bool(b))) => {
+                        writes.push((slot, (*b as i64).to_le_bytes().to_vec()))
+                    }
+                    (_, None) => panic!("missing JSON field {name}"),
+                    _ => panic!("JSON field {name} type mismatch"),
+                }
+            }
+            *caller.data_mut() = bump;
+            for (addr, bytes) in writes {
+                mem.write(&mut *caller, addr, &bytes).unwrap();
+            }
+            obj
+        }
+
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_obj",
+                |mut caller: wasmtime::Caller<'_, u32>, n: i32| -> i32 {
+                    let ptr = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8;
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_json_parse",
+                |mut caller: wasmtime::Caller<'_, u32>,
+                 src: i32,
+                 names: i32,
+                 types: i32,
+                 n: i32|
+                 -> i32 {
+                    let obj = *caller.data();
+                    *caller.data_mut() += (n as u32) * 8;
+                    decode_into(&mut caller, src, names, types, n, obj as i32)
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_json_decode_into",
+                |mut caller: wasmtime::Caller<'_, u32>,
+                 src: i32,
+                 names: i32,
+                 types: i32,
+                 n: i32,
+                 obj: i32|
+                 -> i32 { decode_into(&mut caller, src, names, types, n, obj) },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(&engine, 8192u32);
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        assert_eq!(f.call(&mut store, ()).unwrap(), 3.0);
     }
 }

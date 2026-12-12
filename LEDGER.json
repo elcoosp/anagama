@@ -710,6 +710,30 @@
       "value": "Design recorded, not implemented: ArrIdx-as-arg via flag split materializing elem-or-NaN (lowering-only slice, no new ops)",
       "unit": "bool",
       "source": "docs/checked-get-call-bridge.md"
+    },
+    {
+      "name": "d1_call_bridge",
+      "value": "ArrIdx as numeric call argument materializes elem-or-NaN (multi-arg covered); string/array elem args Err; verified RefVm/Cranelift/stencil/wasm",
+      "unit": "bool",
+      "source": "tests: d1_checked_get_call_bridge (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+    },
+    {
+      "name": "d1_nested_arrays",
+      "value": "D1 depth-2 arrays: ArrayNew of Arr* elems, whole/nested PRINT_ARR, checked-get on outer arrays; depth>2 Err",
+      "unit": "bool",
+      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_print_nested_array + driver d1_executes_on_wasm"
+    },
+    {
+      "name": "wasm_json_ops",
+      "value": "JSON_PARSE/JSON_DECODE_INTO execute on wasm (emitter shape tables + imports); parse f=3 and decodeInto g=30 under wasmtime",
+      "unit": "bool",
+      "source": "tests: json_parse_under_wasmtime (tsn-cg-patch), wasm_json_decode_into_executes (tsn-driver)"
+    },
+    {
+      "name": "wasm_full_op_coverage",
+      "value": "Wasm emitter now supports every LIR op (56 ops emit; JSON implemented Batch Y)",
+      "unit": "count",
+      "source": "op-coverage sweep re-run 2026-12-12 (Batch V table + JSON arms)"
     }
   ],
   "perf": {

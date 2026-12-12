@@ -1,10 +1,8 @@
 # JSON ops in the wasm emitter — ABI design note (Batch W)
 
-Status: **design only, not implemented.** `JSON_PARSE` (op 100) and
-`JSON_DECODE_INTO` (op 101) remain explicit Errs in the wasm emitter
-(the only unsupported LIR ops after Batch V's coverage sweep). This
-note records the proposed ABI so implementation is a mechanical slice
-when a wasm JSON consumer appears.
+Status: **implemented (Batch Y)** exactly as designed below: emitter
+data-segment tables + two emit arms; executed under wasmtime via
+cg-patch (parse) and driver pipeline (parse + decodeInto) tests.
 
 ## Current state (native tiers)
 
@@ -78,11 +76,9 @@ would implement the same contract once; no LIR or Clif changes.
   passed through); the no-alloc property is a host-implementation
   property, as on native.
 
-## Recommendation
+## Recommendation (as implemented)
 
-Implement when a wasm JSON consumer exists (e.g. a `tsn build --wasm`
-program using `JSON.parse` through the TIR pipeline). The slice is:
-emitter data segments + two emit arms (small), wasmtime harness
-implementations in cg-patch/driver tests (medium, test-only), and a
-differential check against the Clif host on the existing JSON wedge
-fixtures. No LIR, TIR, or Clif-host changes are needed.
+The slice landed as designed: emitter data segments + two emit arms
+(small), wasmtime harness implementations in cg-patch/driver tests
+(test-only), verified against the same fixtures the Clif host uses.
+No LIR, TIR, or Clif-host changes were needed.

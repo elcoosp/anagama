@@ -20,9 +20,10 @@
 //! ArrayLen (kinds ArrNum/ArrBool/ArrStr). ArrayGet uses the B3 print-only checked get
 //! (Batch T, docs/checked-array-get.md): a bounds compare splits the
 //! block — in-range loads the element, out-of-range sets a flag — and
-//! the ArrIdx result may only flow to Print (in-range value or
-//! "undefined "). Any other use (arithmetic, store, call, return) is
-//! an explicit Err. Whole-array prints use PRINT_ARR (kind-coded).
+//! the ArrIdx result may flow to Print, JumpIfFalse (Batch V), and
+//! numeric call arguments via the elem-or-NaN bridge (Batch Y). Any
+//! other use (arithmetic, store, return) is an explicit Err.
+//! Whole-array prints use PRINT_ARR (kind-coded).
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 
@@ -44,6 +45,10 @@ enum Kind {
     ArrBool,
     /// User array from ArrayNew with string-kind elements.
     ArrStr,
+    /// Depth-2 arrays (elements are ArrNum/ArrBool/ArrStr arrays).
+    ArrArrNum,
+    ArrArrBool,
+    ArrArrStr,
     /// Print-only result of a bounds-checked array get (Batch T / B3):
     /// holds (flag_slot, elem_slot, elem_kind) in FnLower::idx_results,
     /// not an SSA value. May only flow to Print.
@@ -160,10 +165,64 @@ impl FnLower {
         self.tmp_used += 2;
         Ok((flag, flag + 1))
     }
+    /// Call bridge (Batch Y, docs/checked-get-call-bridge.md): materialize
+    /// an ArrIdx argument as a plain f64 SSA value — the element when
+    /// in-range, NaN when out-of-range (JS ToNumber(undefined) is NaN,
+    /// matching D1's f64 params exactly). Splits blocks like the print
+    /// path; the OOB branch overwrites elem_slot with NaN (flag slot is
+    /// untouched, so a later print of the same ArrIdx still works).
+    fn materialize_arridx(&mut self, v: u32, fname: &str) -> Result<u32, String> {
+        let (flag_slot, elem_slot, ek) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: ArrIdx without slots")?;
+        if matches!(
+            ek,
+            Kind::Str | Kind::IdxStr | Kind::ArrNum | Kind::ArrBool | Kind::ArrStr
+        ) {
+            return Err(format!(
+                "D1 v0: string/array checked-get result as call argument unsupported in {fname}"
+            ));
+        }
+        let flag = self.load_local_typed(flag_slot, LTy::I64);
+        let zero = self.const_i(0);
+        let cond = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 1);
+        let (in_b, oob_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond,
+            then_block: in_b,
+            then_args: vec![],
+            else_block: oob_b,
+            else_args: vec![],
+        };
+        self.cur_block = in_b;
+        self.blocks[in_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = oob_b;
+        let nan = self.const_f(f64::NAN);
+        self.store_local(elem_slot, nan);
+        self.blocks[oob_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(elem_slot, LTy::F64))
+    }
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
         if matches!(
             k,
-            Kind::Str | Kind::IdxStr | Kind::ArrNum | Kind::ArrBool | Kind::ArrStr | Kind::ArrIdx
+            Kind::Str
+                | Kind::IdxStr
+                | Kind::ArrNum
+                | Kind::ArrBool
+                | Kind::ArrStr
+                | Kind::ArrArrNum
+                | Kind::ArrArrBool
+                | Kind::ArrArrStr
+                | Kind::ArrIdx
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -292,7 +351,14 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
                     let ty = if matches!(
                         k,
-                        Kind::Str | Kind::IdxStr | Kind::ArrNum | Kind::ArrBool | Kind::ArrStr
+                        Kind::Str
+                            | Kind::IdxStr
+                            | Kind::ArrNum
+                            | Kind::ArrBool
+                            | Kind::ArrStr
+                            | Kind::ArrArrNum
+                            | Kind::ArrArrBool
+                            | Kind::ArrArrStr
                     ) {
                         LTy::Ptr
                     } else {
@@ -402,15 +468,19 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let zero_i = lo.const_i(0);
                         let flag = lo.load_local_typed(flag_slot, LTy::I64);
                         let is_undef = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
-                        let elem_falsy = if matches!(ek, Kind::Str | Kind::IdxStr) {
-                            let p = lo.load_local_typed(elem_slot, LTy::Ptr);
-                            let len = lo.fresh(op::ARR_LEN, LTy::I64, p, 0, 0, 0, 0);
-                            lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0)
-                        } else {
-                            let e = lo.load_local_typed(elem_slot, LTy::F64);
-                            let z = lo.const_f(0.0);
-                            lo.fresh(op::CMP_F, LTy::I64, e, z, 0, 0, 0)
-                        };
+                        let elem_falsy =
+                            if matches!(ek, Kind::ArrNum | Kind::ArrBool | Kind::ArrStr) {
+                                // Arrays are always truthy in JS.
+                                lo.const_i(0)
+                            } else if matches!(ek, Kind::Str | Kind::IdxStr) {
+                                let p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                                let len = lo.fresh(op::ARR_LEN, LTy::I64, p, 0, 0, 0, 0);
+                                lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0)
+                            } else {
+                                let e = lo.load_local_typed(elem_slot, LTy::F64);
+                                let z = lo.const_f(0.0);
+                                lo.fresh(op::CMP_F, LTy::I64, e, z, 0, 0, 0)
+                            };
                         // cond = falsy (1 when the branch should be taken);
                         // swap targets below instead of inverting, because
                         // Clif icmp results are i8 and cannot feed a further
@@ -442,13 +512,20 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     terminated = true;
                 }
                 ByteInst::Call { func, argc } => {
-                    let mut argv = Vec::new();
+                    let mut argvk = Vec::new();
                     for _ in 0..*argc {
-                        let (a, ka) = lo.pop_k()?;
-                        lo.no_str("call argument", ka)?;
-                        argv.push(a);
+                        argvk.push(lo.pop_k()?);
                     }
-                    argv.reverse();
+                    argvk.reverse();
+                    let mut argv = Vec::new();
+                    for (a, ka) in argvk {
+                        if ka == Kind::ArrIdx {
+                            argv.push(lo.materialize_arridx(a, &f.name)?);
+                        } else {
+                            lo.no_str("call argument", ka)?;
+                            argv.push(a);
+                        }
+                    }
                     let start = lo.pool.len() as i64;
                     lo.pool.extend(argv.iter().copied());
                     let v = lo.fresh(op::CALL, LTy::F64, 0, 0, *argc, start, *func);
@@ -519,17 +596,35 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     }
                     elems.reverse();
                     let elem_kind = elems.first().map(|(_, k)| *k).unwrap_or(Kind::Num);
+                    let nested_kind = match elem_kind {
+                        Kind::ArrNum => Some(Kind::ArrArrNum),
+                        Kind::ArrBool => Some(Kind::ArrArrBool),
+                        Kind::ArrStr => Some(Kind::ArrArrStr),
+                        _ => None,
+                    };
                     let is_str_elems = matches!(elem_kind, Kind::Str | Kind::IdxStr)
                         && elems
                             .iter()
                             .all(|(_, k)| matches!(k, Kind::Str | Kind::IdxStr));
-                    if !matches!(elem_kind, Kind::Num | Kind::Bool) && !is_str_elems {
+                    if nested_kind.is_some() && elems.iter().any(|(_, k)| *k != elem_kind) {
+                        return Err(format!(
+                            "D1 v0: heterogeneous nested array elements unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    if !matches!(elem_kind, Kind::Num | Kind::Bool)
+                        && !is_str_elems
+                        && nested_kind.is_none()
+                    {
                         return Err(format!(
                             "D1 v0: unsupported array element kind {elem_kind:?} in {}",
                             f.name
                         ));
                     }
-                    if !is_str_elems && elems.iter().any(|(_, k)| *k != elem_kind) {
+                    if nested_kind.is_none()
+                        && !is_str_elems
+                        && elems.iter().any(|(_, k)| *k != elem_kind)
+                    {
                         return Err(format!(
                             "D1 v0: heterogeneous array elements unsupported in {}",
                             f.name
@@ -551,7 +646,9 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                     }
                     lo.push_k(
                         arr,
-                        if is_str_elems {
+                        if let Some(nk) = nested_kind {
+                            nk
+                        } else if is_str_elems {
                             Kind::ArrStr
                         } else if elem_kind == Kind::Bool {
                             Kind::ArrBool
@@ -562,7 +659,15 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                 }
                 ByteInst::ArrayLen => {
                     let (v, k) = lo.pop_k()?;
-                    if !matches!(k, Kind::ArrNum | Kind::ArrBool | Kind::ArrStr) {
+                    if !matches!(
+                        k,
+                        Kind::ArrNum
+                            | Kind::ArrBool
+                            | Kind::ArrStr
+                            | Kind::ArrArrNum
+                            | Kind::ArrArrBool
+                            | Kind::ArrArrStr
+                    ) {
                         return Err(format!(
                             "D1 v0: length of non-array kind {k:?} unsupported in {}",
                             f.name
@@ -582,7 +687,15 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let ii = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
                         let v = lo.fresh(op::STR_CHAR_AT, LTy::Ptr, base, ii, 0, 0, 0);
                         lo.push_k(v, Kind::IdxStr);
-                    } else if matches!(kbase, Kind::ArrNum | Kind::ArrBool | Kind::ArrStr) {
+                    } else if matches!(
+                        kbase,
+                        Kind::ArrNum
+                            | Kind::ArrBool
+                            | Kind::ArrStr
+                            | Kind::ArrArrNum
+                            | Kind::ArrArrBool
+                            | Kind::ArrArrStr
+                    ) {
                         // B3 print-only checked get (docs/checked-array-get.md):
                         // bounds-compare splits the block; in-range loads
                         // the element into a temp slot with flag=1, OOB
@@ -591,6 +704,9 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         let elem_kind = match kbase {
                             Kind::ArrBool => Kind::Bool,
                             Kind::ArrStr => Kind::Str,
+                            Kind::ArrArrNum => Kind::ArrNum,
+                            Kind::ArrArrBool => Kind::ArrBool,
+                            Kind::ArrArrStr => Kind::ArrStr,
                             _ => Kind::Num,
                         };
                         let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
@@ -612,7 +728,10 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                         lo.cur_block = in_b;
                         let elem = lo.fresh(
                             op::LOAD_ARR,
-                            if elem_kind == Kind::Str {
+                            if matches!(
+                                elem_kind,
+                                Kind::Str | Kind::ArrNum | Kind::ArrBool | Kind::ArrStr
+                            ) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -696,10 +815,18 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                         0,
                                     ));
                                 }
-                                Kind::ArrNum | Kind::ArrBool | Kind::ArrStr => {
+                                Kind::ArrNum
+                                | Kind::ArrBool
+                                | Kind::ArrStr
+                                | Kind::ArrArrNum
+                                | Kind::ArrArrBool
+                                | Kind::ArrArrStr => {
                                     let aux = match k {
                                         Kind::ArrBool => 1,
                                         Kind::ArrStr => 2,
+                                        Kind::ArrArrNum => 4,
+                                        Kind::ArrArrBool => 4 | (1 << 3),
+                                        Kind::ArrArrStr => 4 | (2 << 3),
                                         _ => 0,
                                     };
                                     lo.emit(LInst::new(
@@ -748,13 +875,38 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                                     lo.cur_block = in_b;
                                     let elem = lo.load_local_typed(
                                         elem_slot,
-                                        if matches!(ek, Kind::Str | Kind::IdxStr) {
+                                        if matches!(
+                                            ek,
+                                            Kind::Str
+                                                | Kind::IdxStr
+                                                | Kind::ArrNum
+                                                | Kind::ArrBool
+                                                | Kind::ArrStr
+                                        ) {
                                             LTy::Ptr
                                         } else {
                                             LTy::F64
                                         },
                                     );
-                                    if matches!(ek, Kind::Str | Kind::IdxStr) {
+                                    if matches!(ek, Kind::ArrNum | Kind::ArrBool | Kind::ArrStr) {
+                                        // Inner array element: PRINT_ARR with
+                                        // the single-level kind code of ek.
+                                        let aux = match ek {
+                                            Kind::ArrBool => 1,
+                                            Kind::ArrStr => 2,
+                                            _ => 0,
+                                        };
+                                        lo.emit(LInst::new(
+                                            op::PRINT_ARR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            elem,
+                                            0,
+                                            0,
+                                            0,
+                                            aux,
+                                        ));
+                                    } else if matches!(ek, Kind::Str | Kind::IdxStr) {
                                         lo.emit(LInst::new(
                                             op::PRINT_STR,
                                             LTy::Void,
@@ -863,6 +1015,9 @@ fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
                             | Kind::ArrNum
                             | Kind::ArrBool
                             | Kind::ArrStr
+                            | Kind::ArrArrNum
+                            | Kind::ArrArrBool
+                            | Kind::ArrArrStr
                             | Kind::ArrIdx,
                         )) => {
                             return Err(format!(
@@ -1517,6 +1672,79 @@ mod tests {
         let _ = c.call("f", &[]);
         tsn_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "10\n20\n");
+    }
+
+    #[test]
+    fn d1_checked_get_call_bridge() {
+        use tsn_cg::Backend as _;
+        // ArrIdx as call argument: in-range passes the element, OOB
+        // passes NaN (JS ToNumber(undefined)). String-element checked
+        // gets as arguments remain Err (params are f64-only in D1).
+        let src = "function g(x) { return x + 1; }\nfunction h(x, y) { return x + y; }\nfunction f() { const a = [41, 0]; console.log(g(a[0])); console.log(g(a[9])); console.log(g(a[1])); console.log(h(a[0], a[9])); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["42", "NaN", "1", "NaN"]);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\nNaN\n1\nNaN\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\nNaN\n1\nNaN\n");
+        // String-element ArrIdx as argument: explicit Err.
+        let out = tsn_syntax::parse_source(
+            "function g(x) { return x; }\nfunction f() { const s = [\"hi\"]; return g(s[0]); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
+    }
+
+    #[test]
+    fn d1_print_nested_array() {
+        use tsn_cg::Backend as _;
+        let src = "function f() { const a = [[10, 20], [30]]; console.log(a); console.log(a[1]); console.log(a[9]); const s = [[\"hi\"], [\"yo\", \"lo\"]]; console.log(s); console.log(s[1]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        tsn_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "10,20,30\n30\nundefined\nhi,yo,lo\nyo,lo\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "10,20,30\n30\nundefined\nhi,yo,lo\nyo,lo\n"
+        );
     }
 
     #[test]
