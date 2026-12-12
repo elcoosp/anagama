@@ -1514,8 +1514,13 @@ impl<'m> RefVm<'m> {
                     op::AND_I => x & y,
                     op::OR_I => x | y,
                     op::XOR_I => x ^ y,
-                    op::SHL_I => x << (y as u32 & 31),
-                    op::SHR_I => x >> (y as u32 & 31),
+                    // i64 shift counts mask &63 on every hardware
+                    // backend (LSLV/x86 cl/wasm i64.shl); JS &31
+                    // masking is emitted at lowering. RefVm must
+                    // match the LIR contract (Batch EM fix: &31
+                    // here broke 32-bit wrapping sequences).
+                    op::SHL_I => x << (y as u32 & 63),
+                    op::SHR_I => x >> (y as u32 & 63),
                     _ => ((x as u64) >> (y as u32 & 63)) as i64,
                 };
                 set(vals, inst, r);

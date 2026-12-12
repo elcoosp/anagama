@@ -328,7 +328,17 @@ impl<'a> FnLower<'a> {
                 Ty::Arr(t) => *t,
                 _ => Ty::Any,
             },
-            Expr::ObjectLit(_) => Ty::Any,
+            Expr::ObjectLit(fields) => {
+                // Infer the literal shape from its fields (Batch EM):
+                // field types come from the values, so `{length: 42}`
+                // is Obj{length: Num} instead of Any (which made
+                // `.length` Err).
+                let fs: Vec<(String, Ty)> = fields
+                    .iter()
+                    .map(|(n, e)| (n.clone(), self.infer(env, e)))
+                    .collect();
+                Ty::Obj(self.sb.intern("obj", fs))
+            }
             Expr::ArrayLit(es) => Ty::Arr(Box::new(
                 es.first().map(|x| self.infer(env, x)).unwrap_or(Ty::Num),
             )),
@@ -340,7 +350,18 @@ impl<'a> FnLower<'a> {
                 let t = t.clone();
                 self.resolve(&t)
             }
-            Expr::Ternary(_, a, _) => self.infer(env, a),
+            Expr::Ternary(c, a, b) => {
+                let _ = c;
+                let ta = self.infer(env, a);
+                let tb = self.infer(env, b);
+                // Mirrors lower_ternary's join: differing branches are a
+                // Union (never silently one branch's type, Batch EM).
+                if ta == tb {
+                    ta
+                } else {
+                    Ty::Union(vec![ta, tb])
+                }
+            }
             Expr::Spread(_) => Ty::Any,
             Expr::IncDecMember { .. } => Ty::Any,
             Expr::Delete(_) => Ty::Bool,
@@ -774,6 +795,11 @@ impl<'a> FnLower<'a> {
         // the bits silently; Clif's verifier catches it. Explicit Err
         // for all differing branch types (Batch EL) — null/undefined
         // optional patterns included until a tagged join exists.
+        // Null joins with Obj/Arr were probed NO-GO (Batch EM):
+        // union values type as F64 in LIR while Obj/Null branches are
+        // Ptr/i64, so the join produces verifier-invalid LIR; typing
+        // the join as the non-null branch made `q === null` fold false
+        // and `q.x` deref null (segfault). A tagged union is needed.
         if rt != rf {
             return Err(format!(
                 "ternary branches have different types ({rt:?} vs {rf:?}) (no runtime tags)"

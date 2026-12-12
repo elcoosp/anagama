@@ -168,7 +168,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "obj-length-field-typed",
-        ts: "export function calc(): number { const o: {length: number} = {length: 42}; return o.length; }\nconsole.log(calc());\n",
+        ts: "export function calc(): number { const o = {length: 42}; return o.length; }\nconsole.log(calc());\n",
     },
     Case {
         name: "ushr-negative-typed",
@@ -297,6 +297,19 @@ fn sealed_mixed_ternary_err() {
         "export function f(): string { let s: string = \"ab\"; const t = true ? s : 1; return s; }\nconsole.log(f());\n",
     );
     assert!(r.is_err(), "string/number ternary must Err");
+}
+
+#[test]
+fn sealed_optional_ternary_nogo() {
+    // `c ? o : null` joins Obj with Null: LIR typing cannot represent
+    // the union (F64 vs Ptr/i64 slots) and a non-null static type would
+    // hide the null at runtime (segfault probe). Explicit Err pinned;
+    // needs tagged unions (docs/union-tagging.md). Batch EM.
+    unsafe { std::env::set_var("TSN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type P = {x: number};\nexport function f(c: boolean): number { const o: P = {x: 5}; const q = c ? o : null; return q === null ? 0 : 1; }\nconsole.log(f(true));\n",
+    );
+    assert!(r.is_err(), "optional-pattern ternary must Err until tagged");
 }
 
 #[test]

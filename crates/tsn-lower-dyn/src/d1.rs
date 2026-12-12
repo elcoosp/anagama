@@ -3217,6 +3217,39 @@ mod tests {
     }
 
     #[test]
+    fn d1_shift_i32_parity() {
+        // JS ToInt32/ToUint32 semantics on D1 bitwise ops (Batch
+        // EL/EM) — d1_run also compares against the D0 oracle.
+        assert_eq!(
+            d1_run(
+                "function f() { return -1 >>> 33; }
+",
+                "f",
+                &[]
+            ),
+            2147483647.0
+        );
+        assert_eq!(
+            d1_run(
+                "function f() { return 1 << 31; }
+",
+                "f",
+                &[]
+            ),
+            -2147483648.0
+        );
+        assert_eq!(
+            d1_run(
+                "function f() { return 3000000000 | 0; }
+",
+                "f",
+                &[]
+            ),
+            -1294967296.0
+        );
+    }
+
+    #[test]
     fn d1_fib_and_loops() {
         assert_eq!(
             d1_run(

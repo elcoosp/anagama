@@ -2780,6 +2780,30 @@
       "value": "Scripted sweep of 111 D0 cases through sealed clif vs Node: 17 parity, 92 sealed-err-only, 0 mismatches (was 3 silent mismatches found pre-EL)",
       "unit": "bool",
       "source": "sweep script 2026-12-12 (target/release/tsn --tier clif vs node)"
+    },
+    {
+      "name": "d1_shift_i32_parity",
+      "value": "D1 bitwise ops match JS/D0 for -1>>>33 (2147483647), 1<<31 (-2147483648), 3000000000|0 (-1294967296) via d1_run oracle compare",
+      "unit": "bool",
+      "source": "test:d1_shift_i32_parity (tsn-lower-dyn)"
+    },
+    {
+      "name": "refvm_shift_mask_fix",
+      "value": "RefVm SHL_I/SHR_I masked &31 while every hardware backend masks &63 (LIR contract); fixed to &63 (JS &31 masking is emitted at lowering). Found by 32-bit wrapping sequences",
+      "unit": "bool",
+      "source": "crates/tsn-lir/src/lib.rs RefVm shift arm (Batch EM); d1_shift_i32_parity"
+    },
+    {
+      "name": "objectlit_inference",
+      "value": "infer(ObjectLit) interns a shape from field values (was Any): unannotated {length: 42}.length works in sealed tier; typeof p.length folds undefined for missing fields",
+      "unit": "bool",
+      "source": "test:obj-length-field-typed (unannotated form) (test262)"
+    },
+    {
+      "name": "sealed_optional_ternary_nogo",
+      "value": "NO-GO recorded: c ? o : null joins Obj/Null; union values type F64 in LIR vs Ptr/i64 branches (verifier-invalid), and non-null static typing hides null at runtime (segfault probe). Explicit Err pinned; needs tagged unions",
+      "unit": "bool",
+      "source": "test:sealed_optional_ternary_nogo (test262); probe 2026-12-12"
     }
   ],
   "perf": {
