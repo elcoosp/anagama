@@ -89,6 +89,8 @@ pub enum ByteInst {
         kind: u8,
         counts: Vec<u32>,
     },
+    /// JSON.stringify pop -> serialized string (or Void at top level).
+    JsonStringify,
     SetupTry {
         catch_pc: u32,
     },
@@ -621,6 +623,17 @@ impl Lower {
                         self.errors
                             .push("D0: spread in JSON.parse calls unsupported".into());
                         self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if m == "stringify" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
+                        if args.len() != 1 || spread_counts.is_some() {
+                            self.errors
+                                .push("D0: JSON.stringify arity/spread unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::JsonStringify);
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
@@ -1797,6 +1810,25 @@ fn expand_spread_counts(stack: &mut Vec<Value>, counts: &[u32]) -> Result<Vec<Va
     Ok(parts_rev.concat())
 }
 
+fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn as_num(v: &Value) -> Result<f64, String> {
     match v {
         Value::Num(n) => Ok(*n),
@@ -2205,6 +2237,49 @@ impl<'m> DynVm<'m> {
         self
     }
 
+    fn json_stringify_top(&self, v: &Value) -> Value {
+        match self.json_ser(v) {
+            Some(s) => Value::Str(s),
+            None => Value::Void,
+        }
+    }
+    fn json_ser(&self, v: &Value) -> Option<String> {
+        match v {
+            Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) => None,
+            Value::Num(n) => {
+                if n.is_finite() {
+                    Some(Value::Num(*n).to_display())
+                } else {
+                    Some("null".to_string())
+                }
+            }
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Str(s) => Some(json_quote(s)),
+            Value::Arr(a) => {
+                let b = a.borrow();
+                let parts: Vec<String> = b
+                    .elems
+                    .iter()
+                    .map(|e| self.json_ser(e).unwrap_or_else(|| "null".to_string()))
+                    .collect();
+                Some(format!("[{}]", parts.join(",")))
+            }
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let b = fields.borrow();
+                let mut parts = Vec::new();
+                for (i, name) in names.iter().enumerate() {
+                    let fv = b.get(i).cloned().unwrap_or(Value::Void);
+                    if let Some(sv) = self.json_ser(&fv) {
+                        parts.push(format!("{}:{}", json_quote(name), sv));
+                    }
+                }
+                Some(format!("{{{}}}", parts.join(",")))
+            }
+            Value::ObjRt { .. } => None,
+        }
+    }
+
     fn shape_names(&self, shape: u32) -> Vec<String> {
         self.shapes
             .borrow()
@@ -2547,6 +2622,10 @@ impl<'m> DynVm<'m> {
                         argv.push(as_num(v)?);
                     }
                     stack.push(Value::Num(tsn_std::eval(kind, &argv)));
+                }
+                ByteInst::JsonStringify => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(self.json_stringify_top(&v));
                 }
                 ByteInst::HostIoSpread { kind, counts } => {
                     let argv = expand_spread_counts(&mut stack, &counts)?;
@@ -2946,7 +3025,15 @@ impl<'m> DynVm<'m> {
                         return Err("D0 index-set on non-array".into());
                     };
                     if let Value::Str(name) = &idx {
-                        a.borrow_mut().set_prop(name, val);
+                        if name == "length" {
+                            let n = as_num(&val)?;
+                            if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                                return Err("RangeError: Invalid array length".into());
+                            }
+                            a.borrow_mut().elems.resize(n as usize, Value::Void);
+                        } else {
+                            a.borrow_mut().set_prop(name, val);
+                        }
                         continue;
                     }
                     let i = as_num(&idx)? as usize;
@@ -3192,7 +3279,13 @@ impl<'m> DynVm<'m> {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
                     if let Value::Arr(a) = &obj {
                         if name == "length" {
-                            return Err("D0 array length assignment unsupported".into());
+                            let n = as_num(&val)?;
+                            if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                                return Err("RangeError: Invalid array length".into());
+                            }
+                            let n = n as usize;
+                            a.borrow_mut().elems.resize(n, Value::Void);
+                            continue;
                         }
                         a.borrow_mut().set_prop(&name, val);
                         continue;

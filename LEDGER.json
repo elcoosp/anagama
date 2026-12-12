@@ -1796,6 +1796,24 @@
       "value": "all lower_dyn errors.push sites funnel to lower_dyn Err (errors.is_empty gate) \u2014 no silent ConstVoid degradations reach execution; JSON.stringify entirely unsupported (no member handling) Errs at runtime",
       "unit": "bool",
       "source": "audit 2026-12-12; crates/tsn-lower-dyn/src/lib.rs lower_dyn return"
+    },
+    {
+      "name": "json_stringify_d0",
+      "value": "JSON.stringify in D0 (objects/arrays nested, string escaping, undefined omitted/null rules, top-level undefined -> undefined) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-json-stringify"
+    },
+    {
+      "name": "array_length_assign",
+      "value": "array length assignment resizes (truncate/extend-undefined, RangeError on invalid) via FieldSet and computed a[length] vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-length-assign"
+    },
+    {
+      "name": "arguments_props",
+      "value": "arguments.foo round-trips through ArrVal props vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-props"
     }
   ],
   "perf": {

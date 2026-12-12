@@ -635,6 +635,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = [10, 20];\na.foo = 99;\nconsole.log(a.foo);\nconsole.log(a[\"foo\"]);\nconsole.log(a.length);\na[\"bar\"] = 7;\nconsole.log(a.bar);\n",
     ),
     (
+        "d0-json-stringify",
+        "console.log(JSON.stringify({a: 1, b: [1, 2]}));\nconsole.log(JSON.stringify([1, \"x\", true, undefined]));\nconsole.log(JSON.stringify(\"hi\\n\"));\nconsole.log(JSON.stringify(undefined));\n",
+    ),
+    (
+        "d0-array-length-assign",
+        "const a = [1, 2, 3];\na.length = 1;\nconsole.log(a.length);\nconsole.log(a[1] === undefined);\na.length = 3;\nconsole.log(a.length);\nconsole.log(a[2] === undefined);\n",
+    ),
+    (
+        "d0-arguments-props",
+        "function f() { arguments.foo = 42; return arguments.foo; }\nconsole.log(f(1));\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
