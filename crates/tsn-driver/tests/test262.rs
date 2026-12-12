@@ -627,6 +627,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function F() { console.log(this === undefined); this.x = 3; }\nconst o = new F();\nconsole.log(o.x);\n",
     ),
     (
+        "d0-array-field-reads",
+        "const a = [1];\nconsole.log(a.foo);\nconsole.log(\"route\".foo);\nconsole.log(a.length);\n",
+    ),
+    (
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),

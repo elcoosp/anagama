@@ -719,14 +719,23 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         let d = v.declarations.first()?;
                         let name = match &d.id {
                             BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                            _ => return None,
+                            _ => {
+                                ctx.err("unsupported binding pattern in for-init declarator");
+                                return None;
+                            }
                         };
                         let ty = d
                             .type_annotation
                             .as_ref()
                             .map(|a| convert_ty(ctx, &a.type_annotation));
                         let name = ctx.declare(&name);
-                        let init_e = convert_expr(ctx, d.init.as_ref()?)?;
+                        let init_e = match &d.init {
+                            Some(e) => convert_expr(ctx, e)?,
+                            None => {
+                                ctx.err("for-init variable without initializer unsupported");
+                                return None;
+                            }
+                        };
                         Stmt {
                             id: ctx.id(),
                             kind: StmtKind::VarDecl {

@@ -1748,6 +1748,24 @@
       "value": "instanceof/in are explicit unsupported-binary-operator parse errors (was a silent drop via binop_kind ? \u2014 fixed at both converter sites); pinned",
       "unit": "bool",
       "source": "test:tests::instanceof_unsupported (tsn-syntax)"
+    },
+    {
+      "name": "silent_drop_audit",
+      "value": "converter silent-drop sweep: for-init missing initializer + bad pattern now explicit errors; remaining ? sites propagate recorded sub-errors or parser-guaranteed non-empty declarators",
+      "unit": "bool",
+      "source": "audit 2026-12-12; crates/tsn-syntax/src/lib.rs ForStatement arm"
+    },
+    {
+      "name": "d1_method_this_pin",
+      "value": "method this-binding is D0-only: D1 lowering of method-call programs Errs (CallValueThis unsupported), pinned",
+      "unit": "bool",
+      "source": "test:d1_method_this_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "array_string_field_reads",
+      "value": "missing-property reads on arrays/strings yield undefined in D0 (FieldGet) vs Node",
+      "unit": "bool",
+      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-field-reads"
     }
   ],
   "perf": {

@@ -3138,6 +3138,20 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::FieldGet(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(obj, Value::Arr(_) | Value::Str(_)) {
+                        // JS: missing property on array/string reads
+                        // undefined — except the poisoned callee/caller
+                        // accessors (arguments.callee throws in strict
+                        // mode; plain arrays lose here — recorded).
+                        if name == "callee" || name == "caller" {
+                            return Err(format!(
+                                "TypeError: '{name}' is a poisoned accessor (strict)"
+                            )
+                            .into());
+                        }
+                        stack.push(Value::Void);
+                        continue;
+                    }
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field access on non-object".into());
                     };

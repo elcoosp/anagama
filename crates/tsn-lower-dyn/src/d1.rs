@@ -4118,12 +4118,14 @@ mod tests {
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         assert!(d0.call("f", &[]).is_err(), "local TDZ read must Err");
-        // arguments.foo is not a honored property (FieldGet on Arr).
+        // arguments.foo is a missing property: reads undefined
+        // (only callee/caller are poisoned, see arguments_callee_errs).
         let src = "function f() { return arguments.foo; }\n";
         let out = tsn_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
-        assert!(d0.call("f", &[]).is_err());
+        let r = d0.call("f", &[]).unwrap();
+        assert_eq!(r.to_display(), "undefined");
     }
 
     #[test]
@@ -4232,6 +4234,18 @@ mod tests {
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         assert!(d0.call("outer", &[]).is_err());
+    }
+
+    #[test]
+    fn d1_method_this_err() {
+        // Method calls with `this` are D0-only: D1 lowering of a
+        // method-call program Errs (CallValueThis unsupported).
+        let src = "function f() { const o = {v: 41}; o.m = function () { return this.v; }; return o.m(); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]
