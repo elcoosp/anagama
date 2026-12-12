@@ -121,6 +121,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
         op::NOT_I => 7 + 3 + 7,
+        op::NOP => 0,
         op::GUARD => {
             if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
                 7 + 5 + 10 + 3 + 2 + 7
@@ -984,6 +985,7 @@ fn emit_inst(
             b[3..].copy_from_slice(&((inst.aux * 8) as i32).to_le_bytes());
             put!(&b);
         }
+        op::NOP => {}
         other => return Err(format!("x86 stencil unsupported op {other}")),
     }
     Ok(())
@@ -1235,6 +1237,33 @@ mod tests {
         let mut c = compile(&m).unwrap();
         assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(3.0));
         assert_eq!(c.call("g", &[]).unwrap(), Scalar::F64(30.0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn guard_exec_x86() {
+        for (name, addr) in [
+            (
+                "tsn_guard_check",
+                tsn_cg_clif::host::tsn_guard_check as *const () as usize,
+            ),
+            (
+                "tsn_alloc_obj",
+                tsn_cg_clif::host::tsn_alloc_obj as *const () as usize,
+            ),
+            (
+                "tsn_str_eq",
+                tsn_cg_clif::host::tsn_str_eq as *const () as usize,
+            ),
+        ] {
+            crate::register_host(name, addr);
+        }
+        let m = lir(
+            "export type P = {x: number};\nexport function f(): number { const o: P = {x: 7}; const p = o as P; return p.x; }\nexport function g(): number { const s: string = \"hello\"; const t = s as string; if (t === \"hello\") { return 1; } return 0; }\n",
+        );
+        let mut c = compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(7.0));
+        assert_eq!(c.call("g", &[]).unwrap(), Scalar::F64(1.0));
     }
 
     #[cfg(target_arch = "x86_64")]

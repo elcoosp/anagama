@@ -2246,6 +2246,30 @@
       "value": "NO-GO/deferred: contents-hash registry keys would change LIR aux shape-index semantics across clif/stencils/wasm for a test-only lock benefit; production compiles one module per process",
       "unit": "bool",
       "source": "analysis 2026-12-12; STATUS Batch DG row 301"
+    },
+    {
+      "name": "stencil_guard_string",
+      "value": "Sealed string cast aux-1 GUARD executes on aarch64 stencil (returns 1 through tsn_guard_check + STR_EQ)",
+      "unit": "bool",
+      "source": "test:guard_string_stencil (tsn-cg-patch)"
+    },
+    {
+      "name": "patch_tier_opt_json",
+      "value": "CLI --tier patch --opt executes sealed JSON program identically (aegraph + NOP elimination feeding stencil)",
+      "unit": "bool",
+      "source": "test:patch_tier_json_executes --opt phase (tsn-driver differential)"
+    },
+    {
+      "name": "x86_guard_mirror",
+      "value": "x86_64 GUARD aux-3+aux-1 mirror execution test added (cfg x86_64; executes on x86 CI, cross-check type-checks on arm host)",
+      "unit": "bool",
+      "source": "test:guard_exec_x86 (tsn-cg-patch stencil_x86)"
+    },
+    {
+      "name": "stencil_nop_skip",
+      "value": "Raw NOP insts skipped (size 0) on both stencils for backend parity; scripted audit: 59/59 LIR consts present in stencil size+emit tables",
+      "unit": "bool",
+      "source": "test:nop_skipped_on_stencil (tsn-cg-patch); audit 2026-12-12"
     }
   ],
   "perf": {

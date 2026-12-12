@@ -1318,6 +1318,18 @@ fn patch_tier_json_executes() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n30\n12\n");
+    // Same program through patch tier with --opt (aegraph pass +
+    // NOP elimination feeding the stencil backend).
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "patch", "--opt"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run --tier patch --opt: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n30\n12\n");
 }
 
 #[cfg(feature = "wasm-e2e")]

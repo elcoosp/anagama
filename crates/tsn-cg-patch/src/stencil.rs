@@ -184,6 +184,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
         op::PRINT_PHIBOOL => 6,
+        op::NOP => 0,
         op::JSON_PARSE => 8,
         op::JSON_DECODE_INTO => 9,
         op::PRINT_ARR => 6,
@@ -1108,6 +1109,7 @@ fn emit_inst(
                 }
             }
         }
+        op::NOP => {}
         other => return Err(format!("stencil unsupported op {other}")),
     }
     let _ = (layout, block_start);
@@ -1419,6 +1421,62 @@ mod tests {
         );
         let mut c = PatchBackend.compile(&m).unwrap();
         assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(7.0));
+    }
+    #[test]
+    fn guard_string_stencil() {
+        let _guard = SHAPE_LOCK.lock().unwrap();
+        crate::register_host(
+            "tsn_guard_check",
+            tsn_cg_clif::host::tsn_guard_check as *const () as usize,
+        );
+        crate::register_host(
+            "tsn_str_eq",
+            tsn_cg_clif::host::tsn_str_eq as *const () as usize,
+        );
+        let m = lir(
+            "export function f(): number { const s: string = \"hello\"; const t = s as string; if (t === \"hello\") { return 1; } return 0; }\n",
+        );
+        assert!(
+            m.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.op == tsn_lir::op::GUARD && i.aux == 1),
+            "expected aux-1 GUARD in LIR: {}",
+            m.to_text()
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(1.0));
+    }
+    #[test]
+    fn nop_skipped_on_stencil() {
+        // Raw NOP insts (pre-opt LIR) compile+execute as skips on
+        // the stencil backend, matching RefVm/Clif/wasm parity.
+        let mut m = lir(
+            "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",
+        );
+        for f in m.functions.iter_mut() {
+            for b in f.blocks.iter_mut() {
+                b.insts.insert(
+                    0,
+                    tsn_lir::Inst::new(
+                        tsn_lir::op::NOP,
+                        tsn_lir::LTy::Void,
+                        u32::MAX,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ),
+                );
+            }
+        }
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(
+            c.call("fib", &[Scalar::F64(20.0)]).unwrap(),
+            Scalar::F64(6765.0)
+        );
     }
     #[test]
     fn hello_stencil() {
