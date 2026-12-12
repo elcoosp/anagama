@@ -2720,6 +2720,24 @@
       "value": "docs/d1-globals.md: globals slice options (host-backed ops = honest path); deferred, D0 serves globals",
       "unit": "bool",
       "source": "docs/d1-globals.md (Batch EI)"
+    },
+    {
+      "name": "d1_static_spread",
+      "value": "Static literal spreads work in D1 (converter inline expansion -> plain Call); dynamic CallSpread Errs explicitly (NO-GO EF)",
+      "unit": "bool",
+      "source": "test:d1_static_spread_and_dynamic_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_globals_deferral_confirmed",
+      "value": "Probe: D1 LoadGlobal Errs unsupported (exit1); globals slice deferred per docs/d1-globals.md (host-backed ops are the honest path, 5-backend cost)",
+      "unit": "bool",
+      "source": "CLI probe 2026-12-12; STATUS Batch EJ row 389"
+    },
+    {
+      "name": "union_tagging_doc_updated",
+      "value": "docs/union-tagging.md status refreshed: Null type + homogeneous folds + PtrEq landed since sketch; mixed scalar unions still Err; T0-only tag rejected (DC)",
+      "unit": "bool",
+      "source": "docs/union-tagging.md (Batch EJ)"
     }
   ],
   "perf": {

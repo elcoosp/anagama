@@ -5793,6 +5793,30 @@ mod tests {
     }
 
     #[test]
+    fn d1_static_spread_and_dynamic_err() {
+        // Static literal spreads expand inline in the converter,
+        // so D1 sees a plain Call (Batch EJ). Dynamic spreads
+        // stay explicit Errs (CallSpread NO-GO, Batch EF).
+        let src =
+            "function g(a, b) { return a + b; }\nfunction f() { console.log(g(...[40, 2])); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["42"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let out = tsn_syntax::parse_source(
+            "function g(a, b) { return a + b; }\nfunction f() { const xs = [40, 2]; return g(...xs); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("CallSpread"), "got: {e}");
+    }
+
+    #[test]
     fn d1_object_return_inference() {
         use tsn_cg::Backend as _;
         // Cross-fn Obj returns (Batch EH): unanimous Obj return

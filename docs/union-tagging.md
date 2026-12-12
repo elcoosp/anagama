@@ -1,5 +1,16 @@
 # Sealed union runtime tagging — design sketch (Batch CW, not implemented)
 
+## Status update (Batch EJ, 2026-12-12)
+
+Still not implemented. Since the sketch below: TIR gained
+Ty::Null + Op::ConstNull (CR); homogeneous scalar unions dedup
+and fold in typeof/eq (DA); merged object unions compare via
+PtrEq (CW) and fold typeof (CU/CY); Object.is works on concrete
+kinds (CW). Mixed scalar unions (number|string etc.) still Err
+explicitly for typeof/eq (CV/CZ pins), and a T0-only runtime
+tag was rejected as tier-divergent (Batch DC). The pair-widening
+sketch below remains the sanctioned path when prioritized.
+
 ## Problem
 
 Sealed-tier unions (`Ty::Union`) currently have no runtime tag:
