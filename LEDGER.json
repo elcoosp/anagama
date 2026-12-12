@@ -1006,7 +1006,7 @@
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_phi_merge"
     },
     {
-      "name": "d1_phibool_in_if",
+      "name": "d1_and_arridx_right_in_if",
       "value": "Bool-left && with ArrIdx right in if conditions verified (yes/no2) all backends",
       "unit": "bool",
       "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_right_in_if"
@@ -2480,6 +2480,18 @@
       "value": "Cross-tier Err parity recorded: break-outside-loop Errs in both D0 (lowering) and sealed; rest/default params work in D0, Err in sealed; unknown-label lowering errors D0-only",
       "unit": "bool",
       "source": "probe 2026-12-12 + STATUS Batch DT row 342"
+    },
+    {
+      "name": "d0_lowering_error_pins",
+      "value": "All 4 D0 lowering errors.push sites pinned: JSON.parse arity, break unknown label, break outside loop, continue non-loop label \u2014 explicit Errs, never silent drops",
+      "unit": "bool",
+      "source": "test:d0_lowering_error_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_err_surface_pins",
+      "value": "Consolidated D1 explicit-Err surface pinned: closures, object field access, arguments, delete",
+      "unit": "bool",
+      "source": "test:d1_err_surface_pins (tsn-lower-dyn)"
     }
   ],
   "perf": {

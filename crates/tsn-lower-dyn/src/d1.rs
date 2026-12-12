@@ -4991,6 +4991,29 @@ mod tests {
     }
 
     #[test]
+    fn d1_err_surface_pins() {
+        // Consolidated D1 explicit-Err surface (Batch DU): each
+        // program lowers in D0 but Errs in D1 — never silently.
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        // Closures (MakeClosure) — D1 closure calls are NO-GO (BA).
+        let e = err_of("function f() { let x = 1; const g = () => x; return g(); }\n");
+        assert!(!e.is_empty(), "closure program must Err in D1");
+        // Object field access (no Obj kind in D1).
+        let e = err_of("function f() { const o = {a: 1}; return o.a; }\n");
+        assert!(!e.is_empty(), "object field access must Err in D1");
+        // arguments object.
+        let e = err_of("function f() { return arguments.length; }\n");
+        assert!(!e.is_empty(), "arguments must Err in D1");
+        // delete (also pinned by d1_delete_err_and_shift_mask).
+        let e = err_of("function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n");
+        assert!(e.contains("Delete") || e.contains("delete"), "got: {e}");
+    }
+
+    #[test]
     fn d1_json_parse_explicit_err() {
         // Batch DJ NO-GO pin: D1 has no Obj kind / field access and
         // JSON hosts need a static shape schema (parse keys are

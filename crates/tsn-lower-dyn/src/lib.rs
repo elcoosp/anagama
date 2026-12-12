@@ -4180,6 +4180,26 @@ mod tests {
     }
 
     #[test]
+    fn d0_lowering_error_pins() {
+        // Every errors.push site in D0 lowering Errs explicitly
+        // (never a silent drop): JSON.parse arity, break to
+        // unknown label, break outside loop, continue to a
+        // non-loop label.
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            lower_dyn(&out.module).unwrap_err().join(";")
+        };
+        let e = err_of("function f() { return JSON.parse(\"{}\", null); }\n");
+        assert!(e.contains("JSON.parse arity"), "got: {e}");
+        let e = err_of("foo: while (true) { break bar; }\n");
+        assert!(e.contains("unknown label"), "got: {e}");
+        let e = err_of("function f() { break; }\n");
+        assert!(e.contains("break outside loop"), "got: {e}");
+        let e = err_of("foo: { continue foo; }\n");
+        assert!(e.contains("non-loop label"), "got: {e}");
+    }
+
+    #[test]
     fn d0_as_any_cast() {
         // TS `as any` casts convert away in tsn-syntax; D0 then
         // executes the underlying value dynamically. (Node .mjs
