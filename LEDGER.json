@@ -3387,6 +3387,12 @@
       "value": "crypto.createHash md5/sha1/sha256 (buffered digests, hex/base64/Buffer output) + fs Stats/readFileSync/existsSync shims + Object.prototype.toString sentinel + Number/String/Boolean toString with radix; etag flips to pinned-run (18/18 corpus libs run)",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus); CLI hash1/etag probes vs Node"
+    },
+    {
+      "name": "continuation_closeout_counts_gk",
+      "value": "Close-out at Batch GK: 559 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 18/18 pristine corpus libs pinned-run in D0, cold-target check green (9.6s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch GK row; cold-target spot check 2026-12-13"
     }
   ],
   "perf": {
