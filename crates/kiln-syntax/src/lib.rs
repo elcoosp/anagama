@@ -390,6 +390,13 @@ impl Ctx {
             || name == "encodeURI"
             || name == "decodeURI"
             || name == "String"
+            || name == "Object"
+            || name == "Error"
+            || name == "TypeError"
+            || name == "RangeError"
+            || name == "SyntaxError"
+            || name == "ReferenceError"
+            || name == "URIError"
             || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")

@@ -48,17 +48,23 @@ fn node_bin() -> Option<String> {
 #[test]
 fn pristine_corpus_outcomes_pinned() {
     let libs = parse_manifest();
-    assert_eq!(libs.len(), 12, "skeleton pins exactly 12 libs");
+    assert_eq!(libs.len(), 15, "skeleton pins exactly 15 libs");
     let node = node_bin();
     let dir = std::env::temp_dir().join(format!("kiln-corpus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
     // is-odd's dependency is vendored as a resolvable node_modules entry.
     #[cfg(unix)]
-    for lib in &libs {
-        let name = lib["name"].as_str().unwrap();
-        let link = dir.join("node_modules").join(name);
-        let target = corpus_root().join("vendor").join(name);
-        let _ = std::os::unix::fs::symlink(&target, &link);
+    {
+        // Symlink every vendored dir (entries + dep-only packages
+        // like mime-types/mime-db) into the temp node_modules.
+        let vendor = corpus_root().join("vendor");
+        if let Ok(rd) = std::fs::read_dir(&vendor) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let link = dir.join("node_modules").join(&name);
+                let _ = std::os::unix::fs::symlink(entry.path(), &link);
+            }
+        }
     }
     for lib in &libs {
         let name = lib["name"].as_str().unwrap();
@@ -79,7 +85,11 @@ fn pristine_corpus_outcomes_pinned() {
             let ext = lib["node_ext"].as_str().unwrap();
             let f = dir.join(format!("{name}.{ext}"));
             std::fs::write(&f, &probe).unwrap();
-            let run = Command::new(node_bin).arg(&f).output().unwrap();
+            let run = Command::new(node_bin)
+                .arg(&f)
+                .env("NODE_PATH", dir.join("node_modules"))
+                .output()
+                .unwrap();
             assert!(run.status.success(), "{name}: node probe failed");
             let got: Vec<String> = String::from_utf8_lossy(&run.stdout)
                 .lines()

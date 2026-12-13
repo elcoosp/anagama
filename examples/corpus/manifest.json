@@ -212,6 +212,59 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Function.prototype.apply thisArg not honored (documented); emitter callbacks get no `this` binding."
+    },
+    {
+      "name": "vary",
+      "version": "1.1.2",
+      "integrity_sha512": "sha512-BNGbWLfd0eUPabhkXUVm0j8uuvREyTh5ovRa/dyow/BqAbZJyC+5fU+IzQOzmAKzYqYRAISoRhdQr3eIZ/PXqg==",
+      "entry": "vendor/vary/index.js",
+      "entry_bytes": 2930,
+      "entry_sha256": "8e40311960636d40473c57e335bbca115036766bf150df296b941256432ab410",
+      "node_ext": "cjs",
+      "probe_suffix": "\nlet varyHeader = null;\nconst res = { getHeader: function(n) { return varyHeader; }, setHeader: function(n, v) { varyHeader = v; } };\nmodule.exports(res, \"Accept-Encoding\");\nconsole.log(varyHeader);\nmodule.exports(res, \"Accept-Language\");\nconsole.log(varyHeader);\n",
+      "expected_node_output": [
+        "Accept-Encoding",
+        "Accept-Encoding, Accept-Language"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "vary(res, field) 2-arg form only (current upstream API)."
+    },
+    {
+      "name": "type-is",
+      "version": "1.6.18",
+      "integrity_sha512": "sha512-TkRKr9sUTxEH8MdfuCSP7VizJyzRNMjj2J2do2Jr3Kym598JVdEksuzPQCnlFPW4ky9Q+iA+ma9BGm06XQBy8g==",
+      "entry": "vendor/type-is/index.js",
+      "entry_bytes": 5562,
+      "entry_sha256": "4a94338bd746c6b17dd8681f21124f84ed2cdd4a16022849d28900d5e568642a",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.is(\"application/json\", \"json\"));\nconsole.log(module.exports.is(\"text/plain; charset=utf-8\", \"text/plain\"));\nconsole.log(module.exports.is(\"image/png\", [\"image/*\"]));\nconsole.log(module.exports.is(\"image/png\", \"json\"));\n",
+      "expected_node_output": [
+        "json",
+        "false",
+        "image/png",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Deps vendored: media-typer (entry), mime-types + mime-db (JSON data via JSON require)."
+    },
+    {
+      "name": "fresh",
+      "version": "0.5.2",
+      "integrity_sha512": "sha512-zJ2mQYM18rEFOudeV4GShTGIQ7RbzA7ozbU9I/XBpm7kqgMywgmylMwXHxZJmkVoYkna9d2pVXVXPdYTP9ej8Q==",
+      "entry": "vendor/fresh/index.js",
+      "entry_bytes": 2711,
+      "entry_sha256": "85b46ce10c4fba71fb41666586572277f626bbc698266026372941b5267bfb60",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({\"if-none-match\": \"\\\"abc\\\"\"}, {etag: \"\\\"abc\\\"\"}));\nconsole.log(module.exports({\"if-none-match\": \"\\\"abc\\\"\"}, {etag: \"\\\"xyz\\\"\"}));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Probe uses etag match only."
     }
   ]
 }

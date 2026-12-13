@@ -260,6 +260,10 @@ pub struct DynFn {
     pub this_offset: usize,
     /// Arrow templates cannot be used with `new`.
     pub non_constructible: bool,
+    /// Home module exports cell (Batch GE): set for templates
+    /// of required modules so `exports`/`module.exports`
+    /// resolve against the defining module, not the caller.
+    pub home_exports: Option<usize>,
     pub code: Vec<ByteInst>,
 }
 
@@ -492,6 +496,7 @@ impl Lower {
             rest_index: rest.map(|r| r + this_offset),
             this_offset,
             non_constructible: arrow,
+            home_exports: None,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -572,6 +577,13 @@ impl Lower {
                     || n == "encodeURI"
                     || n == "decodeURI"
                     || n == "String"
+                    || n == "Object"
+                    || n == "Error"
+                    || n == "TypeError"
+                    || n == "RangeError"
+                    || n == "SyntaxError"
+                    || n == "ReferenceError"
+                    || n == "URIError"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -589,6 +601,13 @@ impl Lower {
                             "encodeURI" => 9,
                             "decodeURI" => 10,
                             "String" => 11,
+                            "Object" => 12,
+                            "Error" => 13,
+                            "TypeError" => 14,
+                            "RangeError" => 15,
+                            "SyntaxError" => 16,
+                            "ReferenceError" => 17,
+                            "URIError" => 18,
                             _ => 4,
                         },
                     });
@@ -1051,7 +1070,15 @@ impl Lower {
                     }
                     if matches!(
                         m.as_str(),
-                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat" | "map" | "sort"
+                        "push"
+                            | "pop"
+                            | "join"
+                            | "indexOf"
+                            | "concat"
+                            | "flat"
+                            | "map"
+                            | "sort"
+                            | "forEach"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -1314,6 +1341,13 @@ impl Lower {
                             | "encodeURI"
                             | "decodeURI"
                             | "String"
+                            | "Object"
+                            | "Error"
+                            | "TypeError"
+                            | "RangeError"
+                            | "SyntaxError"
+                            | "ReferenceError"
+                            | "URIError"
                     ) || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
@@ -2133,6 +2167,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             rest_index: rest_index.map(|r| r + this_offset),
             this_offset,
             non_constructible: false,
+            home_exports: None,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -2592,8 +2627,16 @@ pub struct DynVm<'m> {
     closure_cache0: std::collections::HashMap<u32, Value>,
     /// Base directory for require() resolution (Batch FR).
     base_dir: std::path::PathBuf,
-    /// module.exports stack (Batch FR; require pushes a frame).
-    exports_stack: Vec<Value>,
+    /// module.exports cell indices (Batch FR/GE; require pushes
+    /// a frame). Indices into `exports_cells` (DynFn stays Send).
+    exports_stack: Vec<usize>,
+    exports_cells: Vec<Rc<RefCell<Value>>>,
+    /// Exports cell index of the currently executing template's
+    /// home module (Batch GE), saved/restored per call.
+    active_exports: Option<usize>,
+    /// Requiring-module directory stack (Batch GE): relative
+    /// require() resolves against the innermost loaded module.
+    dir_stack: Vec<std::path::PathBuf>,
     /// EventEmitter listener table (Batch GA): instance key ->
     /// (type, original fn, callback fn, once) entries.
     emitter_listeners: std::collections::HashMap<usize, Vec<(String, Value, Value, bool)>>,
@@ -3484,12 +3527,16 @@ impl<'m> DynVm<'m> {
             object_proto: None,
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
+            exports_cells: Vec::new(),
+            active_exports: None,
             require_cache: std::collections::HashMap::new(),
             emitter_listeners: std::collections::HashMap::new(),
+            dir_stack: Vec::new(),
         };
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
-        vm.exports_stack.push(o);
+        vm.exports_cells.push(Rc::new(RefCell::new(o)));
+        vm.exports_stack.push(0);
         vm
     }
 
@@ -3774,6 +3821,15 @@ impl<'m> DynVm<'m> {
         }
     }
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        // Batch GB: string-index assignment on objects is a
+        // field set (mime-types map building).
+        if let Value::Obj { .. } = arr {
+            if let Value::Str(name) = idx {
+                let name = name.clone();
+                return self.dyn_field_set(arr, &name, val);
+            }
+            return Err("D0 index-set on object with non-string key".into());
+        }
         let Value::Arr(a) = arr else {
             return Err("D0 index-set on non-array".into());
         };
@@ -4172,6 +4228,9 @@ impl<'m> DynVm<'m> {
                 let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
                 return self.call_fn_value(&fv, &rest);
             }
+            0xFFFF_FF90..=0xFFFF_FF95 => {
+                return Ok(self.make_error(code, argv));
+            }
             0xFFFF_FF59 => {
                 // path.parse subset (Batch GA).
                 let pth = match argv.first() {
@@ -4510,6 +4569,56 @@ impl<'m> DynVm<'m> {
             }
             _ => Err(format!("D0: unknown emitter method code {code:#x}").into()),
         }
+    }
+
+    /// Error-family constructor sentinel (memoized, Batch GE):
+    /// idx 0=Error 1=TypeError 2=RangeError 3=SyntaxError
+    /// 4=ReferenceError 5=URIError; codes FF90+idx.
+    fn error_ctor(&mut self, idx: u8) -> Value {
+        let code = 0xFFFF_FF90 + idx as u32;
+        if let Some(v) = self.closure_cache0.get(&code) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(code);
+        self.closure_cache0.insert(code, v.clone());
+        v
+    }
+
+    /// Build an Error object: {message, name} + proto link to
+    /// the constructor's prototype (Batch GE).
+    fn make_error(&mut self, code: u32, argv: &[Value]) -> Value {
+        let name = match code {
+            0xFFFF_FF90 => "Error",
+            0xFFFF_FF91 => "TypeError",
+            0xFFFF_FF92 => "RangeError",
+            0xFFFF_FF93 => "SyntaxError",
+            0xFFFF_FF94 => "ReferenceError",
+            _ => "URIError",
+        };
+        let obj = self.empty_obj();
+        let ctor = match self.closure_cache0.get(&code) {
+            Some(Value::Fn(cl)) => cl.clone(),
+            _ => {
+                let v = Self::sentinel_fn(code);
+                self.closure_cache0.insert(code, v.clone());
+                match &v {
+                    Value::Fn(cl) => cl.clone(),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let proto = self.ensure_proto(&ctor);
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let msg = match argv.first() {
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => other.to_display(),
+            None => String::new(),
+        };
+        let _ = self.dyn_field_set(&obj, "message", Value::Str(msg));
+        let _ = self.dyn_field_set(&obj, "name", Value::Str(name.to_string()));
+        obj
     }
 
     /// Node `url` builtin module shim (Batch FY): { parse, Url }.
@@ -4973,17 +5082,30 @@ impl<'m> DynVm<'m> {
         }
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
         let rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
+        let cur_dir = self
+            .dir_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.base_dir.clone());
         if rel {
-            let p = self.base_dir.join(spec);
+            let p = cur_dir.join(spec);
             candidates.push(p.clone());
             candidates.push(p.with_extension("js"));
             candidates.push(p.with_extension("ts"));
             candidates.push(p.join("index.js"));
+            if spec.ends_with(".json") {
+                candidates.insert(0, p);
+            }
         } else {
-            let nm = self.base_dir.join("node_modules").join(spec);
-            candidates.push(nm.join("index.js"));
-            candidates.push(nm.with_extension("js"));
-            candidates.push(nm.clone());
+            // Node-style upward node_modules walk (Batch GE).
+            let mut anc: Option<&std::path::Path> = Some(cur_dir.as_path());
+            while let Some(dir) = anc {
+                let nm = dir.join("node_modules").join(spec);
+                candidates.push(nm.join("index.js"));
+                candidates.push(nm.with_extension("js"));
+                candidates.push(nm.clone());
+                anc = dir.parent();
+            }
             candidates.push(std::path::PathBuf::from(spec));
         }
         let mut resolved: Option<String> = None;
@@ -5021,6 +5143,15 @@ impl<'m> DynVm<'m> {
                 )));
             }
         };
+        // JSON modules (Batch GE): parse as data, no execution.
+        if resolved.ends_with(".json") {
+            let parsed = kiln_interp::parse_json(&text).map_err(|e| {
+                DynFlow::Error(format!("SyntaxError in JSON module {resolved}: {e}"))
+            })?;
+            let v = self.dyn_json_to_value(&parsed);
+            self.require_cache.insert(resolved, v.clone());
+            return Ok(v);
+        }
         let out = kiln_syntax::parse_source(&text);
         let hard: Vec<&String> = out
             .errors
@@ -5057,9 +5188,15 @@ impl<'m> DynVm<'m> {
         self.shapes
             .borrow_mut()
             .extend(loaded.shapes.iter().cloned());
+        let exports_cell_idx = {
+            let cell_obj = self.empty_obj();
+            self.exports_cells.push(Rc::new(RefCell::new(cell_obj)));
+            self.exports_cells.len() - 1
+        };
         let mut main_tmpl: Option<DynFn> = None;
         for f in &loaded.functions {
             let mut nf = f.clone();
+            nf.home_exports = Some(exports_cell_idx);
             for inst in nf.code.iter_mut() {
                 match inst {
                     ByteInst::Call { func, .. }
@@ -5080,16 +5217,31 @@ impl<'m> DynVm<'m> {
         }
         let main_tmpl = main_tmpl
             .ok_or_else(|| DynFlow::Error(format!("required module {resolved} has no main")))?;
-        let default_exports = self.empty_obj();
-        self.exports_stack.push(default_exports);
+        self.exports_stack.push(exports_cell_idx);
         if self.depth > self.depth_limit {
             self.exports_stack.pop();
             return Err("D0 call depth exceeded".into());
         }
+        if let Some(parent) = std::path::Path::new(&resolved).parent() {
+            self.dir_stack.push(parent.to_path_buf());
+        }
         self.depth += 1;
         let r = self.exec_prepared(&main_tmpl, Vec::new(), &[]);
         self.depth -= 1;
-        let exports = self.exports_stack.pop().unwrap_or(Value::Void);
+        if !self.dir_stack.is_empty() {
+            // Only pop if we pushed (parent existed). The push
+            // above is unconditional when parent() is Some —
+            // Path::new(&resolved).parent() is Some for any
+            // non-empty relative/absolute path with a separator;
+            // for bare filenames it is Some("") so push happened.
+            let _ = self.dir_stack.pop();
+        }
+        let exports = self
+            .exports_stack
+            .pop()
+            .and_then(|i| self.exports_cells.get(i))
+            .map(|c| c.borrow().clone())
+            .unwrap_or(Value::Void);
         match r {
             Ok(_) => {
                 self.require_cache.insert(resolved, exports.clone());
@@ -5171,6 +5323,25 @@ impl<'m> DynVm<'m> {
     }
 
     fn exec_prepared(
+        &mut self,
+        f: &DynFn,
+        locals: Vec<Value>,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        // Batch GE: activate the template's home exports cell
+        // for the duration (nested calls restore afterwards).
+        let saved = self.active_exports.take();
+        if let Some(idx) = f.home_exports {
+            self.active_exports = Some(idx);
+        } else {
+            self.active_exports = saved;
+        }
+        let r = self.exec_prepared_inner(f, locals, argv);
+        self.active_exports = saved;
+        r
+    }
+
+    fn exec_prepared_inner(
         &mut self,
         f: &DynFn,
         mut locals: Vec<Value>,
@@ -5583,15 +5754,27 @@ impl<'m> DynVm<'m> {
                     unwind(&mut handlers, &mut stack, &mut pc, v)?;
                 }
                 ByteInst::LoadExports => {
-                    let v = self.exports_stack.last().cloned().unwrap_or(Value::Void);
+                    let idx = self
+                        .active_exports
+                        .or_else(|| self.exports_stack.last().copied());
+                    let v = idx
+                        .and_then(|i| self.exports_cells.get(i))
+                        .map(|c| c.borrow().clone())
+                        .unwrap_or(Value::Void);
                     stack.push(v);
                 }
                 ByteInst::StoreExports => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    if let Some(top) = self.exports_stack.last_mut() {
-                        *top = v;
-                    } else {
-                        self.exports_stack.push(v);
+                    let idx = self
+                        .active_exports
+                        .or_else(|| self.exports_stack.last().copied());
+                    match idx.and_then(|i| self.exports_cells.get(i)) {
+                        Some(cell) => *cell.borrow_mut() = v,
+                        None => {
+                            self.exports_cells.push(Rc::new(RefCell::new(v)));
+                            let i = self.exports_cells.len() - 1;
+                            self.exports_stack.push(i);
+                        }
                     }
                 }
                 ByteInst::Require => {
@@ -5657,6 +5840,8 @@ impl<'m> DynVm<'m> {
                         9 => Self::sentinel_fn(0xFFFF_FF46),
                         10 => Self::sentinel_fn(0xFFFF_FF47),
                         11 => Self::sentinel_fn(0xFFFF_FF48),
+                        12 => self.builtin_object(),
+                        13..=18 => self.error_ctor(kind - 13),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -5842,6 +6027,11 @@ impl<'m> DynVm<'m> {
                         return Err("D0 new on non-function value".into());
                     };
                     // Batch FY: `new Url()` sentinel constructor.
+                    if (0xFFFF_FF90..=0xFFFF_FF95).contains(&cl.func) {
+                        let e = self.make_error(cl.func, &argv);
+                        stack.push(e);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF61 {
                         let inst = self.new_emitter();
                         stack.push(inst);
@@ -6435,6 +6625,28 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCall { method, argc } => {
+                    // Batch GB: Array.forEach(callback).
+                    if method == "forEach" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 forEach on non-array".into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        for (i, el) in elems.iter().enumerate() {
+                            self.call_fn_value(
+                                &cb,
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                        }
+                        stack.push(Value::Void);
+                        continue;
+                    }
                     // Batch GB: Array.sort([comparator]) — default
                     // is string conversion compare (JS default).
                     if method == "sort" {
@@ -6855,6 +7067,7 @@ mod tests {
                 rest_index: None,
                 this_offset: 0,
                 non_constructible: false,
+                home_exports: None,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -6874,6 +7087,7 @@ mod tests {
                 rest_index: None,
                 this_offset: 0,
                 non_constructible: false,
+                home_exports: None,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -6898,6 +7112,7 @@ mod tests {
                 rest_index: None,
                 this_offset: 0,
                 non_constructible: false,
+                home_exports: None,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

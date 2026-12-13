@@ -3339,6 +3339,18 @@
       "value": "D1 closures re-scoped design note: current Err surfaces probed (LoadCell/CallValue/MakeClosure), phased plan costed (zero-capture+tables, by-value env shapes, live cells); decision NO-GO until corpus/backend trigger, dated 2026-12-13",
       "unit": "bool",
       "source": "docs/d1-closures-revisited.md"
+    },
+    {
+      "name": "corpus_expansion_iv_run",
+      "value": "Corpus expanded to 15 pristine libs; vary/type-is/fresh run in kiln D0 with Node-identical probe output (type-is chain incl. mime-types + mime-db JSON vendored as dep-only packages)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_error_ctors_and_home_exports",
+      "value": "Error/TypeError/RangeError/SyntaxError/ReferenceError/URIError builtin constructors (callable + new, proto-linked, instanceof works); per-template home exports cells so loaded-module closures resolve `exports` against their defining module; Object ident builtin load; Array.forEach",
+      "unit": "bool",
+      "source": "CLI err1 probe vs Node (TypeError/boom/true); corpus type-is run"
     }
   ],
   "perf": {

@@ -7751,6 +7751,7 @@ mod tests {
             rest_index: None,
             this_offset: 0,
             non_constructible: false,
+            home_exports: None,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),
