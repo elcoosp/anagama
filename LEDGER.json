@@ -3435,6 +3435,12 @@
       "value": "Close-out at Batch GP: 566 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 24 pristine corpus libs (23 pinned-run, destroy pinned Err on stream), cold-target check green (10.0s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GP row; cold-target spot check 2026-12-13"
+    },
+    {
+      "name": "promise_scheduler_d0",
+      "value": "Microtask + nextTick queues drain from DynVm::call (fuel-capped); Promise subset (ctor/resolve/reject/then/catch/finally/all/race, executor throw rejects, thenable adoption for own promises) with Node-identical ordering on probes; queueMicrotask + process.nextTick",
+      "unit": "bool",
+      "source": "D0_CASES d0-promise-ordering/d0-promise-all-race (kiln-driver test262); CLI prom1/prom2/prom3 probes vs Node"
     }
   ],
   "perf": {

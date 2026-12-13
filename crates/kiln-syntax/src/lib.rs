@@ -411,6 +411,8 @@ impl Ctx {
             || name == "Boolean"
             || name == "process"
             || name == "Buffer"
+            || name == "Promise"
+            || name == "queueMicrotask"
             || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")

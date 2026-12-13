@@ -586,6 +586,8 @@ impl Lower {
                     || n == "URIError"
                     || n == "Boolean"
                     || n == "process"
+                    || n == "Promise"
+                    || n == "queueMicrotask"
                     || n == "Buffer"
                 {
                     // Batch FR/FT builtin globals (user
@@ -613,6 +615,8 @@ impl Lower {
                             "URIError" => 18,
                             "process" => 19,
                             "Buffer" => 20,
+                            "Promise" => 22,
+                            "queueMicrotask" => 23,
                             "Boolean" => 21,
                             _ => 4,
                         },
@@ -1361,6 +1365,8 @@ impl Lower {
                             | "ReferenceError"
                             | "URIError"
                             | "Boolean"
+                            | "Promise"
+                            | "queueMicrotask"
                     ) || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
@@ -2647,6 +2653,15 @@ pub struct DynVm<'m> {
     /// Exports cell index of the currently executing template's
     /// home module (Batch GE), saved/restored per call.
     active_exports: Option<usize>,
+    /// Microtask + nextTick queues (Batch GQ scheduler).
+    microtasks: std::collections::VecDeque<Job>,
+    next_ticks: std::collections::VecDeque<Job>,
+    /// Promise states by monotonic promise id (Batch GQ;
+    /// address keys collide after temporary promises die).
+    promises: std::collections::HashMap<usize, PromiseState>,
+    next_promise_id: usize,
+    /// Promise.all accumulators: derived key -> (remaining, results).
+    promise_all: std::collections::HashMap<usize, (usize, Vec<Value>)>,
     /// crypto Hash states (Batch GJ): instance key -> (algo, buffered bytes).
     hash_states: std::collections::HashMap<usize, (String, Vec<u8>)>,
     /// Requiring-module directory stack (Batch GE): relative
@@ -3870,6 +3885,43 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
     })
 }
 
+/// Scheduler job (Batch GQ microtask/nextTick queues).
+#[derive(Debug, Clone)]
+enum Job {
+    Call(Value, Vec<Value>),
+    Reaction {
+        derived_key: usize,
+        cb: Value,
+        arg: Value,
+        fulfilled: bool,
+    },
+    AllStep {
+        derived_key: usize,
+        index: usize,
+        value: Value,
+        fulfilled: bool,
+    },
+    RaceStep {
+        derived_key: usize,
+        value: Value,
+        fulfilled: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PromiseReaction {
+    derived_key: usize,
+    on_fulfilled: Value,
+    on_rejected: Value,
+}
+
+#[derive(Debug, Clone)]
+struct PromiseState {
+    status: u8, // 0 pending, 1 fulfilled, 2 rejected
+    value: Value,
+    reactions: Vec<PromiseReaction>,
+}
+
 /// Internal control flow: thrown values unwind to the nearest handler;
 /// plain errors (type errors, fuel) are fatal to the D0 run.
 #[derive(Debug)]
@@ -3957,6 +4009,11 @@ impl<'m> DynVm<'m> {
             emitter_listeners: std::collections::HashMap::new(),
             dir_stack: Vec::new(),
             hash_states: std::collections::HashMap::new(),
+            microtasks: std::collections::VecDeque::new(),
+            next_ticks: std::collections::VecDeque::new(),
+            promises: std::collections::HashMap::new(),
+            next_promise_id: 1,
+            promise_all: std::collections::HashMap::new(),
         };
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
@@ -4554,8 +4611,198 @@ impl<'m> DynVm<'m> {
 
     /// Dispatch a sentinel builtin call, with VM-aware cases
     /// (url.parse needs the shape table; Batch FY).
+    /// Sentinel dispatch with resolve/reject capture handling
+    /// (Batch GQ): FFC9/FFCA carry the promise in captures.
+    fn dispatch_sentinel(
+        &mut self,
+        cl: &kiln_interp::ClosureVal,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
+            let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
+            if let Some(k) = self.promise_key(&target) {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                if cl.func == 0xFFFF_FFC9 {
+                    self.resolve_promise(k, v);
+                } else {
+                    self.reject_promise(k, v);
+                }
+            }
+            return Ok(Value::Void);
+        }
+        self.builtin_dispatch(cl.func, argv)
+    }
+
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FFC8 => {
+                return Err(
+                    "TypeError: Promise constructor cannot be invoked without 'new'".into(),
+                );
+            }
+            0xFFFF_FFCB => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let on_f = argv.get(1).cloned().unwrap_or(Value::Void);
+                let on_r = argv.get(2).cloned().unwrap_or(Value::Void);
+                return self.then_impl(&recv, on_f, on_r);
+            }
+            0xFFFF_FFCC => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let on_r = argv.get(1).cloned().unwrap_or(Value::Void);
+                return self.then_impl(&recv, Value::Void, on_r);
+            }
+            0xFFFF_FFCD => {
+                // finally: marker reaction (FFD9) wraps callback.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                let marker = Self::fn_with_captures(0xFFFF_FFD9, vec![cb]);
+                return self.then_impl(&recv, marker.clone(), marker);
+            }
+            0xFFFF_FFD0 => {
+                let f = argv.first().cloned().unwrap_or(Value::Void);
+                let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                self.microtasks.push_back(Job::Call(f, rest));
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFD1 => {
+                let f = argv.first().cloned().unwrap_or(Value::Void);
+                let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                self.next_ticks.push_back(Job::Call(f, rest));
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFD5 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                if self
+                    .promise_key(&v)
+                    .map(|k| self.promises.contains_key(&k))
+                    .unwrap_or(false)
+                {
+                    return Ok(v);
+                }
+                let p = self.new_promise();
+                let k = self.promise_key(&p).unwrap();
+                self.settle_promise(k, true, v);
+                return Ok(p);
+            }
+            0xFFFF_FFD6 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let p = self.new_promise();
+                let k = self.promise_key(&p).unwrap();
+                self.settle_promise(k, false, v);
+                return Ok(p);
+            }
+            0xFFFF_FFD7 => {
+                // Promise.all(iterable)
+                let derived = self.new_promise();
+                let dk = self.promise_key(&derived).unwrap();
+                let elems: Vec<Value> = match argv.first() {
+                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                    _ => return Err("TypeError: Promise.all expects an array (subset)".into()),
+                };
+                if elems.is_empty() {
+                    self.settle_promise(
+                        dk,
+                        true,
+                        Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(Vec::new())))),
+                    );
+                    return Ok(derived);
+                }
+                self.promise_all
+                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
+                for (i, el) in elems.iter().enumerate() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(
+                                0xFFFF_FFD2,
+                                vec![derived.clone(), Value::Num(i as f64)],
+                            );
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::AllStep {
+                                    derived_key: dk,
+                                    index: i,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::AllStep {
+                                derived_key: dk,
+                                index: i,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FFD8 => {
+                // Promise.race(iterable)
+                let derived = self.new_promise();
+                let dk = self.promise_key(&derived).unwrap();
+                let elems: Vec<Value> = match argv.first() {
+                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                    _ => return Err("TypeError: Promise.race expects an array (subset)".into()),
+                };
+                for el in elems.iter() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(0xFFFF_FFD3, vec![derived.clone()]);
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::RaceStep {
+                                    derived_key: dk,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::RaceStep {
+                                derived_key: dk,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 => {
+                return Err("TypeError: internal promise sentinel called directly".into());
+            }
             0xFFFF_FF96 => {
                 return Ok(Value::Str(
                     std::env::current_dir()
@@ -5272,6 +5519,7 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "version", Value::Str("v0.0.0-kiln".to_string()));
         let _ = self.dyn_field_set(&m, "platform", Value::Str("darwin".to_string()));
         let _ = self.dyn_field_set(&m, "cwd", Self::sentinel_fn(0xFFFF_FF96));
+        let _ = self.dyn_field_set(&m, "nextTick", Self::sentinel_fn(0xFFFF_FFD1));
         self.closure_cache0.insert(0xFFFF_FF16, m.clone());
         m
     }
@@ -5686,6 +5934,16 @@ impl<'m> DynVm<'m> {
         obj
     }
 
+    /// Sentinel fn carrying captures (Batch GQ promise steps).
+    fn fn_with_captures(code: u32, caps: Vec<Value>) -> Value {
+        Value::Fn(Rc::new(kiln_interp::ClosureVal {
+            func: code,
+            captures: Rc::new(RefCell::new(caps)),
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+        }))
+    }
+
     /// Sentinel-func Fn value for builtin dispatch (Batch FR).
     fn sentinel_fn(code: u32) -> Value {
         Value::Fn(Rc::new(kiln_interp::ClosureVal {
@@ -6087,6 +6345,18 @@ impl<'m> DynVm<'m> {
         let Value::Fn(cl) = fv else {
             return Err("D0 callback is not a function".into());
         };
+        if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
+            let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
+            if let Some(k) = self.promise_key(&target) {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                if cl.func == 0xFFFF_FFC9 {
+                    self.resolve_promise(k, v);
+                } else {
+                    self.reject_promise(k, v);
+                }
+            }
+            return Ok(Value::Void);
+        }
         if cl.func >= 0xFFFF_FF00 {
             let r = self.builtin_dispatch(cl.func, argv)?;
             return Ok(r);
@@ -6117,6 +6387,336 @@ impl<'m> DynVm<'m> {
             Ok(v) => Ok(v),
             Err(DynFlow::Throw(v)) => Err(DynFlow::Throw(v)),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Promise constructor sentinel value (memoized, Batch GQ).
+    fn promise_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC8) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFC8);
+        for (name, code) in [
+            ("resolve", 0xFFFF_FFD5u32),
+            ("reject", 0xFFFF_FFD6),
+            ("all", 0xFFFF_FFD7),
+            ("race", 0xFFFF_FFD8),
+        ] {
+            let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FFC8, v.clone());
+        v
+    }
+
+    /// Promise.prototype object (then/catch/finally sentinels).
+    fn promise_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC7) {
+            return v.clone();
+        }
+        // The ctor's ensured prototype IS the promise proto, so
+        // `p instanceof Promise` finds it in the chain (Batch GQ fix).
+        let ctor = self.promise_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        for (name, code) in [
+            ("then", 0xFFFF_FFCBu32),
+            ("catch", 0xFFFF_FFCC),
+            ("finally", 0xFFFF_FFCD),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FFC7, m.clone());
+        m
+    }
+
+    /// Allocate a pending promise object (monotonic id key).
+    fn new_promise(&mut self) -> Value {
+        let proto = self.promise_proto();
+        let obj = self.empty_obj();
+        let id = self.next_promise_id;
+        self.next_promise_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__promise_id", Value::Num(id as f64));
+        self.promises.insert(
+            id,
+            PromiseState {
+                status: 0,
+                value: Value::Void,
+                reactions: Vec::new(),
+            },
+        );
+        obj
+    }
+
+    fn promise_key(&self, v: &Value) -> Option<usize> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let i = names.iter().position(|n| n == "__promise_id")?;
+        match fields.borrow().get(i) {
+            Some(Value::Num(n)) => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    /// Settle a promise and enqueue reaction jobs.
+    fn settle_promise(&mut self, key: usize, fulfilled: bool, value: Value) {
+        let reactions = {
+            let Some(st) = self.promises.get_mut(&key) else {
+                return;
+            };
+            if st.status != 0 {
+                return;
+            }
+            st.status = if fulfilled { 1 } else { 2 };
+            st.value = value.clone();
+            std::mem::take(&mut st.reactions)
+        };
+        for r in reactions {
+            let cb = if fulfilled {
+                r.on_fulfilled.clone()
+            } else {
+                r.on_rejected.clone()
+            };
+            self.microtasks.push_back(Job::Reaction {
+                derived_key: r.derived_key,
+                cb,
+                arg: value.clone(),
+                fulfilled,
+            });
+        }
+    }
+
+    /// Resolve with thenable assimilation (subset: our promises).
+    fn resolve_promise(&mut self, key: usize, value: Value) {
+        if let Some(vk) = self.promise_key(&value) {
+            if vk == key {
+                return;
+            }
+            if let Some(st) = self.promises.get(&vk) {
+                match st.status {
+                    1 => {
+                        let v = st.value.clone();
+                        self.settle_promise(key, true, v);
+                        return;
+                    }
+                    2 => {
+                        let v = st.value.clone();
+                        self.settle_promise(key, false, v);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            // Pending: forward its settlement via pass-through reaction.
+            if let Some(st) = self.promises.get_mut(&vk) {
+                st.reactions.push(PromiseReaction {
+                    derived_key: key,
+                    on_fulfilled: Self::sentinel_fn(0xFFFF_FFD4),
+                    on_rejected: Self::sentinel_fn(0xFFFF_FFD4),
+                });
+            }
+            return;
+        }
+        self.settle_promise(key, true, value);
+    }
+
+    fn reject_promise(&mut self, key: usize, reason: Value) {
+        self.settle_promise(key, false, reason);
+    }
+
+    /// Register a reaction on `source`, returning the derived promise.
+    fn then_impl(
+        &mut self,
+        source: &Value,
+        on_fulfilled: Value,
+        on_rejected: Value,
+    ) -> Result<Value, DynFlow> {
+        let derived = self.new_promise();
+        let Some(dk) = self.promise_key(&derived) else {
+            return Ok(derived);
+        };
+        let Some(sk) = self.promise_key(source) else {
+            return Err("TypeError: then called on non-promise".into());
+        };
+        let on_fulfilled_c = on_fulfilled.clone();
+        let on_rejected_c = on_rejected.clone();
+        let reaction = PromiseReaction {
+            derived_key: dk,
+            on_fulfilled,
+            on_rejected,
+        };
+        let settled = {
+            let st = self.promises.get_mut(&sk);
+            match st {
+                Some(st) if st.status == 0 => {
+                    st.reactions.push(reaction);
+                    None
+                }
+                Some(st) => Some((st.status == 1, st.value.clone())),
+                None => None,
+            }
+        };
+        if let Some((fulfilled, value)) = settled {
+            let cb = if fulfilled {
+                on_fulfilled_c
+            } else {
+                on_rejected_c
+            };
+            self.microtasks.push_back(Job::Reaction {
+                derived_key: dk,
+                cb,
+                arg: value,
+                fulfilled,
+            });
+        }
+        Ok(derived)
+    }
+
+    /// Drain nextTick + microtask queues (Batch GQ scheduler).
+    fn drain_jobs(&mut self) -> Result<(), DynFlow> {
+        let mut fuel: u64 = 1_000_000;
+        loop {
+            while let Some(job) = self.next_ticks.pop_front() {
+                fuel -= 1;
+                if fuel == 0 {
+                    return Err("D0 microtask fuel exceeded".into());
+                }
+                self.run_job(job)?;
+            }
+            while let Some(job) = self.microtasks.pop_front() {
+                fuel -= 1;
+                if fuel == 0 {
+                    return Err("D0 microtask fuel exceeded".into());
+                }
+                self.run_job(job)?;
+            }
+            if self.next_ticks.is_empty() && self.microtasks.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn run_job(&mut self, job: Job) -> Result<(), DynFlow> {
+        match job {
+            Job::Call(f, args) => {
+                self.call_fn_value(&f, &args)?;
+                Ok(())
+            }
+            Job::Reaction {
+                derived_key,
+                cb,
+                arg,
+                fulfilled,
+            } => {
+                // Internal step sentinels (all/race/finally markers).
+                if let Value::Fn(cl) = &cb {
+                    if cl.func == 0xFFFF_FFD2 {
+                        let caps = cl.captures.borrow().clone();
+                        let dk = caps
+                            .first()
+                            .and_then(|v| self.promise_key(v))
+                            .unwrap_or(derived_key);
+                        let idx = caps.get(1).map(to_number_js).unwrap_or(0.0) as usize;
+                        return self.run_job(Job::AllStep {
+                            derived_key: dk,
+                            index: idx,
+                            value: arg,
+                            fulfilled,
+                        });
+                    }
+                    if cl.func == 0xFFFF_FFD3 {
+                        let caps = cl.captures.borrow().clone();
+                        let dk = caps
+                            .first()
+                            .and_then(|v| self.promise_key(v))
+                            .unwrap_or(derived_key);
+                        return self.run_job(Job::RaceStep {
+                            derived_key: dk,
+                            value: arg,
+                            fulfilled,
+                        });
+                    }
+                    if cl.func == 0xFFFF_FFD9 {
+                        let fin = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
+                        if matches!(fin, Value::Fn(_)) {
+                            match self.call_fn_value(&fin, &[]) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(v)) => {
+                                    self.reject_promise(derived_key, v);
+                                    return Ok(());
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        self.settle_promise(derived_key, fulfilled, arg);
+                        return Ok(());
+                    }
+                }
+                // Pass-through sentinel (thenable adoption).
+                let is_pass = matches!(&cb, Value::Fn(cl) if cl.func == 0xFFFF_FFD4);
+                if is_pass || !matches!(cb, Value::Fn(_)) {
+                    self.settle_promise(derived_key, fulfilled, arg);
+                    return Ok(());
+                }
+                match self.call_fn_value(&cb, &[arg]) {
+                    Ok(v) => {
+                        self.resolve_promise(derived_key, v);
+                        Ok(())
+                    }
+                    Err(DynFlow::Throw(v)) => {
+                        self.reject_promise(derived_key, v);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Job::AllStep {
+                derived_key,
+                index,
+                value,
+                fulfilled,
+            } => {
+                if !fulfilled {
+                    self.settle_promise(derived_key, false, value);
+                    return Ok(());
+                }
+                let done = match self.promise_all.get_mut(&derived_key) {
+                    Some((remaining, results)) => {
+                        if index < results.len() {
+                            results[index] = value;
+                        }
+                        *remaining -= 1;
+                        *remaining == 0
+                    }
+                    None => true,
+                };
+                if done {
+                    let (_, results) = self
+                        .promise_all
+                        .remove(&derived_key)
+                        .unwrap_or((0, Vec::new()));
+                    self.settle_promise(
+                        derived_key,
+                        true,
+                        Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(results)))),
+                    );
+                }
+                Ok(())
+            }
+            Job::RaceStep {
+                derived_key,
+                value,
+                fulfilled,
+            } => {
+                self.settle_promise(derived_key, fulfilled, value);
+                Ok(())
+            }
         }
     }
 
@@ -6343,10 +6943,15 @@ impl<'m> DynVm<'m> {
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
-        self.call_dyn(name, args).map_err(|f| match f {
+        let fmt = |f: DynFlow| match f {
             DynFlow::Throw(v) => format!("uncaught throw: {}", v.to_display()),
             DynFlow::Error(e) => e,
-        })
+        };
+        let v = self.call_dyn(name, args).map_err(fmt)?;
+        // Batch GQ scheduler: drain tick/microtask queues
+        // before returning to the caller (CLI prints after).
+        self.drain_jobs().map_err(fmt)?;
+        Ok(v)
     }
 
     fn call_dyn(&mut self, name: &str, args: &[Value]) -> Result<Value, DynFlow> {
@@ -6459,7 +7064,7 @@ impl<'m> DynVm<'m> {
                     return Err("D0 method field is not a function".into());
                 };
                 if cl.func >= 0xFFFF_FF00 {
-                    let r = $slf.builtin_dispatch(cl.func, &$argv)?;
+                    let r = $slf.dispatch_sentinel(cl, &$argv)?;
                     $stack.push(r);
                     continue;
                 }
@@ -6919,6 +7524,8 @@ impl<'m> DynVm<'m> {
                         13..=18 => self.error_ctor(kind - 13),
                         19 => self.builtin_process(),
                         21 => Self::sentinel_fn(0xFFFF_FFC6),
+                        22 => self.promise_ctor(),
+                        23 => Self::sentinel_fn(0xFFFF_FFD0),
                         20 => self.buffer_ctor(),
                         _ => self.builtin_math(),
                     };
@@ -7124,6 +7731,20 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FFC8 {
+                        let pobj = self.new_promise();
+                        let pk = self.promise_key(&pobj).unwrap_or(0);
+                        let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![pobj.clone()]);
+                        let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![pobj.clone()]);
+                        let exec_fn = argv.first().cloned().unwrap_or(Value::Void);
+                        match self.call_fn_value(&exec_fn, &[resolve, reject]) {
+                            Ok(_) => {}
+                            Err(DynFlow::Throw(v)) => self.reject_promise(pk, v),
+                            Err(e) => return Err(e),
+                        }
+                        stack.push(pobj);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF61 {
                         let inst = self.new_emitter();
                         stack.push(inst);
@@ -7206,13 +7827,14 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
                             self.builtin_dispatch(cl.func, &a2)?
                         } else {
-                            self.builtin_dispatch(cl.func, &argv)?
+                            self.dispatch_sentinel(cl, &argv)?
                         };
                         stack.push(r);
                         continue;
@@ -7263,13 +7885,14 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
                             self.builtin_dispatch(cl.func, &a2)?
                         } else {
-                            self.builtin_dispatch(cl.func, &argv)?
+                            self.dispatch_sentinel(cl, &argv)?
                         };
                         stack.push(r);
                         continue;
@@ -7312,7 +7935,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = self.builtin_dispatch(cl.func, &argv)?;
+                        let r = self.dispatch_sentinel(cl, &argv)?;
                         stack.push(r);
                         continue;
                     }
@@ -7356,7 +7979,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = self.builtin_dispatch(cl.func, &argv)?;
+                        let r = self.dispatch_sentinel(cl, &argv)?;
                         stack.push(r);
                         continue;
                     }

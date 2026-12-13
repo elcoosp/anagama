@@ -1143,6 +1143,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "if (null) { console.log(1); } else { console.log(0); }\nconsole.log(null ? 1 : 2);\n",
     ),
     (
+        "d0-promise-ordering",
+        "console.log(\"sync1\");\nPromise.resolve(41).then((v) => { console.log(v + 1); });\nconsole.log(\"sync2\");\n",
+    ),
+    (
+        "d0-promise-all-race",
+        "Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]).then((vals) => { console.log(vals.join(\",\")); });\nPromise.race([Promise.resolve(\"fast\"), Promise.resolve(\"slow\")]).then((v) => { console.log(v); });\nPromise.reject(new Error(\"boom\")).catch((e) => { console.log(e.message); });\nconsole.log(\"sync\");\n",
+    ),
+    (
         "d0-instanceof",
         "function F() {}\nconst o = new F();\nconsole.log(o instanceof F);\nconsole.log(o instanceof Object);\nconsole.log({} instanceof F);\nconsole.log(5 instanceof F);\n",
     ),
