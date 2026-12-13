@@ -1100,6 +1100,7 @@ impl Lower {
                             | "map"
                             | "sort"
                             | "forEach"
+                            | "filter"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -3457,10 +3458,27 @@ fn arr_method_value(
             Ok(Value::Str(parts.join(&sep)))
         }
         "indexOf" => {
-            if args.len() != 1 {
+            if !(1..=2).contains(&args.len()) {
                 return Err("D0 array indexOf bad arity".into());
             }
-            let pos = a.borrow().elems.iter().position(|v| dyn_eq(v, &args[0]));
+            let from = if args.len() > 1 {
+                let f = to_number_js(&args[1]) as i64;
+                let len = a.borrow().elems.len() as i64;
+                if f < 0 {
+                    (len + f).max(0) as usize
+                } else {
+                    f as usize
+                }
+            } else {
+                0
+            };
+            let pos = a
+                .borrow()
+                .elems
+                .iter()
+                .skip(from)
+                .position(|v| dyn_eq(v, &args[0]))
+                .map(|i| i + from);
             Ok(Value::Num(match pos {
                 Some(i) => i as f64,
                 None => -1.0,
@@ -5049,6 +5067,12 @@ impl<'m> DynVm<'m> {
                 let mut keys: Vec<Value> = Vec::new();
                 let mut vals: Vec<Value> = Vec::new();
                 match &target {
+                    Value::Fn(cl) => {
+                        for (n, v) in cl.props.borrow().iter() {
+                            keys.push(Value::Str(n.clone()));
+                            vals.push(v.clone());
+                        }
+                    }
                     Value::Obj { shape, fields } => {
                         let names = self.shape_names(shape.get());
                         for (i, n) in names.iter().enumerate() {
@@ -7176,6 +7200,33 @@ impl<'m> DynVm<'m> {
             }
             candidates.push(std::path::PathBuf::from(spec));
         }
+        // package.json "main" candidates (Batch GV): bare-spec
+        // dirs may point at non-index entries (once.js etc).
+        if !rel {
+            let mut mains: Vec<std::path::PathBuf> = Vec::new();
+            let mut anc: Option<&std::path::Path> = Some(cur_dir.as_path());
+            while let Some(dir) = anc {
+                let pj = dir.join("node_modules").join(spec).join("package.json");
+                let key = pj.to_string_lossy().to_string();
+                if let Some(host) = self.host.as_mut()
+                    && let Ok(text) = host.read_file(&key)
+                    && let Ok(j) = kiln_interp::parse_json(&text)
+                    && let kiln_interp::Json::Obj(fields) = &j
+                {
+                    for (k, v) in fields {
+                        if k == "main"
+                            && let kiln_interp::Json::Str(m) = v
+                        {
+                            mains.push(dir.join("node_modules").join(spec).join(m));
+                        }
+                    }
+                }
+                anc = dir.parent();
+            }
+            for m in mains.iter().rev() {
+                candidates.insert(0, m.clone());
+            }
+        }
         let mut resolved: Option<String> = None;
         let mut text: Option<String> = None;
         for cand in &candidates {
@@ -8876,6 +8927,34 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCall { method, argc } => {
+                    // Batch GV: Array.filter(callback).
+                    if method == "filter" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 filter on non-array".into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        let mut kept: Vec<Value> = Vec::new();
+                        for (i, el) in elems.iter().enumerate() {
+                            let r = self.call_fn_value(
+                                &cb,
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                            if truthy(&r) {
+                                kept.push(el.clone());
+                            }
+                        }
+                        stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                            kept,
+                        )))));
+                        continue;
+                    }
                     // Batch GB: Array.forEach(callback).
                     if method == "forEach" {
                         let mut argv0 = Vec::new();
@@ -8989,14 +9068,24 @@ impl<'m> DynVm<'m> {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
                         Value::Str(s) if method == "indexOf" => {
-                            if argv.len() != 1 {
+                            if !(1..=2).contains(&argv.len()) {
                                 return Err("D0 string indexOf bad arity".into());
                             }
                             let Value::Str(needle) = &argv[0] else {
                                 return Err("D0 string indexOf arg must be string".into());
                             };
-                            let n = match s.find(needle.as_str()) {
-                                Some(byte) => s[..byte].chars().count() as f64,
+                            let from_char = if argv.len() > 1 {
+                                to_number_js(&argv[1]).max(0.0) as usize
+                            } else {
+                                0
+                            };
+                            let byte_from = s
+                                .char_indices()
+                                .nth(from_char)
+                                .map(|(b, _)| b)
+                                .unwrap_or(s.len());
+                            let n = match s[byte_from..].find(needle.as_str()) {
+                                Some(byte) => s[..byte_from + byte].chars().count() as f64,
                                 None => -1.0,
                             };
                             stack.push(Value::Num(n));
@@ -9021,14 +9110,24 @@ impl<'m> DynVm<'m> {
                             stack.push(arr_method_value(a, &method, &argv)?);
                         }
                         Value::Str(s) if method == "indexOf" => {
-                            if argv.len() != 1 {
+                            if !(1..=2).contains(&argv.len()) {
                                 return Err("D0 string indexOf bad arity".into());
                             }
                             let Value::Str(needle) = &argv[0] else {
                                 return Err("D0 string indexOf arg must be string".into());
                             };
-                            let n = match s.find(needle.as_str()) {
-                                Some(byte) => s[..byte].chars().count() as f64,
+                            let from_char = if argv.len() > 1 {
+                                to_number_js(&argv[1]).max(0.0) as usize
+                            } else {
+                                0
+                            };
+                            let byte_from = s
+                                .char_indices()
+                                .nth(from_char)
+                                .map(|(b, _)| b)
+                                .unwrap_or(s.len());
+                            let n = match s[byte_from..].find(needle.as_str()) {
+                                Some(byte) => s[..byte_from + byte].chars().count() as f64,
                                 None => -1.0,
                             };
                             stack.push(Value::Num(n));

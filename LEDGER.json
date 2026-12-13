@@ -3465,6 +3465,18 @@
       "value": "Close-out at Batch GU: 571 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 27/27 pristine corpus libs pinned-run in D0, cold-target check green (10.5s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GU row; cold-target spot check 2026-12-13"
+    },
+    {
+      "name": "corpus_expansion_ix",
+      "value": "Corpus expanded to 30 pristine libs; negotiator/wrappy/once run in kiln D0 with Node-identical probe output (30/30 pinned-run); multi-file packages execute via absolute-require harness mode",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_indexof_fromindex_and_pkg_main",
+      "value": "indexOf fromIndex on strings/arrays, Object.keys/values/entries on function props, Array.filter(callback), package.json main resolution in require()",
+      "unit": "bool",
+      "source": "CLI neg/once/wrappy probes vs Node"
     }
   ],
   "perf": {

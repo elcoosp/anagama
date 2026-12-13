@@ -48,7 +48,7 @@ fn node_bin() -> Option<String> {
 #[test]
 fn pristine_corpus_outcomes_pinned() {
     let libs = parse_manifest();
-    assert_eq!(libs.len(), 27, "skeleton pins exactly 27 libs");
+    assert_eq!(libs.len(), 30, "skeleton pins exactly 30 libs");
     let node = node_bin();
     let dir = std::env::temp_dir().join(format!("kiln-corpus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
@@ -75,11 +75,27 @@ fn pristine_corpus_outcomes_pinned() {
             lib["entry_bytes"].as_u64().unwrap(),
             "{name}: vendored entry size drift (pristine tripwire)"
         );
-        let probe = format!(
-            "{}{}",
-            String::from_utf8(entry_bytes).unwrap(),
-            lib["probe_suffix"].as_str().unwrap()
-        );
+        let multi = lib
+            .get("multi_file")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let probe = if multi {
+            // Multi-file packages execute via absolute require of
+            // the vendored entry (relative sub-imports resolve
+            // against the vendored tree via the dir stack).
+            let abs = corpus_root().join(entry_rel);
+            format!(
+                "const __lib = require({:?});{}",
+                abs.to_string_lossy(),
+                lib["probe_suffix"].as_str().unwrap()
+            )
+        } else {
+            format!(
+                "{}{}",
+                String::from_utf8(entry_bytes).unwrap(),
+                lib["probe_suffix"].as_str().unwrap()
+            )
+        };
         // Node sanity: the probe is valid upstream behavior.
         if let Some(node_bin) = &node {
             let ext = lib["node_ext"].as_str().unwrap();

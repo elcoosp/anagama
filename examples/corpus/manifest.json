@@ -470,6 +470,59 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "http builtin shim provides METHODS only (no server surface)."
+    },
+    {
+      "name": "negotiator",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-8Ofs/AUQh8MaEcrlq5xOX0CQ9ypTF5dl78mjlMNfOK08fzpgTHQRQPBxcPlEtIw0yRpws+Zo/3r+5WRby7u3Gg==",
+      "entry": "vendor/negotiator/index.js",
+      "entry_bytes": 2516,
+      "entry_sha256": "55a4073302ef1e581a74027daa054d53ab8a1b8a0c42551e0b50699a6c0de254",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst n = new __lib({ headers: { accept: \"text/html,application/json;q=0.9\" } });\nconsole.log(n.mediaType([\"application/json\", \"text/html\"]));\nconsole.log(n.charset([\"utf-8\"]));\n",
+      "expected_node_output": [
+        "text/html",
+        "utf-8"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file package executed via absolute require of the vendored entry (lib/ submodules resolve relatively)."
+    },
+    {
+      "name": "wrappy",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==",
+      "entry": "vendor/wrappy/wrappy.js",
+      "entry_bytes": 905,
+      "entry_sha256": "153453c4d84a3c2f13589c37055a7daff61d48475dcce554f7eedad15fc7b3e5",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction g() { return 7; }\nconst w = module.exports(g);\nconsole.log(w());\nconsole.log(w.wrapped === g);\n",
+      "expected_node_output": [
+        "7",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "wrappy copies own enumerable props only (no .wrapped marker \u2014 matches upstream)."
+    },
+    {
+      "name": "once",
+      "version": "1.4.0",
+      "integrity_sha512": "sha512-lNaJgI+2Q5URQBkccEKHTQOPaXdUxnZZElQTZY0MFUAuaEqe1E+Nyvgdz/aIyNi6Z9MzO5dv1H8n58/GELp3+w==",
+      "entry": "vendor/once/once.js",
+      "entry_bytes": 935,
+      "entry_sha256": "3db73e347ecbdbafdf8d0db85145c877e133f5372e767360ef90c09f70ac5103",
+      "node_ext": "cjs",
+      "probe_suffix": "\nlet calls = 0;\nconst f = module.exports(function() { calls = calls + 1; return calls; });\nconsole.log(f());\nconsole.log(f());\nconsole.log(calls);\n",
+      "expected_node_output": [
+        "1",
+        "1",
+        "1"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Depends on wrappy (vendored); package.json main resolution exercised."
     }
   ]
 }
