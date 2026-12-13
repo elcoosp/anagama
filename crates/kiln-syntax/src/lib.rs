@@ -1285,7 +1285,6 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let n = bodies.len();
             let mut suffixes: Vec<Vec<Stmt>> = vec![Vec::new(); n];
             let mut next_suffix: Vec<Stmt> = Vec::new();
-            let mut next_falls = false;
             for i in (0..n).rev() {
                 let mut suf: Vec<Stmt> = Vec::new();
                 let mut falls = true;
@@ -1303,10 +1302,9 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         _ => suf.push(s.clone()),
                     }
                 }
-                if falls && next_falls {
+                if falls {
                     suf.extend(next_suffix.iter().cloned());
                 }
-                next_falls = falls;
                 next_suffix = suf.clone();
                 suffixes[i] = suf;
             }

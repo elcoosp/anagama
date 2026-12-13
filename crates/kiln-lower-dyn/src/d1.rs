@@ -6391,15 +6391,15 @@ mod tests {
         let _ = c.call("f", &[]);
         kiln_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "20\n99\n");
-        // Fallthrough cases stay explicit parse errors.
+        // Fallthrough cases run (Batch FV suffix desugar): entry
+        // at case 1 executes both bodies.
         let out = kiln_syntax::parse_source(
             "function f() { switch (1) { case 1: console.log(1); case 2: console.log(2); break; } }\n",
         );
-        assert!(
-            out.errors.iter().any(|e| e.contains("fallthrough")),
-            "{:?}",
-            out.errors
-        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["1", "2"]);
     }
 
     #[test]
