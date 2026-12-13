@@ -169,7 +169,19 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 emit_expr(target),
                 emit_expr(value)
             )),
-            StmtKind::ExprStmt(e) => out.push_str(&format!("{pad}{};\n", emit_expr(e))),
+            StmtKind::ExprStmt(e) => {
+                // Batch FW: skip converter-synthesized
+                // module.exports assignments (D0 surface only).
+                let is_exports = matches!(e, Expr::AssignVal(t, _)
+                    if matches!(&**t, Expr::Member(o, _)
+                        if matches!(&**o, Expr::Ident(m) if m == "module")
+                            || matches!(&**o, Expr::Member(o2, f2)
+                                if f2 == "exports"
+                                    && matches!(&**o2, Expr::Ident(m) if m == "module"))));
+                if !is_exports {
+                    out.push_str(&format!("{pad}{};\n", emit_expr(e)));
+                }
+            }
             StmtKind::Return(v) => match v {
                 Some(e) => out.push_str(&format!("{pad}return {};\n", emit_expr(e))),
                 None => out.push_str(&format!("{pad}return;\n")),

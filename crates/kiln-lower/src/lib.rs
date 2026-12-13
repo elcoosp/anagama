@@ -457,7 +457,21 @@ impl<'a> FnLower<'a> {
             }
             Expr::Delete(_) => Err("delete operator unsupported in sealed tier (D0 only)".into()),
             Expr::AssignVal(..) => {
-                Err("assignment expressions unsupported in sealed tier (D0 only)".into())
+                // Batch FW: converter-synthesized
+                // `module.exports[.name] = ...` assignments are
+                // D0-module-surface only; sealed tier ignores
+                // them (no exports concept) without evaluating.
+                let is_exports_assign = matches!(e, Expr::AssignVal(t, _)
+                    if matches!(&**t, Expr::Member(o, _)
+                        if matches!(&**o, Expr::Ident(m) if m == "module")
+                            || matches!(&**o, Expr::Member(o2, f2)
+                                if f2 == "exports"
+                                    && matches!(&**o2, Expr::Ident(m) if m == "module"))));
+                if is_exports_assign {
+                    Ok(self.emit(Op::ConstNum(0.0), true))
+                } else {
+                    Err("assignment expressions unsupported in sealed tier (D0 only)".into())
+                }
             }
             Expr::LogicalAssign { .. } => {
                 Err("logical assignment expressions unsupported in sealed tier (D0 only)".into())

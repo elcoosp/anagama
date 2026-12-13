@@ -4121,7 +4121,8 @@ impl<'m> DynVm<'m> {
         }
         let main_tmpl = main_tmpl
             .ok_or_else(|| DynFlow::Error(format!("required module {resolved} has no main")))?;
-        self.exports_stack.push(Value::Void);
+        let default_exports = self.empty_obj();
+        self.exports_stack.push(default_exports);
         if self.depth > self.depth_limit {
             self.exports_stack.pop();
             return Err("D0 call depth exceeded".into());
@@ -5567,6 +5568,27 @@ mod tests {
             .with_base_dir(std::path::PathBuf::from("/modtest"));
         vm.call("main", &[]).unwrap();
         assert_eq!(vm.output, vec!["42", "42", "20"]);
+    }
+
+    #[test]
+    fn d0_esm_named_exports() {
+        // Batch FW: ESM named exports (function declaration,
+        // export const, export list) materialize on
+        // module.exports in the converter, so importers via
+        // require() see them.
+        let out = kiln_syntax::parse_source(
+            "import { dbl, k, seven } from \"./esmdep.js\";\nconsole.log(dbl(21));\nconsole.log(k);\nconsole.log(seven);\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = kiln_host::SimHost::new(0).with_file(
+            "/modtest/esmdep.js",
+            "export function dbl(x) { return x * 2; }\nexport const k = 5;\nconst hidden = 7;\nexport { hidden as seven };\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["42", "5", "7"]);
     }
 
     #[test]

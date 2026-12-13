@@ -3273,6 +3273,12 @@
       "value": "ESM import declarations (named/default/namespace/side-effect) run in D0 via converter desugar onto require(); loaded-module shapes appended+remapped in runtime shape table",
       "unit": "bool",
       "source": "test:d0_import_declarations (kiln-lower-dyn); CLI imp1 probe vs Node (42/42/20)"
+    },
+    {
+      "name": "d0_esm_named_exports",
+      "value": "ESM named exports (export function, export const, export {} list) materialize as module.exports assignments in the converter; importers via require/import bind them; require frame default exports is {}",
+      "unit": "bool",
+      "source": "test:d0_esm_named_exports (kiln-lower-dyn); CLI imp2 probe vs Node (42/5/7)"
     }
   ],
   "perf": {

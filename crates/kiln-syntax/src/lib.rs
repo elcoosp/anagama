@@ -422,6 +422,33 @@ impl Ctx {
 /// constrained threads should run parsing on a thread with a
 /// large stack (the CLI does; see kiln_lower_dyn::on_big_stack
 /// for the D0 execution analogue).
+/// `module.exports.<exported> = <local>` statement (Batch FW:
+/// ESM named exports materialize on the CJS exports object so
+/// importers via require() see them).
+fn exports_assign_stmt(ctx: &mut Ctx, exported: &str, local: Expr) -> Stmt {
+    Stmt {
+        id: ctx.id(),
+        kind: StmtKind::ExprStmt(Expr::AssignVal(
+            Box::new(Expr::Member(
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident("module".to_string())),
+                    "exports".to_string(),
+                )),
+                exported.to_string(),
+            )),
+            Box::new(local),
+        )),
+    }
+}
+
+fn module_export_name(n: &ModuleExportName<'_>) -> String {
+    match n {
+        ModuleExportName::IdentifierName(id) => id.name.to_string(),
+        ModuleExportName::IdentifierReference(r) => r.name.to_string(),
+        ModuleExportName::StringLiteral(l) => l.value.as_str().unwrap_or("").to_string(),
+    }
+}
+
 pub fn parse_source(source: &str) -> ParseOutcome {
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
@@ -472,7 +499,12 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                 Declaration::FunctionDeclaration(f) => {
                     if let Some(mut fd) = convert_function(&mut ctx, f) {
                         fd.exported = true;
+                        let nm = fd.name.clone();
                         module.functions.push(fd);
+                        let local = Expr::Ident(nm.clone());
+                        module
+                            .toplevel
+                            .push(exports_assign_stmt(&mut ctx, &nm, local));
                     }
                 }
                 Declaration::TSInterfaceDeclaration(iface) => {
@@ -490,6 +522,61 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                         ty: convert_ty(&mut ctx, &a.type_annotation),
                         exported: true,
                     });
+                }
+                Declaration::VariableDeclaration(v) => {
+                    // Batch FW: `export const x = ...` converts as
+                    // plain declarations + exports assignments
+                    // (inline version of the VariableDeclaration
+                    // statement conversion).
+                    let mut decl_stmts: Vec<Stmt> = Vec::new();
+                    let mut names: Vec<String> = Vec::new();
+                    let mut ok = true;
+                    for d in v.declarations.iter() {
+                        let raw = match &d.id {
+                            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                            _ => {
+                                ctx.err("unsupported binding pattern in variable declarator");
+                                ok = false;
+                                break;
+                            }
+                        };
+                        let ty = d
+                            .type_annotation
+                            .as_ref()
+                            .map(|a| convert_ty(&mut ctx, &a.type_annotation));
+                        let name = ctx.declare(&raw);
+                        let init = match &d.init {
+                            Some(e) => match convert_expr(&mut ctx, e) {
+                                Some(e) => e,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            None => Expr::Ident("undefined".to_string()),
+                        };
+                        names.push(raw);
+                        decl_stmts.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl { name, ty, init },
+                        });
+                    }
+                    if ok {
+                        if decl_stmts.len() == 1 {
+                            module.toplevel.push(decl_stmts.pop().unwrap());
+                        } else {
+                            module.toplevel.push(Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Block(decl_stmts),
+                            });
+                        }
+                        for n in names {
+                            let local = Expr::Ident(ctx.resolve(&n));
+                            module
+                                .toplevel
+                                .push(exports_assign_stmt(&mut ctx, &n, local));
+                        }
+                    }
                 }
                 _ => ctx.err("unsupported export declaration in M1 subset"),
             },
@@ -547,8 +634,19 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                     }
                 }
             }
-            Statement::ExportNamedDeclaration(_) => {
-                ctx.err("export {} list unsupported in M1 subset");
+            Statement::ExportNamedDeclaration(d) => {
+                // Batch FW: `export { local as exported }` folds
+                // into module.exports assignments.
+                {
+                    for spec in d.specifiers.iter() {
+                        let exported = module_export_name(&spec.exported);
+                        let local_name = module_export_name(&spec.local);
+                        let local = Expr::Ident(ctx.resolve(&local_name));
+                        module
+                            .toplevel
+                            .push(exports_assign_stmt(&mut ctx, &exported, local));
+                    }
+                }
             }
             Statement::ExportDefaultDeclaration(d) => {
                 // Batch FT: `export default expr` desugars to a
@@ -2263,13 +2361,13 @@ mod tests {
     }
 
     #[test]
-    fn export_list_is_explicit_error() {
-        // Module-registration audit (Batch BK): `export {}` lists are
-        // explicit errors (no silent name registration gaps);
-        // top-level VarDecls and functions register in module scope.
+    fn export_list_converts() {
+        // Batch BK originally pinned `export {}` lists as explicit
+        // errors; Batch FW folds them into module.exports
+        // assignments (no silent name registration gaps).
         let out = parse_source("function f(): number { return 1; }\nexport { f };\n");
         assert!(
-            out.errors.iter().any(|e| e.contains("export {}")),
+            !out.errors.iter().any(|e| e.contains("export {}")),
             "{:?}",
             out.errors
         );
