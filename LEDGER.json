@@ -3429,6 +3429,12 @@
       "value": "Number.prototype.toFixed (JS tie rule, radix digits 0..=100) + String/Boolean toString in D0; Boolean global; thousands-lookahead regex shimmed only for the exact bytes.format pattern in String.replace",
       "unit": "bool",
       "source": "CLI bytes/fixed probes vs Node"
+    },
+    {
+      "name": "continuation_closeout_counts_gp",
+      "value": "Close-out at Batch GP: 566 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 24 pristine corpus libs (23 pinned-run, destroy pinned Err on stream), cold-target check green (10.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch GP row; cold-target spot check 2026-12-13"
     }
   ],
   "perf": {
