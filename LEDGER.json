@@ -3080,6 +3080,18 @@
       "value": "Nested Obj fields in D1 JSON.stringify via lowering-side composition (STR_CONCAT + escape + recursion, depth cap 8): byte-identical to D0/Node on RefVm/Clif/stencil/wasm; Arr fields still explicit Errs",
       "unit": "bool",
       "source": "test:d1_json_stringify_nested (tsn-lower-dyn); wasm case in d1_executes_on_wasm"
+    },
+    {
+      "name": "d1_stringify_array_fields",
+      "value": "Array fields in D1 JSON.stringify compose via a lowering-time index loop (acc/idx temp slots, bounds-guaranteed LOAD_ARR): flat/nested/empty arrays byte-identical to D0/Node",
+      "unit": "bool",
+      "source": "test:d1_json_stringify_array_fields (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_within_fn_try_catch",
+      "value": "Within-fn try/catch slice: SetupTry/EndTry/Throw lower to handler branches (stack truncate + snapshot); fns containing calls Err at SetupTry (cross-frame throw unsupported); throws inside catch bodies Err (handler consumed, recorded limitation); bare throws Err",
+      "unit": "bool",
+      "source": "test:d1_within_fn_try_catch (tsn-lower-dyn)"
     }
   ],
   "perf": {

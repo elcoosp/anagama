@@ -230,6 +230,12 @@ struct FnLower {
     /// Callee fn index -> inferred param kinds (pass B only;
     /// Obj call-arg bridge reads these, Batch EI).
     callee_param_kinds: std::collections::HashMap<u32, Vec<Kind>>,
+    /// Active try handlers (catch block, sim-stack height);
+    /// within-fn slice only (Batch FF).
+    handlers: Vec<(usize, usize)>,
+    /// This fn contains a call instruction (try blocks then Err:
+    /// cross-frame unwind is unsupported, recorded NO-GO).
+    has_call: bool,
 }
 
 impl FnLower {
@@ -965,6 +971,16 @@ fn lower_fn_full(
         call_ret_kinds: seeds.call_ret_kinds.clone(),
         own_ret_kind: seeds.own_ret_kind,
         callee_param_kinds: seeds.callee_param_kinds.clone(),
+        handlers: Vec::new(),
+        has_call: f.code.iter().any(|i| {
+            matches!(
+                i,
+                ByteInst::Call { .. }
+                    | ByteInst::CallValue { .. }
+                    | ByteInst::CallValueThis { .. }
+                    | ByteInst::NewCallValue { .. }
+            )
+        }),
         phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
@@ -2626,10 +2642,13 @@ fn lower_fn_full(
                         .get(&shape)
                         .cloned()
                         .ok_or("D1 internal: stringify without recorded kinds")?;
-                    if kinds.iter().any(|k| matches!(k, Kind::Obj { .. })) {
+                    if kinds
+                        .iter()
+                        .any(|k| matches!(k, Kind::Obj { .. } | Kind::Arr { .. }))
+                    {
                         if kinds
                             .iter()
-                            .any(|k| matches!(k, Kind::Arr { .. } | Kind::ArrIdx | Kind::PhiBool))
+                            .any(|k| matches!(k, Kind::ArrIdx | Kind::PhiBool))
                         {
                             return Err(format!(
                                 "D1 v0: JSON.stringify nested/void fields unsupported in {}",
@@ -3371,6 +3390,66 @@ fn lower_fn_full(
                         ));
                     }
                 }
+                ByteInst::SetupTry { catch_pc } => {
+                    // Within-fn try/catch slice (Batch FF): leaf fns
+                    // only — a call inside the try could throw across
+                    // frames, which the compiled model cannot unwind.
+                    if lo.has_call {
+                        return Err(format!(
+                            "D1 v0: try block containing calls unsupported in {} (cross-frame throw)",
+                            f.name
+                        ));
+                    }
+                    let catch_block = *block_of
+                        .get(&(*catch_pc as usize))
+                        .ok_or("D1 bad catch target")?
+                        + 1;
+                    let height = lo.stack.len();
+                    lo.handlers.push((catch_block, height));
+                }
+                ByteInst::EndTry => {
+                    // Tolerant pop (Batch FF): D1 simulates every
+                    // leader range once in pc order, so a Throw that
+                    // already consumed its handler leaves the
+                    // fallthrough EndTry with nothing to pop. Own
+                    // lowering emits well-nested tries, so this is a
+                    // simulation artifact, not a validity check.
+                    // Limitation: throws inside a catch body Err
+                    // ("throw outside try") instead of propagating
+                    // to the outer handler.
+                    let _ = lo.handlers.pop();
+                }
+                ByteInst::Throw => {
+                    let (v, k) = lo.pop_k()?;
+                    let Some((catch_block, height)) = lo.handlers.pop() else {
+                        return Err(format!(
+                            "D1 v0: throw outside try unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    while lo.stack.len() > height {
+                        lo.stack.pop();
+                        lo.kinds.pop();
+                    }
+                    lo.push_k(v, k);
+                    lo.snapshot(catch_block)?;
+                    lo.blocks[lo.cur_block].term = LTerm::Branch {
+                        block: catch_block,
+                        args: vec![],
+                    };
+                    // Split: fallthrough insts after Throw (EndTry,
+                    // Jump) continue in a fresh block — the range loop
+                    // keeps simulating, and their terminator must not
+                    // overwrite the catch branch (Batch EW fix).
+                    let nb = lo.blocks.len();
+                    lo.blocks.push(LBlock {
+                        param_tys: vec![],
+                        param_ids: vec![],
+                        insts: Vec::new(),
+                        term: LTerm::Return(None),
+                    });
+                    lo.cur_block = nb;
+                }
                 ByteInst::Return => {
                     let popped = lo.pop_k();
                     if let Ok((_, rk)) = &popped {
@@ -3525,6 +3604,10 @@ fn emit_stringify(
             Kind::Str | Kind::IdxStr => lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, v, 0, 0, 0, 0),
             Kind::Null => lo.const_str("null"),
             Kind::Obj { shape: s2 } => emit_stringify(lo, v, *s2, depth + 1, fname)?,
+            Kind::Arr {
+                depth: d2,
+                leaf: l2,
+            } => emit_array_stringify(lo, v, *d2, *l2, depth + 1, fname)?,
             _ => {
                 return Err(format!(
                     "D1 v0: JSON.stringify nested field kind {kind:?} unsupported in {fname}"
@@ -3535,6 +3618,113 @@ fn emit_stringify(
         first = false;
     }
     let close = lo.const_str("}");
+    Ok(lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, close, 0, 0, 0))
+}
+
+/// Array stringify composition (Batch FF): a lowering-time index
+/// loop over the array slots (acc/idx in temp locals). Element
+/// serialization recurses by elem kind; depth shares the cap.
+fn emit_array_stringify(
+    lo: &mut FnLower,
+    arr: u32,
+    depth: u8,
+    leaf: Leaf,
+    nest_depth: usize,
+    fname: &str,
+) -> Result<u32, String> {
+    if nest_depth > 8 {
+        return Err(format!("D1 v0: JSON.stringify nested too deep in {fname}"));
+    }
+    let elem_kind = Kind::Arr { depth, leaf }.elem_kind();
+    let slots = lo.alloc_tmp_n(2)?;
+    let (acc_slot, idx_slot) = (slots, slots + 1);
+    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    let open = lo.const_str("[");
+    lo.store_local(acc_slot, open);
+    let zero = lo.const_i(0);
+    lo.store_local(idx_slot, zero);
+    let (head_b, body_b, exit_b) = lo.new_blocks3();
+    lo.blocks[lo.cur_block].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    // Header: idx < len ?
+    lo.cur_block = head_b;
+    let idx_v = lo.load_local_typed(idx_slot, LTy::I64);
+    let cond = lo.fresh(op::CMP_I, LTy::I64, idx_v, len_i, 0, 0, 2);
+    lo.blocks[head_b].term = LTerm::CondBranch {
+        cond,
+        then_block: body_b,
+        then_args: vec![],
+        else_block: exit_b,
+        else_args: vec![],
+    };
+    // Body: serialize element first (recursion may split blocks),
+    // then comma-gated append, then idx++.
+    lo.cur_block = body_b;
+    let elem_ty = match elem_kind {
+        Kind::Num | Kind::Bool => LTy::F64,
+        _ => LTy::Ptr,
+    };
+    let elem = lo.fresh(op::LOAD_ARR, elem_ty, arr, idx_v, 0, 0, 0);
+    let elem_s = match elem_kind {
+        Kind::Num => lo.fresh(op::NUM_TO_STR, LTy::Ptr, elem, 0, 0, 0, 0),
+        Kind::Bool => {
+            let ii = lo.fresh(op::TO_INT_F, LTy::I64, elem, 0, 0, 0, 0);
+            lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+        }
+        Kind::Str | Kind::IdxStr => lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, elem, 0, 0, 0, 0),
+        Kind::Null => lo.const_str("null"),
+        Kind::Obj { shape: s2 } => emit_stringify(lo, elem, s2, nest_depth + 1, fname)?,
+        Kind::Arr {
+            depth: d2,
+            leaf: l2,
+        } => emit_array_stringify(lo, elem, d2, l2, nest_depth + 1, fname)?,
+        _ => {
+            return Err(format!(
+                "D1 v0: JSON.stringify array element kind {elem_kind:?} unsupported in {fname}"
+            ));
+        }
+    };
+    let cur = lo.cur_block;
+    let ne0 = lo.fresh(op::CMP_I, LTy::I64, idx_v, zero, 0, 0, 1);
+    let (z_b, nz_b, cont_b) = lo.new_blocks3();
+    lo.blocks[cur].term = LTerm::CondBranch {
+        cond: ne0,
+        then_block: nz_b,
+        then_args: vec![],
+        else_block: z_b,
+        else_args: vec![],
+    };
+    lo.cur_block = z_b;
+    lo.blocks[z_b].term = LTerm::Branch {
+        block: cont_b,
+        args: vec![],
+    };
+    lo.cur_block = nz_b;
+    let acc = lo.load_local_typed(acc_slot, LTy::Ptr);
+    let comma = lo.const_str(",");
+    let acc_c = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, comma, 0, 0, 0);
+    lo.store_local(acc_slot, acc_c);
+    lo.blocks[nz_b].term = LTerm::Branch {
+        block: cont_b,
+        args: vec![],
+    };
+    lo.cur_block = cont_b;
+    let acc = lo.load_local_typed(acc_slot, LTy::Ptr);
+    let acc2 = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, elem_s, 0, 0, 0);
+    lo.store_local(acc_slot, acc2);
+    let one_i = lo.const_i(1);
+    let next = lo.fresh(op::ADD_I, LTy::I64, idx_v, one_i, 0, 0, 0);
+    lo.store_local(idx_slot, next);
+    lo.blocks[cont_b].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    // Exit: acc + "]".
+    lo.cur_block = exit_b;
+    let acc = lo.load_local_typed(acc_slot, LTy::Ptr);
+    let close = lo.const_str("]");
     Ok(lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, close, 0, 0, 0))
 }
 
@@ -6743,6 +6933,59 @@ mod tests {
     }
 
     #[test]
+    fn d1_within_fn_try_catch() {
+        // Leaf-fn try/catch (Batch FF): thrown object caught and its
+        // field read; calls inside try and bare throws Err.
+        let src = "function f() { try { throw {code: 7}; } catch (e) { console.log(e.code); } console.log(1); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["7", "1"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { throw 5; }\n");
+        assert!(e.contains("throw outside try"), "got: {e}");
+        let e = err_of(
+            "function g() { return 1; }\nfunction f() { try { g(); } catch (e) { console.log(0); } return 0; }\n",
+        );
+        assert!(e.contains("cross-frame"), "got: {e}");
+    }
+
+    #[test]
+    fn d1_json_stringify_array_fields() {
+        use tsn_cg::Backend as _;
+        // Array fields compose via a lowering-time index loop
+        // (Batch FF): flat, nested, and empty arrays.
+        let src = "function f() { const o = {a: [1, 2], m: [[1], []], s: \"x\"}; console.log(JSON.stringify(o)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["{\"a\":[1,2],\"m\":[[1],[]],\"s\":\"x\"}"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "{\"a\":[1,2],\"m\":[[1],[]],\"s\":\"x\"}\n"
+        );
+    }
+
+    #[test]
     fn d1_json_stringify_flat() {
         use tsn_cg::Backend as _;
         // Flat static-shape JSON.stringify (Batch FC): identical
@@ -6785,9 +7028,10 @@ mod tests {
         };
         let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o, null, 2); }\n");
         assert!(e.contains("indent/replacer"), "got: {e}");
-        // Arr fields stay explicit Errs (nested Obj composes, Batch FE).
+        // Arr fields now compose too (Batch FF); returning the
+        // string still Errs (D1 returns are numeric).
         let e = err_of("function f() { const o = {a: [1]}; return JSON.stringify(o); }\n");
-        assert!(e.contains("nested/void"), "got: {e}");
+        assert!(e.contains("return unsupported"), "got: {e}");
     }
 
     #[test]
