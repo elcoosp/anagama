@@ -3357,6 +3357,12 @@
       "value": "Close-out at Batch GF: 553 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 15/15 pristine corpus libs pinned-run in D0, cold-target check green (10.2s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GF row; cold-target spot check 2026-12-13"
+    },
+    {
+      "name": "node_builtins_stream_buffer_scoping",
+      "value": "Stream/buffer/crypto/process scoping note: Buffer subset (Arr-backed) and crypto createHash are next-batch feasible; stream is NO-GO until a microtask scheduler exists (design sketch recorded)",
+      "unit": "bool",
+      "source": "docs/node-builtins-stream-buffer.md"
     }
   ],
   "perf": {
