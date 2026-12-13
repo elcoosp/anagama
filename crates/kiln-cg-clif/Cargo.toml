@@ -1,0 +1,28 @@
+[package]
+name = "kiln-cg-clif"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-host = { path = "../kiln-host" }
+kiln-std = { path = "../kiln-std" }
+kiln-cg = { path = "../kiln-cg" }
+kiln-lir = { path = "../kiln-lir" }
+cranelift-codegen = { version = "=0.138.1" }
+cranelift-frontend = { version = "=0.138.1" }
+cranelift-module = { version = "=0.138.1" }
+cranelift-object = { version = "=0.138.1" }
+memchr = "=2.8.4"
+target-lexicon = "=0.13.6"
+cranelift-jit = { version = "=0.138.1" }
+
+[features]
+egraph = []
+
+[dev-dependencies]
+divan = "=0.1.21"
+
+kiln-syntax = { path = "../kiln-syntax" }
+kiln-types = { path = "../kiln-types" }
+kiln-lower = { path = "../kiln-lower" }
+kiln-interp = { path = "../kiln-interp" }

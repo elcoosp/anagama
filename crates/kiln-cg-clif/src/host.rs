@@ -1,0 +1,707 @@
+//! Host runtime called from JIT/AOT code. No GC this session (ADR-8 Q4):
+//! allocations are leaked for the process lifetime — honest bump-only model.
+
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+
+/// Optional print capture for tests: when set, kiln_print_* append to the
+/// buffer instead of stdout. Default (None) preserves stdout behavior.
+static PRINT_CAPTURE: Mutex<Option<Arc<Mutex<String>>>> = Mutex::new(None);
+
+pub fn capture_prints() -> Arc<Mutex<String>> {
+    let buf = Arc::new(Mutex::new(String::new()));
+    *PRINT_CAPTURE.lock().unwrap() = Some(buf.clone());
+    buf
+}
+
+pub fn stop_capture() {
+    *PRINT_CAPTURE.lock().unwrap() = None;
+}
+
+fn emit_print(text: &str) {
+    let cap = PRINT_CAPTURE.lock().unwrap().clone();
+    match cap {
+        Some(buf) => buf.lock().unwrap().push_str(text),
+        None => {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+pub fn alloc_str_bytes(bytes: &[u8]) -> i64 {
+    let mut v: Vec<u8> = Vec::with_capacity(8 + bytes.len());
+    v.extend_from_slice(&(bytes.len() as i64).to_le_bytes());
+    v.extend_from_slice(bytes);
+    let boxed = v.into_boxed_slice();
+    let ptr = Box::leak(boxed).as_mut_ptr();
+    ptr as i64
+}
+
+pub fn make_string(s: &str) -> i64 {
+    alloc_str_bytes(s.as_bytes())
+}
+
+unsafe fn str_bytes(ptr: i64) -> Vec<u8> {
+    if ptr == 0 {
+        return Vec::new();
+    }
+    unsafe {
+        let p = ptr as *const u8;
+        let len = i64::from_le_bytes(std::slice::from_raw_parts(p, 8).try_into().unwrap());
+        std::slice::from_raw_parts(p.add(8), len as usize).to_vec()
+    }
+}
+
+unsafe fn str_len(ptr: i64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    unsafe {
+        let p = ptr as *const u8;
+        i64::from_le_bytes(std::slice::from_raw_parts(p, 8).try_into().unwrap())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_alloc_obj(n: i64) -> i64 {
+    let v = vec![0i64; n.max(0) as usize].into_boxed_slice();
+    Box::leak(v).as_mut_ptr() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_alloc_arr(n: i64) -> i64 {
+    let mut v = vec![0i64; n.max(0) as usize + 1];
+    v[0] = n;
+    Box::leak(v.into_boxed_slice()).as_mut_ptr() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_concat(a: i64, b: i64) -> i64 {
+    let (mut x, y) = unsafe { (str_bytes(a), str_bytes(b)) };
+    x.extend_from_slice(&y);
+    alloc_str_bytes(&x)
+}
+
+/// JS string indexing semantics for the print slice: in-range yields a
+/// 1-char string; out-of-range (including negative) yields "undefined",
+/// matching JS display of `undefined` under console.log.
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_char_at(ptr: i64, idx: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    if idx < 0 {
+        return alloc_str_bytes(b"undefined");
+    }
+    match s.chars().nth(idx as usize) {
+        Some(c) => alloc_str_bytes(c.to_string().as_bytes()),
+        None => alloc_str_bytes(b"undefined"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_json_escape_str(ptr: i64) -> i64 {
+    let s = String::from_utf8_lossy(&unsafe { str_bytes(ptr) }).into_owned();
+    make_string(&kiln_lir::json_escape(&s))
+}
+
+/// Module-global store (Batch FI): process-global keyed by
+/// (module_id, index); zero-initialized. Mirrors the RefVm store.
+pub static GLOBALS_STORE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u32, u32), i64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_load_global(packed: i64) -> i64 {
+    GLOBALS_STORE
+        .lock()
+        .unwrap()
+        .get(&((packed >> 16) as u32, (packed & 0xFFFF) as u32))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_load_global_f64(packed: i64) -> f64 {
+    f64::from_bits(kiln_load_global(packed) as u64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_store_global_f64(packed: i64, v: f64) {
+    kiln_store_global(packed, v.to_bits() as i64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_store_global(packed: i64, bits: i64) {
+    GLOBALS_STORE
+        .lock()
+        .unwrap()
+        .insert(((packed >> 16) as u32, (packed & 0xFFFF) as u32), bits);
+}
+
+pub extern "C" fn kiln_str_upper(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(s.to_uppercase().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_lower(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(s.to_lowercase().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_trim(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(s.trim().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_includes(a: i64, b: i64) -> i64 {
+    let ba = unsafe { str_bytes(a) };
+    let bb = unsafe { str_bytes(b) };
+    let sa = String::from_utf8_lossy(&ba);
+    let sb = String::from_utf8_lossy(&bb);
+    sa.contains(sb.as_ref()) as i64
+}
+
+/// Slice semantics shared with RefVm/D0: negative indices count from
+/// the end (clamped); end == i64::MAX means "to the end" (D1 sentinel
+/// for the omitted-end form, since JS negative ends are meaningful).
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as i64;
+    let norm = |v: i64| -> usize {
+        let v = if v < 0 { len + v } else { v };
+        v.clamp(0, len) as usize
+    };
+    let lo = norm(start);
+    let hi = if end == i64::MAX {
+        len as usize
+    } else {
+        norm(end)
+    };
+    if lo >= hi {
+        alloc_str_bytes(b"")
+    } else {
+        let out: String = chars[lo..hi].iter().collect();
+        alloc_str_bytes(out.as_bytes())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_bool_to_str(n: i64) -> i64 {
+    alloc_str_bytes(if n != 0 { b"true" } else { b"false" })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_num_to_str(n: f64) -> i64 {
+    // Mirrors kiln_interp::Value::to_display for Num (integral
+    // |n| < 1e15 prints plain, else Rust Display).
+    let s = if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    };
+    alloc_str_bytes(s.as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_int_to_str(n: i64) -> i64 {
+    alloc_str_bytes(n.to_string().as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_str_eq(a: i64, b: i64) -> i64 {
+    if unsafe { str_bytes(a) == str_bytes(b) } {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_print_phibool(flag: i64, elem: f64) {
+    if flag == 0 {
+        emit_print("undefined");
+    } else if flag == 2 {
+        emit_print(if elem != 0.0 && !elem.is_nan() {
+            "true"
+        } else {
+            "false"
+        });
+    } else {
+        emit_print(&kiln_lir::fmt_num(elem));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_print_num(v: f64) {
+    emit_print(&kiln_lir::fmt_num(v));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_print_str(ptr: i64) {
+    let bytes = unsafe { str_bytes(ptr) };
+    // String payloads are host-owned byte strings; emit as lossy text,
+    // matching how the T0/RefVm tiers render them.
+    emit_print(&String::from_utf8_lossy(&bytes));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_print_bool(v: i64) {
+    emit_print(if v != 0 { "true" } else { "false" });
+}
+
+/// JS Array#toString for homogeneous scalar-element arrays (kind codes
+/// match LIR PRINT_ARR aux: 0 num, 1 bool, 2 str, 3 obj). Array layout:
+/// [len i64][slots...]. Nested arrays are excluded by the LIR Print
+/// selection (recorded approximation on CG tiers).
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_print_arr(ptr: i64, kind: i64) {
+    if ptr == 0 {
+        emit_print("");
+        return;
+    }
+    fn fmt_arr(ptr: i64, kind: i64) -> String {
+        if ptr == 0 {
+            return String::new();
+        }
+        let slots: &[i64] = unsafe {
+            let p = ptr as *const i64;
+            let len = *p as usize;
+            std::slice::from_raw_parts(p.add(1), len)
+        };
+        let level = (kind & 7) as u32;
+        let rest = kind >> 3;
+        slots
+            .iter()
+            .map(|v| match level {
+                4 => fmt_arr(*v, rest),
+                1 => {
+                    if *v != 0 {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                }
+                2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
+                3 => "[object Object]".to_string(),
+                _ => kiln_lir::fmt_num(f64::from_bits(*v as u64)),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    emit_print(&fmt_arr(ptr, kind));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_print_obj(_ptr: i64) {
+    emit_print("[object Object]");
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_guard_check(ptr: i64, kind: i64) -> i64 {
+    // kind: 1=string (len slot), 3=object/array (nonzero ptr). Num/bool guards are identities in CG.
+    let ok = match kind {
+        1 => ptr != 0,
+        3 => ptr != 0,
+        _ => true,
+    };
+    if !ok {
+        eprintln!("guard failed (cranelift host)");
+        std::process::exit(3);
+    }
+    ptr
+}
+
+/// fields_ptr: i64 array of string-object ptrs; types_ptr: i64 codes 0=f64,1=str,2=bool-i64.
+#[unsafe(no_mangle)]
+/// Serialize a flat object (Batch FC): slots are read from the raw
+/// object pointer; `types` codes are 0=f64, 1=str-ptr, 2=bool-i64,
+/// 3=void (omitted). Shares kiln_lir::serialize_obj_fields with RefVm.
+pub extern "C" fn kiln_json_stringify_obj(obj: i64, names_ptr: i64, types_ptr: i64, n: i64) -> i64 {
+    let n = n.max(0) as usize;
+    let names = unsafe { std::slice::from_raw_parts(names_ptr as *const i64, n) };
+    let types = unsafe { std::slice::from_raw_parts(types_ptr as *const i64, n) };
+    let fields: Vec<(String, kiln_lir::LTy)> = names
+        .iter()
+        .zip(types.iter())
+        .map(|(np, t)| {
+            let name = String::from_utf8_lossy(&unsafe { str_bytes(*np) }).into_owned();
+            let ty = match t {
+                1 => kiln_lir::LTy::Ptr,
+                2 => kiln_lir::LTy::I64,
+                3 => kiln_lir::LTy::Void,
+                _ => kiln_lir::LTy::F64,
+            };
+            (name, ty)
+        })
+        .collect();
+    let slots: Vec<i64> = if obj == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(obj as *const i64, n) }.to_vec()
+    };
+    let text = kiln_lir::serialize_obj_fields(
+        &fields,
+        |i| slots.get(i).copied(),
+        |bits| String::from_utf8_lossy(&unsafe { str_bytes(bits) }).into_owned(),
+    );
+    make_string(&text)
+}
+
+pub extern "C" fn kiln_json_parse(src: i64, names_ptr: i64, types_ptr: i64, n: i64) -> i64 {
+    let text_bytes = unsafe { str_bytes(src) };
+    let text = String::from_utf8_lossy(&text_bytes).into_owned();
+    let fail = |msg: &str| -> ! {
+        eprintln!("guard failed: {msg} (cranelift kiln_json_parse)");
+        std::process::exit(3);
+    };
+    let root = match kiln_lir::json::parse_json(&text) {
+        Ok(kiln_lir::json::Json::Obj(m)) => m,
+        Ok(_) => fail("JSON root is not an object"),
+        Err(e) => fail(&e),
+    };
+    let names = unsafe { std::slice::from_raw_parts(names_ptr as *const i64, n as usize) };
+    let types = unsafe { std::slice::from_raw_parts(types_ptr as *const i64, n as usize) };
+    let mut slots = vec![0i64; n as usize];
+    for i in 0..n as usize {
+        let name_bytes = unsafe { str_bytes(names[i]) };
+        let name = String::from_utf8_lossy(&name_bytes).into_owned();
+        match (types[i], root.get(&name)) {
+            (0, Some(kiln_lir::json::Json::Num(x))) => slots[i] = x.to_bits() as i64,
+            (1, Some(kiln_lir::json::Json::Str(s))) => slots[i] = alloc_str_bytes(s.as_bytes()),
+            (2, Some(kiln_lir::json::Json::Bool(b))) => slots[i] = *b as i64,
+            (_, None) => {}
+            _ => fail(&format!("field {name} type mismatch")),
+        }
+    }
+    Box::leak(slots.into_boxed_slice()).as_mut_ptr() as i64
+}
+
+pub fn str_len_pub(ptr: i64) -> i64 {
+    unsafe { str_len(ptr) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_typeof_arridx(flag: i64, code: i64) -> i64 {
+    let s = if flag == 0 {
+        b"undefined".as_slice()
+    } else if flag == 2 {
+        b"boolean".as_slice()
+    } else {
+        match code {
+            0 => b"number".as_slice(),
+            1 => b"boolean".as_slice(),
+            2 => b"string".as_slice(),
+            _ => b"object".as_slice(),
+        }
+    };
+    alloc_str_bytes(s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_pow_f(a: f64, b: f64) -> f64 {
+    a.powf(b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_rem_f(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+/// Streaming schema-directed decode INTO an existing object (wedge):
+/// scans members once, writes present fields into `obj` slots, never
+/// materializes a JSON DOM and never allocates the destination.
+/// names_ptr/types_ptr as in kiln_json_parse. Returns obj unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_json_decode_into(
+    src: i64,
+    obj: i64,
+    names_ptr: i64,
+    types_ptr: i64,
+    n: i64,
+) -> i64 {
+    let text_bytes = unsafe { str_bytes(src) };
+    let text = String::from_utf8_lossy(&text_bytes).into_owned();
+    let fail = |msg: &str| -> ! {
+        eprintln!("guard failed: {msg} (cranelift kiln_json_decode_into)");
+        std::process::exit(3);
+    };
+    let names = unsafe { std::slice::from_raw_parts(names_ptr as *const i64, n as usize) };
+    let types = unsafe { std::slice::from_raw_parts(types_ptr as *const i64, n as usize) };
+    let slots = obj as *mut i64;
+    let mut sc = Scanner {
+        b: text.as_bytes(),
+        i: 0,
+    };
+    sc.ws();
+    if sc.next() != Some(b'{') {
+        fail("JSON root is not an object");
+    }
+    loop {
+        sc.ws();
+        match sc.peek() {
+            Some(b'}') => {
+                break;
+            }
+            Some(_) => {}
+            None => fail("unterminated JSON object"),
+        }
+        let key = match sc.string() {
+            Some(s) => s,
+            None => fail("JSON object key must be string"),
+        };
+        sc.ws();
+        if sc.next() != Some(b':') {
+            fail("expected : in JSON object");
+        }
+        sc.ws();
+        let field_idx = names.iter().position(|np| {
+            let nb = unsafe { str_bytes(*np) };
+            nb == key.as_bytes()
+        });
+        match field_idx {
+            Some(fi) => match types[fi] {
+                0 => match sc.number() {
+                    Some(v) => unsafe { *slots.add(fi) = v.to_bits() as i64 },
+                    None => fail("field type mismatch: expected number"),
+                },
+                1 => match sc.string() {
+                    Some(s) => unsafe { *slots.add(fi) = alloc_str_bytes(s.as_bytes()) },
+                    None => fail("field type mismatch: expected string"),
+                },
+                2 => match sc.boolean() {
+                    Some(v) => unsafe { *slots.add(fi) = v as i64 },
+                    None => fail("field type mismatch: expected boolean"),
+                },
+                _ => sc.skip_value(),
+            },
+            None => sc.skip_value(),
+        }
+        sc.ws();
+        match sc.next() {
+            Some(b',') => continue,
+            Some(b'}') => break,
+            _ => fail("expected , or } in JSON object"),
+        }
+    }
+    obj
+}
+
+struct Scanner<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Scanner<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+    fn next(&mut self) -> Option<u8> {
+        let c = self.peek();
+        if c.is_some() {
+            self.i += 1;
+        }
+        c
+    }
+    fn string(&mut self) -> Option<String> {
+        if self.next()? != b'"' {
+            return None;
+        }
+        // memchr fast path for escape-free strings
+        let rest = &self.b[self.i..];
+        if let Some(end) = memchr::memchr2(b'"', b'\\', rest)
+            && rest[end] == b'"'
+        {
+            let s = std::str::from_utf8(&rest[..end]).ok()?.to_string();
+            self.i += end + 1;
+            return Some(s);
+        }
+        let mut out = String::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match e {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'u' => {
+                            let hex = self.b.get(self.i..self.i + 4)?;
+                            let cp =
+                                u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                            self.i += 4;
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    let start = self.i - 1;
+                    let len = if c < 0x80 {
+                        1
+                    } else if c >= 0xF0 {
+                        4
+                    } else if c >= 0xE0 {
+                        3
+                    } else {
+                        2
+                    };
+                    let end = (start + len).min(self.b.len());
+                    out.push_str(std::str::from_utf8(&self.b[start..end]).ok()?);
+                    self.i = end;
+                }
+            }
+        }
+        Some(out)
+    }
+    fn number(&mut self) -> Option<f64> {
+        let start = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        while self.i < self.b.len()
+            && matches!(
+                self.b[self.i],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.i])
+            .ok()?
+            .parse()
+            .ok()
+    }
+    fn boolean(&mut self) -> Option<bool> {
+        if self.b[self.i..].starts_with(b"true") {
+            self.i += 4;
+            Some(true)
+        } else if self.b[self.i..].starts_with(b"false") {
+            self.i += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+    fn skip_value(&mut self) {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.string();
+            }
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0i32;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            let _ = self.string();
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            self.i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+            }
+            Some(_) => {
+                while self.i < self.b.len()
+                    && !matches!(
+                        self.b[self.i],
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
+                    )
+                {
+                    self.i += 1;
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_abs(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Abs, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_floor(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Floor, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_ceil(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Ceil, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_sqrt(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Sqrt, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_min(a: f64, b: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Min, &[a, b])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_max(a: f64, b: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Max, &[a, b])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_imul(a: f64, b: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Imul, &[a, b])
+}
+
+fn real_host() -> &'static std::sync::Mutex<kiln_host::RealHost> {
+    static H: std::sync::OnceLock<std::sync::Mutex<kiln_host::RealHost>> =
+        std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::Mutex::new(kiln_host::RealHost::allow_all()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_now_ms() -> i64 {
+    use kiln_host::Host as _;
+    real_host().lock().unwrap().now_ms()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_random_f64() -> f64 {
+    use kiln_host::Host as _;
+    real_host().lock().unwrap().random_f64()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_read_file(ptr: i64) -> i64 {
+    use kiln_host::Host as _;
+    let bytes = unsafe { str_bytes(ptr) };
+    let path = String::from_utf8_lossy(&bytes).into_owned();
+    match real_host().lock().unwrap().read_file(&path) {
+        Ok(text) => alloc_str_bytes(text.as_bytes()),
+        Err(e) => {
+            eprintln!("host read_file failed: {e}");
+            std::process::exit(3);
+        }
+    }
+}

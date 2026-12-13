@@ -13,19 +13,19 @@ reference (tsgo wins disagreements). Question: adopt tsrs now, in-process?
   0.20.x-0.24.x and fast-moving (last push 2026-12-03 per registry mirrors).
 - **Drop-in oracle behavior**: `tsrs` accepts the same declaration-emit
   invocation our `TsgoOracle` uses. On all 10 example programs in
-  `crates/tsn-driver/examples/ts`, tsrs and tsgo 7.0.2 produce
+  `crates/kiln-driver/examples/ts`, tsrs and tsgo 7.0.2 produce
   **byte-identical `.d.ts` output (10/10)**.
 - **Speed probe** (single-run, noisy, indicative only): declaration emit
   for a probe file ~60ms (tsrs) vs ~80ms (tsgo) wall including process
   startup on this macos-arm64 host. No claim beyond "same class".
 - **Zero-code adoption path**: `TsgoOracle::find()` already honors
-  `TSN_TSGO`; pointing it at the tsrs binary works today with no code
+  `KILN_TSGO`; pointing it at the tsrs binary works today with no code
   change (verified by the probe above using the identical flags).
 
 ## Decision
 
 - **GO**: tsrs as an interchangeable *subprocess* dev oracle (same seam,
-  same serialized dump). Operators may set `TSN_TSGO=<path-to-tsrs>`.
+  same serialized dump). Operators may set `KILN_TSGO=<path-to-tsrs>`.
   Recorded oracle source strings already distinguish the two in
   explain/LEDGER output.
 - **NO-GO (deferred)**: in-process `tsrs_*` crate dependency. Git-only,

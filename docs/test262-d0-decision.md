@@ -4,7 +4,7 @@ Date: 2026-12-11.
 
 ## test262 skeleton (landed)
 
-`crates/tsn-driver/tests/test262.rs`: 18 self-contained cases in test262
+`crates/kiln-driver/tests/test262.rs`: 18 self-contained cases in test262
 conventions (expected printed value per case), each run three ways —
 Node on tsgo-compiled JS (oracle), T0, and Cranelift (call result) —
 and required to agree fully. Result: **18/18 pass**.
@@ -12,7 +12,7 @@ and required to agree fully. Result: **18/18 pass**.
 This is explicitly NOT the official test262 suite: no vendored checkout
 (~1GB, adoption deferred — see trade below). The skeleton found a real
 compiler bug on first run: bitwise/shift results stayed i64 in LIR
-instead of converting back to number (f64); fixed in tsn-lir lowering
+instead of converting back to number (f64); fixed in kiln-lir lowering
 (TO_NUM_I materialization), regression-pinned by the `bitwise` case.
 
 Official test262 adoption is gated on the D-tier (ADR-50/53): the sealed
@@ -22,7 +22,7 @@ subset cannot run most of the suite by construction.
 
 ADR-49/50 commit to a unified runtime with D0 (bytecode interp, tagged
 values) as the dynamic oracle. Decision: **GO** for a D0 skeleton next
-session — a `tsn-lower-dyn`-adjacent minimal bytecode interpreter over
+session — a `kiln-lower-dyn`-adjacent minimal bytecode interpreter over
 the existing LIR substrate for untyped numeric/control JS subset, with
 the test262 skeleton as its first differential harness (Node oracle).
 
@@ -40,7 +40,7 @@ or the npm resolver.
   shared shape table, and missing reads yield undefined — matching Node on
   the divergent-add cases in the harness. Divergence from real hidden-class
   transitions (shape identity is not preserved) is documented in
-  `tsn-lower-dyn`.
+  `kiln-lower-dyn`.
 - **Closures: DEFERRED** (decision, not oversight). Function values need
   environment capture in the D0 value model and interact with the shape
   system; ADR-17's defunctionalization is the sealed-tier answer and D1

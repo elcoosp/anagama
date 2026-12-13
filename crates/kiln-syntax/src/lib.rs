@@ -1,0 +1,2051 @@
+//! `kiln-syntax`: wraps real oxc_parser + oxc_semantic (ADR-31 pipeline front).
+//! Converts the sealed M1 subset to an owned AST with stable NodeIds and
+//! computes the ADR-30 interface hash from explicit export types.
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::{GetSpan, SourceType};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TyExpr {
+    Num,
+    Bool,
+    Str,
+    Void,
+    Any,
+    Named(String),
+    Obj(Vec<(String, TyExpr)>),
+    Union(Vec<TyExpr>),
+    Arr(Box<TyExpr>),
+    /// String/numeric literal type, e.g. `"a"` in a tag field.
+    Literal(String),
+}
+
+impl std::fmt::Display for TyExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TyExpr::Num => write!(f, "number"),
+            TyExpr::Bool => write!(f, "boolean"),
+            TyExpr::Str => write!(f, "string"),
+            TyExpr::Void => write!(f, "void"),
+            TyExpr::Any => write!(f, "any"),
+            TyExpr::Named(n) => write!(f, "{n}"),
+            TyExpr::Literal(s) => write!(f, "\"{s}\""),
+            TyExpr::Arr(t) => write!(f, "{t}[]"),
+            TyExpr::Union(ts) => {
+                for (i, t) in ts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " | ")?;
+                    }
+                    write!(f, "{t}")?;
+                }
+                Ok(())
+            }
+            TyExpr::Obj(fields) => {
+                write!(f, "{{")?;
+                for (n, t) in fields {
+                    write!(f, " {n}: {t};")?;
+                }
+                write!(f, " }}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinOpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitOr,
+    BitAnd,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Pow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogAssignOp {
+    And,
+    Or,
+    Nullish,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MemberKey {
+    Field(String),
+    Index(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Expr {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Ident(String),
+    BinOp(BinOpKind, Box<Expr>, Box<Expr>),
+    UnaryNeg(Box<Expr>),
+    UnaryNot(Box<Expr>),
+    /// `x++` / `++x` / `x--` / `--x` (delta +-1.0, prefix flag).
+    IncDec {
+        name: String,
+        delta: f64,
+        prefix: bool,
+    },
+    /// Member update: `obj.field++`, `obj[idx]--`, prefix forms.
+    IncDecMember {
+        obj: Box<Expr>,
+        key: MemberKey,
+        delta: f64,
+        prefix: bool,
+    },
+    Call(Box<Expr>, Vec<Expr>),
+    /// Spread element inside a call argument list (dynamic spreads;
+    /// static array-literal spreads expand at conversion).
+    Spread(Box<Expr>),
+    /// `new callee(args)` — user constructors (D0).
+    New(Box<Expr>, Vec<Expr>),
+    /// `delete expr` (D0).
+    Delete(Box<Expr>),
+    /// Assignment as an expression: target = value (value result).
+    AssignVal(Box<Expr>, Box<Expr>),
+    /// Logical assignment as an expression (single-eval lowering):
+    /// target &&= v / target ||= v / target ??= v.
+    LogicalAssign {
+        target: Box<Expr>,
+        op: LogAssignOp,
+        value: Box<Expr>,
+    },
+    /// `typeof expr`.
+    Typeof(Box<Expr>),
+    Member(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    ObjectLit(Vec<(String, Expr)>),
+    ArrayLit(Vec<Expr>),
+    /// `expr as T`
+    TypeCast(Box<Expr>, TyExpr),
+    /// Ternary `c ? a : b`
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// Function expression / arrow: params (names only) + body statements.
+    /// Concise arrow bodies become a synthetic single Return.
+    FnExpr {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        rest: Option<usize>,
+        defaults: Vec<Option<Expr>>,
+        /// True for arrow functions (lexical `this`, not constructible).
+        arrow: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StmtKind {
+    VarDecl {
+        name: String,
+        ty: Option<TyExpr>,
+        init: Expr,
+    },
+    Assign {
+        target: Expr,
+        value: Expr,
+    },
+    ExprStmt(Expr),
+    Return(Option<Expr>),
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        els: Vec<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    For {
+        init: Box<Stmt>,
+        cond: Expr,
+        update: Box<Stmt>,
+        body: Vec<Stmt>,
+    },
+    /// `for (const k in coll) body` — binds `name` to each key (string
+    /// index for arrays). Desugared per-tier (D0 lowers to an index
+    /// loop with IntToStr; sealed TIR rejects it explicitly).
+    ForIn {
+        name: String,
+        coll: Box<Expr>,
+        body: Vec<Stmt>,
+    },
+    Block(Vec<Stmt>),
+    Break,
+    Continue,
+    /// `label: stmt` — labels resolve at lowering time (D0 named
+    /// contexts; D1 inherits via bytecode jumps).
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
+    LabeledBreak(String),
+    /// Nested function declaration `function name(params) { body }`
+    /// (hoisted to block entry in D0 lowering; recursion through the
+    /// declared name is unsupported — see STATUS Batch BA).
+    FnDecl {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        rest: Option<usize>,
+        defaults: Vec<Option<Expr>>,
+    },
+    LabeledContinue(String),
+    Throw(Expr),
+    TryCatch {
+        body: Vec<Stmt>,
+        param: Option<String>,
+        catch_body: Vec<Stmt>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stmt {
+    pub id: u32,
+    pub kind: StmtKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDecl {
+    pub node_id: u32,
+    pub name: String,
+    pub params: Vec<(String, Option<TyExpr>)>,
+    /// Index of the rest parameter in params, if any.
+    pub rest: Option<usize>,
+    /// Per-param default expressions (parallel to params).
+    pub defaults: Vec<Option<Expr>>,
+    pub ret: Option<TyExpr>,
+    pub body: Vec<Stmt>,
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypeAlias {
+    pub node_id: u32,
+    pub name: String,
+    pub ty: TyExpr,
+    pub exported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyntaxModule {
+    pub functions: Vec<FunctionDecl>,
+    pub aliases: Vec<TypeAlias>,
+    /// Top-level statements (lowered into synthetic `main`).
+    pub toplevel: Vec<Stmt>,
+}
+
+impl SyntaxModule {
+    pub fn function(&self, name: &str) -> Option<&FunctionDecl> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+    pub fn alias(&self, name: &str) -> Option<&TypeAlias> {
+        self.aliases.iter().find(|a| a.name == name)
+    }
+    /// ADR-30: syntactic hash of the declaration surface (explicit export types).
+    pub fn interface_hash(&self) -> String {
+        let mut canon = String::new();
+        for f in self.functions.iter().filter(|f| f.exported) {
+            let _ = write!(canon, "fn {}(", f.name);
+            for (i, (n, t)) in f.params.iter().enumerate() {
+                if i > 0 {
+                    canon.push(';');
+                }
+                match t {
+                    Some(t) => {
+                        let _ = write!(canon, "{n}:{t}");
+                    }
+                    None => {
+                        let _ = write!(canon, "{n}:<implicit>");
+                    }
+                }
+            }
+            match &f.ret {
+                Some(t) => {
+                    let _ = writeln!(canon, "):{t}");
+                }
+                None => canon.push_str("):<implicit>\n"),
+            }
+        }
+        for a in self.aliases.iter().filter(|a| a.exported) {
+            let _ = writeln!(canon, "type {} = {};", a.name, a.ty);
+        }
+        fnv1a_hex(canon.as_bytes())
+    }
+}
+
+pub fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+pub struct ParseOutcome {
+    pub module: SyntaxModule,
+    pub semantic_diagnostics: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+struct Ctx {
+    next_id: u32,
+    /// Converter recursion depth (Batch DY): deeply nested
+    /// expressions/statements (e.g. 3000-term binop chains)
+    /// overflowed the native stack before this guard existed.
+    depth: usize,
+    errors: Vec<String>,
+    /// Lexical scopes for shadow-renaming (Batch BG): each scope maps
+    /// original -> unique name; only names shadowing an enclosing
+    /// binding are renamed (`x__s<N>`), everything else is identity.
+    scopes: Vec<Vec<(String, String)>>,
+    scope_seq: u32,
+}
+
+impl Ctx {
+    fn id(&mut self) -> u32 {
+        let i = self.next_id;
+        self.next_id += 1;
+        i
+    }
+    fn err(&mut self, msg: impl Into<String>) {
+        self.errors.push(msg.into());
+    }
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+    fn resolve(&self, name: &str) -> String {
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, unique)) = scope.iter().find(|(o, _)| o == name) {
+                return unique.clone();
+            }
+        }
+        name.to_string()
+    }
+    /// Declare `name` in the current scope; renames only when an
+    /// enclosing scope already binds the name (shadowing).
+    fn declare(&mut self, name: &str) -> String {
+        if let Some(cur) = self.scopes.last()
+            && let Some((_, unique)) = cur.iter().find(|(o, _)| o == name)
+        {
+            return unique.clone();
+        }
+        let shadowed = self.scopes[..self.scopes.len().saturating_sub(1)]
+            .iter()
+            .any(|s| s.iter().any(|(o, _)| o == name));
+        // Also rename when `name` collides with an existing UNIQUE
+        // (generated) name in any live scope — e.g. the user writes
+        // `x__s0` after a shadowed `x` was renamed to `x__s0`.
+        let collides_unique = self
+            .scopes
+            .iter()
+            .any(|s| s.iter().any(|(_, uniq)| uniq == name));
+        let unique = if shadowed || collides_unique {
+            // Skip suffixes already taken by any original or unique
+            // name in scope (a user variable literally named
+            // `x__s0` must never collide with a generated rename).
+            loop {
+                let u = format!("{name}__s{}", self.scope_seq);
+                self.scope_seq += 1;
+                let taken = self
+                    .scopes
+                    .iter()
+                    .any(|s| s.iter().any(|(o, uniq)| o == &u || uniq == &u));
+                if !taken {
+                    break u;
+                }
+            }
+        } else {
+            name.to_string()
+        };
+        if let Some(cur) = self.scopes.last_mut() {
+            cur.push((name.to_string(), unique.clone()));
+        }
+        unique
+    }
+}
+
+/// Parse + convert TS/JS source to the syntax IR.
+///
+/// Stack contract: the oxc parser and this converter recurse
+/// with AST nesting depth. The converter Errs cleanly past
+/// 512 nesting levels (MAX_NESTING_DEPTH), but the parser runs
+/// first — extremely deep nesting (10^4+ parens) can overflow
+/// small caller threads before conversion starts. Callers on
+/// constrained threads should run parsing on a thread with a
+/// large stack (the CLI does; see kiln_lower_dyn::on_big_stack
+/// for the D0 execution analogue).
+pub fn parse_source(source: &str) -> ParseOutcome {
+    let allocator = Allocator::default();
+    let source_type = SourceType::ts();
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    let mut ctx = Ctx {
+        next_id: 0,
+        errors: Vec::new(),
+        scopes: vec![Vec::new()],
+        scope_seq: 0,
+        depth: 0,
+    };
+    for d in &ret.diagnostics {
+        ctx.err(format!("parse: {d}"));
+    }
+    let program = ret.program;
+    let semantic = SemanticBuilder::new().build(&program);
+    let semantic_diagnostics: Vec<String> = semantic
+        .diagnostics
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect();
+    let mut module = SyntaxModule::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(fd) = convert_function(&mut ctx, f) {
+                    module.functions.push(fd);
+                }
+            }
+            Statement::TSTypeAliasDeclaration(a) => {
+                module.aliases.push(TypeAlias {
+                    node_id: ctx.id(),
+                    name: a.id.name.to_string(),
+                    ty: convert_ty(&mut ctx, &a.type_annotation),
+                    exported: true,
+                });
+            }
+            Statement::TSInterfaceDeclaration(iface) => {
+                let fields = iface_ty_fields(&mut ctx, iface);
+                module.aliases.push(TypeAlias {
+                    node_id: ctx.id(),
+                    name: iface.id.name.to_string(),
+                    ty: TyExpr::Obj(fields),
+                    exported: true,
+                });
+            }
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(mut fd) = convert_function(&mut ctx, f) {
+                        fd.exported = true;
+                        module.functions.push(fd);
+                    }
+                }
+                Declaration::TSInterfaceDeclaration(iface) => {
+                    module.aliases.push(TypeAlias {
+                        node_id: ctx.id(),
+                        name: iface.id.name.to_string(),
+                        ty: TyExpr::Obj(iface_ty_fields(&mut ctx, iface)),
+                        exported: true,
+                    });
+                }
+                Declaration::TSTypeAliasDeclaration(a) => {
+                    module.aliases.push(TypeAlias {
+                        node_id: ctx.id(),
+                        name: a.id.name.to_string(),
+                        ty: convert_ty(&mut ctx, &a.type_annotation),
+                        exported: true,
+                    });
+                }
+                _ => ctx.err("unsupported export declaration in M1 subset"),
+            },
+            Statement::ExportNamedDeclaration(_) => {
+                ctx.err("export {} list unsupported in M1 subset");
+            }
+            other => {
+                if let Some(s) = convert_stmt(&mut ctx, other) {
+                    module.toplevel.push(s);
+                }
+            }
+        }
+    }
+    ParseOutcome {
+        module,
+        semantic_diagnostics,
+        errors: ctx.errors,
+    }
+}
+
+fn iface_ty_fields(ctx: &mut Ctx, iface: &TSInterfaceDeclaration<'_>) -> Vec<(String, TyExpr)> {
+    let mut fields = Vec::new();
+    for m in &iface.body.body {
+        if let TSSignature::TSPropertySignature(p) = m {
+            let name = match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                PropertyKey::StaticStringLiteral(s) => s.value.as_str().unwrap_or("").to_string(),
+                other => {
+                    fields.push(("?".into(), TyExpr::Any));
+                    let _ = other;
+                    continue;
+                }
+            };
+            let ty = p
+                .type_annotation
+                .as_ref()
+                .map(|a| convert_ty(ctx, &a.type_annotation))
+                .unwrap_or(TyExpr::Any);
+            fields.push((name, ty));
+        } else {
+            ctx.err("unsupported interface member");
+        }
+    }
+    fields
+}
+
+fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
+    let name = f.id.as_ref().map(|i| i.name.to_string())?;
+    if f.generator || f.r#async {
+        ctx.err("generator/async functions unsupported in subset");
+        return None;
+    }
+    let node_id = ctx.id();
+    // Register the top-level name in the module scope (identity
+    // unless redeclared) so nested same-name declarations shadow
+    // it instead of resolving to this function.
+    ctx.declare(&name);
+    ctx.push_scope();
+    let mut params = Vec::new();
+    let mut defaults: Vec<Option<Expr>> = Vec::new();
+    for p in &f.params.items {
+        let pname = match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err(format!("unsupported parameter pattern in {name}"));
+                "exparam".into()
+            }
+        };
+        let ty = p
+            .type_annotation
+            .as_ref()
+            .map(|a| convert_ty(ctx, &a.type_annotation));
+        let dflt = match &p.initializer {
+            Some(e) => convert_expr(ctx, e),
+            None => None,
+        };
+        defaults.push(dflt);
+        params.push((pname, ty));
+    }
+    let mut rest = None;
+    if let Some(r) = &f.params.rest {
+        let rname = match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err("unsupported rest parameter pattern");
+                "exparam".into()
+            }
+        };
+        let rty = r
+            .type_annotation
+            .as_ref()
+            .map(|a| convert_ty(ctx, &a.type_annotation));
+        rest = Some(params.len());
+        defaults.push(None);
+        params.push((rname, rty));
+    }
+    let ret = f
+        .return_type
+        .as_ref()
+        .map(|a| convert_ty(ctx, &a.type_annotation));
+    let body = match &f.body {
+        Some(b) => b
+            .statements
+            .iter()
+            .filter_map(|s| convert_stmt(ctx, s))
+            .collect(),
+        None => Vec::new(),
+    };
+    if ret.is_none() {
+        ctx.err(format!(
+            "function {name} lacks explicit return type (ADR-30)"
+        ));
+    }
+    ctx.pop_scope();
+    Some(FunctionDecl {
+        node_id,
+        name,
+        params,
+        rest,
+        defaults,
+        ret,
+        body,
+        exported: false,
+    })
+}
+
+pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
+    match t {
+        TSType::TSNumberKeyword(_) => TyExpr::Num,
+        TSType::TSStringKeyword(_) => TyExpr::Str,
+        TSType::TSBooleanKeyword(_) => TyExpr::Bool,
+        TSType::TSVoidKeyword(_) => TyExpr::Void,
+        TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => TyExpr::Any,
+        TSType::TSUndefinedKeyword(_) => TyExpr::Named("undefined".into()),
+        TSType::TSNullKeyword(_) => TyExpr::Named("null".into()),
+        TSType::TSArrayType(a) => TyExpr::Arr(Box::new(convert_ty(ctx, &a.element_type))),
+        TSType::TSUnionType(u) => {
+            TyExpr::Union(u.types.iter().map(|x| convert_ty(ctx, x)).collect())
+        }
+        TSType::TSParenthesizedType(p) => convert_ty(ctx, &p.type_annotation),
+        TSType::TSTypeReference(r) => TyExpr::Named(match &r.type_name {
+            TSTypeName::IdentifierReference(i) => i.name.to_string(),
+            _ => "<qualified>".into(),
+        }),
+        TSType::TSLiteralType(l) => match &l.literal {
+            TSLiteral::StringLiteral(s) => {
+                TyExpr::Literal(s.value.as_str().unwrap_or("").to_string())
+            }
+            TSLiteral::NumericLiteral(n) => TyExpr::Literal(n.value.to_string()),
+            TSLiteral::BooleanLiteral(b) => TyExpr::Literal(b.value.to_string()),
+            _ => {
+                ctx.err("unsupported literal type");
+                TyExpr::Any
+            }
+        },
+        TSType::TSTypeLiteral(lit) => {
+            let mut fields = Vec::new();
+            for m in &lit.members {
+                match m {
+                    TSSignature::TSPropertySignature(p) => {
+                        let name = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StaticStringLiteral(s) => {
+                                s.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => "?".into(),
+                        };
+                        let ty = p
+                            .type_annotation
+                            .as_ref()
+                            .map(|a| convert_ty(ctx, &a.type_annotation))
+                            .unwrap_or(TyExpr::Any);
+                        fields.push((name, ty));
+                    }
+                    _ => ctx.err("unsupported type-literal member"),
+                }
+            }
+            TyExpr::Obj(fields)
+        }
+        other => {
+            ctx.err(format!("unsupported type construct: {other:?}"));
+            TyExpr::Any
+        }
+    }
+}
+
+fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
+    ctx.push_scope();
+    let out: Vec<Stmt> = b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect();
+    ctx.pop_scope();
+    out
+}
+
+fn stmt_as_block(ctx: &mut Ctx, s: &Statement<'_>) -> Vec<Stmt> {
+    match s {
+        Statement::BlockStatement(b) => convert_block(ctx, b),
+        other => match convert_stmt(ctx, other) {
+            Some(st) => vec![st],
+            None => Vec::new(),
+        },
+    }
+}
+
+/// Max converter nesting depth (expressions and statements).
+/// Release main-thread overflow measured between 2000-3000 for
+/// left-deep binop chains (Batch DY); 512 keeps every embedding
+/// (incl. small test threads) safely clear. Deeper inputs Err
+/// explicitly instead of aborting.
+const MAX_NESTING_DEPTH: usize = 512;
+
+fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
+    if ctx.depth >= MAX_NESTING_DEPTH {
+        ctx.err("statement nested too deeply (max 512)");
+        return None;
+    }
+    ctx.depth += 1;
+    let out = convert_stmt_inner(ctx, s);
+    ctx.depth -= 1;
+    out
+}
+
+fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
+    let id = ctx.id();
+    let span = s.span();
+    let _ = span;
+    let kind = match s {
+        Statement::BlockStatement(b) => StmtKind::Block(convert_block(ctx, b)),
+        Statement::ExpressionStatement(e) => {
+            if let Expression::AssignmentExpression(a) = &e.expression {
+                let target = match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        Expr::Ident(ctx.resolve(&id.name))
+                    }
+                    AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
+                        Box::new(convert_expr(ctx, &m.object)?),
+                        m.property.name.to_string(),
+                    ),
+                    AssignmentTarget::ComputedMemberExpression(m) => Expr::Index(
+                        Box::new(convert_expr(ctx, &m.object)?),
+                        Box::new(convert_expr(ctx, &m.expression)?),
+                    ),
+                    other => {
+                        ctx.err(format!("unsupported assignment target {other:?}"));
+                        return None;
+                    }
+                };
+                // Single-eval temps for member targets: obj/index
+                // expressions evaluate once into temporaries.
+                let (pre_stmts, target) = match &target {
+                    Expr::Member(obj, f) => {
+                        let tmp = format!("__tmp_obj_{}", ctx.id());
+                        (
+                            vec![Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    name: tmp.clone(),
+                                    ty: None,
+                                    init: (**obj).clone(),
+                                },
+                            }],
+                            Expr::Member(Box::new(Expr::Ident(tmp)), f.clone()),
+                        )
+                    }
+                    Expr::Index(obj, idx) => {
+                        let tmp_o = format!("__tmp_obj_{}", ctx.id());
+                        let tmp_i = format!("__tmp_idx_{}", ctx.id());
+                        (
+                            vec![
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::VarDecl {
+                                        name: tmp_o.clone(),
+                                        ty: None,
+                                        init: (**obj).clone(),
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::VarDecl {
+                                        name: tmp_i.clone(),
+                                        ty: None,
+                                        init: (**idx).clone(),
+                                    },
+                                },
+                            ],
+                            Expr::Index(Box::new(Expr::Ident(tmp_o)), Box::new(Expr::Ident(tmp_i))),
+                        )
+                    }
+                    _ => (Vec::new(), target.clone()),
+                };
+                let value = convert_expr(ctx, &a.right)?;
+                // Logical assignments desugar to a conditional assign.
+                let logical_cond = match a.operator {
+                    AssignmentOperator::LogicalAnd => Some(target.clone()),
+                    AssignmentOperator::LogicalOr => Some(Expr::UnaryNot(Box::new(target.clone()))),
+                    AssignmentOperator::LogicalNullish => Some(Expr::Ternary(
+                        Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(target.clone()),
+                            Box::new(Expr::Ident("null".to_string())),
+                        )),
+                        Box::new(Expr::Bool(true)),
+                        Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(target.clone()),
+                            Box::new(Expr::Ident("undefined".to_string())),
+                        )),
+                    )),
+                    _ => None,
+                };
+                if let Some(cond) = logical_cond {
+                    let if_stmt = Stmt {
+                        id,
+                        kind: StmtKind::If {
+                            cond,
+                            then: vec![Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Assign { target, value },
+                            }],
+                            els: Vec::new(),
+                        },
+                    };
+                    return Some(if pre_stmts.is_empty() {
+                        if_stmt
+                    } else {
+                        let mut block = pre_stmts;
+                        block.push(if_stmt);
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Block(block),
+                        }
+                    });
+                }
+                let op = match a.operator {
+                    AssignmentOperator::Assign => None,
+                    AssignmentOperator::Addition => Some(BinOpKind::Add),
+                    AssignmentOperator::Subtraction => Some(BinOpKind::Sub),
+                    AssignmentOperator::Multiplication => Some(BinOpKind::Mul),
+                    AssignmentOperator::Division => Some(BinOpKind::Div),
+                    AssignmentOperator::Remainder => Some(BinOpKind::Rem),
+                    AssignmentOperator::Exponential => Some(BinOpKind::Pow),
+                    AssignmentOperator::ShiftLeft => Some(BinOpKind::Shl),
+                    AssignmentOperator::ShiftRight => Some(BinOpKind::Shr),
+                    AssignmentOperator::ShiftRightZeroFill => Some(BinOpKind::UShr),
+                    AssignmentOperator::BitwiseOR => Some(BinOpKind::BitOr),
+                    AssignmentOperator::BitwiseXOR => Some(BinOpKind::BitXor),
+                    AssignmentOperator::BitwiseAnd => Some(BinOpKind::BitAnd),
+                    _ => {
+                        ctx.err("unsupported compound assignment in M1 subset");
+                        return None;
+                    }
+                };
+                let value = match op {
+                    None => value,
+                    Some(op) => Expr::BinOp(op, Box::new(target.clone()), Box::new(value)),
+                };
+                let assign_stmt = Stmt {
+                    id,
+                    kind: StmtKind::Assign { target, value },
+                };
+                return Some(if pre_stmts.is_empty() {
+                    assign_stmt
+                } else {
+                    let mut block = pre_stmts;
+                    block.push(assign_stmt);
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(block),
+                    }
+                });
+            }
+            StmtKind::ExprStmt(convert_expr(ctx, &e.expression)?)
+        }
+        Statement::VariableDeclaration(v) => {
+            // M1 subset: single declarator with initializer.
+            let d = v.declarations.first()?;
+            let name = match &d.id {
+                BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                _ => {
+                    ctx.err("unsupported binding pattern in variable declarator");
+                    return None;
+                }
+            };
+            let ty = d
+                .type_annotation
+                .as_ref()
+                .map(|a| convert_ty(ctx, &a.type_annotation));
+            // Declare BEFORE converting the initializer: a shadowed
+            // name in the init resolves to the new binding (TDZ slot,
+            // reads Void -> runtime error on numeric use, matching
+            // Node's ReferenceError class; no silent outer read).
+            let name = ctx.declare(&name);
+            let init = match &d.init {
+                Some(e) => convert_expr(ctx, e)?,
+                None => {
+                    ctx.err(format!("variable {name} without initializer unsupported"));
+                    return None;
+                }
+            };
+            StmtKind::VarDecl { name, ty, init }
+        }
+        Statement::ReturnStatement(r) => {
+            let v = match &r.argument {
+                Some(e) => Some(convert_expr(ctx, e)?),
+                None => None,
+            };
+            StmtKind::Return(v)
+        }
+        Statement::IfStatement(ifst) => StmtKind::If {
+            cond: convert_expr(ctx, &ifst.test)?,
+            then: stmt_as_block(ctx, &ifst.consequent),
+            els: match &ifst.alternate {
+                Some(a) => stmt_as_block(ctx, a),
+                None => Vec::new(),
+            },
+        },
+        Statement::WhileStatement(w) => StmtKind::While {
+            cond: convert_expr(ctx, &w.test)?,
+            body: stmt_as_block(ctx, &w.body),
+        },
+        Statement::ForStatement(forst) => {
+            ctx.push_scope();
+            let r: Option<StmtKind> = (|| {
+                let init_s = match &forst.init {
+                    Some(ForStatementInit::VariableDeclaration(v)) => {
+                        let d = v.declarations.first()?;
+                        let name = match &d.id {
+                            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                            _ => {
+                                ctx.err("unsupported binding pattern in for-init declarator");
+                                return None;
+                            }
+                        };
+                        let ty = d
+                            .type_annotation
+                            .as_ref()
+                            .map(|a| convert_ty(ctx, &a.type_annotation));
+                        let name = ctx.declare(&name);
+                        let init_e = match &d.init {
+                            Some(e) => convert_expr(ctx, e)?,
+                            None => {
+                                ctx.err("for-init variable without initializer unsupported");
+                                return None;
+                            }
+                        };
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name,
+                                ty,
+                                init: init_e,
+                            },
+                        }
+                    }
+                    Some(other) => {
+                        ctx.err(format!("unsupported for-init {other:?}"));
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Block(vec![]),
+                        }
+                    }
+                    None => Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(vec![]),
+                    },
+                };
+                let update_s = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(match &forst.update {
+                        Some(e) => convert_expr(ctx, e)?,
+                        None => Expr::Num(0.0),
+                    }),
+                };
+                let cond_e = match &forst.test {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Bool(true),
+                };
+                let body_s = stmt_as_block(ctx, &forst.body);
+                Some(StmtKind::For {
+                    init: Box::new(init_s),
+                    cond: cond_e,
+                    update: Box::new(update_s),
+                    body: body_s,
+                })
+            })();
+            ctx.pop_scope();
+            r?
+        }
+        Statement::ForOfStatement(f) => {
+            if f.r#await {
+                ctx.err("for-await-of unsupported in subset");
+                return None;
+            }
+            let name = match &f.left {
+                ForStatementLeft::VariableDeclaration(v) => {
+                    let d = v.declarations.first()?;
+                    match &d.id {
+                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                        _ => {
+                            ctx.err("unsupported for-of binding pattern");
+                            return None;
+                        }
+                    }
+                }
+                _ => {
+                    ctx.err("unsupported for-of left (only a binding declaration)");
+                    return None;
+                }
+            };
+            // Desugar to an index loop over a temp collection local:
+            // for (const v of coll) body
+            //   => for (let $coll = coll, $idx = 0; $idx < $coll.length; $idx++)
+            //        { const v = $coll[$idx]; body }
+            let coll_expr = convert_expr(ctx, &f.right)?;
+            ctx.push_scope();
+            let name = ctx.declare(&name);
+            let uid = ctx.id();
+            let idx_name = format!("__forof_idx_{uid}");
+            let coll_name = format!("__forof_coll_{uid}");
+            let mut body: Vec<Stmt> = vec![Stmt {
+                id: ctx.id(),
+                kind: StmtKind::VarDecl {
+                    name,
+                    ty: None,
+                    init: Expr::Index(
+                        Box::new(Expr::Ident(coll_name.clone())),
+                        Box::new(Expr::Ident(idx_name.clone())),
+                    ),
+                },
+            }];
+            body.extend(stmt_as_block(ctx, &f.body));
+            ctx.pop_scope();
+            StmtKind::For {
+                init: Box::new(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(vec![
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: coll_name.clone(),
+                                ty: None,
+                                init: coll_expr,
+                            },
+                        },
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: idx_name.clone(),
+                                ty: None,
+                                init: Expr::Num(0.0),
+                            },
+                        },
+                    ]),
+                }),
+                cond: Expr::BinOp(
+                    BinOpKind::Lt,
+                    Box::new(Expr::Ident(idx_name.clone())),
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident(coll_name.clone())),
+                        "length".to_string(),
+                    )),
+                ),
+                update: Box::new(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(Expr::IncDec {
+                        name: idx_name,
+                        delta: 1.0,
+                        prefix: false,
+                    }),
+                }),
+                body,
+            }
+        }
+        Statement::ForInStatement(f) => {
+            ctx.push_scope();
+            let r: Option<StmtKind> = (|| {
+                let name = match &f.left {
+                    ForStatementLeft::VariableDeclaration(v) => {
+                        let d = v.declarations.first()?;
+                        match &d.id {
+                            BindingPattern::BindingIdentifier(mi) => ctx.declare(&mi.name),
+                            _ => {
+                                ctx.err("unsupported for-in binding pattern");
+                                return None;
+                            }
+                        }
+                    }
+                    ForStatementLeft::AssignmentTargetIdentifier(id) => ctx.resolve(&id.name),
+                    _ => {
+                        ctx.err("unsupported for-in left");
+                        return None;
+                    }
+                };
+                let coll_e = convert_expr(ctx, &f.right)?;
+                let body_s = stmt_as_block(ctx, &f.body);
+                Some(StmtKind::ForIn {
+                    name,
+                    coll: Box::new(coll_e),
+                    body: body_s,
+                })
+            })();
+            ctx.pop_scope();
+            r?
+        }
+        Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
+        Statement::TryStatement(tr) => {
+            if tr.finalizer.is_some() {
+                ctx.err("try/finally unsupported in M1 subset");
+                return None;
+            }
+            ctx.push_scope();
+            let param = match &tr.handler {
+                Some(h) => match h.param.as_ref().map(|cp| &cp.pattern) {
+                    Some(BindingPattern::BindingIdentifier(id)) => Some(ctx.declare(&id.name)),
+                    Some(_) => {
+                        ctx.err("unsupported catch binding pattern");
+                        ctx.pop_scope();
+                        return None;
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            let catch_body = match &tr.handler {
+                Some(h) => convert_block(ctx, &h.body),
+                None => Vec::new(),
+            };
+            ctx.pop_scope();
+            StmtKind::TryCatch {
+                body: convert_block(ctx, &tr.block),
+                param,
+                catch_body,
+            }
+        }
+        Statement::EmptyStatement(_) => StmtKind::Block(vec![]),
+        Statement::DebuggerStatement(_) => StmtKind::Block(vec![]),
+        Statement::DoWhileStatement(dw) => {
+            // Desugar: body; while (cond) body — only when the body has
+            // no break/continue of its own (those would bind to the
+            // wrong loop in the first copy); otherwise explicit Err.
+            fn binds_own_breaks(stmts: &[Stmt]) -> bool {
+                stmts.iter().any(|s| match &s.kind {
+                    StmtKind::Break | StmtKind::Continue => true,
+                    StmtKind::If { then, els, .. } => {
+                        binds_own_breaks(then) || binds_own_breaks(els)
+                    }
+                    StmtKind::Block(ss) => binds_own_breaks(ss),
+                    StmtKind::Labeled { body, .. } => match &body.kind {
+                        // A labeled loop owns its unlabeled jumps;
+                        // labeled jumps bind to their label, never to
+                        // this do-while, so they are allowed anywhere.
+                        StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. } => {
+                            false
+                        }
+                        _ => binds_own_breaks(std::slice::from_ref(body.as_ref())),
+                    },
+                    StmtKind::TryCatch {
+                        body, catch_body, ..
+                    } => binds_own_breaks(body) || binds_own_breaks(catch_body),
+                    _ => false,
+                })
+            }
+            let body = stmt_as_block(ctx, &dw.body);
+            if binds_own_breaks(&body) {
+                ctx.err("do-while with break/continue unsupported in subset");
+                return None;
+            }
+            let cond = convert_expr(ctx, &dw.test)?;
+            // Convert the body a second time for the loop copy so every
+            // statement gets fresh ids (shared ids would collide in
+            // downstream idmaps).
+            let loop_body = stmt_as_block(ctx, &dw.body);
+            let mut out = body;
+            out.push(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::While {
+                    cond,
+                    body: loop_body,
+                },
+            });
+            StmtKind::Block(out)
+        }
+        Statement::SwitchStatement(sw) => {
+            // Desugar to a temp discriminant + if/else === chain.
+            // Restricted slice: every case must end in break/return/throw
+            // at top level (no fallthrough); at most one default.
+            let disc_name = format!("__switch_disc_{}", ctx.id());
+            let disc_expr = convert_expr(ctx, &sw.discriminant)?;
+            let mut els: Vec<Stmt> = Vec::new();
+            let mut seen_default = false;
+            for case in sw.cases.iter().rev() {
+                let mut body: Vec<Stmt> = case
+                    .consequent
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect();
+                match body.last().map(|s| &s.kind) {
+                    Some(StmtKind::Break) => {
+                        body.pop();
+                    }
+                    Some(StmtKind::Return(_)) | Some(StmtKind::Throw(_)) => {}
+                    _ => {
+                        ctx.err("switch fallthrough unsupported in subset (cases must end with break/return/throw)");
+                        return None;
+                    }
+                }
+                match &case.test {
+                    None => {
+                        if seen_default {
+                            ctx.err("switch with multiple defaults unsupported");
+                            return None;
+                        }
+                        seen_default = true;
+                        els = body;
+                    }
+                    Some(test) => {
+                        let test_expr = convert_expr(ctx, test)?;
+                        let cond = Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(Expr::Ident(disc_name.clone())),
+                            Box::new(test_expr),
+                        );
+                        els = vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::If {
+                                cond,
+                                then: body,
+                                els,
+                            },
+                        }];
+                    }
+                }
+            }
+            StmtKind::Block(vec![
+                Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        name: disc_name,
+                        ty: None,
+                        init: disc_expr,
+                    },
+                },
+                Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(els),
+                },
+            ])
+        }
+        Statement::FunctionDeclaration(f) => {
+            // Nested function declaration -> StmtKind::FnDecl
+            // (hoisted to block entry by D0 lowering).
+            let name = match &f.id {
+                Some(id) => id.name.to_string(),
+                None => {
+                    ctx.err("anonymous nested function declaration unsupported");
+                    return None;
+                }
+            };
+            if f.generator || f.r#async {
+                ctx.err("generator/async function declarations unsupported in subset");
+                return None;
+            }
+            let name = ctx.declare(&name);
+            ctx.push_scope();
+            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+            let body = match &f.body {
+                Some(b) => b
+                    .statements
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect(),
+                None => Vec::new(),
+            };
+            ctx.pop_scope();
+            StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest,
+                defaults,
+            }
+        }
+        Statement::LabeledStatement(l) => StmtKind::Labeled {
+            label: l.label.name.to_string(),
+            body: Box::new(convert_stmt(ctx, &l.body)?),
+        },
+        Statement::BreakStatement(b) => match &b.label {
+            Some(l) => StmtKind::LabeledBreak(l.name.to_string()),
+            None => StmtKind::Break,
+        },
+        Statement::ContinueStatement(c) => match &c.label {
+            Some(l) => StmtKind::LabeledContinue(l.name.to_string()),
+            None => StmtKind::Continue,
+        },
+        other => {
+            ctx.err(format!("unsupported statement at span {:?}", other.span()));
+            return None;
+        }
+    };
+    Some(Stmt { id, kind })
+}
+
+fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
+    Some(match op {
+        BinaryOperator::Addition => BinOpKind::Add,
+        BinaryOperator::Subtraction => BinOpKind::Sub,
+        BinaryOperator::Multiplication => BinOpKind::Mul,
+        BinaryOperator::Division => BinOpKind::Div,
+        BinaryOperator::Remainder => BinOpKind::Rem,
+        BinaryOperator::BitwiseOR => BinOpKind::BitOr,
+        BinaryOperator::BitwiseAnd => BinOpKind::BitAnd,
+        BinaryOperator::BitwiseXOR => BinOpKind::BitXor,
+        BinaryOperator::ShiftLeft => BinOpKind::Shl,
+        BinaryOperator::ShiftRight => BinOpKind::Shr,
+        BinaryOperator::ShiftRightZeroFill => BinOpKind::UShr,
+        BinaryOperator::StrictEquality => BinOpKind::Eq,
+        BinaryOperator::StrictInequality => BinOpKind::Ne,
+        BinaryOperator::LessThan => BinOpKind::Lt,
+        BinaryOperator::LessEqualThan => BinOpKind::Le,
+        BinaryOperator::GreaterThan => BinOpKind::Gt,
+        BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
+        BinaryOperator::Exponential => BinOpKind::Pow,
+        _ => return None,
+    })
+}
+
+fn template_quasis(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Vec<String>> {
+    let mut quasi = |el: &TemplateElement<'_>| -> Option<String> {
+        match &el.value.cooked {
+            Some(c) => Some(c.as_str().unwrap_or("").to_string()),
+            None => {
+                ctx.err("template literal with invalid escape unsupported");
+                None
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for el in t.quasis.iter() {
+        out.push(quasi(el)?);
+    }
+    Some(out)
+}
+
+fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
+    // Desugar to a Str-concat chain: `a${x}b${y}c` =>
+    // "a" + x + "b" + y + "c" (D0 coerces via ToString
+    // semantics in Add; D1 via NUM_TO_STR mixed concat;
+    // sealed tier Errs on Str+non-Str, as before).
+    let quasis = template_quasis(ctx, t)?;
+    let mut acc = Expr::Str(quasis.first().cloned().unwrap_or_default());
+    for (i, sub) in t.expressions.iter().enumerate() {
+        let v = convert_expr(ctx, sub)?;
+        acc = Expr::BinOp(BinOpKind::Add, Box::new(acc), Box::new(v));
+        let tail = quasis.get(i + 1).cloned().unwrap_or_default();
+        if !tail.is_empty() {
+            acc = Expr::BinOp(BinOpKind::Add, Box::new(acc), Box::new(Expr::Str(tail)));
+        }
+    }
+    Some(acc)
+}
+
+pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
+    if ctx.depth >= MAX_NESTING_DEPTH {
+        ctx.err("expression nested too deeply (max 512)");
+        return None;
+    }
+    ctx.depth += 1;
+    let out = convert_expr_inner(ctx, e);
+    ctx.depth -= 1;
+    out
+}
+
+fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
+    match e {
+        Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
+        Expression::TemplateLiteral(t) => convert_template(ctx, t),
+        Expression::TaggedTemplateExpression(tt) => {
+            // Desugar: tag`a${x}b` => tag(["a", "b"], x). The strings
+            // array carries cooked values only (`raw` unsupported);
+            // D0 executes tag calls, D1/sealed reject array args.
+            let tag = convert_expr(ctx, &tt.tag)?;
+            let strs: Vec<Expr> = template_quasis(ctx, &tt.quasi)?
+                .into_iter()
+                .map(Expr::Str)
+                .collect();
+            let mut args = vec![Expr::ArrayLit(strs)];
+            for sub in tt.quasi.expressions.iter() {
+                args.push(convert_expr(ctx, sub)?);
+            }
+            Some(Expr::Call(Box::new(tag), args))
+        }
+        Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        Expression::Identifier(id) => Some(Expr::Ident(ctx.resolve(&id.name))),
+        Expression::NullLiteral(_) => Some(Expr::Ident("null".to_string())),
+        Expression::ThisExpression(_) => Some(Expr::Ident("this".to_string())),
+        Expression::NewExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let args = convert_call_args(ctx, &c.arguments)?;
+            Some(Expr::New(Box::new(callee), args))
+        }
+        Expression::BinaryExpression(b) => {
+            let op = match binop_kind(b.operator) {
+                Some(o) => o,
+                None => {
+                    ctx.err(format!(
+                        "unsupported binary operator {:?} (instanceof/in are not in the subset)",
+                        b.operator
+                    ));
+                    return None;
+                }
+            };
+            let l = convert_expr(ctx, &b.left)?;
+            let r = convert_expr(ctx, &b.right)?;
+            Some(Expr::BinOp(op, Box::new(l), Box::new(r)))
+        }
+        Expression::LogicalExpression(l) => {
+            match l.operator {
+                LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
+                LogicalOperator::Or => {
+                    let a = convert_expr(ctx, &l.left)?;
+                    let b = convert_expr(ctx, &l.right)?;
+                    // `a || b` for booleans: !a ? b : a (value semantics)
+                    Some(Expr::Ternary(
+                        Box::new(Expr::UnaryNot(Box::new(clone_boolish(&a)))),
+                        Box::new(b),
+                        Box::new(a),
+                    ))
+                }
+                LogicalOperator::Coalesce => {
+                    ctx.err("?? unsupported in M1 subset");
+                    None
+                }
+            }
+        }
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::Delete => Some(Expr::Delete(Box::new(convert_expr(ctx, &u.argument)?))),
+            UnaryOperator::Typeof => Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?))),
+            UnaryOperator::UnaryNegation => {
+                Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            UnaryOperator::LogicalNot => {
+                Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            _ => {
+                ctx.err("unsupported unary operator");
+                None
+            }
+        },
+        Expression::UpdateExpression(u) => {
+            let delta = match u.operator {
+                UpdateOperator::Increment => 1.0,
+                UpdateOperator::Decrement => -1.0,
+            };
+            let prefix = u.prefix;
+            match &u.argument {
+                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    Some(Expr::IncDec {
+                        name: ctx.resolve(&id.name),
+                        delta,
+                        prefix,
+                    })
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                    let obj = convert_expr(ctx, &m.object)?;
+                    Some(Expr::IncDecMember {
+                        obj: Box::new(obj),
+                        key: MemberKey::Field(m.property.name.to_string()),
+                        delta,
+                        prefix,
+                    })
+                }
+                oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                    let obj = convert_expr(ctx, &m.object)?;
+                    let idx = convert_expr(ctx, &m.expression)?;
+                    Some(Expr::IncDecMember {
+                        obj: Box::new(obj),
+                        key: MemberKey::Index(Box::new(idx)),
+                        delta,
+                        prefix,
+                    })
+                }
+                _ => {
+                    ctx.err("unsupported update target");
+                    None
+                }
+            }
+        }
+        Expression::AssignmentExpression(a) => {
+            let target = match &a.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    Expr::Ident(ctx.resolve(&id.name))
+                }
+                AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
+                    Box::new(convert_expr(ctx, &m.object)?),
+                    m.property.name.to_string(),
+                ),
+                AssignmentTarget::ComputedMemberExpression(m) => Expr::Index(
+                    Box::new(convert_expr(ctx, &m.object)?),
+                    Box::new(convert_expr(ctx, &m.expression)?),
+                ),
+                other => {
+                    ctx.err(format!("unsupported assignment target {other:?}"));
+                    return None;
+                }
+            };
+            let value = convert_expr(ctx, &a.right)?;
+            let assign = |ctx: &mut Ctx, target: Expr, value: Expr| {
+                let _ = ctx;
+                Expr::AssignVal(Box::new(target), Box::new(value))
+            };
+            match a.operator {
+                AssignmentOperator::Assign => Some(assign(ctx, target, value)),
+                AssignmentOperator::Addition
+                | AssignmentOperator::Subtraction
+                | AssignmentOperator::Multiplication
+                | AssignmentOperator::Division
+                | AssignmentOperator::Remainder
+                | AssignmentOperator::Exponential
+                | AssignmentOperator::ShiftLeft
+                | AssignmentOperator::ShiftRight
+                | AssignmentOperator::ShiftRightZeroFill
+                | AssignmentOperator::BitwiseOR
+                | AssignmentOperator::BitwiseXOR
+                | AssignmentOperator::BitwiseAnd => {
+                    let op = match a.operator {
+                        AssignmentOperator::Addition => BinOpKind::Add,
+                        AssignmentOperator::Subtraction => BinOpKind::Sub,
+                        AssignmentOperator::Multiplication => BinOpKind::Mul,
+                        AssignmentOperator::Division => BinOpKind::Div,
+                        AssignmentOperator::Remainder => BinOpKind::Rem,
+                        AssignmentOperator::Exponential => BinOpKind::Pow,
+                        AssignmentOperator::ShiftLeft => BinOpKind::Shl,
+                        AssignmentOperator::ShiftRight => BinOpKind::Shr,
+                        AssignmentOperator::ShiftRightZeroFill => BinOpKind::UShr,
+                        AssignmentOperator::BitwiseOR => BinOpKind::BitOr,
+                        AssignmentOperator::BitwiseXOR => BinOpKind::BitXor,
+                        _ => BinOpKind::BitAnd,
+                    };
+                    let combined = Expr::BinOp(op, Box::new(target.clone()), Box::new(value));
+                    Some(assign(ctx, target, combined))
+                }
+                AssignmentOperator::LogicalAnd => Some(Expr::LogicalAssign {
+                    target: Box::new(target),
+                    op: LogAssignOp::And,
+                    value: Box::new(value),
+                }),
+                AssignmentOperator::LogicalOr => Some(Expr::LogicalAssign {
+                    target: Box::new(target),
+                    op: LogAssignOp::Or,
+                    value: Box::new(value),
+                }),
+                AssignmentOperator::LogicalNullish => Some(Expr::LogicalAssign {
+                    target: Box::new(target),
+                    op: LogAssignOp::Nullish,
+                    value: Box::new(value),
+                }),
+            }
+        }
+        Expression::CallExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let args = convert_call_args(ctx, &c.arguments)?;
+            Some(Expr::Call(Box::new(callee), args))
+        }
+        Expression::StaticMemberExpression(m) => {
+            let obj = convert_expr(ctx, &m.object)?;
+            Some(Expr::Member(Box::new(obj), m.property.name.to_string()))
+        }
+        Expression::ComputedMemberExpression(m) => {
+            let obj = convert_expr(ctx, &m.object)?;
+            let idx = convert_expr(ctx, &m.expression)?;
+            Some(Expr::Index(Box::new(obj), Box::new(idx)))
+        }
+        Expression::ObjectExpression(o) => {
+            let mut fields = Vec::new();
+            for p in &o.properties {
+                match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        let key = match &prop.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StaticStringLiteral(s) => {
+                                s.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => {
+                                ctx.err("unsupported object literal key");
+                                return None;
+                            }
+                        };
+                        fields.push((key, convert_expr(ctx, &prop.value)?));
+                    }
+                    ObjectPropertyKind::SpreadProperty(_) => {
+                        ctx.err("spread in object literal unsupported");
+                        return None;
+                    }
+                    ObjectPropertyKind::MethodProperty(_) => {
+                        ctx.err("method in object literal unsupported");
+                        return None;
+                    }
+                }
+            }
+            Some(Expr::ObjectLit(fields))
+        }
+        Expression::ArrayExpression(a) => {
+            // Static spreads inline; dynamic spreads desugar to
+            // ArrayLit.concat chains (D0 ArrCall concat semantics).
+            let mut acc: Option<Expr> = None;
+            let mut seg: Vec<Expr> = Vec::new();
+            for el in &a.elements {
+                if let ArrayExpressionElement::SpreadElement(s) = el {
+                    let inner = convert_expr(ctx, &s.argument)?;
+                    match inner {
+                        Expr::ArrayLit(elems) => seg.extend(elems),
+                        dyn_e => {
+                            let base = acc
+                                .take()
+                                .unwrap_or_else(|| Expr::ArrayLit(std::mem::take(&mut seg)));
+                            let seg_arr = Expr::ArrayLit(std::mem::take(&mut seg));
+                            acc = Some(Expr::Call(
+                                Box::new(Expr::Member(Box::new(base), "concat".to_string())),
+                                vec![dyn_e, seg_arr],
+                            ));
+                        }
+                    }
+                } else {
+                    seg.push(convert_array_element(ctx, el)?);
+                }
+            }
+            match acc {
+                None => Some(Expr::ArrayLit(seg)),
+                Some(base) => {
+                    if seg.is_empty() {
+                        Some(base)
+                    } else {
+                        Some(Expr::Call(
+                            Box::new(Expr::Member(Box::new(base), "concat".to_string())),
+                            vec![Expr::ArrayLit(seg)],
+                        ))
+                    }
+                }
+            }
+        }
+        Expression::TSAsExpression(a) => {
+            let inner = convert_expr(ctx, &a.expression)?;
+            Some(Expr::TypeCast(
+                Box::new(inner),
+                convert_ty(ctx, &a.type_annotation),
+            ))
+        }
+        Expression::TSSatisfiesExpression(a) => convert_expr(ctx, &a.expression),
+        Expression::ConditionalExpression(c) => Some(Expr::Ternary(
+            Box::new(convert_expr(ctx, &c.test)?),
+            Box::new(convert_expr(ctx, &c.consequent)?),
+            Box::new(convert_expr(ctx, &c.alternate)?),
+        )),
+        Expression::FunctionExpression(f) => {
+            if f.generator || f.r#async {
+                ctx.err("generator/async function expressions unsupported in subset");
+                return None;
+            }
+            ctx.push_scope();
+            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+            let body = match &f.body {
+                Some(b) => b
+                    .statements
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect(),
+                None => Vec::new(),
+            };
+            ctx.pop_scope();
+            Some(Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+                arrow: false,
+            })
+        }
+        Expression::ArrowFunctionExpression(a) => {
+            if a.r#async {
+                ctx.err("async arrow functions unsupported in subset");
+                return None;
+            }
+            ctx.push_scope();
+            let (params, rest, defaults) = fn_param_names(ctx, &a.params);
+            let body = match &a.body {
+                ArrowFunctionBody::FunctionBody(b) => b
+                    .statements
+                    .iter()
+                    .filter_map(|s| convert_stmt(ctx, s))
+                    .collect(),
+                concise => match convert_concise(ctx, concise) {
+                    Some(e) => vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(e)),
+                    }],
+                    None => Vec::new(),
+                },
+            };
+            ctx.pop_scope();
+            Some(Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+                arrow: true,
+            })
+        }
+        Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
+        other => {
+            ctx.err(format!("unsupported expression at span {:?}", other.span()));
+            None
+        }
+    }
+}
+
+fn convert_call_args(ctx: &mut Ctx, args: &[Argument<'_>]) -> Option<Vec<Expr>> {
+    let mut out = Vec::new();
+    for a in args {
+        match a {
+            Argument::SpreadElement(s) => {
+                // Static spread f(...[1, 2]) expands inline; dynamic
+                // spreads become Expr::Spread (runtime CallSpread).
+                match convert_expr(ctx, &s.argument)? {
+                    Expr::ArrayLit(elems) => out.extend(elems),
+                    other => out.push(Expr::Spread(Box::new(other))),
+                }
+            }
+            other => out.push(convert_expr(ctx, other.as_expression()?)?),
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn convert_array_element(
+    ctx: &mut Ctx,
+    el: &ArrayExpressionElement<'_>,
+) -> Option<Expr> {
+    // Batch AY: delegate to convert_expr (see convert_argument).
+    match el {
+        ArrayExpressionElement::SpreadElement(_) => {
+            ctx.err("spread in array literal unsupported");
+            None
+        }
+        ArrayExpressionElement::Elision(_) => {
+            ctx.err("array holes unsupported");
+            None
+        }
+        other => match other.as_expression() {
+            Some(e) => convert_expr(ctx, e),
+            None => {
+                ctx.err("unsupported array element");
+                None
+            }
+        },
+    }
+}
+
+pub(crate) fn fn_param_names(
+    ctx: &mut Ctx,
+    params: &FormalParameters<'_>,
+) -> (Vec<String>, Option<usize>, Vec<Option<Expr>>) {
+    let mut out = Vec::new();
+    let mut defaults: Vec<Option<Expr>> = Vec::new();
+    for p in &params.items {
+        match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => out.push(ctx.declare(&id.name)),
+            _ => {
+                ctx.err("unsupported parameter pattern in function expression");
+                out.push("exparam".into());
+            }
+        }
+        let d = match &p.initializer {
+            Some(e) => convert_expr(ctx, e),
+            None => None,
+        };
+        defaults.push(d);
+    }
+    let mut rest = None;
+    if let Some(r) = &params.rest {
+        let name = match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err("unsupported rest parameter pattern");
+                "exparam".into()
+            }
+        };
+        rest = Some(out.len());
+        out.push(name);
+        defaults.push(None);
+    }
+    (out, rest, defaults)
+}
+
+pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Option<Expr> {
+    match body {
+        ArrowFunctionBody::FunctionBody(_) => None,
+        ArrowFunctionBody::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        ArrowFunctionBody::StringLiteral(s) => {
+            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
+        }
+        ArrowFunctionBody::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
+        ArrowFunctionBody::Identifier(i) => Some(Expr::Ident(ctx.resolve(&i.name))),
+        ArrowFunctionBody::BinaryExpression(b) => {
+            let op = match binop_kind(b.operator) {
+                Some(o) => o,
+                None => {
+                    ctx.err(format!(
+                        "unsupported binary operator {:?} (instanceof/in are not in the subset)",
+                        b.operator
+                    ));
+                    return None;
+                }
+            };
+            Some(Expr::BinOp(
+                op,
+                Box::new(convert_expr(ctx, &b.left)?),
+                Box::new(convert_expr(ctx, &b.right)?),
+            ))
+        }
+        ArrowFunctionBody::CallExpression(c) => {
+            let callee = convert_expr(ctx, &c.callee)?;
+            let args = convert_call_args(ctx, &c.arguments)?;
+            Some(Expr::Call(Box::new(callee), args))
+        }
+        ArrowFunctionBody::StaticMemberExpression(m) => Some(Expr::Member(
+            Box::new(convert_expr(ctx, &m.object)?),
+            m.property.name.to_string(),
+        )),
+        ArrowFunctionBody::ConditionalExpression(c) => Some(Expr::Ternary(
+            Box::new(convert_expr(ctx, &c.test)?),
+            Box::new(convert_expr(ctx, &c.consequent)?),
+            Box::new(convert_expr(ctx, &c.alternate)?),
+        )),
+        ArrowFunctionBody::ParenthesizedExpression(pp) => convert_expr(ctx, &pp.expression),
+        other => {
+            ctx.err(format!("unsupported concise arrow body {other:?}"));
+            None
+        }
+    }
+}
+
+fn clone_boolish(e: &Expr) -> Expr {
+    e.clone()
+}
+
+fn ternary_and(ctx: &mut Ctx, l: &Expression<'_>, r: &Expression<'_>) -> Option<Expr> {
+    let a = convert_expr(ctx, l)?;
+    let b = convert_expr(ctx, r)?;
+    // For boolean operands: a && b == a ? b : a. Type-correct for bool/num guards in subset.
+    Some(Expr::Ternary(Box::new(a.clone()), Box::new(b), Box::new(a)))
+}
+
+/// Statement-level assignment detection lives here: `x = e`, `o.f = e`, `a[i] = e`, `x++`
+/// in expression-statement position are rewritten by callers via `as_assign`.
+pub fn as_assign(_expr: &Expr) -> Option<(Expr, Expr)> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn for_in_parses_to_forin_stmt() {
+        // for-in parses to StmtKind::ForIn (D0 desugars it to an index
+        // loop with IntToStr keys; sealed TIR rejects it explicitly).
+        let out = parse_source(
+            "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const k in a) { s = s + 1; } return s; }\n",
+        );
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let f = out.module.function("f").unwrap();
+        assert!(
+            f.body
+                .iter()
+                .any(|s| matches!(s.kind, StmtKind::ForIn { .. })),
+            "expected a ForIn statement"
+        );
+        // for-of and do-while desugar cleanly with no errors.
+        let out = parse_source(
+            "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const v of a) { s = s + v; } let i = 0; do { i = i + 1; } while (i < 2); return s + i; }\n",
+        );
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+
+    #[test]
+    fn deep_nesting_errs_not_aborts() {
+        // 5000-term left-deep binop chain: converter depth guard
+        // Errs explicitly (pre-guard this aborted the process
+        // with a native stack overflow, Batch DY).
+        let n = 5000;
+        let src = format!(
+            "export function f(): number {{ return {}; }}\n",
+            "1+".repeat(n) + "1"
+        );
+        let out = parse_source(&src);
+        assert!(
+            out.errors.iter().any(|e| e.contains("nested too deeply")),
+            "expected depth Err, got: {:?} ({} errors)",
+            &out.errors[..out.errors.len().min(2)],
+            out.errors.len()
+        );
+        // Moderate nesting still converts cleanly.
+        let src = format!(
+            "export function f(): number {{ return {}; }}\n",
+            "1+".repeat(100) + "1"
+        );
+        let out = parse_source(&src);
+        assert!(
+            out.errors
+                .iter()
+                .all(|e| e.contains("ADR-30") || e.is_empty()),
+            "100-deep should convert: {:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn try_finally_is_explicit_error() {
+        let out = parse_source("function f() { try { return 1; } finally { } }\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("try/finally")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn generator_async_are_explicit_errors() {
+        // Generator/async flags must never be silently ignored.
+        for src in [
+            "export function f(): number { function* g() { yield 1; } return 0; }\n",
+            "export function f(): number { async function g() { return 1; } return 0; }\n",
+            "export function f(): number { const g = async () => 1; return 0; }\n",
+            "export async function f(): number { return 1; }\n",
+            "export function* f(): number { yield 1; }\n",
+        ] {
+            let out = parse_source(src);
+            assert!(
+                out.errors
+                    .iter()
+                    .any(|e| e.contains("generator") || e.contains("async")),
+                "{src:?} -> {:?}",
+                out.errors
+            );
+        }
+        // Nested declarations parse cleanly (FnDecl conversion).
+        let out = parse_source(
+            "export function f(): number { function g(): number { return 1; } return g(); }\n",
+        );
+        assert!(
+            out.errors
+                .iter()
+                .all(|e| e.contains("ADR-30") || e.is_empty()),
+            "{:?}",
+            out.errors
+        );
+        let f = out.module.function("f").unwrap();
+        assert!(
+            f.body
+                .iter()
+                .any(|s| matches!(s.kind, StmtKind::FnDecl { .. }))
+        );
+    }
+
+    #[test]
+    fn failed_for_does_not_leak_scope() {
+        // A For whose init fails to convert must not leak its scope:
+        // a later use of the loop variable name resolves to the
+        // outer binding, not the loop's (renamed) one.
+        let out = parse_source(
+            "export function f(): number { let y: number = 1; for (let y = class {}; false;) {} return y; }\n",
+        );
+        assert!(!out.errors.is_empty(), "expected conversion errors");
+        let f = out.module.function("f").unwrap();
+        let ret = f.body.last().expect("return stmt");
+        match &ret.kind {
+            StmtKind::Return(Some(Expr::Ident(n))) => {
+                assert_eq!(n, "y", "leaked scope renamed outer y: {n}");
+            }
+            other => panic!("expected return ident, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn for_init_without_initializer_errs() {
+        // Batch CE audit fix verification: `for (let i;;)` records
+        // an explicit error instead of silently dropping.
+        let out = parse_source("export function f(): number { for (let i;;) {} return 0; }\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("without initializer")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn member_postinc_converts() {
+        // Member PostInc (a.length++, o.n++, a[i]++) converts to
+        // PostIncMember (Batch CJ); no unsupported-target error.
+        let out = parse_source(
+            "export function f(): number { const a: number[] = [1]; a.length++; return a.length; }\n",
+        );
+        assert!(
+            !out.errors
+                .iter()
+                .any(|e| e.contains("unsupported update target")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn instanceof_unsupported() {
+        // No prototype machinery (Batch CC NO-GO): instanceof is an
+        // explicit unsupported-expression parse error.
+        let out = parse_source(
+            "export function f(): number { const o = {}; return o instanceof Object ? 1 : 0; }\n",
+        );
+        assert!(
+            out.errors.iter().any(|e| e.contains("unsupported")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn new_string_boxed_unsupported() {
+        // `new String(...)` converts as a generic NewExpression
+        // (Batch CB constructors); String is not a user constructor
+        // in D0, so it Errs at runtime (pinned in kiln-lower-dyn).
+        // The conversion itself must not error.
+        let out = parse_source(
+            "export function f(): number { const s = new String(\"x\"); return 0; }\n",
+        );
+        assert!(
+            !out.errors.iter().any(|e| e.contains("unsupported")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn export_list_is_explicit_error() {
+        // Module-registration audit (Batch BK): `export {}` lists are
+        // explicit errors (no silent name registration gaps);
+        // top-level VarDecls and functions register in module scope.
+        let out = parse_source("function f(): number { return 1; }\nexport { f };\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("export {}")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn await_yield_are_explicit_errors() {
+        // Await/yield expressions must surface as errors (parse,
+        // semantic, or unsupported-expression), never silently
+        // convert — at every converter site incl. arguments.
+        for src in [
+            "export function f(): number { const g = async (): Promise<number> => { await 1; return 2; }; return 0; }\n",
+            "export function f(): number { yield 1; }\n",
+            "export function f(): number { return g(await 1); }\n",
+        ] {
+            let out = parse_source(src);
+            assert!(!out.errors.is_empty(), "{src:?} produced no error");
+        }
+    }
+
+    #[test]
+    fn parses_and_hashes() {
+        let src = "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1); }\n";
+        let out = parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let m = &out.module;
+        assert_eq!(m.function("fib").unwrap().node_id, 0);
+        let h1 = m.interface_hash();
+        let src2 = "export function fib(n: number): number { return 42; }\n";
+        let h2 = parse_source(src2).module.interface_hash();
+        assert_eq!(h1, h2, "body edit must not change ADR-30 hash");
+        let src3 = "export function fib(n: string): number { return 42; }\n";
+        assert_ne!(h2, parse_source(src3).module.interface_hash());
+    }
+}

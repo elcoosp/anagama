@@ -19,8 +19,8 @@ Estimated surfaces, by analogy with `PRINT_OBJ` + `JSON_PARSE`:
    Num fields f64 bits, Bool i64 bits (format per kind). Missing slot
    (shorter than shape) -> null. Undefined sentinels need a marker
    convention (Void fields serialize by omission).
-5. **Cranelift**: HOSTS table entry + host fn `tsn_json_stringify_obj`
-   in tsn-cg-clif::host (ptr, shape metadata ptrs like parse).
+5. **Cranelift**: HOSTS table entry + host fn `kiln_json_stringify_obj`
+   in kiln-cg-clif::host (ptr, shape metadata ptrs like parse).
 6. **aarch64 stencil**: size-table entry + emit (load ptr/shape aux,
    call host from pool) + needed-host prescan + host registration.
 7. **x86_64 stencil**: same (byte-size accounting + emit).

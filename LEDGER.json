@@ -43,19 +43,19 @@
       "name": "differential_200_match",
       "value": "200/200 (100%)",
       "unit": "programs",
-      "source": "test:crates/tsn-driver/tests/differential.rs differential_200"
+      "source": "test:crates/kiln-driver/tests/differential.rs differential_200"
     },
     {
       "name": "hello_t0_vs_clif_identical",
       "value": true,
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs hello_binary_both_tiers"
+      "source": "test:crates/kiln-driver/tests/differential.rs hello_binary_both_tiers"
     },
     {
       "name": "fib25_clif_median_us",
       "value": 535.1,
       "unit": "us",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs fib_clif (release, macos-arm64)"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs fib_clif (release, macos-arm64)"
     },
     {
       "name": "fib25_node_steady_us",
@@ -73,79 +73,79 @@
       "name": "hello_cli_cold_ms",
       "value": 32.5,
       "unit": "ms",
-      "source": "measure: target/release/tsn run hello.ts median of 7 (tsgo subprocess spawn dominates; NOT the <=1ms AOT-start target)"
+      "source": "measure: target/release/kiln run hello.ts median of 7 (tsgo subprocess spawn dominates; NOT the <=1ms AOT-start target)"
     },
     {
-      "name": "tsn_build_repeat_ms",
+      "name": "kiln_build_repeat_ms",
       "value": 31.1,
       "unit": "ms",
-      "source": "measure: tsn build fib.ts median of 5 (no build cache yet; loss vs <=30ms no-op target published)"
+      "source": "measure: kiln build fib.ts median of 5 (no build cache yet; loss vs <=30ms no-op target published)"
     },
     {
-      "name": "tsn_build_one_fn_edit_ms",
+      "name": "kiln_build_one_fn_edit_ms",
       "value": 30.5,
       "unit": "ms",
-      "source": "measure: tsn build after body-only edit median of 5"
+      "source": "measure: kiln build after body-only edit median of 5"
     },
     {
       "name": "json_decode_100_clif_us",
       "value": 34.6,
       "unit": "us",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs json_decode_100_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs json_decode_100_clif"
     },
     {
       "name": "nbody_clif_median_us",
       "value": 136.1,
       "unit": "us",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs nbody_clif (20000 steps, field-by-field)"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs nbody_clif (20000 steps, field-by-field)"
     },
     {
       "name": "stencil_compile_fib_us",
       "value": 4.4,
       "unit": "us median",
-      "source": "bench:crates/tsn-cg-patch/benches/compile_time.rs stencil_compile_fib"
+      "source": "bench:crates/kiln-cg-patch/benches/compile_time.rs stencil_compile_fib"
     },
     {
       "name": "cranelift_compile_fib_us",
       "value": 55.1,
       "unit": "us median",
-      "source": "bench:crates/tsn-cg-patch/benches/compile_time.rs cranelift_compile_fib"
+      "source": "bench:crates/kiln-cg-patch/benches/compile_time.rs cranelift_compile_fib"
     },
     {
       "name": "dispatch_direct_clif_us",
       "value": 134.9,
       "unit": "us median (2 dispatches/iter)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs dispatch_direct_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs dispatch_direct_clif"
     },
     {
       "name": "dispatch_witness_clif_us",
       "value": 29.1,
       "unit": "us median (1 dispatch/iter)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs dispatch_witness_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs dispatch_witness_clif"
     },
     {
       "name": "dispatch_existential_clif_us",
       "value": 638.7,
       "unit": "us median (1 dispatch/iter + inline alloc)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs dispatch_existential_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs dispatch_existential_clif"
     },
     {
       "name": "aegraph_fib_semantics",
       "value": "preserved (RefVm + Cranelift)",
       "unit": "bool",
-      "source": "test:crates/tsn-opt/src/lib.rs aegraph_preserves_fib_semantics / aegraph_output_runs_on_cranelift"
+      "source": "test:crates/kiln-opt/src/lib.rs aegraph_preserves_fib_semantics / aegraph_output_runs_on_cranelift"
     },
     {
       "name": "section_diff_body_edit",
       "value": "exactly 1 section changed (__text), 0 symbol delta",
       "unit": "sections",
-      "source": "test:crates/tsn-link/src/lib.rs diff_body_edit_changes_only_code_section"
+      "source": "test:crates/kiln-link/src/lib.rs diff_body_edit_changes_only_code_section"
     },
     {
       "name": "oxide_seam_js_emit_node_verified",
       "value": true,
       "unit": "bool",
-      "source": "test:crates/tsn-driver/src/oxide_seam.rs compiles_fib_to_js (node runs emitted JS, prints 55)"
+      "source": "test:crates/kiln-driver/src/oxide_seam.rs compiles_fib_to_js (node runs emitted JS, prints 55)"
     },
     {
       "name": "forge_ir_spike",
@@ -157,13 +157,13 @@
       "name": "wedge_no_alloc_cert",
       "value": "discharged for decodeInto handler (no-alloc + schema-directed-decode)",
       "unit": "certificate",
-      "source": "test:crates/tsn-interp/src/lib.rs wedge_decode_into_no_alloc_cert"
+      "source": "test:crates/kiln-interp/src/lib.rs wedge_decode_into_no_alloc_cert"
     },
     {
       "name": "wedge_decode_into_20k_clif_ms",
       "value": 9.0,
       "unit": "ms median, 20000 decodes into reused object",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs json_decode_into_clif (authored same-session, NOT blind \u2014 deviation from spec wedge text recorded)"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs json_decode_into_clif (authored same-session, NOT blind \u2014 deviation from spec wedge text recorded)"
     },
     {
       "name": "tsrs_tsgo_dts_agreement",
@@ -175,53 +175,53 @@
       "name": "test262_skeleton_pass",
       "value": "18/18",
       "unit": "cases",
-      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+      "source": "test:crates/kiln-driver/tests/test262.rs test262_skeleton_subset"
     },
     {
       "name": "d0_subset_vs_node",
       "value": "8/8 cases identical stdout",
       "unit": "cases",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0_subset_vs_node"
     },
     {
       "name": "symbol_diff_isolation",
       "value": "fa unchanged, only fb changed on 1-fn edit (per-function sections + symbol diff)",
       "unit": "sections/symbols",
-      "source": "test:crates/tsn-link/src/lib.rs per_function_sections_isolate_edits"
+      "source": "test:crates/kiln-link/src/lib.rs per_function_sections_isolate_edits"
     },
     {
       "name": "witness_table_clif_us",
       "value": 357.8,
       "unit": "us median (20000 indirect dispatches)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_table_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs witness_table_clif"
     },
     {
       "name": "witness_table_patch_us",
       "value": 211.8,
       "unit": "us median (stencil)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_table_patch"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs witness_table_patch"
     },
     {
       "name": "witness_existential_clif_us",
       "value": 619.5,
       "unit": "us median (alloc per dispatch)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_existential_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs witness_existential_clif"
     },
     {
       "name": "witness_direct_clif_us",
       "value": 121.2,
       "unit": "us median (2 direct calls/iter baseline)",
-      "source": "bench:crates/tsn-driver/benches/pipeline.rs witness_direct_clif"
+      "source": "bench:crates/kiln-driver/benches/pipeline.rs witness_direct_clif"
     },
     {
       "name": "npm_resolver_cases",
       "value": "5/5 fixture groups pass (main, exports cond, pattern+#imports, walk-up, custom cond)",
       "unit": "test groups",
-      "source": "test:crates/tsn-npm/src/lib.rs (5 tests)"
+      "source": "test:crates/kiln-npm/src/lib.rs (5 tests)"
     },
     {
       "name": "wasm32_wasip1_check",
-      "value": "15/17 workspace crates cargo-check OK; tsn-cg-clif + tsn-driver excluded (JIT/native-only)",
+      "value": "15/17 workspace crates cargo-check OK; kiln-cg-clif + kiln-driver excluded (JIT/native-only)",
       "unit": "crates",
       "source": "manual:docs/wasm-check recorded in STATUS (rustup target wasm32-wasip1, rustc 1.100.1)"
     },
@@ -229,121 +229,121 @@
       "name": "d0_closures_vs_node",
       "value": "5/5 closure cases identical (adder, counter, nested, fn-value, object capture)",
       "unit": "cases",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node (17 D0 cases total)"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0_subset_vs_node (17 D0 cases total)"
     },
     {
       "name": "npm_types_discovery",
       "value": "types-field/sibling/@types all discovered in fixtures",
       "unit": "test groups",
-      "source": "test:crates/tsn-npm/src/lib.rs types_tests::discovers_types_field_and_sibling_and_at_types"
+      "source": "test:crates/kiln-npm/src/lib.rs types_tests::discovers_types_field_and_sibling_and_at_types"
     },
     {
       "name": "x86_stencil_bytes",
       "value": "prologue/comisd/movabs/call structural bytes verified vs clang assembler output; execution tests x86_64-only (CI)",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/stencil_x86.rs prologue_bytes_are_stable"
+      "source": "test:crates/kiln-cg-patch/src/stencil_x86.rs prologue_bytes_are_stable"
     },
     {
       "name": "native_hello_binary_bytes",
       "value": 513304,
       "unit": "bytes (incl. Rust std via shim main)",
-      "source": "manual:tsn build --native hello.ts on macos-arm64 (ADR-24 full-runtime target <=500KB: 513KB recorded as slight overage)"
+      "source": "manual:kiln build --native hello.ts on macos-arm64 (ADR-24 full-runtime target <=500KB: 513KB recorded as slight overage)"
     },
     {
       "name": "native_link_hello_test",
       "value": true,
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs native_link_hello"
+      "source": "test:crates/kiln-driver/tests/differential.rs native_link_hello"
     },
     {
       "name": "d0_try_catch_cases",
       "value": "4/4 (basic, across-call, nested, no-throw)",
       "unit": "cases",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node (21 D0 cases total)"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0_subset_vs_node (21 D0 cases total)"
     },
     {
       "name": "promotion_executed_typed",
       "value": "Promoted for typed TS entry fixture",
       "unit": "outcome",
-      "source": "test:crates/tsn-npm/src/lib.rs promotion_tests::promotion_executes_for_typed_entry"
+      "source": "test:crates/kiln-npm/src/lib.rs promotion_tests::promotion_executes_for_typed_entry"
     },
     {
       "name": "d0_broadened_cases",
       "value": "21/21 D0-vs-Node cases (shape transitions + closures + try/catch + string index)",
       "unit": "cases",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0_subset_vs_node"
     },
     {
       "name": "store_noop_hit",
       "value": "second identical build prints store hit, skips object emit (66ms->34ms incl tsgo spawn)",
       "unit": "ms",
-      "source": "manual:tsn build fib.ts twice into fresh outdir (this session)"
+      "source": "manual:kiln build fib.ts twice into fresh outdir (this session)"
     },
     {
       "name": "repr_abi_body_independence",
       "value": true,
       "unit": "bool",
-      "source": "test:crates/tsn-repr/src/lib.rs stratum_m_abi_is_body_independent"
+      "source": "test:crates/kiln-repr/src/lib.rs stratum_m_abi_is_body_independent"
     },
     {
       "name": "math_intrinsics_parity",
       "value": "typed+t0+clif+patch+d0 all produce 19 for abs/sqrt/imul probe",
       "unit": "value",
-      "source": "test:crates/tsn-driver/tests/test262.rs math-intrinsics + d0-math; manual patch tier run"
+      "source": "test:crates/kiln-driver/tests/test262.rs math-intrinsics + d0-math; manual patch tier run"
     },
     {
       "name": "gc_barrier_bench",
       "value": "11.6ns/op median (1000 alloc+barrier in 11.64us) vs 0.73ns leak push",
       "unit": "us per 1000 ops (median)",
-      "source": "bench:crates/tsn-gc/benches/gc.rs alloc_and_barrier vs leak_baseline"
+      "source": "bench:crates/kiln-gc/benches/gc.rs alloc_and_barrier vs leak_baseline"
     },
     {
       "name": "host_sim_determinism",
       "value": "same seed byte-identical outputs/clock; cap denial errors",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_host_sim_determinism + tsn_host tests"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0_host_sim_determinism + kiln_host tests"
     },
     {
       "name": "dev_patch_differential",
       "value": "patched session == fresh v2 session on fa/fb",
       "unit": "bool",
-      "source": "test:crates/tsn-dev/src/lib.rs patch_matches_fresh_compile"
+      "source": "test:crates/kiln-dev/src/lib.rs patch_matches_fresh_compile"
     },
     {
       "name": "aegraph_opt_pass_us",
       "value": 9.7,
       "unit": "us median per fib module",
-      "source": "bench:crates/tsn-opt/benches/opt.rs opt_pass_fib"
+      "source": "bench:crates/kiln-opt/benches/opt.rs opt_pass_fib"
     },
     {
       "name": "aegraph_fib_clif_median_us",
       "value": 270.4,
       "unit": "us median (unoptimized same-run 496us; noisy host, ranges in bench output)",
-      "source": "bench:crates/tsn-opt/benches/opt.rs fib_clif_optimized vs fib_clif_unoptimized"
+      "source": "bench:crates/kiln-opt/benches/opt.rs fib_clif_optimized vs fib_clif_unoptimized"
     },
     {
       "name": "quickjs_spike",
       "value": "eval+console capture works (fib(15)=610 captured); rquickjs 0.15.0, feature-gated",
       "unit": "bool",
-      "source": "test:crates/tsn-dyn/src/lib.rs quickjs_evals_and_captures_console (cargo test --features quickjs)"
+      "source": "test:crates/kiln-dyn/src/lib.rs quickjs_evals_and_captures_console (cargo test --features quickjs)"
     },
     {
       "name": "rt_differential_slice",
       "value": "interp object program == rt arena object program (13)",
       "unit": "value",
-      "source": "test:crates/tsn-rt/src/lib.rs differential_vs_interp_objects"
+      "source": "test:crates/kiln-rt/src/lib.rs differential_vs_interp_objects"
     },
     {
       "name": "interp_rt_mode_parity",
       "value": "rt-mode output == plain mode on object+JSON program; collect frees all unrooted",
       "unit": "bool",
-      "source": "test:crates/tsn-interp/src/lib.rs rt_mode_matches_and_collects"
+      "source": "test:crates/kiln-interp/src/lib.rs rt_mode_matches_and_collects"
     },
     {
       "name": "rt_collect",
       "value": "mark-sweep over arena traces Ptr fields; garbage flagged dead",
       "unit": "bool",
-      "source": "test:crates/tsn-rt/src/lib.rs collect_marks_reachable_and_frees_garbage"
+      "source": "test:crates/kiln-rt/src/lib.rs collect_marks_reachable_and_frees_garbage"
     },
     {
       "name": "wasm_execution_spike",
@@ -353,7 +353,7 @@
     },
     {
       "name": "full_repo_audit",
-      "value": "envelope 27 entries; 25 keep w/ dirs+members; 2 defer (tsn-cg-forge, tsn-cg-llvm) no dirs; release check+tests green",
+      "value": "envelope 27 entries; 25 keep w/ dirs+members; 2 defer (kiln-cg-forge, kiln-cg-llvm) no dirs; release check+tests green",
       "unit": "audit",
       "source": "manual:STATUS.md final audit section (scripted check this session)"
     },
@@ -361,137 +361,137 @@
       "name": "d1_numeric_cranelift",
       "value": "fib(20)=6765 via D1->LIR->Cranelift; RefVm matches D0",
       "unit": "value",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_on_cranelift + d1_fib_and_loops"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_on_cranelift + d1_fib_and_loops"
     },
     {
       "name": "wasm_fib_wasmtime",
       "value": "fib(20)=6765 under wasmtime (wasm-e2e feature)",
       "unit": "value",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs fib_executes_under_wasmtime"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs fib_executes_under_wasmtime"
     },
     {
       "name": "wasm_hello_objects_readfile",
       "value": "hello+objects+read_file run under wasmtime with harness imports",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs hello_and_objects_under_wasmtime"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs hello_and_objects_under_wasmtime"
     },
     {
       "name": "wasm_witness_table_wasmtime",
       "value": "bench_witness=180000 bench_direct=420000 under wasmtime (funcref table + call_indirect)",
       "unit": "value",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs witness_table_under_wasmtime"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs witness_table_under_wasmtime"
     },
     {
       "name": "gc_backed_rt_collect_young",
       "value": "gc-backed RtHeap: cross-gen child kept via remembered edge, young garbage freed, tenuring synced to rt headers",
       "unit": "bool",
-      "source": "test:crates/tsn-rt/src/lib.rs gc_backed_collect_young_keeps_cross_gen_child"
+      "source": "test:crates/kiln-rt/src/lib.rs gc_backed_collect_young_keeps_cross_gen_child"
     },
     {
       "name": "release_native_hello_size",
       "value": "513304 bytes unstripped; 376912 bytes shipped (opt-level=3 strip=symbols via native_link)",
       "unit": "bytes",
-      "source": "native_link rustc args in crates/tsn-driver/src/main.rs; measured 2026-12-11 macOS arm64 (ADR-24 full-runtime tier <=500KB)"
+      "source": "native_link rustc args in crates/kiln-driver/src/main.rs; measured 2026-12-11 macOS arm64 (ADR-24 full-runtime tier <=500KB)"
     },
     {
       "name": "wasm_existential_wasmtime",
       "value": "bench_existential=180000 under wasmtime (i64 fnptr index through object slot + call_indirect; harness grows memory)",
       "unit": "value",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs witness_table_under_wasmtime"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs witness_table_under_wasmtime"
     },
     {
       "name": "d1_string_print_slice",
       "value": "D0/D1/RefVm print parity: let s=\"hi\"; console.log(s/true/42) -> [hi,true,42]; string numeric use and string return are explicit Errs",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_prints_string_and_bool + d1_rejects_string_numeric_use"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_prints_string_and_bool + d1_rejects_string_numeric_use"
     },
     {
-      "name": "tsn_build_wasm_artifact",
-      "value": "tsn build --wasm hello.ts -> hello.wasm 259 bytes, valid \\0asm module (Node WebAssembly.Module accepts; imports tsn.tsn_print_num/tsn.tsn_print_str)",
+      "name": "kiln_build_wasm_artifact",
+      "value": "kiln build --wasm hello.ts -> hello.wasm 259 bytes, valid \\0asm module (Node WebAssembly.Module accepts; imports kiln.kiln_print_num/kiln.kiln_print_str)",
       "unit": "bytes",
-      "source": "test:crates/tsn-driver/tests/differential.rs wasm_artifact_hello"
+      "source": "test:crates/kiln-driver/tests/differential.rs wasm_artifact_hello"
     },
     {
       "name": "d0_closure_templates",
       "value": "D0 nested-function closures execute vs Node (make(41)() == 42); templates appended in index order; OOB func indices are Errs not panics",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0_subset_vs_node (d0-closure-capture)"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0_subset_vs_node (d0-closure-capture)"
     },
     {
       "name": "cranelift_call_single_invocation",
       "value": "ClifBackend ([],F64) call arm invoked fn exactly once (was twice: side effects doubled)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_prints_string_and_bool (captured Cranelift output byte-equal once)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_prints_string_and_bool (captured Cranelift output byte-equal once)"
     },
     {
       "name": "d1_cranelift_print_capture",
       "value": "Cranelift D1 prints captured via host capture sink: hi\\ntrue\\n42\\n byte-equal to D0/RefVm",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_prints_string_and_bool; crates/tsn-cg-clif/src/host.rs capture_prints"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_prints_string_and_bool; crates/kiln-cg-clif/src/host.rs capture_prints"
     },
     {
       "name": "wasm_artifact_wasmtime_driver",
-      "value": "tsn build --wasm hello artifact executes under wasmtime from driver tests: hello, kiln\\n42",
+      "value": "kiln build --wasm hello artifact executes under wasmtime from driver tests: hello, kiln\\n42",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs wasm_artifact_executes_under_wasmtime (--features wasm-e2e)"
+      "source": "test:crates/kiln-driver/tests/differential.rs wasm_artifact_executes_under_wasmtime (--features wasm-e2e)"
     },
     {
       "name": "typed_cases_21",
       "value": "test262 skeleton typed CASES 21/21 vs Node+T0+Clif (added object-in-array, string-concat-len, string-length)",
       "unit": "count",
-      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+      "source": "test:crates/kiln-driver/tests/test262.rs test262_skeleton_subset"
     },
     {
       "name": "lir_arrayget_elem_ty",
       "value": "LIR ArrayGet emits Ptr-typed LOAD_ARR for object-element arrays (was hardcoded F64, Clif verifier rejected)",
       "unit": "bool",
-      "source": "crates/tsn-lir/src/lib.rs arr_elem tracking; test262 object-in-array case"
+      "source": "crates/kiln-lir/src/lib.rs arr_elem tracking; test262 object-in-array case"
     },
     {
       "name": "d1_on_stencil",
       "value": "D1 fib(20)=6765 and string/bool prints (hi/true/42) execute on copy-and-patch stencil backend, capture byte-equal",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_on_stencil + d1_prints_on_stencil"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_on_stencil + d1_prints_on_stencil"
     },
     {
       "name": "stencil_needed_host_err",
       "value": "Stencil compile errors (not null-call segfault) when a host the module calls is unregistered; unused pool hosts may stay 0",
       "unit": "bool",
-      "source": "crates/tsn-cg-patch/src/stencil.rs + stencil_x86.rs needed-host scan"
+      "source": "crates/kiln-cg-patch/src/stencil.rs + stencil_x86.rs needed-host scan"
     },
     {
       "name": "dynvm_index_hardening",
       "value": "D0 LoadLocal/StoreLocal OOB and excess call args are coded Errs/ignored, never panics (hand-built module tests)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/lib.rs d0_oob_local_is_err_not_panic"
+      "source": "test:crates/kiln-lower-dyn/src/lib.rs d0_oob_local_is_err_not_panic"
     },
     {
       "name": "typed_cases_22",
       "value": "test262 skeleton typed CASES 22/22 vs Node+T0+Clif (added param-array-of-objects)",
       "unit": "count",
-      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+      "source": "test:crates/kiln-driver/tests/test262.rs test262_skeleton_subset"
     },
     {
       "name": "d1_on_wasm",
       "value": "D1 fib(20)=6765 and prints hi/true/42 execute on wasm under wasmtime (driver wasm-e2e test)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs d1_executes_on_wasm"
+      "source": "test:crates/kiln-driver/tests/differential.rs d1_executes_on_wasm"
     },
     {
       "name": "validate_table_indices",
       "value": "LIR validate reports const_num/const_str/call-target/json-shape OOB in one pass; RefVm STORE_SLOT/JSON_DECODE slot OOB are Errs",
       "unit": "bool",
-      "source": "tests:crates/tsn-lir/src/lib.rs validate_rejects_table_index_oob + refvm_store_slot_oob_is_err"
+      "source": "tests:crates/kiln-lir/src/lib.rs validate_rejects_table_index_oob + refvm_store_slot_oob_is_err"
     },
     {
       "name": "typed_cases_23",
       "value": "test262 skeleton typed CASES 23/23 vs Node+T0+Clif (added returned-array-of-objects); D0 cases 15/15 (added string indexing)",
       "unit": "count",
-      "source": "test:crates/tsn-driver/tests/test262.rs"
+      "source": "test:crates/kiln-driver/tests/test262.rs"
     },
     {
       "name": "x86_stencil_cross_check",
-      "value": "cargo check -p tsn-cg-patch --target x86_64-pc-windows-gnu passes (execution tests cfg(x86_64), not run on arm64 host)",
+      "value": "cargo check -p kiln-cg-patch --target x86_64-pc-windows-gnu passes (execution tests cfg(x86_64), not run on arm64 host)",
       "unit": "bool",
       "source": "command output 2026-12-11"
     },
@@ -499,37 +499,37 @@
       "name": "typed_cases_24",
       "value": "test262 skeleton typed CASES 24/24 vs Node+T0+Clif (added field-array-of-objects)",
       "unit": "count",
-      "source": "test:crates/tsn-driver/tests/test262.rs test262_skeleton_subset"
+      "source": "test:crates/kiln-driver/tests/test262.rs test262_skeleton_subset"
     },
     {
       "name": "clean_target_gate",
       "value": "Fresh CARGO_TARGET_DIR gate green: fmt 0.2s, clippy 10.2s, lib tests 25.6s, differential+test262 17.8s, release check 7.1s, cg-patch wasm-e2e 43.7s (macOS arm64, default features unless noted)",
       "unit": "seconds",
-      "source": "command run 2026-12-11 with CARGO_TARGET_DIR=/tmp/tsn-clean-target"
+      "source": "command run 2026-12-11 with CARGO_TARGET_DIR=/tmp/kiln-clean-target"
     },
     {
       "name": "native_link_target_dir_robust",
-      "value": "tsn build --native works with external CARGO_TARGET_DIR (workspace root found by ancestor search; shim target pinned)",
+      "value": "kiln build --native works with external CARGO_TARGET_DIR (workspace root found by ancestor search; shim target pinned)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs native_link_hello under CARGO_TARGET_DIR=/tmp/tsn-clean-target"
+      "source": "test:crates/kiln-driver/tests/differential.rs native_link_hello under CARGO_TARGET_DIR=/tmp/kiln-clean-target"
     },
     {
       "name": "d1_string_index_no_go",
       "value": "NO-GO: no LIR char-index op; STR_CONCAT/STR_EQ only on RefVm+Clif (stencil/wasm none); D1 string indexing is explicit Err",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_rejects_string_indexing; STATUS Batch N"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_rejects_string_indexing; STATUS Batch N"
     },
     {
       "name": "str_ops_stencil_wasm",
       "value": "STR_CONCAT/STR_EQ execute on aarch64 stencil (value test) and wasm/wasmtime (42 + abcd print); x86_64 stencil mirrors and cross-checks (windows-gnu cargo check)",
       "unit": "bool",
-      "source": "tests:crates/tsn-cg-patch/src/stencil.rs string_ops_stencil; crates/tsn-cg-patch/src/wasm.rs string_ops_under_wasmtime"
+      "source": "tests:crates/kiln-cg-patch/src/stencil.rs string_ops_stencil; crates/kiln-cg-patch/src/wasm.rs string_ops_under_wasmtime"
     },
     {
       "name": "d1_cli_tier",
-      "value": "tsn run --tier d1 output byte-identical to --tier d0 on fib/string/bool program (6765/hi/true)",
+      "value": "kiln run --tier d1 output byte-identical to --tier d0 on fib/string/bool program (6765/hi/true)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs d1_tier_matches_d0"
+      "source": "test:crates/kiln-driver/tests/differential.rs d1_tier_matches_d0"
     },
     {
       "name": "nested_array_limit",
@@ -541,7 +541,7 @@
       "name": "nested_array_literals",
       "value": "TIR pipeline accepts nested array literals (number[][] sum=10, P[][] second=42) vs Node/T0/Clif",
       "unit": "bool",
-      "source": "tests:crates/tsn-driver/tests/test262.rs nested-array-sum + nested-param-array-of-objects (26/26)"
+      "source": "tests:crates/kiln-driver/tests/test262.rs nested-array-sum + nested-param-array-of-objects (26/26)"
     },
     {
       "name": "str_char_at_backends",
@@ -551,27 +551,27 @@
     },
     {
       "name": "wasm_build_concat_driver",
-      "value": "tsn build --wasm typed concat program executes under wasmtime from driver tests: calc=42, prints 42/abcd",
+      "value": "kiln build --wasm typed concat program executes under wasmtime from driver tests: calc=42, prints 42/abcd",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs wasm_build_concat_executes_under_wasmtime"
+      "source": "test:crates/kiln-driver/tests/differential.rs wasm_build_concat_executes_under_wasmtime"
     },
     {
       "name": "d1_string_concat_eq",
       "value": "D1 string concat + ===/!== verified vs D0 on RefVm/Cranelift/stencil/wasm (abcd/true/true/a)",
       "unit": "bool",
-      "source": "tests: d1_string_concat_eq (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_string_concat_eq (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_array_len_slice",
       "value": "D1 ArrayNew(uniform elems)+ArrayLen verified on RefVm/Cranelift/stencil/wasm; ArrayGet = explicit Err (no bounds discipline)",
       "unit": "bool",
-      "source": "tests: d1_array_len_slice + d1_rejects_array_indexing (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_array_len_slice + d1_rejects_array_indexing (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "arr_len_backends",
       "value": "ARR_LEN implemented on aarch64 stencil, x86_64 stencil (cross-checked), wasm emitter (executed)",
       "unit": "bool",
-      "source": "crates/tsn-cg-patch/src/stencil.rs, stencil_x86.rs, wasm.rs"
+      "source": "crates/kiln-cg-patch/src/stencil.rs, stencil_x86.rs, wasm.rs"
     },
     {
       "name": "d0_string_methods_unsupported",
@@ -589,25 +589,25 @@
       "name": "d0_str_methods",
       "value": "D0 String.prototype direct calls toUpperCase/toLowerCase/trim/includes/slice match Node (18 D0 cases); same-named object closure fields still dispatch via fallback",
       "unit": "bool",
-      "source": "tests:crates/tsn-driver/tests/test262.rs d0-string-methods, d0-string-slice-neg, d0-object-method-samename"
+      "source": "tests:crates/kiln-driver/tests/test262.rs d0-string-methods, d0-string-slice-neg, d0-object-method-samename"
     },
     {
       "name": "guard_bounds_no_go",
       "value": "NO-GO: LIR GUARD is a fatal type guard (Clif exits process, stencil unsupported) and cannot express yield-undefined; bounds-checked ArrayGet needs a checked-get op + undefined representation (ADR-level)",
       "unit": "bool",
-      "source": "crates/tsn-cg-clif/src/host.rs tsn_guard_check exit(3); stencil has no GUARD arm; STATUS Batch R"
+      "source": "crates/kiln-cg-clif/src/host.rs kiln_guard_check exit(3); stencil has no GUARD arm; STATUS Batch R"
     },
     {
       "name": "d0_array_methods",
       "value": "D0 push/pop/join/indexOf (arrays) + string indexOf match Node (21 D0 cases); same-named object closure fields preserved",
       "unit": "count",
-      "source": "tests:crates/tsn-driver/tests/test262.rs d0-array-methods, d0-string-indexof, d0-object-push-samename"
+      "source": "tests:crates/kiln-driver/tests/test262.rs d0-array-methods, d0-string-indexof, d0-object-push-samename"
     },
     {
       "name": "d1_string_methods",
       "value": "D1 toUpperCase/toLowerCase/trim/includes/slice verified vs D0 on RefVm/Cranelift/stencil/wasm (route/ROUTE/true/Rout)",
       "unit": "bool",
-      "source": "tests: d1_string_methods (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_string_methods (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "checked_array_get_design",
@@ -619,55 +619,55 @@
       "name": "wasm_arr_index_scale_fix",
       "value": "wasm LOAD_ARR/STORE_ARR address now base+idx*8+8 (was base+idx+8, latent since Batch G; TIR f0/f1/f2 = 10/20/30 after fix)",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs array_elements_under_wasmtime"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs array_elements_under_wasmtime"
     },
     {
       "name": "d1_checked_get_b3",
       "value": "D1 print-only checked array get: in-range element or \"undefined\" (incl. negative index), verified on RefVm/Cranelift/stencil/wasm; other uses Err",
       "unit": "bool",
-      "source": "tests: d1_checked_get_prints (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_prints (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d0_string_breadth",
       "value": "D0 charAt/substring/replace direct calls match Node (22 D0 cases); replace $ patterns limited to $$/$& (others Err)",
       "unit": "count",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-string-breadth"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-string-breadth"
     },
     {
       "name": "d1_vs_d0_fib22_timing",
       "value": "fib(22) best-of-5: D0 26.2-26.9ms/call, D1(Cranelift) 10.6ms/call, ratio ~2.5x (macOS arm64, locals-array D1 v0)",
       "unit": "ms/call",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_timing_evidence (prints TIMING, not a gate)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_timing_evidence (prints TIMING, not a gate)"
     },
     {
       "name": "d1_checked_get_strings_loop",
       "value": "B3 checked get: string-element arrays (ArrStr) and loop-carried gets verified on RefVm/Cranelift/stencil/wasm",
       "unit": "bool",
-      "source": "tests: d1_checked_get_strings + d1_checked_get_loop (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_strings + d1_checked_get_loop (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "wasm_slot_offset_audit",
       "value": "LOAD_SLOT/STORE_SLOT scale aux*8 via memarg offset (verified by code inspection + field-2 readback regression = 62)",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs object_field2_under_wasmtime; crates/tsn-cg-patch/src/wasm.rs LOAD_SLOT/STORE_SLOT arms"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs object_field2_under_wasmtime; crates/kiln-cg-patch/src/wasm.rs LOAD_SLOT/STORE_SLOT arms"
     },
     {
       "name": "d1_checked_get_condition",
       "value": "ArrIdx at JumpIfFalse: undefined/0/\"\" falsy branchless via flag+elem slots; verified RefVm/Cranelift/stencil/wasm",
       "unit": "bool",
-      "source": "tests: d1_checked_get_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_condition (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d0_array_concat_flat",
       "value": "D0 concat (array spread + scalar append) and flat (depth-aware) match Node (23 D0 cases)",
       "unit": "count",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-concat-flat"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-array-concat-flat"
     },
     {
       "name": "wasm_op_coverage_sweep",
       "value": "Wasm emitter supports all LIR ops except JSON_PARSE/JSON_DECODE_INTO (explicit Err); SHL/SHR/USHR_I, PRINT_OBJ, NOP implemented this batch with executed tests",
       "unit": "bool",
-      "source": "tests: shifts_and_math_under_wasmtime, print_obj_under_wasmtime (tsn-cg-patch)"
+      "source": "tests: shifts_and_math_under_wasmtime, print_obj_under_wasmtime (kiln-cg-patch)"
     },
     {
       "name": "print_obj_tir_ty_fix",
@@ -679,13 +679,13 @@
       "name": "d1_checked_get_while",
       "value": "ArrIdx in while condition (loop head splits + back-edge) verified vs D0 on RefVm/Cranelift/stencil/wasm",
       "unit": "bool",
-      "source": "tests: d1_checked_get_while (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_while (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "print_arr_op",
       "value": "PRINT_ARR (op 94, kind-coded aux): JS array display on RefVm/Cranelift/stencil/wasm + D1 ArrNum/ArrBool/ArrStr prints; nested arrays remain PRINT_STR approximation",
       "unit": "bool",
-      "source": "tests: print_arr_matches_t0 (tsn-lir), d1_print_array (tsn-lower-dyn), print_arr_stencil, print_arr_under_wasmtime (tsn-cg-patch)"
+      "source": "tests: print_arr_matches_t0 (kiln-lir), d1_print_array (kiln-lower-dyn), print_arr_stencil, print_arr_under_wasmtime (kiln-cg-patch)"
     },
     {
       "name": "json_wasm_abi_design",
@@ -697,13 +697,13 @@
       "name": "nested_print_arr",
       "value": "Nested arrays print JS-style (recursive kind-chain aux encoding) on RefVm/Cranelift/stencil/wasm; single-level codes unchanged",
       "unit": "bool",
-      "source": "tests: print_arr_matches_t0 (tsn-lir), print_arr_stencil, print_arr_under_wasmtime (tsn-cg-patch)"
+      "source": "tests: print_arr_matches_t0 (kiln-lir), print_arr_stencil, print_arr_under_wasmtime (kiln-cg-patch)"
     },
     {
       "name": "d1_arrcall_no_go",
       "value": "NO-GO: D1 push/pop/join/indexOf/concat/flat are explicit Errs (exact-size CG layout: push needs realloc breaking aliasing; header writes need new ops)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_rejects_arr_methods"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_rejects_arr_methods"
     },
     {
       "name": "checked_get_call_bridge_design",
@@ -715,19 +715,19 @@
       "name": "d1_call_bridge",
       "value": "ArrIdx as numeric call argument materializes elem-or-NaN (multi-arg covered); string/array elem args Err; verified RefVm/Cranelift/stencil/wasm",
       "unit": "bool",
-      "source": "tests: d1_checked_get_call_bridge (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_call_bridge (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_nested_arrays",
       "value": "D1 depth-2 arrays: ArrayNew of Arr* elems, whole/nested PRINT_ARR, checked-get on outer arrays; depth>2 Err",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_print_nested_array + driver d1_executes_on_wasm"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_print_nested_array + driver d1_executes_on_wasm"
     },
     {
       "name": "wasm_json_ops",
       "value": "JSON_PARSE/JSON_DECODE_INTO execute on wasm (emitter shape tables + imports); parse f=3 and decodeInto g=30 under wasmtime",
       "unit": "bool",
-      "source": "tests: json_parse_under_wasmtime (tsn-cg-patch), wasm_json_decode_into_executes (tsn-driver)"
+      "source": "tests: json_parse_under_wasmtime (kiln-cg-patch), wasm_json_decode_into_executes (kiln-driver)"
     },
     {
       "name": "wasm_full_op_coverage",
@@ -739,7 +739,7 @@
       "name": "d1_checked_get_nested_cond",
       "value": "ArrIdx-of-ArrArr* at JumpIfFalse: inner arrays always truthy, OOB undefined falsy; verified all backends",
       "unit": "bool",
-      "source": "tests: d1_checked_get_nested_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_nested_condition (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_print_method_result_arrays",
@@ -751,175 +751,175 @@
       "name": "json_clif_wasm_differential",
       "value": "JSON parse field agreement Clif vs wasm incl. bool field (13) and missing field -> 0 slot (1)",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs json_differential_vs_clif"
     },
     {
       "name": "d1_depth3_arrays",
       "value": "D1 depth-3 arrays (ArrArrArr*): whole/nested prints, checked gets, truthy conditions; depth 4 Err; verified RefVm/Cranelift/stencil/wasm",
       "unit": "bool",
-      "source": "tests: d1_print_depth3 (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_print_depth3 (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_arridx_eq_bridge",
       "value": "ArrIdx Eq/Ne vs undefined/numbers/strings (flag+elem arithmetic, branchless) matches D0 on all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_checked_get_eq"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_checked_get_eq"
     },
     {
       "name": "json_string_field_differential",
       "value": "JSON string field contents agree Clif vs wasm (name==\"hi\" -> 1 on both)",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif (f3)"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs json_differential_vs_clif (f3)"
     },
     {
       "name": "d1_arridx_relational",
       "value": "ArrIdx Lt/Le/Gt/Ge flag-gated branchless compares (OOB false, operand order respected) verified all backends vs Node semantics",
       "unit": "bool",
-      "source": "tests: d1_checked_get_relational (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_relational (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "json_decodeinto_differential",
       "value": "decodeInto overwrite semantics agree Clif vs wasm (pre-filled 99s -> 13 both hosts)",
       "unit": "bool",
-      "source": "test:crates/tsn-cg-patch/src/wasm.rs json_differential_vs_clif (summ/g)"
+      "source": "test:crates/kiln-cg-patch/src/wasm.rs json_differential_vs_clif (summ/g)"
     },
     {
       "name": "bare_undefined_constvoid",
       "value": "Bare `undefined` ident lowers to ConstVoid in D0 (prints \"undefined\" in D1 via Void kind); shadowed locals unaffected",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/lib.rs Ident arm; d1_checked_get_eq (Void comparisons)"
+      "source": "crates/kiln-lower-dyn/src/lib.rs Ident arm; d1_checked_get_eq (Void comparisons)"
     },
     {
       "name": "d1_depth_tracked_kinds",
       "value": "Arr{depth,leaf} replaces 9-variant ladder; depth cap 3 preserved, aux chain codes computed from (depth,leaf); full suite green",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/d1.rs Kind::Arr; tests d1_print_depth3 + all d1 suites"
+      "source": "crates/kiln-lower-dyn/src/d1.rs Kind::Arr; tests d1_print_depth3 + all d1 suites"
     },
     {
       "name": "d1_arridx_arithmetic",
       "value": "ArrIdx in Add/Sub/Mul/Div/Rem/Neg/Not materializes elem-or-NaN (JS semantics); bitwise stays Err",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_arridx_arithmetic_bridge"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_arridx_arithmetic_bridge"
     },
     {
       "name": "d1_not_nan_fix",
       "value": "D1 !x now (x==0)||(x!=x) so !NaN is true (was truthiness, inverted); verified all backends",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/d1.rs ByteInst::Not arm"
+      "source": "crates/kiln-lower-dyn/src/d1.rs ByteInst::Not arm"
     },
     {
       "name": "d1_depth6_arrays",
       "value": "D1 nesting depth cap raised 3->6 (depth is data); depth-7 literal is Err; depth-4/6 prints+gets verified",
       "unit": "bool",
-      "source": "tests: d1_print_depth4_and_6, d1_print_depth3 (tsn-lower-dyn)"
+      "source": "tests: d1_print_depth4_and_6, d1_print_depth3 (kiln-lower-dyn)"
     },
     {
       "name": "d1_arridx_store_load",
       "value": "ArrIdx persists through locals via flag/elem pair copy at StoreLocal, reconstructed at LoadLocal; loop-carried stores verified",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_arridx_store_load"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_arridx_store_load"
     },
     {
       "name": "d1_nan_condition_js",
       "value": "JumpIfFalse on raw NaN is falsy (JS) via (c!=0)&&(c==c); DynVm divergence recorded",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_jump_false_nan"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_jump_false_nan"
     },
     {
       "name": "d1_chained_checked_get",
       "value": "a[i][j] composition via nested splits (outer flag gates inner load; inner bounds inside outer-in block) verified all backends; OOB yields undefined (JS would throw - recorded divergence)",
       "unit": "bool",
-      "source": "tests: d1_chained_checked_get (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_chained_checked_get (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_depth10",
       "value": "D1 nesting cap raised 6->10 (depth is data); depth-10 print works, depth-11 Err",
       "unit": "bool",
-      "source": "tests: d1_chained_checked_get depth-10 case, d1_print_depth3 depth-11 Err (tsn-lower-dyn)"
+      "source": "tests: d1_chained_checked_get depth-10 case, d1_print_depth3 depth-11 Err (kiln-lower-dyn)"
     },
     {
       "name": "arridx_null_base_fix",
       "value": "Chained get no longer dereferences null on outer-OOB (bounds computed inside outer-in block); Str OOB elem slot holds valid \"\" pointer",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/d1.rs ArrayGet chained arm + B3 OOB store"
+      "source": "crates/kiln-lower-dyn/src/d1.rs ArrayGet chained arm + B3 OOB store"
     },
     {
       "name": "d1_chained_get_loop_cond",
       "value": "Chained checked get in while condition (splits in head range, back-edge intact) verified all backends",
       "unit": "bool",
-      "source": "tests: d1_chained_get_in_loop_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_chained_get_in_loop_condition (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_and_condition_limitation",
       "value": "Pre-existing D1 limitation pinned: && in while conditions underflows leader stack simulation (fallthrough-with-value leader needs phi materialization) - explicit Err from lowering",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (plain && pin)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (plain && pin)"
     },
     {
       "name": "d1_temp_reserve_behavior",
       "value": "100 checked-get sites fit 256-slot temp reserve; 200 sites give explicit 'temp slots exhausted' Err",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_reserve_exhaustion"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_temp_reserve_exhaustion"
     },
     {
       "name": "d1_phi_materialization",
       "value": "Leader phi materialization: plain && while conditions lower+run in D1 (merged bool via temp slot); kind-mismatched merges (ArrIdx vs Bool) explicit Err",
       "unit": "bool",
-      "source": "tests: d1_chained_get_in_loop_condition (tsn-lower-dyn)"
+      "source": "tests: d1_chained_get_in_loop_condition (kiln-lower-dyn)"
     },
     {
       "name": "chained_null_base_fix",
       "value": "Chained get outer-OOB no longer dereferences null elem pointer on Clif (inner bounds computed only in outer-in block); Str OOB elem slot holds valid \"\" pointer",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_checked_get (Clif phase)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_chained_checked_get (Clif phase)"
     },
     {
       "name": "d1_and_if_phi",
       "value": "Plain && in if conditions lowers+runs in D1 via phi materialization (yes/no2 case) on all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_in_if_condition"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_and_in_if_condition"
     },
     {
       "name": "arridx_pair_stability_fix",
       "value": "ArrIdx locals use one stable flag/elem pair per local (loop-carried stores rewrite same slots); per-site allocation caused stale-pair infinite loop, found+fixed",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_arridx_store_load (loop-carried while)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_arridx_store_load (loop-carried while)"
     },
     {
       "name": "mixed_phi_kind_no_go",
       "value": "NO-GO: ArrIdx-vs-Bool phi merges (chained &&) stay explicit Err - unified pair representation would misprint merged bools as numbers",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (chained && pin)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_chained_get_in_loop_condition (chained && pin)"
     },
     {
       "name": "d1_phi_arridx_merge",
       "value": "Ternary merges of checked gets (same ek) phi-materialize flag/elem pairs; 10/undefined verified all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phi_arridx_merge"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_phi_arridx_merge"
     },
     {
       "name": "d1_and_result_phi",
       "value": "&& result values stored+printed via phi slots (true/false) on RefVm/Cranelift/stencil/wasm",
       "unit": "bool",
-      "source": "tests: d1_and_result_value (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_and_result_value (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_temp_reserve_mixed",
       "value": "Mixed phi+checked-get temp usage: under 256-slot reserve lowers, over is explicit Err",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_reserve_mixed_stress"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_temp_reserve_mixed_stress"
     },
     {
       "name": "d1_phi_arridx_loop_merge",
       "value": "ArrIdx phi merge in loop head (a[i] && a[i+1]) verified all backends vs D0",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_in_loop_head"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_and_arridx_in_loop_head"
     },
     {
       "name": "d1_ternary_mixed_phi",
       "value": "Mixed ArrIdx(Num)+Num ternary merges widen to ArrIdx(Num) (10/43/undefined) on all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_ternary_mixed_phi"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_ternary_mixed_phi"
     },
     {
       "name": "temp_reserve_1024",
@@ -931,13 +931,13 @@
       "name": "d1_phibool_widening",
       "value": "Bool+ArrIdx(Num) merges widen to PhiBool (flag/elem pair, condition-only); chained && in while heads works on all backends; print/store of PhiBool Err",
       "unit": "bool",
-      "source": "tests: d1_chained_and_condition (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_chained_and_condition (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_str_conditions",
       "value": "Str truthiness by length at JumpIfFalse/Not (while(slide) loop verified); IdxStr conditions stay Err",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_str_condition"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_str_condition"
     },
     {
       "name": "phi_slot_reuse_no_go",
@@ -949,25 +949,25 @@
       "name": "d1_idxstr_truthiness",
       "value": "IdxStr conditions recompute bounds from STR_CHAR_AT provenance (direct results only; stored char conditions Err)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_condition"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_idxstr_condition"
     },
     {
       "name": "d1_phibool_in_if",
       "value": "PhiBool consumed by if conditions (not just loop heads) verified all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phibool_in_if"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_phibool_in_if"
     },
     {
       "name": "d1_and_str_values",
       "value": "&& string results materialize via phi One slots and print (yo/empty/len 0) all backends; .length on Str locals works",
       "unit": "bool",
-      "source": "tests: d1_and_str_result (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_and_str_result (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_idxstr_stored_conditions",
       "value": "IdxStr provenance flows through per-local slots (stable pair per local); stored+loop-carried char conditions work on all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_stored_condition"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_idxstr_stored_condition"
     },
     {
       "name": "d1_strcall_idxstr_receiver",
@@ -979,67 +979,67 @@
       "name": "d1_and_arridx_left",
       "value": "ArrIdx as left && operand (PhiBool merge at loop head) verified all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_left"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_and_arridx_left"
     },
     {
       "name": "d1_phibool_through_local",
       "value": "PhiBool persists through locals via stable flag/elem pairs (loop-carried merged conditions verified all backends)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_phibool_through_local"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_phibool_through_local"
     },
     {
       "name": "d1_temp_usage_measured",
       "value": "Temp usage by program: fib 0/1024, &&-while 1/1024, chained gets 10/1024, nested print 0/1024",
       "unit": "slots",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
     },
     {
       "name": "d1_str_arg_pins",
       "value": "Plain Str and IdxStr call arguments are explicit Errs in D1 (f64-only params)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_checked_get_call_bridge (pins)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_checked_get_call_bridge (pins)"
     },
     {
       "name": "d1_idxstr_phi_merge",
       "value": "Ternary merges of char-at results materialize via Chars phi slots (recomputed STR_CHAR_AT at successor); print+condition verified all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_phi_merge"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_idxstr_phi_merge"
     },
     {
       "name": "d1_and_arridx_right_in_if",
       "value": "Bool-left && with ArrIdx right in if conditions verified (yes/no2) all backends",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_and_arridx_right_in_if"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_and_arridx_right_in_if"
     },
     {
       "name": "phibool_eq_no_go",
       "value": "NO-GO: PhiBool === true stays Err (merged operand identity lost; value comparison would diverge from JS)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_phi_merge (pin)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_idxstr_phi_merge (pin)"
     },
     {
       "name": "or_desugar_fix",
-      "value": "tsn-syntax || desugar was inverted (!a ? a : b) at all 3 sites; now !a ? b : a with JS value semantics on every tier",
+      "value": "kiln-syntax || desugar was inverted (!a ? a : b) at all 3 sites; now !a ? b : a with JS value semantics on every tier",
       "unit": "bool",
-      "source": "crates/tsn-syntax/src/lib.rs LogicalOperator::Or arms; test d1_or_operator"
+      "source": "crates/kiln-syntax/src/lib.rs LogicalOperator::Or arms; test d1_or_operator"
     },
     {
       "name": "d1_or_operator",
       "value": "|| via ternary+phi: ArrIdx/Num mixed merge, Str merges verified vs D0 on all backends",
       "unit": "bool",
-      "source": "tests: d1_or_operator (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_or_operator (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_idxstr_str_widening",
       "value": "IdxStr+Str ternary merges widen to IdxStr provenance slots (Str pred: sval=self, ival=0); StrCall on merged receivers works",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_str_widening"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_idxstr_str_widening"
     },
     {
       "name": "d1_idxstr_loop_merge",
       "value": "IdxStr+Str ternary merges in loop heads and loop-carried char locals verified all backends vs D0",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_idxstr_loop_merge"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_idxstr_loop_merge"
     },
     {
       "name": "d1_or_result_values",
@@ -1051,157 +1051,157 @@
       "name": "ternary_desugar_audit",
       "value": "All 8 Ternary construction sites audited: ConditionalExpression order correct x4, ternary_and correct, Or sites fixed in AP",
       "unit": "bool",
-      "source": "crates/tsn-syntax/src/lib.rs audit 2026-12-12"
+      "source": "crates/kiln-syntax/src/lib.rs audit 2026-12-12"
     },
     {
       "name": "d1_checked_get_break",
       "value": "break exits from checked-get loop bodies verified on all backends vs D0 (10/20/30)",
       "unit": "bool",
-      "source": "tests: d1_checked_get_break (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_checked_get_break (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_strcall_phi_str",
       "value": "StrCall + .length on phi-merged Str results verified (YO/2/empty/0)",
       "unit": "bool",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_strcall_on_phi_str"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_strcall_on_phi_str"
     },
     {
       "name": "temp_usage_and_heavy",
       "value": "150 && merges consume 150/1024 temp slots (1 phi slot per merge); representative programs <=10",
       "unit": "slots",
-      "source": "test:crates/tsn-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
+      "source": "test:crates/kiln-lower-dyn/src/d1.rs d1_temp_usage_report (prints)"
     },
     {
       "name": "for_of_desugar",
-      "value": "for-of desugars in tsn-syntax to index loop (temp coll/idx locals); D0/D1/T0 all execute it (was dropped with unsupported-statement error)",
+      "value": "for-of desugars in kiln-syntax to index loop (temp coll/idx locals); D0/D1/T0 all execute it (was dropped with unsupported-statement error)",
       "unit": "bool",
-      "source": "crates/tsn-syntax/src/lib.rs ForOfStatement arm; tests d1_for_of_checked + wasm case"
+      "source": "crates/kiln-syntax/src/lib.rs ForOfStatement arm; tests d1_for_of_checked + wasm case"
     },
     {
       "name": "d1_for_of_checked",
       "value": "for-of over numeric arrays prints elements on RefVm/Cranelift/stencil/wasm (10/20/30)",
       "unit": "bool",
-      "source": "tests: d1_for_of_checked (tsn-lower-dyn), d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_for_of_checked (kiln-lower-dyn), d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "for_of_strings",
       "value": "for-of over strings iterates chars in D0/D1 on all backends (r/o/u/t/e)",
       "unit": "bool",
-      "source": "tests: d0-for-of-string (test262), d1_for_of_string (tsn-lower-dyn), wasm case (tsn-driver)"
+      "source": "tests: d0-for-of-string (test262), d1_for_of_string (kiln-lower-dyn), wasm case (kiln-driver)"
     },
     {
       "name": "do_while_desugar",
       "value": "do-while desugars to body+while (break/continue bodies stay explicit Err); Empty/Debugger statements are no-ops",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-do-while; crates/tsn-syntax/src/lib.rs DoWhileStatement arm"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-do-while; crates/kiln-syntax/src/lib.rs DoWhileStatement arm"
     },
     {
       "name": "desugar_audit_table",
       "value": "Remaining unsupported statements are all explicit ctx.err; for-in since Batch AU parses to ForIn (D0 desugar, TIR Err)",
       "unit": "bool",
-      "source": "audit 2026-12-12; test:for_in_parses_to_forin_stmt (tsn-syntax)"
+      "source": "audit 2026-12-12; test:for_in_parses_to_forin_stmt (kiln-syntax)"
     },
     {
       "name": "for_in_d0_desugar",
       "value": "for-in parses to StmtKind::ForIn; D0 desugars to index loop with IntToStr keys; D1 since Batch AV lowers via INT_TO_STR; sealed TIR explicit Err",
       "unit": "bool",
-      "source": "tests: tests::for_in_parses_to_forin_stmt (tsn-syntax), d0-for-in (test262), d1_for_in_keys (tsn-lower-dyn)"
+      "source": "tests: tests::for_in_parses_to_forin_stmt (kiln-syntax), d0-for-in (test262), d1_for_in_keys (kiln-lower-dyn)"
     },
     {
       "name": "int_to_str_op",
-      "value": "LIR op 78 INT_TO_STR + host tsn_int_to_str on RefVm/Cranelift/aarch64+x86 stencils/wasm (i64->decimal string ptr)",
+      "value": "LIR op 78 INT_TO_STR + host kiln_int_to_str on RefVm/Cranelift/aarch64+x86 stencils/wasm (i64->decimal string ptr)",
       "unit": "bool",
-      "source": "crates/tsn-lir/src/lib.rs op 78; crates/tsn-cg-clif/src/host.rs tsn_int_to_str; stencil.rs/stencil_x86.rs/wasm.rs arms"
+      "source": "crates/kiln-lir/src/lib.rs op 78; crates/kiln-cg-clif/src/host.rs kiln_int_to_str; stencil.rs/stencil_x86.rs/wasm.rs arms"
     },
     {
       "name": "d1_for_in_keys",
       "value": "D1 lowers for-in end-to-end (TO_INT_F+INT_TO_STR, Str kind); keys print 0/1 on RefVm/Cranelift/stencil/wasm vs D0",
       "unit": "bool",
-      "source": "tests: d1_for_in_keys (tsn-lower-dyn), for-in case in d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_for_in_keys (kiln-lower-dyn), for-in case in d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "switch_typed_case",
       "value": "typed switch differential case (numeric switch + default) agrees Node/T0/Cranelift (27 typed CASES)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs switch-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs switch-typed"
     },
     {
       "name": "labeled_jumps",
       "value": "StmtKind::Labeled/LabeledBreak/LabeledContinue; D0 named LoopCtx (loop pending labels + block contexts), shadowing, continue-to-nonloop Err; D1 inherits via bytecode; sealed TIR Err; jsemit round-trips",
       "unit": "bool",
-      "source": "tests: d1_labeled_jumps (tsn-lower-dyn), d0-labeled (test262); docs/labeled-break-continue.md"
+      "source": "tests: d1_labeled_jumps (kiln-lower-dyn), d0-labeled (test262); docs/labeled-break-continue.md"
     },
     {
       "name": "for_in_objects_d0",
       "value": "for-in over objects enumerates own keys in shape order in D0 (CollLen/ForInKey); string for-in keys are indices; D1 array/string for-in via INT_TO_STR unchanged; object for-in D1 Err",
       "unit": "bool",
-      "source": "tests: d0_for_in_object_d1_err (tsn-lower-dyn), d0-for-in-object (test262)"
+      "source": "tests: d0_for_in_object_d1_err (kiln-lower-dyn), d0-for-in-object (test262)"
     },
     {
       "name": "obj_computed_access",
       "value": "D0 o[k] with string key reads the named field (missing -> undefined), matching FieldGet",
       "unit": "bool",
-      "source": "test: d0_for_in_object_d1_err (tsn-lower-dyn)"
+      "source": "test: d0_for_in_object_d1_err (kiln-lower-dyn)"
     },
     {
       "name": "num_to_str_op",
-      "value": "LIR op 79 NUM_TO_STR + tsn_num_to_str host on all backends (mirrors Value::to_display Num arm); D0 String() builtin via ByteInst::ToString; D1 String(Num/ArrIdx) + mixed Str+Num concat",
+      "value": "LIR op 79 NUM_TO_STR + kiln_num_to_str host on all backends (mirrors Value::to_display Num arm); D0 String() builtin via ByteInst::ToString; D1 String(Num/ArrIdx) + mixed Str+Num concat",
       "unit": "bool",
-      "source": "tests: d1_num_to_str_and_mixed_concat (tsn-lower-dyn), d0-string-builtin (test262), wasm case (tsn-driver)"
+      "source": "tests: d1_num_to_str_and_mixed_concat (kiln-lower-dyn), d0-string-builtin (test262), wasm case (kiln-driver)"
     },
     {
       "name": "d0_num_str_concat_order_fix",
       "value": "pre-existing D0 bug fixed: Num+Str concat swapped operands (7+\"!\" printed \"!7\"); caught by Batch AW tests",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/lib.rs binop Add arm"
+      "source": "crates/kiln-lower-dyn/src/lib.rs binop Add arm"
     },
     {
       "name": "template_literals",
-      "value": "Template literals desugar in tsn-syntax to Str-concat chains (all 3 converter sites via convert_template); tagged templates explicit Err; D0/D1 execute, sealed tier Errs on Str+Num as before",
+      "value": "Template literals desugar in kiln-syntax to Str-concat chains (all 3 converter sites via convert_template); tagged templates explicit Err; D0/D1 execute, sealed tier Errs on Str+Num as before",
       "unit": "bool",
-      "source": "tests: d0-template-literal (test262), template section of d1_num_to_str_and_mixed_concat (tsn-lower-dyn), wasm case (tsn-driver)"
+      "source": "tests: d0-template-literal (test262), template section of d1_num_to_str_and_mixed_concat (kiln-lower-dyn), wasm case (kiln-driver)"
     },
     {
       "name": "bool_to_str_op",
-      "value": "LIR op 83 BOOL_TO_STR + tsn_bool_to_str host on all backends; D1 String(Bool) via TO_INT_F+BOOL_TO_STR, String(undefined) const, mixed concat Bool/Void sides",
+      "value": "LIR op 83 BOOL_TO_STR + kiln_bool_to_str host on all backends; D1 String(Bool) via TO_INT_F+BOOL_TO_STR, String(undefined) const, mixed concat Bool/Void sides",
       "unit": "bool",
-      "source": "tests: d1_num_to_str_and_mixed_concat (tsn-lower-dyn), wasm case (tsn-driver)"
+      "source": "tests: d1_num_to_str_and_mixed_concat (kiln-lower-dyn), wasm case (kiln-driver)"
     },
     {
       "name": "member_length",
       "value": "ByteInst::MemberLength: .length on Arr/Str is length, on Obj reads own length field (missing -> undefined); D1 lowers as ArrayLen for Arr/Str kinds",
       "unit": "bool",
-      "source": "tests: d0-obj-length (test262), d1_member_length (tsn-lower-dyn)"
+      "source": "tests: d0-obj-length (test262), d1_member_length (kiln-lower-dyn)"
     },
     {
       "name": "bool_to_str_opcode_note",
       "value": "BOOL_TO_STR initially assigned opcode 80 colliding with CALL (unreachable-pattern warnings + wasm mismatch caught it); renumbered to free slot 83",
       "unit": "bool",
-      "source": "crates/tsn-lir/src/lib.rs op consts"
+      "source": "crates/kiln-lir/src/lib.rs op consts"
     },
     {
       "name": "op_consts_unique",
       "value": "test asserts all 56 LIR opcode consts distinct (count-pinned list)",
       "unit": "bool",
-      "source": "test:crates/tsn-lir/src/lib.rs op_consts_are_unique"
+      "source": "test:crates/kiln-lir/src/lib.rs op_consts_are_unique"
     },
     {
       "name": "converter_delegation",
       "value": "convert_argument/convert_array_element delegate to convert_expr via oxc as_expression(); ternary/object/array/call/member/template args and elements now convert (were explicit Errs); dead duplicate convert_object removed",
       "unit": "bool",
-      "source": "crates/tsn-syntax/src/lib.rs; tests: d0-arg-forms (test262), d1_arg_forms_and_tagged (tsn-lower-dyn)"
+      "source": "crates/kiln-syntax/src/lib.rs; tests: d0-arg-forms (test262), d1_arg_forms_and_tagged (kiln-lower-dyn)"
     },
     {
       "name": "tagged_templates_d0",
-      "value": "tagged templates desugar to tag([cooked...], ...values) calls in tsn-syntax; D0 executes (a42b); strings.raw unsupported (cooked only); D1 explicit Err (params are Num kind)",
+      "value": "tagged templates desugar to tag([cooked...], ...values) calls in kiln-syntax; D0 executes (a42b); strings.raw unsupported (cooked only); D1 explicit Err (params are Num kind)",
       "unit": "bool",
-      "source": "tests: d0-tagged-template (test262), d1_arg_forms_and_tagged (tsn-lower-dyn)"
+      "source": "tests: d0-tagged-template (test262), d1_arg_forms_and_tagged (kiln-lower-dyn)"
     },
     {
       "name": "nested_fn_decl",
-      "value": "nested function declarations convert to VarDecl(FnExpr) in tsn-syntax; D0 executes incl closure capture; no hoisting (binding assigned at declaration point, recorded divergence); anonymous nested decl is parse Err",
+      "value": "nested function declarations convert to VarDecl(FnExpr) in kiln-syntax; D0 executes incl closure capture; no hoisting (binding assigned at declaration point, recorded divergence); anonymous nested decl is parse Err",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-fn-decl"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-nested-fn-decl"
     },
     {
       "name": "d1_param_kinds_nogo",
@@ -1219,7 +1219,7 @@
       "name": "fn_decl_hoisting",
       "value": "StmtKind::FnDecl with D0 block-entry hoisting (stmts() pre-pass emits closure+store); call-before-declaration verified vs Node; decl-point re-emit is harmless fallback for single-stmt contexts",
       "unit": "bool",
-      "source": "tests: d0-fn-hoist + d0-nested-fn-decl (test262), generator_async_are_explicit_errors (tsn-syntax)"
+      "source": "tests: d0-fn-hoist + d0-nested-fn-decl (test262), generator_async_are_explicit_errors (kiln-syntax)"
     },
     {
       "name": "fn_decl_recursion_limit",
@@ -1231,7 +1231,7 @@
       "name": "generator_async_errors",
       "value": "generator/async rejected explicitly at all four function conversion sites (top-level, nested decl, function expression, arrow async)",
       "unit": "bool",
-      "source": "test:tests::generator_async_are_explicit_errors (tsn-syntax)"
+      "source": "test:tests::generator_async_are_explicit_errors (kiln-syntax)"
     },
     {
       "name": "d1_closure_calls_nogo",
@@ -1243,55 +1243,55 @@
       "name": "nested_recursion",
       "value": "nested FnDecl self-recursion works in D0 via BindSelfCapture patching the hoisted closure's self capture slot (ClosureVal captures now Rc<RefCell<Vec>>; Rc cycle leak noted); mutual recursion between nested decls still captures Void for the later one (recorded)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-recursion"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-nested-recursion"
     },
     {
       "name": "await_yield_audit",
       "value": "await/yield expressions surface explicit errors (async-flag errors, oxc parse errors, or unsupported-expression) at all converter sites; pinned by test",
       "unit": "bool",
-      "source": "test:tests::await_yield_are_explicit_errors (tsn-syntax)"
+      "source": "test:tests::await_yield_are_explicit_errors (kiln-syntax)"
     },
     {
       "name": "sealed_fndecl_nogo",
       "value": "NO-GO recorded: sealed-tier FnDecl needs TIR function values (FnExpr is already an explicit sealed Err); promoting FnDecl alone would diverge tiers",
       "unit": "bool",
-      "source": "crates/tsn-lower/src/lib.rs FnExpr arm; STATUS Batch BB row 140"
+      "source": "crates/kiln-lower/src/lib.rs FnExpr arm; STATUS Batch BB row 140"
     },
     {
       "name": "nested_mutual_recursion",
       "value": "mutual recursion between nested FnDecls works in D0 via generalized BindCapture second pass after hoist stores (isEven/isOdd verified vs Node)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-mutual"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-nested-mutual"
     },
     {
       "name": "capture_snapshot_divergence",
       "value": "RESOLVED in Batch BD: captures are live cell bindings (was by-value snapshot pin in BC)",
       "unit": "bool",
-      "source": "test:d0_capture_live_bindings (tsn-lower-dyn)"
+      "source": "test:d0_capture_live_bindings (kiln-lower-dyn)"
     },
     {
       "name": "cell_captures_live",
       "value": "D0 captures are live bindings: captured locals boxed as Value::Cell cells (DynFn.cell_locals parallel flags, LoadCell captures, Load/StoreLocal unwrap/write-through); assignment-after-creation visible (1,2) and counter state persists across calls",
       "unit": "bool",
-      "source": "tests: d0_capture_live_bindings (tsn-lower-dyn), d0-counter-closure + d0-mutual-cross-block (test262)"
+      "source": "tests: d0_capture_live_bindings (kiln-lower-dyn), d0-counter-closure + d0-mutual-cross-block (test262)"
     },
     {
       "name": "d1_closure_err_pin",
       "value": "closure programs (nested FnDecl) are explicit D1 lowering Errs, pinned by test",
       "unit": "bool",
-      "source": "test:d1_closure_program_err (tsn-lower-dyn)"
+      "source": "test:d1_closure_program_err (kiln-lower-dyn)"
     },
     {
       "name": "loop_body_iteration_cells",
       "value": "loop-body-declared captured locals get a fresh cell per iteration (ByteInst::ReboxLocal emitted at While/For body entry); verified vs Node (0*100+10*10+20=120)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-loop-body-cells"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-loop-body-cells"
     },
     {
       "name": "scope_divergences_pinned",
       "value": "RESOLVED in Batch BG: block shadowing matches Node via converter scope-renaming (pin replaced by d0_block_shadow_resolved + test262 d0-block-shadow)",
       "unit": "bool",
-      "source": "test:d0_block_shadow_resolved (tsn-lower-dyn)"
+      "source": "test:d0_block_shadow_resolved (kiln-lower-dyn)"
     },
     {
       "name": "d1_cell_eval",
@@ -1309,7 +1309,7 @@
       "name": "nested_block_rebox",
       "value": "loop-body cell re-boxing collects declared names recursively through Block/If/TryCatch/Labeled (not nested loops/fns); verified vs Node case = 120",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-loop-nested-block-cells"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-loop-nested-block-cells"
     },
     {
       "name": "scope_renaming_defer",
@@ -1319,153 +1319,153 @@
     },
     {
       "name": "scope_renaming",
-      "value": "tsn-syntax converter scope stacks rename only shadowed bindings (x__s<N>); block shadowing now matches Node (inner 2, outer 1); non-shadow programs unaffected (identity)",
+      "value": "kiln-syntax converter scope stacks rename only shadowed bindings (x__s<N>); block shadowing now matches Node (inner 2, outer 1); non-shadow programs unaffected (identity)",
       "unit": "bool",
-      "source": "tests: d0-block-shadow (test262), d0_block_shadow_resolved (tsn-lower-dyn)"
+      "source": "tests: d0-block-shadow (test262), d0_block_shadow_resolved (kiln-lower-dyn)"
     },
     {
       "name": "while_shared_var_cells",
       "value": "closures capturing while-assigned outer vars stay shared (final value 333) matching Node \u2014 body re-boxing does not affect non-body-declared vars",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-while-shared-var"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-while-shared-var"
     },
     {
       "name": "forin_key_cells",
       "value": "for-in key captures are per-iteration (fresh cell per key) matching Node (\"ab\")",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-forin-key-cells"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-forin-key-cells"
     },
     {
       "name": "tdz_declare_order",
       "value": "VarDecl/For-init declare before initializer conversion: shadowed self-reference reads the fresh slot and numeric use Errs in D0 (Node: ReferenceError \u2014 same error class, different message)",
       "unit": "bool",
-      "source": "test:d0_tdz_order_pin (tsn-lower-dyn)"
+      "source": "test:d0_tdz_order_pin (kiln-lower-dyn)"
     },
     {
       "name": "param_shadow",
       "value": "parameter shadowing an outer local renames correctly end-to-end vs Node (inner(x)=x+1, outer x preserved: 43)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-param-shadow"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-param-shadow"
     },
     {
       "name": "scope_stack_no_leak",
       "value": "For/ForIn conversion arms single-exit via closure wrap (pop always runs); TryCatch pops before early return \u2014 no scope leaks on ? paths",
       "unit": "bool",
-      "source": "crates/tsn-syntax/src/lib.rs ForStatement/ForIn/TryStatement arms"
+      "source": "crates/kiln-syntax/src/lib.rs ForStatement/ForIn/TryStatement arms"
     },
     {
       "name": "d1_shadowed_vars",
       "value": "shadow-renamed locals (block + for-of loop var) execute identically on RefVm/Cranelift/stencil/wasm vs D0 (2,1,1,2,9)",
       "unit": "bool",
-      "source": "tests: d1_shadowed_vars (tsn-lower-dyn), wasm case (tsn-driver)"
+      "source": "tests: d1_shadowed_vars (kiln-lower-dyn), wasm case (kiln-driver)"
     },
     {
       "name": "catch_param_shadow",
       "value": "catch parameter shadowing an outer local matches Node (20 inner, 10 outer after)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-catch-shadow"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-catch-shadow"
     },
     {
       "name": "forof_loopvar_shadow",
       "value": "for-of loop variable shadowing an outer let matches Node (1,2 then outer restored)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-forof-shadow"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-forof-shadow"
     },
     {
       "name": "shadow_assign_postinc",
       "value": "assignment and ++ on shadowed locals write the inner binding only vs Node (12, outer 1; postinc 6, outer 1)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-shadow-assign"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-shadow-assign"
     },
     {
       "name": "nested_fn_name_shadow",
       "value": "nested FnDecl named as a top-level function shadows it (recursive calls use inner, outer restored after); required registering top-level fn names in module scope at convert_function",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-nested-fn-shadow"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-nested-fn-shadow"
     },
     {
       "name": "arrow_param_shadow",
       "value": "concise-arrow param shadowing an outer let matches Node (42 inner, 5 outer)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-arrow-param-shadow"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-arrow-param-shadow"
     },
     {
       "name": "shadow_callee",
       "value": "shadowed arrow-valued local called in shadow scope matches Node (40 inner, top-level g(1)=2 after)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-shadow-callee"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-shadow-callee"
     },
     {
       "name": "module_registration_audit",
       "value": "export {} lists are explicit parse errors (pinned); top-level VarDecls declare into module scope, functions register in convert_function, type names are separate namespace",
       "unit": "bool",
-      "source": "tests: export_list_is_explicit_error (tsn-syntax); audit 2026-12-12"
+      "source": "tests: export_list_is_explicit_error (kiln-syntax); audit 2026-12-12"
     },
     {
       "name": "sealed_block_shadow",
       "value": "typed block shadowing matches Node/T0/Cranelift (returns outer 1) via converter renaming feeding sealed env distinct keys (28 typed CASES)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs block-shadow-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs block-shadow-typed"
     },
     {
       "name": "sealed_shadow_assign",
       "value": "typed outer assignment inside block persists (5), inner shadow assignment does not leak (9 discarded) vs Node/T0/Cranelift (29 typed CASES)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs shadow-assign-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs shadow-assign-typed"
     },
     {
       "name": "rename_collision_safe",
       "value": "declare() skips generated suffixes already taken as original/unique names in any scope; user x__s0 coexists with renamed x vs Node (2,100,1,100)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-rename-collision"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-rename-collision"
     },
     {
       "name": "scope_leak_regression",
       "value": "failed For conversion pops its scope (closure-wrap single-exit); later uses resolve outer bindings \u2014 regression test pins AST ident",
       "unit": "bool",
-      "source": "test:tests::failed_for_does_not_leak_scope (tsn-syntax)"
+      "source": "test:tests::failed_for_does_not_leak_scope (kiln-syntax)"
     },
     {
       "name": "rename_collision_rev",
       "value": "declare() also renames when the literal name collides with an existing generated unique (user x__s0 declared after shadow-renamed x) \u2014 verified vs Node (2,3,1)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-rename-collision-rev"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-rename-collision-rev"
     },
     {
       "name": "shadow_capture_cells",
       "value": "shadowed captured var (renamed inner binding) is a live cell: reads 2, sees assignment 3, outer restored 1 vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-shadow-capture"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-shadow-capture"
     },
     {
       "name": "arguments_object_d0",
       "value": "RESOLVED closure-path extras in Batch BN (true argc threaded); extras beyond locals vec length still dropped (recorded)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-obj"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-arguments-obj"
     },
     {
       "name": "closure_arguments_extras",
       "value": "closure-call arguments includes extras beyond declared params (true argc threaded through exec_prepared) vs Node (length 3, arguments[2]=3)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-closure-arguments"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-closure-arguments"
     },
     {
       "name": "arguments_tier_pins",
       "value": "arguments is explicit Err in D1 (no kind) and sealed tier (env miss) \u2014 both pinned; D0-only feature",
       "unit": "bool",
-      "source": "tests: arguments_tier_pins (tsn-lower-dyn), arguments_sealed_err (test262)"
+      "source": "tests: arguments_tier_pins (kiln-lower-dyn), arguments_sealed_err (test262)"
     },
     {
       "name": "for_init_tdz",
       "value": "for-init shadowed self-reference Errs at D0 runtime (TDZ class, Node ReferenceError)",
       "unit": "bool",
-      "source": "test:arguments_tier_pins (tsn-lower-dyn)"
+      "source": "test:arguments_tier_pins (kiln-lower-dyn)"
     },
     {
       "name": "rest_params_d0",
       "value": "rest parameters in D0 (top-level, nested, arrow via shared fn_param_names): trailing argv materialized as array at frame setup (DynFn.rest_index); sealed tier explicit Err; jsemit round-trips ...rest",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-rest-params"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-rest-params"
     },
     {
       "name": "frame_layout_argv",
@@ -1477,115 +1477,115 @@
       "name": "arguments_unmapped",
       "value": "arguments is an unmapped snapshot (module/strict semantics): arguments[0]=99 does not write param a \u2014 matches Node .mjs",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-unmapped"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-arguments-unmapped"
     },
     {
       "name": "rest_capture_cells",
       "value": "rest parameter captured by nested closure is a live cell (xs[1]=20) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-rest-capture"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-rest-capture"
     },
     {
       "name": "d1_rest_err_pin",
       "value": "rest params are explicit D1 Errs (Num-kind params; Arr param kind recorded NO-GO consistent with Batch AZ param-kind analysis)",
       "unit": "bool",
-      "source": "test:d1_rest_param_err (tsn-lower-dyn)"
+      "source": "test:d1_rest_param_err (kiln-lower-dyn)"
     },
     {
       "name": "frame_layout_audit",
       "value": "all exec_prepared callers (exec + 3 closure sites) use argv-slice fills; no argv++captures layout assumptions remain (grep-clean)",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-lower-dyn/src/lib.rs"
+      "source": "audit 2026-12-12; crates/kiln-lower-dyn/src/lib.rs"
     },
     {
       "name": "static_spread_calls",
       "value": "spread of array literals in calls expands inline at conversion (all tiers via syntax tree); dynamic spreads are explicit parse errors (runtime variadic call deferred)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-call"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-spread-call"
     },
     {
       "name": "default_params_d0",
       "value": "default parameters in D0 via JumpIfUndefined prologue (explicit undefined triggers default; earlier params visible); sealed explicit Err; D1 Err pinned",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-default-params"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-default-params"
     },
     {
       "name": "arguments_callee_pin",
       "value": "arguments.callee Errs in D0 (FieldGet on array) matching strict TypeError class; pinned",
       "unit": "bool",
-      "source": "test:arguments_callee_errs (tsn-lower-dyn)"
+      "source": "test:arguments_callee_errs (kiln-lower-dyn)"
     },
     {
       "name": "dynamic_spread_calls",
       "value": "dynamic spread in plain calls via ByteInst::CallSpread/CallValueSpread (single spread per call; arrays and strings iterable); method/host/String calls with spread are explicit lowering errors",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-dynamic"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-spread-dynamic"
     },
     {
       "name": "array_literal_spread",
       "value": "spread in array literals: static expands inline, dynamic desugars to ArrayLit.concat chains (D0 ArrCall concat) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-spread"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-array-spread"
     },
     {
       "name": "default_later_param_pin",
       "value": "RESOLVED in Batch BS: later/self-param defaults emit TdzThrow on the default path",
       "unit": "bool",
-      "source": "test:d0_default_later_param_pin (tsn-lower-dyn)"
+      "source": "test:d0_default_later_param_pin (kiln-lower-dyn)"
     },
     {
       "name": "multi_spread_calls",
       "value": "multiple spreads per call via segment-counts encoding (CallSpread/CallValueSpread counts vectors) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-multi"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-spread-multi"
     },
     {
       "name": "console_log_spread",
       "value": "console.log spread via PrintSpread vs Node; other method/host spreads remain explicit lowering errors",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-multi"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-spread-multi"
     },
     {
       "name": "default_param_tdz",
       "value": "default referencing self/later param emits TdzThrow on the default path (Node ReferenceError class); resolved from BR pin",
       "unit": "bool",
-      "source": "test:d0_default_later_param_pin (tsn-lower-dyn)"
+      "source": "test:d0_default_later_param_pin (kiln-lower-dyn)"
     },
     {
       "name": "method_spreads",
       "value": "spread in method/host calls (ArrCall/StrCall/Intrinsic/HostIo spread variants) vs Node; JS push made variadic; object-method fallback shared via invoke_obj_method macro",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-method-spreads"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-method-spreads"
     },
     {
       "name": "iterator_spread_nogo",
       "value": "spread of non-array/string iterables (plain objects, generators) is Err in D0 \u2014 no Symbol.iterator surface; pinned",
       "unit": "bool",
-      "source": "test:spread_non_iterable_errs (tsn-lower-dyn)"
+      "source": "test:spread_non_iterable_errs (kiln-lower-dyn)"
     },
     {
       "name": "default_eval_order",
       "value": "defaults evaluate in order at frame entry (side-effect g() once, later default reads earlier param; captured cells visible) vs Node; defaults free vars join capture computation (fn_free_vars)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-default-order"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-default-order"
     },
     {
       "name": "shared_globals",
       "value": "top-level VarDecl/FnDecl names are shared globals in DynVm (LoadGlobal/StoreGlobal; frame-declared names shadow); functions/defaults read+write them live vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-globals-shared"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-globals-shared"
     },
     {
       "name": "spread_eval_order",
       "value": "spread argument evaluation is left-to-right incl. the iterable expression vs Node (t(1), t(2), t(3) log order)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-order"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-spread-order"
     },
     {
       "name": "object_method_spread",
       "value": "spread into object-method closure calls via macro dispatch with expanded argv vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-object-method-spread"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-object-method-spread"
     },
     {
       "name": "global_closure_live",
@@ -1597,61 +1597,61 @@
       "name": "global_tdz",
       "value": "let-globals are TDZ until their declaration runs (Value::Tdz sentinel; LoadGlobal Errs ReferenceError-class; capture loads degrade to Void)",
       "unit": "bool",
-      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (kiln-lower-dyn)"
     },
     {
       "name": "sloppy_assign_pin",
       "value": "RESOLVED in Batch BW: undeclared assignment is a lowering error (strict)",
       "unit": "bool",
-      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (kiln-lower-dyn)"
     },
     {
       "name": "strict_undeclared_assign",
       "value": "assignment/PostInc to undeclared names is a D0 lowering error (strict-module ReferenceError class); resolved from BV pin",
       "unit": "bool",
-      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (kiln-lower-dyn)"
     },
     {
       "name": "local_tdz_slots",
       "value": "frame locals start as Tdz (exec/resize/ReboxLocal); LoadLocal of a non-param TDZ slot Errs (params exempt so missing args still read undefined and defaults trigger)",
       "unit": "bool",
-      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (kiln-lower-dyn)"
     },
     {
       "name": "arguments_props_pin",
       "value": "arguments.foo Errs (FieldGet on array); arguments.length/indexing remain the supported surface",
       "unit": "bool",
-      "source": "test:global_tdz_and_strict_pins (tsn-lower-dyn)"
+      "source": "test:global_tdz_and_strict_pins (kiln-lower-dyn)"
     },
     {
       "name": "closure_tdz_reads",
       "value": "closure called before captured let's declaration Errs (cell contents Tdz through LoadLocal unwrap) \u2014 Node ReferenceError class",
       "unit": "bool",
-      "source": "test:tdz_through_closure_and_d1_pin (tsn-lower-dyn)"
+      "source": "test:tdz_through_closure_and_d1_pin (kiln-lower-dyn)"
     },
     {
       "name": "d1_tdz_divergence",
       "value": "PINNED DIVERGENCE: D1 has no TDZ tracking (pre-decl read yields 0.0 slot) vs Node/D0 ReferenceError",
       "unit": "bool",
-      "source": "test:tdz_through_closure_and_d1_pin (tsn-lower-dyn)"
+      "source": "test:tdz_through_closure_and_d1_pin (kiln-lower-dyn)"
     },
     {
       "name": "spread_arguments",
       "value": "spread of the arguments object iterates its elements vs Node (g(...arguments)=7)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-spread-arguments"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-spread-arguments"
     },
     {
       "name": "tdz_writes",
       "value": "assignment to a TDZ slot Errs (StoreLocal checks current contents; declaration stores via StoreLocalDecl exempt) vs Node ReferenceError class",
       "unit": "bool",
-      "source": "test:tdz_write_errs (tsn-lower-dyn)"
+      "source": "test:tdz_write_errs (kiln-lower-dyn)"
     },
     {
       "name": "reference_equality",
       "value": "strict equality uses reference identity for Arr/Obj/ObjRt/Fn/Cell (arguments===arguments true, distinct literals false) vs Node; indexOf shares the semantics",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-reference-identity"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-reference-identity"
     },
     {
       "name": "d1_tdz_nogo",
@@ -1663,67 +1663,67 @@
       "name": "sealed_object_identity",
       "value": "sealed Obj === Obj via new TIR Op::PtrEq (T0 heap/rref identity, LIR CMP_I); mixed Obj/non-Obj folds to const false; 30 typed CASES vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs object-identity-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs object-identity-typed"
     },
     {
       "name": "tdz_write_closure",
       "value": "closure assigning a captured let before its declaration Errs (cell contents Tdz through StoreLocal check) vs Node ReferenceError class",
       "unit": "bool",
-      "source": "test:tdz_write_via_closure_errs (tsn-lower-dyn)"
+      "source": "test:tdz_write_via_closure_errs (kiln-lower-dyn)"
     },
     {
       "name": "nan_negzero_eq",
       "value": "NaN !== NaN, indexOf(NaN) = -1, +0 === -0, indexOf(-0) finds +0 slot vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-nan-negzero-eq"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-nan-negzero-eq"
     },
     {
       "name": "sealed_array_identity",
       "value": "sealed Arr identity via PtrEq (T0 Arr ptr_eq arm added; Clif CMP_I) vs Node (31 typed CASES)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs array-identity-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs array-identity-typed"
     },
     {
       "name": "function_identity_d0",
       "value": "closure identity by Rc ptr_eq in D0 (same creation true, distinct creations false) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-function-identity"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-function-identity"
     },
     {
       "name": "boxed_string_pin",
       "value": "new String(...) converts as generic NewExpression (Batch CB); runtime Errs in D0 (String is not a user constructor) \u2014 pin updated",
       "unit": "bool",
-      "source": "tests: tests::new_string_boxed_unsupported (tsn-syntax, conversion ok), new_string_runtime_errs (tsn-lower-dyn)"
+      "source": "tests: tests::new_string_boxed_unsupported (kiln-syntax, conversion ok), new_string_runtime_errs (kiln-lower-dyn)"
     },
     {
       "name": "user_constructors_d0",
       "value": "new Foo(...) in D0: ThisExpression -> this slot (template this_offset), NewCallValue builds empty-shape obj, return-override for object results; sealed explicit Err",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-constructor-new"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-constructor-new"
     },
     {
       "name": "d1_array_identity",
       "value": "D1 Arr===Arr via CMP_I pointer compare (true/false) on RefVm+Cranelift",
       "unit": "bool",
-      "source": "test:d1_array_identity (tsn-lower-dyn)"
+      "source": "test:d1_array_identity (kiln-lower-dyn)"
     },
     {
       "name": "array_includes_svz",
       "value": "Array.prototype.includes with SameValueZero (NaN found) in D0; indexOf stays strict; string includes routed via ArrCall Str delegate",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-includes"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-array-includes"
     },
     {
       "name": "constructor_override",
       "value": "new return-override: object results win, primitive results yield the new object vs Node; arrow templates Err (non_constructible)",
       "unit": "bool",
-      "source": "tests: d0-constructor-override (test262), arrow_new_errs (tsn-lower-dyn)"
+      "source": "tests: d0-constructor-override (test262), arrow_new_errs (kiln-lower-dyn)"
     },
     {
       "name": "arrow_this_capture",
       "value": "arrow functions capture lexical this (no own this slot; this joins captures) vs Node (Counter inc x2 = 2)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-arrow-this-capture"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-arrow-this-capture"
     },
     {
       "name": "prototype_nogo",
@@ -1735,143 +1735,143 @@
       "name": "method_this_binding",
       "value": "method calls pass the receiver as this (CallValueThis/CallValueThisSpread with Dup+FieldGet; obj-method macro this-aware); detached calls Err on this-deref",
       "unit": "bool",
-      "source": "tests: d0-method-this (test262), detached_method_this_errs (tsn-lower-dyn)"
+      "source": "tests: d0-method-this (test262), detached_method_this_errs (kiln-lower-dyn)"
     },
     {
       "name": "ctor_this_reads",
       "value": "this reads in constructors (undefined-check false, field stores) match Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-ctor-this-reads"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-ctor-this-reads"
     },
     {
       "name": "instanceof_unsupported",
       "value": "instanceof/in are explicit unsupported-binary-operator parse errors (was a silent drop via binop_kind ? \u2014 fixed at both converter sites); pinned",
       "unit": "bool",
-      "source": "test:tests::instanceof_unsupported (tsn-syntax)"
+      "source": "test:tests::instanceof_unsupported (kiln-syntax)"
     },
     {
       "name": "silent_drop_audit",
       "value": "converter silent-drop sweep: for-init missing initializer + bad pattern now explicit errors; remaining ? sites propagate recorded sub-errors or parser-guaranteed non-empty declarators",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-syntax/src/lib.rs ForStatement arm"
+      "source": "audit 2026-12-12; crates/kiln-syntax/src/lib.rs ForStatement arm"
     },
     {
       "name": "d1_method_this_pin",
       "value": "method this-binding is D0-only: D1 lowering of method-call programs Errs (CallValueThis unsupported), pinned",
       "unit": "bool",
-      "source": "test:d1_method_this_err (tsn-lower-dyn)"
+      "source": "test:d1_method_this_err (kiln-lower-dyn)"
     },
     {
       "name": "array_string_field_reads",
       "value": "missing-property reads on arrays/strings yield undefined in D0 (FieldGet) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-field-reads"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-array-field-reads"
     },
     {
       "name": "fieldset_array_pin",
       "value": "RESOLVED in Batch CG: ArrVal props storage (named writes/reads vs Node); length assignment remains Err",
       "unit": "bool",
-      "source": "test:array_props_and_str_index_pins (tsn-lower-dyn)"
+      "source": "test:array_props_and_str_index_pins (kiln-lower-dyn)"
     },
     {
       "name": "string_index_assign_pin",
       "value": "string index assignment Errs in D0 (ArraySet on Str) matching strict-module TypeError class",
       "unit": "bool",
-      "source": "test:array_props_and_str_index_pins (tsn-lower-dyn)"
+      "source": "test:array_props_and_str_index_pins (kiln-lower-dyn)"
     },
     {
       "name": "converter_silent_audit2",
       "value": "audit phase 2: every return-None in converter now has ctx.err within 6 lines except binop_kind helper (callers record); for-init-no-initializer regression pinned",
       "unit": "bool",
-      "source": "tests: for_init_without_initializer_errs (tsn-syntax); audit 2026-12-12"
+      "source": "tests: for_init_without_initializer_errs (kiln-syntax); audit 2026-12-12"
     },
     {
       "name": "array_named_props",
       "value": "arrays carry named props (ArrVal{elems,props}): a.foo writes, dot/computed reads, length unaffected, GC gathers props; verified vs Node",
       "unit": "bool",
-      "source": "tests: d0-array-props (test262), array_props_and_str_index_pins (tsn-lower-dyn)"
+      "source": "tests: d0-array-props (test262), array_props_and_str_index_pins (kiln-lower-dyn)"
     },
     {
       "name": "lowering_error_audit",
       "value": "all lower_dyn errors.push sites funnel to lower_dyn Err (errors.is_empty gate) \u2014 no silent ConstVoid degradations reach execution; JSON.stringify entirely unsupported (no member handling) Errs at runtime",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-lower-dyn/src/lib.rs lower_dyn return"
+      "source": "audit 2026-12-12; crates/kiln-lower-dyn/src/lib.rs lower_dyn return"
     },
     {
       "name": "json_stringify_d0",
       "value": "JSON.stringify in D0 (objects/arrays nested, string escaping, undefined omitted/null rules, top-level undefined -> undefined) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-json-stringify"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-json-stringify"
     },
     {
       "name": "array_length_assign",
       "value": "array length assignment resizes (truncate/extend-undefined, RangeError on invalid) via FieldSet and computed a[length] vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-array-length-assign"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-array-length-assign"
     },
     {
       "name": "arguments_props",
       "value": "arguments.foo round-trips through ArrVal props vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-arguments-props"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-arguments-props"
     },
     {
       "name": "json_parse_d0",
       "value": "JSON.parse in D0 via ByteInst::JsonParse (dyn shape registration; HashMap key order nondeterminism recorded); null literal converts to ConstVoid",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-json-parse"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-json-parse"
     },
     {
       "name": "stringify_cycles",
       "value": "cyclic stringify Errs via depth guard (TypeError class) instead of unbounded recursion; pinned",
       "unit": "bool",
-      "source": "test:stringify_cycle_errs (tsn-lower-dyn)"
+      "source": "test:stringify_cycle_errs (kiln-lower-dyn)"
     },
     {
       "name": "length_compound_postinc",
       "value": "a.length += n resizes vs Node; member PostInc (a.length++) is explicit unsupported-update-target error (pinned) SUPERSEDED Batch CJ: member PostInc now implemented (member_postinc_converts)",
       "unit": "bool",
-      "source": "tests: d0-length-compound (test262), member_postinc_converts (tsn-syntax)"
+      "source": "tests: d0-length-compound (test262), member_postinc_converts (kiln-syntax)"
     },
     {
       "name": "member_postinc",
       "value": "member PostInc (field/computed/length) in D0 via FieldSetKeep/ArraySetKeep stack ops vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-member-postinc"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-member-postinc"
     },
     {
       "name": "json_stringify_indent",
       "value": "JSON.stringify space argument (number capped 10 / string first-10, literal only; replacer null/undefined only) pretty-prints vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-stringify-indent"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-stringify-indent"
     },
     {
       "name": "json_parse_syntaxerr",
       "value": "malformed JSON.parse input Errs with SyntaxError-class message in D0",
       "unit": "bool",
-      "source": "test:json_parse_error_class (tsn-lower-dyn)"
+      "source": "test:json_parse_error_class (kiln-lower-dyn)"
     },
     {
       "name": "prefix_incdec",
       "value": "prefix/postfix ++ and -- for locals, globals, fields, computed and length (IncDec/IncDecMember delta+prefix; FieldSetDup/ArraySetDup) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-incdec-forms"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-incdec-forms"
     },
     {
       "name": "stringify_replacer",
       "value": "JSON.stringify replacer: function replacer invoked per key with holder semantics (root key empty string), array whitelist filters object keys vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-stringify-replacer"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-stringify-replacer"
     },
     {
       "name": "compound_assign_ops",
       "value": "compound assignments **= <<= >>= >>>= &= |= ^= via BinOpKind mapping; logical &&=/||=/??= desugar to conditional assigns (member targets double-eval recorded)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-compound-ops + d0-logical-assign"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-compound-ops + d0-logical-assign"
     },
     {
       "name": "pow_vertical",
-      "value": "** operator end-to-end: BinOpKind::Pow, TIR BinOp::Pow, LIR POW_F (84) on RefVm/Clif/stencils/wasm via tsn_pow_f host",
+      "value": "** operator end-to-end: BinOpKind::Pow, TIR BinOp::Pow, LIR POW_F (84) on RefVm/Clif/stencils/wasm via kiln_pow_f host",
       "unit": "bool",
       "source": "tests: d0-compound-ops (test262); opcode guard updated (57 consts)"
     },
@@ -1879,37 +1879,37 @@
       "name": "replacer_shared_state",
       "value": "stringify replacer runs on the same DynVm (globals/output shared; depth-guarded) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-replacer-state"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-replacer-state"
     },
     {
       "name": "compound_single_eval",
       "value": "member/index compound and logical assignments evaluate obj/index once via __tmp locals (side-effect count verified vs Node)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-compound-single-eval"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-compound-single-eval"
     },
     {
       "name": "delete_operator_d0",
       "value": "delete operator in D0 (field removal with shape transition, array holes, props removal, length TypeError) vs Node; sealed explicit Err",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-delete-op"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-delete-op"
     },
     {
       "name": "stencil_shifts",
       "value": "SHL_I/SHR_I/USHR_I implemented on aarch64 (LSLV/ASRV/LSRV) and x86_64 (shl/shr/sar by cl) stencils \u2014 previously unsupported ops",
       "unit": "bool",
-      "source": "test:d1_compound_and_pow stencil phase (tsn-lower-dyn); x86_64-windows-gnu cross-check"
+      "source": "test:d1_compound_and_pow stencil phase (kiln-lower-dyn); x86_64-windows-gnu cross-check"
     },
     {
       "name": "d1_delete_pin",
       "value": "delete is explicit D1 lowering Err (D0-only op), pinned",
       "unit": "bool",
-      "source": "test:d1_delete_err_and_shift_mask (tsn-lower-dyn)"
+      "source": "test:d1_delete_err_and_shift_mask (kiln-lower-dyn)"
     },
     {
       "name": "global_compound_assign",
       "value": "compound assignment to globals reads/writes shared global slots vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-global-compound"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-global-compound"
     },
     {
       "name": "shift_mask_js",
@@ -1921,19 +1921,19 @@
       "name": "bitwise_coercion",
       "value": "JS ToInt32 coercion for bitwise/shift ops in D0 (strings parsed JS-style, arrays via comma-join, bool/null/undefined -> 0/1, wrapping mod 2^32) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-bitwise-coerce"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-bitwise-coerce"
     },
     {
       "name": "assign_expressions",
       "value": "assignment expressions (plain, compound, &&=/||=/??=) as values in D0 via Expr::AssignVal; member targets double-evaluate in logical forms (recorded); sealed explicit Err",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-assign-expr"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-assign-expr"
     },
     {
       "name": "logical_assign_single_eval",
       "value": "logical assignment expressions (&&=/||=/??=) evaluate targets once (temps for member/index; Swap cleanup for falsy member paths) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-logical-assign-expr"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-logical-assign-expr"
     },
     {
       "name": "typeof_operator",
@@ -1951,7 +1951,7 @@
       "name": "d1_null_kind",
       "value": "D1 ConstNull kind (prints null, typeof folds object); null==undefined numeric conflation in D1 recorded",
       "unit": "bool",
-      "source": "test:d1_null_and_logical_pins (tsn-lower-dyn)"
+      "source": "test:d1_null_and_logical_pins (kiln-lower-dyn)"
     },
     {
       "name": "sealed_null_pin",
@@ -1963,31 +1963,31 @@
       "name": "d1_logical_assign",
       "value": "Ident logical assign works in D1 via generic jumps; nullish expression form Errs (JumpIfNullish unsupported) \u2014 pinned",
       "unit": "bool",
-      "source": "test:d1_null_and_logical_pins (tsn-lower-dyn)"
+      "source": "test:d1_null_and_logical_pins (kiln-lower-dyn)"
     },
     {
       "name": "tir_null_type",
       "value": "TIR Null type + ConstNull op through interp/LIR (Ptr 0); sealed null literal, Eq folds, typeof folds object; JSON decode null fields -> Null",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs null-typed (33 typed CASES)"
+      "source": "test:crates/kiln-driver/tests/test262.rs null-typed (33 typed CASES)"
     },
     {
       "name": "d1_jumpifnullish",
       "value": "D1 JumpIfNullish lowering (Void/Null unconditional jump, others fallthrough, ArrIdx Err) \u2014 nullish logical assign now works in D1",
       "unit": "bool",
-      "source": "test:d1_null_and_logical_pins (tsn-lower-dyn, updated to success path where applicable)"
+      "source": "test:d1_null_and_logical_pins (kiln-lower-dyn, updated to success path where applicable)"
     },
     {
       "name": "d1_null_eq_folds",
       "value": "D1 null/void equality folds by kind (null===null, void===void, cross false) on RefVm+Cranelift",
       "unit": "bool",
-      "source": "test:d1_null_eq_folds (tsn-lower-dyn)"
+      "source": "test:d1_null_eq_folds (kiln-lower-dyn)"
     },
     {
       "name": "typeof_captured_null",
       "value": "typeof captured null local is object (Cell contents Null arm) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-typeof-captured-null"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-typeof-captured-null"
     },
     {
       "name": "sealed_union_null_nogo",
@@ -1999,7 +1999,7 @@
       "name": "d1_typeof_arridx",
       "value": "D1 typeof on checked gets via LIR TYPEOF_ARRIDX (op 85, flag+elem-kind host) on RefVm/Cranelift/stencil/wasm vs Node",
       "unit": "bool",
-      "source": "tests: d1_typeof_arridx (tsn-lower-dyn), wasm case (tsn-driver)"
+      "source": "tests: d1_typeof_arridx (kiln-lower-dyn), wasm case (kiln-driver)"
     },
     {
       "name": "sealed_union_tagging_nogo",
@@ -2011,31 +2011,31 @@
       "name": "sealed_json_null_missing",
       "value": "sealed JSON decode distinguishes present null (Null-typed field -> Null) from missing field (Void/undefined)",
       "unit": "bool",
-      "source": "test:decode_null_vs_missing (tsn-interp)"
+      "source": "test:decode_null_vs_missing (kiln-interp)"
     },
     {
       "name": "d1_phibool_typeof_pin",
       "value": "typeof on PhiBool (merged && result) stays explicit D1 Err \u2014 runtime type depends on branch taken; pinned",
       "unit": "bool",
-      "source": "test:d1_typeof_arridx (tsn-lower-dyn)"
+      "source": "test:d1_typeof_arridx (kiln-lower-dyn)"
     },
     {
       "name": "object_is_d0",
       "value": "Object.is SameValue in D0 (NaN equal, +0/-0 distinct, else strict-eq incl. reference identity) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs d0-object-is"
+      "source": "test:crates/kiln-driver/tests/test262.rs d0-object-is"
     },
     {
       "name": "sealed_union_typeof_fold",
       "value": "sealed typeof folds homogeneous Obj/Arr/Null unions to object; Named null/undefined resolve to Ty::Null/Ty::Void (34 typed CASES)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs typeof-union-obj-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs typeof-union-obj-typed"
     },
     {
       "name": "d1_object_is",
       "value": "D1 Object.is SameValue by kind pairs (numeric NaN/sign logic, StrEq, Arr CMP_I, Null/Void folds, cross-category false) on RefVm+Cranelift",
       "unit": "bool",
-      "source": "test:d1_object_is (tsn-lower-dyn)"
+      "source": "test:d1_object_is (kiln-lower-dyn)"
     },
     {
       "name": "sealed_mixed_union_pins",
@@ -2047,7 +2047,7 @@
       "name": "sealed_object_is",
       "value": "sealed Object.is via TIR Op::ObjectIsNum (numeric SameValue in T0 + LIR sequence; Str/Bool/Obj/Arr/Null/Void by kind) vs Node (35 typed CASES)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs object-is-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs object-is-typed"
     },
     {
       "name": "union_tagging_sketch",
@@ -2059,7 +2059,7 @@
       "name": "d1_object_is_arridx",
       "value": "D1 Object.is on checked gets: materialize + OOB flag select (undefined, not NaN) matches D0/Node",
       "unit": "bool",
-      "source": "test:d1_object_is_arridx (tsn-lower-dyn)"
+      "source": "test:d1_object_is_arridx (kiln-lower-dyn)"
     },
     {
       "name": "sealed_union_tagfree_nogo",
@@ -2077,13 +2077,13 @@
       "name": "d1_object_is_str_arridx",
       "value": "D1 Object.is on string checked gets (STR_EQ guarded by get flag) vs Node",
       "unit": "bool",
-      "source": "test:d1_object_is_str_arridx (tsn-lower-dyn)"
+      "source": "test:d1_object_is_str_arridx (kiln-lower-dyn)"
     },
     {
       "name": "sealed_union_null_eq",
       "value": "sealed homogeneous Obj/Arr/Null union vs null compares via PtrEq (runtime Ptr 0 discriminant); T0 Null arm restored",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs union-null-eq-typed (35 typed CASES... 38 after additions)"
+      "source": "test:crates/kiln-driver/tests/test262.rs union-null-eq-typed (35 typed CASES... 38 after additions)"
     },
     {
       "name": "phibool_typeof_nogo2",
@@ -2095,7 +2095,7 @@
       "name": "d1_object_is_null_arridx",
       "value": "D1 Object.is between checked gets and null folds false (undefined/num never SameValue null) matching D0/Node",
       "unit": "bool",
-      "source": "test:d1_object_is_null_arridx (tsn-lower-dyn)"
+      "source": "test:d1_object_is_null_arridx (kiln-lower-dyn)"
     },
     {
       "name": "sealed_scalar_union_eq_err",
@@ -2113,7 +2113,7 @@
       "name": "union_degen_dedup",
       "value": "resolve_ty dedups homogeneous unions (number|number collapses); sealed typeof folds all-Num/all-Str/all-Bool unions",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs typeof-degen-union-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs typeof-degen-union-typed"
     },
     {
       "name": "scalar_union_typeof_pin",
@@ -2131,7 +2131,7 @@
       "name": "phibool_typeof_flags",
       "value": "D1 typeof PhiBool via flag provenance (Bool preds snapshot flag=2, ArrIdx flag 0/1): boolean/number/undefined select via TYPEOF_ARRIDX host semantics vs Node",
       "unit": "bool",
-      "source": "test:d1_typeof_arridx PhiBool section (tsn-lower-dyn)"
+      "source": "test:d1_typeof_arridx PhiBool section (kiln-lower-dyn)"
     },
     {
       "name": "union_dedup_scalar_folds",
@@ -2143,13 +2143,13 @@
       "name": "phibool_typeof_wasm",
       "value": "PhiBool typeof executes on wasm via TYPEOF_ARRIDX flag provenance (boolean/undefined) vs Node values",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/differential.rs d1_executes_on_wasm"
+      "source": "test:crates/kiln-driver/tests/differential.rs d1_executes_on_wasm"
     },
     {
       "name": "sealed_union_eq_merged",
       "value": "sealed === on merged object unions via PtrEq (same ref true, distinct false) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs union-eq-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs union-eq-typed"
     },
     {
       "name": "scalar_union_tagging_nogo",
@@ -2161,37 +2161,37 @@
       "name": "phibool_typeof_stencil",
       "value": "PhiBool typeof verified on stencil backend (TYPEOF_ARRIDX flag provenance through stencil host call)",
       "unit": "bool",
-      "source": "test:d1_typeof_arridx stencil phase (tsn-lower-dyn)"
+      "source": "test:d1_typeof_arridx stencil phase (kiln-lower-dyn)"
     },
     {
       "name": "string_union_eq_typed",
       "value": "degenerate string union dedups to Str; sealed === works (37+ typed CASES vs Node)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs string-union-eq-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs string-union-eq-typed"
     },
     {
       "name": "d1_object_is_phibool",
       "value": "D1 Object.is on PhiBool operands via flag-mask selects (boolean/numeric/undefined domains) vs Node",
       "unit": "bool",
-      "source": "test:d1_object_is_phibool (tsn-lower-dyn)"
+      "source": "test:d1_object_is_phibool (kiln-lower-dyn)"
     },
     {
       "name": "print_phibool_op",
       "value": "LIR PRINT_PHIBOOL (86) prints merged && results by flag provenance on RefVm/Cranelift/stencils/wasm; D1 && merges now printable",
       "unit": "bool",
-      "source": "tests: d1_num_and_bool_merge (tsn-lower-dyn), d0-logical-assign-expr-adjacent prints via test262"
+      "source": "tests: d1_num_and_bool_merge (kiln-lower-dyn), d0-logical-assign-expr-adjacent prints via test262"
     },
     {
       "name": "d1_object_is_phibool_stencil_wasm",
       "value": "Object.is on PhiBool operands verified on stencil (D1 test phase) and wasm (driver harness case)",
       "unit": "bool",
-      "source": "tests: d1_object_is_phibool stencil phase, d1_executes_on_wasm (tsn-driver)"
+      "source": "tests: d1_object_is_phibool stencil phase, d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "stencil_not_i",
       "value": "NOT_I implemented on aarch64 (movn+eor) and x86_64 (not rax) stencils \u2014 was an unsupported-op gap found by audit",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil.rs + stencil_x86.rs"
+      "source": "audit 2026-12-12; crates/kiln-cg-patch/src/stencil.rs + stencil_x86.rs"
     },
     {
       "name": "opcode_audit",
@@ -2203,43 +2203,43 @@
       "name": "sealed_and_bool_case",
       "value": "sealed && of comparisons via ternary desugar verified (bool-typed CASE vs Node)",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs sealed-and-bool-typed"
+      "source": "test:crates/kiln-driver/tests/test262.rs sealed-and-bool-typed"
     },
     {
       "name": "stencil_json",
-      "value": "JSON_PARSE/JSON_DECODE_INTO execute on aarch64 stencil (f=3,g=30,h=12) with x86_64 mirror test; shared register_json_registry extracted to tsn-cg-clif",
+      "value": "JSON_PARSE/JSON_DECODE_INTO execute on aarch64 stencil (f=3,g=30,h=12) with x86_64 mirror test; shared register_json_registry extracted to kiln-cg-clif",
       "unit": "bool",
-      "source": "test:json_stencil (tsn-cg-patch), json_exec_x86 (cfg x86_64)"
+      "source": "test:json_stencil (kiln-cg-patch), json_exec_x86 (cfg x86_64)"
     },
     {
       "name": "stencil_guard",
-      "value": "GUARD (aux 1/3 Ptr) implemented on both stencils via tsn_guard_check; x86 size entry added (was missing despite emit)",
+      "value": "GUARD (aux 1/3 Ptr) implemented on both stencils via kiln_guard_check; x86 size entry added (was missing despite emit)",
       "unit": "bool",
-      "source": "crates/tsn-cg-patch/src/stencil_x86.rs inst_bytes GUARD arm"
+      "source": "crates/kiln-cg-patch/src/stencil_x86.rs inst_bytes GUARD arm"
     },
     {
       "name": "opt_nop_elimination",
-      "value": "tsn-opt drops NOP placeholders post-run (dst slots zero-init exactly as NOP execution)",
+      "value": "kiln-opt drops NOP placeholders post-run (dst slots zero-init exactly as NOP execution)",
       "unit": "bool",
-      "source": "crates/tsn-opt/src/lib.rs optimize_module retain"
+      "source": "crates/kiln-opt/src/lib.rs optimize_module retain"
     },
     {
       "name": "json_registry_merge",
       "value": "JSON shape registry merges per-shape across compiles (stencil multi-module processes); shape hosts pad short entries defensively (no OOB reads)",
       "unit": "bool",
-      "source": "crates/tsn-cg-clif/src/json_registry.rs extend, shape_names_types"
+      "source": "crates/kiln-cg-clif/src/json_registry.rs extend, shape_names_types"
     },
     {
       "name": "stencil_guard_exec",
-      "value": "Sealed `as` cast aux-3 GUARD executes on aarch64 stencil (f()=7) via tsn_guard_check; GUARD presence asserted in LIR",
+      "value": "Sealed `as` cast aux-3 GUARD executes on aarch64 stencil (f()=7) via kiln_guard_check; GUARD presence asserted in LIR",
       "unit": "bool",
-      "source": "test:guard_stencil (tsn-cg-patch)"
+      "source": "test:guard_stencil (kiln-cg-patch)"
     },
     {
       "name": "patch_tier_json_driver",
       "value": "CLI --tier patch executes sealed JSON program end-to-end (3/30/12) via subprocess",
       "unit": "bool",
-      "source": "test:patch_tier_json_executes (tsn-driver differential)"
+      "source": "test:patch_tier_json_executes (kiln-driver differential)"
     },
     {
       "name": "json_registry_hash_keys_nogo",
@@ -2249,33 +2249,33 @@
     },
     {
       "name": "stencil_guard_string",
-      "value": "Sealed string cast aux-1 GUARD executes on aarch64 stencil (returns 1 through tsn_guard_check + STR_EQ)",
+      "value": "Sealed string cast aux-1 GUARD executes on aarch64 stencil (returns 1 through kiln_guard_check + STR_EQ)",
       "unit": "bool",
-      "source": "test:guard_string_stencil (tsn-cg-patch)"
+      "source": "test:guard_string_stencil (kiln-cg-patch)"
     },
     {
       "name": "patch_tier_opt_json",
       "value": "CLI --tier patch --opt executes sealed JSON program identically (aegraph + NOP elimination feeding stencil)",
       "unit": "bool",
-      "source": "test:patch_tier_json_executes --opt phase (tsn-driver differential)"
+      "source": "test:patch_tier_json_executes --opt phase (kiln-driver differential)"
     },
     {
       "name": "x86_guard_mirror",
       "value": "x86_64 GUARD aux-3+aux-1 mirror execution test added (cfg x86_64; executes on x86 CI, cross-check type-checks on arm host)",
       "unit": "bool",
-      "source": "test:guard_exec_x86 (tsn-cg-patch stencil_x86)"
+      "source": "test:guard_exec_x86 (kiln-cg-patch stencil_x86)"
     },
     {
       "name": "stencil_nop_skip",
       "value": "Raw NOP insts skipped (size 0) on both stencils for backend parity; scripted audit: 59/59 LIR consts present in stencil size+emit tables",
       "unit": "bool",
-      "source": "test:nop_skipped_on_stencil (tsn-cg-patch); audit 2026-12-12"
+      "source": "test:nop_skipped_on_stencil (kiln-cg-patch); audit 2026-12-12"
     },
     {
       "name": "patch_tier_guard_driver",
       "value": "CLI --tier patch executes sealed as-cast program (aux-3 + aux-1 GUARDs): prints 7/true",
       "unit": "bool",
-      "source": "test:patch_tier_guard_executes (tsn-driver differential)"
+      "source": "test:patch_tier_guard_executes (kiln-driver differential)"
     },
     {
       "name": "patch_vs_clif_subprocess_timing",
@@ -2293,7 +2293,7 @@
       "name": "patch_guard_failure_exit3",
       "value": "Null cast through CLI patch tier hits aux-3 GUARD host: process exits 3 with guard-failed stderr (subprocess-pinned)",
       "unit": "bool",
-      "source": "test:patch_tier_guard_failure_exits_3 (tsn-driver differential)"
+      "source": "test:patch_tier_guard_failure_exits_3 (kiln-driver differential)"
     },
     {
       "name": "d1_jsonparse_nogo",
@@ -2311,13 +2311,13 @@
       "name": "d1_json_parse_err_pin",
       "value": "D1 JSON.parse explicit Err pinned by unit test (unsupported bytecode JsonParse); D0 executes",
       "unit": "bool",
-      "source": "test:d1_json_parse_explicit_err (tsn-lower-dyn)"
+      "source": "test:d1_json_parse_explicit_err (kiln-lower-dyn)"
     },
     {
       "name": "guard_copy_through_aux02",
       "value": "Sealed number/boolean casts (GUARD aux 0/2) are identity copy-throughs on stencil; LIR auxes asserted, execution parity (42/1/0)",
       "unit": "bool",
-      "source": "test:guard_copy_through_stencil (tsn-cg-patch)"
+      "source": "test:guard_copy_through_stencil (kiln-cg-patch)"
     },
     {
       "name": "gate_timings_warm_2026_12_12",
@@ -2329,13 +2329,13 @@
       "name": "stencil_guard_copythrough_bugfix",
       "value": "BUGFIX: aarch64 GUARD copy-through stored X0 after F64 load into V0 (patch printed 1 vs clif 42 for as-any); store now register-class matched (str_d for F64). Found via aux-4 probe through main CALL",
       "unit": "bool",
-      "source": "test:guard_any_stencil (tsn-cg-patch); CLI --tier patch now prints 42"
+      "source": "test:guard_any_stencil (kiln-cg-patch); CLI --tier patch now prints 42"
     },
     {
       "name": "stencil_print_lock",
       "value": "All printing stencil tests serialized via PRINT_LOCK (process-global capture sink); cold-target run exposed exact-assert capture races in new guard tests",
       "unit": "bool",
-      "source": "crates/tsn-cg-patch/src/stencil.rs tests PRINT_LOCK"
+      "source": "crates/kiln-cg-patch/src/stencil.rs tests PRINT_LOCK"
     },
     {
       "name": "d1_obj_kind_design_note",
@@ -2347,37 +2347,37 @@
       "name": "cold_target_spot_check_dl",
       "value": "Fresh CARGO_TARGET_DIR: clippy -D warnings 7.2s clean, workspace lib suites green (under load ~9 contention from unrelated builds)",
       "unit": "bool",
-      "source": "measurement 2026-12-12, target tsn-cold-dl"
+      "source": "measurement 2026-12-12, target kiln-cold-dl"
     },
     {
       "name": "register_class_sweep",
       "value": "Aarch64 emit sweep: all 26 str_x(dst) sites verified X0-producing (movz/cset/shifts/eor/fcvtzs/host ptr returns/len); 14 str_d sites F64-matched; STORE_ARR/STORE_SLOT bit-preserving via X regs. GUARD (DL) was the only mismatch",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil.rs emit arms"
+      "source": "audit 2026-12-12; crates/kiln-cg-patch/src/stencil.rs emit arms"
     },
     {
       "name": "x86_guard_any_mirror",
       "value": "Main-based aux-4 GUARD execution test added for x86_64 stencil (CI-executed on ubuntu-latest; type-checked by inspection on arm host)",
       "unit": "bool",
-      "source": "test:guard_any_exec_x86 (tsn-cg-patch stencil_x86)"
+      "source": "test:guard_any_exec_x86 (kiln-cg-patch stencil_x86)"
     },
     {
       "name": "d0_as_any_case",
       "value": "D0 as-any cast executes dynamically (42/number vs recorded Node oracle; Node .mjs cannot parse TS `as`, so pinned as DynVm unit test, not a test262 D0_CASES entry)",
       "unit": "bool",
-      "source": "test:d0_as_any_cast (tsn-lower-dyn); oracle: node -e cast-free equivalent 2026-12-12"
+      "source": "test:d0_as_any_cast (kiln-lower-dyn); oracle: node -e cast-free equivalent 2026-12-12"
     },
     {
       "name": "x86_register_class_audit",
       "value": "x86_64 stencil emit audit clean: 7 heuristic suspects (CMP_F/TO_INT_F/TO_NUM_I/CALL/HOST_IO/LOAD_ARR/LOAD_SLOT) all verified register-matched; COPY/GUARD/JSON matched by construction",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil_x86.rs emit arms"
+      "source": "audit 2026-12-12; crates/kiln-cg-patch/src/stencil_x86.rs emit arms"
     },
     {
       "name": "boundary_masking_audit",
       "value": "Boundary-masking surface audited: PRINT_* arms load per-class args with no dst store; PRINT_PHIBOOL X0+V0 AAPCS-correct; HOST_CALL/HOST_IO/CALL returns store matched by ty. GUARD copy-through (DL) was the masking-prone site",
       "unit": "bool",
-      "source": "audit 2026-12-12; crates/tsn-cg-patch/src/stencil.rs:849-867"
+      "source": "audit 2026-12-12; crates/kiln-cg-patch/src/stencil.rs:849-867"
     },
     {
       "name": "status_final_state_refresh",
@@ -2387,31 +2387,31 @@
     },
     {
       "name": "wasm_guard_parity",
-      "value": "Wasm emitter calls tsn_guard_check for aux-1/3 Ptr GUARDs (native parity); sealed cast program executes under wasmtime printing 7/true; driver harness registers real host fn",
+      "value": "Wasm emitter calls kiln_guard_check for aux-1/3 Ptr GUARDs (native parity); sealed cast program executes under wasmtime printing 7/true; driver harness registers real host fn",
       "unit": "bool",
-      "source": "test:guard_casts_under_wasmtime (tsn-cg-patch wasm-e2e)"
+      "source": "test:guard_casts_under_wasmtime (kiln-cg-patch wasm-e2e)"
     },
     {
       "name": "clif_guard_any_pin",
       "value": "Clif aux-4 GUARD copy-through pinned in-process (f(41)=42, aux asserted in LIR)",
       "unit": "bool",
-      "source": "test:guard_any_cast_jit (tsn-cg-clif)"
+      "source": "test:guard_any_cast_jit (kiln-cg-clif)"
     },
     {
       "name": "typed_cases_44",
       "value": "test262 typed CASES grow 42->44 (math-intrinsics-typed, json-parse-typed) vs Node",
       "unit": "bool",
-      "source": "test:crates/tsn-driver/tests/test262.rs CASES"
+      "source": "test:crates/kiln-driver/tests/test262.rs CASES"
     },
     {
       "name": "sealed_string_method_err_pin",
       "value": "Sealed string methods Err explicitly (M1 member-call subset: console.log/JSON.parse cast/Math/Object.is only) \u2014 negative pin",
       "unit": "bool",
-      "source": "test:sealed_string_method_err (tsn-driver test262)"
+      "source": "test:sealed_string_method_err (kiln-driver test262)"
     },
     {
       "name": "decodeinto_no_node_oracle",
-      "value": "decodeInto typed CASE evaluated impossible: TSN intrinsic absent in Node (node oracle empty); sealed tiers agree 42/42 \u2014 coverage stays in differential recorded-value tests",
+      "value": "decodeInto typed CASE evaluated impossible: KILN intrinsic absent in Node (node oracle empty); sealed tiers agree 42/42 \u2014 coverage stays in differential recorded-value tests",
       "unit": "bool",
       "source": "probe 2026-12-12; STATUS Batch DP row 329"
     },
@@ -2425,41 +2425,41 @@
       "name": "sealed_array_method_err_pin",
       "value": "Sealed array methods (push) Err explicitly via M1 member-call subset \u2014 negative pin",
       "unit": "bool",
-      "source": "test:sealed_array_method_err (tsn-driver test262)"
+      "source": "test:sealed_array_method_err (kiln-driver test262)"
     },
     {
       "name": "sealed_arity_shape_err_pins",
       "value": "Sealed explicit Errs pinned: Math.floor wrong arity, Object.is wrong arity, bare JSON.parse without cast, excess property on typed literal",
       "unit": "bool",
-      "source": "test:sealed_arity_and_shape_errs (tsn-driver test262)"
+      "source": "test:sealed_arity_and_shape_errs (kiln-driver test262)"
     },
     {
       "name": "sealed_host_call_err_pins",
       "value": "Sealed host-call Errs pinned: readTextFile/nowMs wrong arity, call to unknown function",
       "unit": "bool",
-      "source": "test:sealed_host_call_errs (tsn-driver test262)"
+      "source": "test:sealed_host_call_errs (kiln-driver test262)"
     },
     {
       "name": "sealed_assign_target_err_pins",
       "value": "Sealed field-assignment-on-number and index-assignment-on-number Err explicitly",
       "unit": "bool",
-      "source": "test:sealed_assign_target_errs (tsn-driver test262)"
+      "source": "test:sealed_assign_target_errs (kiln-driver test262)"
     },
     {
       "name": "sealed_loop_control_err_pins",
       "value": "Sealed break/continue outside loops Err explicitly",
       "unit": "bool",
-      "source": "test:sealed_loop_control_errs (tsn-driver test262)"
+      "source": "test:sealed_loop_control_errs (kiln-driver test262)"
     },
     {
       "name": "sealed_binop_json_err_pins",
       "value": "Sealed explicit Errs pinned: string+number, JSON.parse cast to non-object, decodeInto non-object dest, Object.is on union operand, unsupported assignment target",
       "unit": "bool",
-      "source": "test:sealed_binop_and_json_errs (tsn-driver test262)"
+      "source": "test:sealed_binop_and_json_errs (kiln-driver test262)"
     },
     {
-      "name": "tsn_lower_err_surface_complete",
-      "value": "tsn-lower lower_expr Err surface fully pinned: every return-Err site in the audited regions (506-1046) has a negative pin test",
+      "name": "kiln_lower_err_surface_complete",
+      "value": "kiln-lower lower_expr Err surface fully pinned: every return-Err site in the audited regions (506-1046) has a negative pin test",
       "unit": "bool",
       "source": "audit 2026-12-12; STATUS Batch DS row 339"
     },
@@ -2467,13 +2467,13 @@
       "name": "sealed_param_shape_err_pins",
       "value": "Sealed rest-parameter and default-parameter Errs pinned (D0-only features, explicit sealed Err)",
       "unit": "bool",
-      "source": "test:sealed_param_shape_errs (tsn-driver test262)"
+      "source": "test:sealed_param_shape_errs (kiln-driver test262)"
     },
     {
       "name": "sealed_readfile_positive",
       "value": "Sealed readTextFile positive execution via CLI clif tier round-trips file contents",
       "unit": "bool",
-      "source": "test:sealed_read_text_file_positive (tsn-driver differential)"
+      "source": "test:sealed_read_text_file_positive (kiln-driver differential)"
     },
     {
       "name": "d0_sealed_err_parity_table",
@@ -2485,25 +2485,25 @@
       "name": "d0_lowering_error_pins",
       "value": "All 4 D0 lowering errors.push sites pinned: JSON.parse arity, break unknown label, break outside loop, continue non-loop label \u2014 explicit Errs, never silent drops",
       "unit": "bool",
-      "source": "test:d0_lowering_error_pins (tsn-lower-dyn)"
+      "source": "test:d0_lowering_error_pins (kiln-lower-dyn)"
     },
     {
       "name": "d1_err_surface_pins",
       "value": "Consolidated D1 explicit-Err surface pinned: closures, object field access, arguments, delete",
       "unit": "bool",
-      "source": "test:d1_err_surface_pins (tsn-lower-dyn)"
+      "source": "test:d1_err_surface_pins (kiln-lower-dyn)"
     },
     {
       "name": "d0_call_depth_bugfix",
       "value": "BUGFIX: D0 call-depth guard (4096) was above native stack-overflow threshold (process aborted); MAX_CALL_DEPTH=128 at all 8 sites \u2014 deep recursion now Errs cleanly; Node-depth divergence recorded",
       "unit": "bool",
-      "source": "test:d0_call_depth_and_fuel_pins (tsn-lower-dyn); CLI probe deep recursion exit1 clean"
+      "source": "test:d0_call_depth_and_fuel_pins (kiln-lower-dyn); CLI probe deep recursion exit1 clean"
     },
     {
       "name": "d0_fuel_pin",
       "value": "D0 step-limit (50M) Err pinned deterministically (infinite loop trips fuel in <1s release)",
       "unit": "bool",
-      "source": "test:d0_call_depth_and_fuel_pins (tsn-lower-dyn)"
+      "source": "test:d0_call_depth_and_fuel_pins (kiln-lower-dyn)"
     },
     {
       "name": "ledger_stale_sources_fixed",
@@ -2513,27 +2513,27 @@
     },
     {
       "name": "syntax_err_pins_exist",
-      "value": "tsn-syntax Err surface verified pinned: generator/async (5 forms) and instanceof/in explicit-error tests exist",
+      "value": "kiln-syntax Err surface verified pinned: generator/async (5 forms) and instanceof/in explicit-error tests exist",
       "unit": "bool",
-      "source": "tests:generator_async_are_explicit_errors, instanceof_unsupported (tsn-syntax)"
+      "source": "tests:generator_async_are_explicit_errors, instanceof_unsupported (kiln-syntax)"
     },
     {
       "name": "d0_big_stack_helper",
       "value": "on_big_stack: DynVm created inside scoped 256MB-stack thread with depth limit 20000; CLI d0 tier uses it (f(5000) prints 5000); default-thread VMs keep 128 bound",
       "unit": "bool",
-      "source": "test:d0_big_stack_deep_recursion (tsn-lower-dyn); CLI probe run --tier d0 deep2.ts"
+      "source": "test:d0_big_stack_deep_recursion (kiln-lower-dyn); CLI probe run --tier d0 deep2.ts"
     },
     {
       "name": "d1_stack_underflow_explicit",
       "value": "D1 sim-stack underflow is an explicit Err (pop_k ok_or), not a panic \u2014 hand-built malformed DynModules Err cleanly",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/d1.rs pop_k (Batch DW audit)"
+      "source": "crates/kiln-lower-dyn/src/d1.rs pop_k (Batch DW audit)"
     },
     {
       "name": "err_message_snapshots",
       "value": "Cross-tier Err-message substrings pinned (sealed unknown-function, break-outside-loop)",
       "unit": "bool",
-      "source": "test:err_message_snapshots (tsn-driver test262)"
+      "source": "test:err_message_snapshots (kiln-driver test262)"
     },
     {
       "name": "d1_recursion_analysis",
@@ -2551,13 +2551,13 @@
       "name": "d0_deep_recursion_node_conformance",
       "value": "CLI d0 (big-stack) vs Node at depth 5000: identical stdout (5000)",
       "unit": "bool",
-      "source": "test:d0_deep_recursion_matches_node (tsn-driver differential)"
+      "source": "test:d0_deep_recursion_matches_node (kiln-driver differential)"
     },
     {
       "name": "syntax_nesting_depth_guard",
       "value": "BUGFIX: converter nesting guard (512) \u2014 3000-term binop chains and 3000-deep blocks aborted process pre-fix; now clean explicit Errs. Nesting >512 (previously working at 2000 for bang/nestcall shapes) Errs \u2014 recorded tradeoff",
       "unit": "bool",
-      "source": "test:deep_nesting_errs_not_aborts (tsn-syntax); CLI probes plus5000/blocks3000 exit1 clean"
+      "source": "test:deep_nesting_errs_not_aborts (kiln-syntax); CLI probes plus5000/blocks3000 exit1 clean"
     },
     {
       "name": "d0_cases_depth_audit",
@@ -2569,7 +2569,7 @@
       "name": "cli_big_stack_entry",
       "value": "CLI entry runs on scoped 256MB-stack thread: 50k-deep parens no longer abort (clean depth-guard Err exit1); parser+convert+lower protected at CLI level",
       "unit": "bool",
-      "source": "test:deep_nesting_cli_clean_err (tsn-driver differential)"
+      "source": "test:deep_nesting_cli_clean_err (kiln-driver differential)"
     },
     {
       "name": "depth_512_lowering_ok",
@@ -2587,19 +2587,19 @@
       "name": "stack_contract_rustdoc",
       "value": "parse_source/lower_dyn_to_lir rustdoc stack contracts: converter caps nesting at 512, parser recursion is caller-stack bound, D1 iterative over bytecode",
       "unit": "bool",
-      "source": "crates/tsn-syntax/src/lib.rs parse_source doc; crates/tsn-lower-dyn/src/d1.rs lower_dyn_to_lir doc (Batch EA)"
+      "source": "crates/kiln-syntax/src/lib.rs parse_source doc; crates/kiln-lower-dyn/src/d1.rs lower_dyn_to_lir doc (Batch EA)"
     },
     {
       "name": "sealed_deep_on_test_thread",
       "value": "500-term binop chain sealed-lowers + validates on a libtest thread without abort (small-stack probe)",
       "unit": "bool",
-      "source": "test:deep_binop_chain_lowers_on_test_thread (tsn-lower)"
+      "source": "test:deep_binop_chain_lowers_on_test_thread (kiln-lower)"
     },
     {
       "name": "cold_signoff_eb",
       "value": "Fresh CARGO_TARGET_DIR sign-off: clippy -D warnings clean 7.0s, workspace lib 25 suites green",
       "unit": "bool",
-      "source": "measurement 2026-12-12 (target tsn-cold-eb)"
+      "source": "measurement 2026-12-12 (target kiln-cold-eb)"
     },
     {
       "name": "ledger_final_recount_eb",
@@ -2611,55 +2611,55 @@
       "name": "d1_dup2_swap",
       "value": "D1 Dup2/Swap stack ops implemented (sim-stack + kinds); Dup2 exercised via member postfix/prefix inc-dec, Swap via hand-built DynFn (no source path yet \u2014 field logical-assigns only)",
       "unit": "bool",
-      "source": "tests:d1_array_set_family, d1_swap_handbuilt (tsn-lower-dyn)"
+      "source": "tests:d1_array_set_family, d1_swap_handbuilt (kiln-lower-dyn)"
     },
     {
       "name": "d1_array_set_family",
       "value": "D1 ArraySet/ArraySetKeep/ArraySetDup checked stores: in-range STORE_ARR, OOB skip (recorded B3-class divergence vs D0 Err), kind-mismatch and string-index stores explicit Errs",
       "unit": "bool",
-      "source": "test:d1_array_set_family + d1_array_set_errs (tsn-lower-dyn)"
+      "source": "test:d1_array_set_family + d1_array_set_errs (kiln-lower-dyn)"
     },
     {
       "name": "d1_jumpifundefined_err",
       "value": "D1 JumpIfUndefined/TdzThrow explicit Errs with named messages (defaults would silently miscompute: undefined indistinguishable from 0.0 in boxed locals)",
       "unit": "bool",
-      "source": "test:d1_array_set_errs (tsn-lower-dyn); d1.rs JumpIfUndefined arm"
+      "source": "test:d1_array_set_errs (kiln-lower-dyn); d1.rs JumpIfUndefined arm"
     },
     {
       "name": "d1_intrinsic_slice",
       "value": "D1 Math.* intrinsics via HOST_CALL pool args (sealed encoding parity): floor/abs/min/sqrt = 14 on RefVm+Clif vs D0",
       "unit": "bool",
-      "source": "test:d1_intrinsic_math (tsn-lower-dyn)"
+      "source": "test:d1_intrinsic_math (kiln-lower-dyn)"
     },
     {
       "name": "d1_hostio_slice",
       "value": "D1 nowMs/random (HOST_IO Num) + readTextFile (HOST_IO Str path, non-string path explicit Err); typeof folds verified with SimHost",
       "unit": "bool",
-      "source": "test:d1_host_io_types (tsn-lower-dyn)"
+      "source": "test:d1_host_io_types (kiln-lower-dyn)"
     },
     {
       "name": "d1_obj_slice_step1",
       "value": "D1 Kind::Obj static-shape slice: ObjectNew (recorded field kinds, ALLOC_OBJ+STORE_SLOT), FieldGet (LOAD_SLOT), FieldSet/Keep/Dup same-kind stores, typeof object, truthiness, PRINT_OBJ; verified RefVm+Clif vs D0 incl nested objects",
       "unit": "bool",
-      "source": "test:d1_object_slice (tsn-lower-dyn)"
+      "source": "test:d1_object_slice (kiln-lower-dyn)"
     },
     {
       "name": "d1_obj_slice_limits",
       "value": "Obj slice limits pinned: shape kind conflicts, missing/transition fields, cross-fn param objects, kind-mismatched stores all explicit Errs; LirModule shapes built aligned to dyn shape ids",
       "unit": "bool",
-      "source": "test:d1_object_errs (tsn-lower-dyn)"
+      "source": "test:d1_object_errs (kiln-lower-dyn)"
     },
     {
       "name": "d1_object_identity_ef",
       "value": "Obj ===/!== and Object.is pointer identity in D1 (CMP_I); Obj vs Null folds false via existing Null/Void fold",
       "unit": "bool",
-      "source": "test:d1_object_identity (tsn-lower-dyn)"
+      "source": "test:d1_object_identity (kiln-lower-dyn)"
     },
     {
       "name": "d1_object_params_ef",
       "value": "Two-pass Obj param inference: probe pass collects call-site kinds, unanimous Obj{shape} sites seed param kinds + shape table; callee params typed Ptr; mixed/recursive sites stay Num (explicit Err in callee)",
       "unit": "bool",
-      "source": "test:d1_object_params (tsn-lower-dyn)"
+      "source": "test:d1_object_params (kiln-lower-dyn)"
     },
     {
       "name": "d1_spread_call_nogo",
@@ -2671,13 +2671,13 @@
       "name": "d1_object_phi_loop",
       "value": "Obj through ternary phi merges (same shape) and loop-carried reassignment verified vs D0 on RefVm+Clif",
       "unit": "bool",
-      "source": "test:d1_object_phi_loop_print (tsn-lower-dyn)"
+      "source": "test:d1_object_phi_loop_print (kiln-lower-dyn)"
     },
     {
       "name": "print_obj_format_parity",
       "value": "PRINT_OBJ format [object Object] agrees across D0/D1(Clif)/RefVm for static-shape objects",
       "unit": "bool",
-      "source": "test:d1_object_phi_loop_print (tsn-lower-dyn); CLI probes --tier d0/d1"
+      "source": "test:d1_object_phi_loop_print (kiln-lower-dyn); CLI probes --tier d0/d1"
     },
     {
       "name": "d1_trycatch_nogo",
@@ -2689,31 +2689,31 @@
       "name": "d1_array_of_objects",
       "value": "Arrays of static-shape objects (Leaf::Obj code 3): whole-element typeof/identity/helper flows work; a[i].x chained field access explicit Err; Obj elem as call arg explicit Err (materialize is f64-only)",
       "unit": "bool",
-      "source": "test:d1_array_of_objects (tsn-lower-dyn)"
+      "source": "test:d1_array_of_objects (kiln-lower-dyn)"
     },
     {
       "name": "d1_obj_stencil_wasm_phases",
       "value": "Obj slice executes on stencil (d1_object_slice phase) and wasm (driver harness case prints 42)",
       "unit": "bool",
-      "source": "test:d1_object_slice stencil phase; test:d1_executes_on_wasm (tsn-driver)"
+      "source": "test:d1_object_slice stencil phase; test:d1_executes_on_wasm (kiln-driver)"
     },
     {
       "name": "d1_object_return_inference",
       "value": "Cross-fn Obj returns inferred (unanimous reachable Obj{shape} Return sites, CFG-filtered synthetic Void ignored); Ptr-typed call results + synthetic-return i64 zero; mixed returns stay Num",
       "unit": "bool",
-      "source": "test:d1_object_return_inference (tsn-lower-dyn)"
+      "source": "test:d1_object_return_inference (kiln-lower-dyn)"
     },
     {
       "name": "d1_chained_field_access",
       "value": "a[i].x on ArrIdx(Obj) via GUARD-guarded LOAD_SLOT: in-range reads field, OOB traps fatal (RefVm Err / host exit 3) matching D0 fatality class; non-Obj elems explicit Err",
       "unit": "bool",
-      "source": "test:d1_array_of_objects (tsn-lower-dyn); CLI probes arrObj/oob"
+      "source": "test:d1_array_of_objects (kiln-lower-dyn); CLI probes arrObj/oob"
     },
     {
       "name": "d1_obj_call_arg_bridge",
       "value": "getx(a[0]) Obj call-arg bridge: ArrIdx(Obj) site kinds count as Obj for param inference; elem ptr passed when param inferred Obj (probe pass placeholder-discarded); OOB passes null bits -> callee GUARD traps",
       "unit": "bool",
-      "source": "test:d1_array_of_objects (tsn-lower-dyn); probe-pollution fix in return inference"
+      "source": "test:d1_array_of_objects (kiln-lower-dyn); probe-pollution fix in return inference"
     },
     {
       "name": "d1_globals_design_note",
@@ -2725,7 +2725,7 @@
       "name": "d1_static_spread",
       "value": "Static literal spreads work in D1 (converter inline expansion -> plain Call); dynamic CallSpread Errs explicitly (NO-GO EF)",
       "unit": "bool",
-      "source": "test:d1_static_spread_and_dynamic_err (tsn-lower-dyn)"
+      "source": "test:d1_static_spread_and_dynamic_err (kiln-lower-dyn)"
     },
     {
       "name": "d1_globals_deferral_confirmed",
@@ -2743,13 +2743,13 @@
       "name": "d1_param_inference_generalized",
       "value": "Param inference generalized beyond Obj: unanimous call-site kinds for Arr/Str/etc; ArrIdx/PhiBool sites and mixed/missing sites block inference (callee Errs explicitly)",
       "unit": "bool",
-      "source": "test:d1_array_param_inference (tsn-lower-dyn)"
+      "source": "test:d1_array_param_inference (kiln-lower-dyn)"
     },
     {
       "name": "d1_arr_param_passthrough",
       "value": "Arr param call args pass through when seed kind matches; probe pass collects non-numeric sites (discarded on inference). head/total helpers verified vs D0 (8/42) on RefVm",
       "unit": "bool",
-      "source": "test:d1_array_param_inference (tsn-lower-dyn)"
+      "source": "test:d1_array_param_inference (kiln-lower-dyn)"
     },
     {
       "name": "sealed_obj_length_fix",
@@ -2767,7 +2767,7 @@
       "name": "d1_bitwise_i32_semantics",
       "value": "D1 emit_binop mirrors JS ToInt32/ToUint32 wrapping (was i64-only; masking only). D1 suite 125 green",
       "unit": "bool",
-      "source": "crates/tsn-lower-dyn/src/d1.rs emit_binop (Batch EL); lib suite"
+      "source": "crates/kiln-lower-dyn/src/d1.rs emit_binop (Batch EL); lib suite"
     },
     {
       "name": "sealed_ternary_branch_type_err",
@@ -2779,19 +2779,19 @@
       "name": "sealed_d0_parity_sweep",
       "value": "Scripted sweep of 111 D0 cases through sealed clif vs Node: 17 parity, 92 sealed-err-only, 0 mismatches (was 3 silent mismatches found pre-EL)",
       "unit": "bool",
-      "source": "sweep script 2026-12-12 (target/release/tsn --tier clif vs node)"
+      "source": "sweep script 2026-12-12 (target/release/kiln --tier clif vs node)"
     },
     {
       "name": "d1_shift_i32_parity",
       "value": "D1 bitwise ops match JS/D0 for -1>>>33 (2147483647), 1<<31 (-2147483648), 3000000000|0 (-1294967296) via d1_run oracle compare",
       "unit": "bool",
-      "source": "test:d1_shift_i32_parity (tsn-lower-dyn)"
+      "source": "test:d1_shift_i32_parity (kiln-lower-dyn)"
     },
     {
       "name": "refvm_shift_mask_fix",
       "value": "RefVm SHL_I/SHR_I masked &31 while every hardware backend masks &63 (LIR contract); fixed to &63 (JS &31 masking is emitted at lowering). Found by 32-bit wrapping sequences",
       "unit": "bool",
-      "source": "crates/tsn-lir/src/lib.rs RefVm shift arm (Batch EM); d1_shift_i32_parity"
+      "source": "crates/kiln-lir/src/lib.rs RefVm shift arm (Batch EM); d1_shift_i32_parity"
     },
     {
       "name": "objectlit_inference",
@@ -2809,19 +2809,19 @@
       "name": "union_f64_assumption_audit",
       "value": "Root cause of union NO-GOs documented: abi_of(Union)=Boxed -> map_ty F64, while members may be Ptr/I64; joins mixing them are verifier-invalid or bit-reinterpreted",
       "unit": "bool",
-      "source": "docs/union-tagging.md (Batch EN audit); crates/tsn-repr abi_of, crates/tsn-lir map_ty"
+      "source": "docs/union-tagging.md (Batch EN audit); crates/kiln-repr abi_of, crates/kiln-lir map_ty"
     },
     {
       "name": "d1_str_callarg_err_pin",
       "value": "ArrIdx(Str) as call argument Errs explicitly in D1 (materialize is f64-only)",
       "unit": "bool",
-      "source": "test:d1_str_checked_get_call_arg_err (tsn-lower-dyn)"
+      "source": "test:d1_str_checked_get_call_arg_err (kiln-lower-dyn)"
     },
     {
       "name": "d1_union_local_err",
       "value": "Kind-changing local stores Err explicitly (union local) instead of silently reinterpreting the slot (was: object pointer bits printed as number). Str<->IdxStr allowed (representation-compatible). Same-kind reassignment unaffected",
       "unit": "bool",
-      "source": "test:d1_union_local_err (tsn-lower-dyn); CLI probe uni.ts --tier d1"
+      "source": "test:d1_union_local_err (kiln-lower-dyn); CLI probe uni.ts --tier d1"
     },
     {
       "name": "union_cost_refresh",
@@ -2839,7 +2839,7 @@
       "name": "d1_void_null_then_value_errs",
       "value": "Void->Num and Null->Obj reassignments in one local Err explicitly (union locals); D0 executes. Void-as-sentinel rejected (would silently print later value on the undefined path)",
       "unit": "bool",
-      "source": "test:d1_void_null_then_value_errs (tsn-lower-dyn); CLI probes v1/v2"
+      "source": "test:d1_void_null_then_value_errs (kiln-lower-dyn); CLI probes v1/v2"
     },
     {
       "name": "d0_union_local_oracles",
@@ -2851,7 +2851,7 @@
       "name": "d1_num_param_reassign_ok",
       "value": "Numeric param updated in place stays supported in D1 (add1(41)=42 via RefVm) after the union-local check",
       "unit": "bool",
-      "source": "test:d1_union_local_err (tsn-lower-dyn)"
+      "source": "test:d1_union_local_err (kiln-lower-dyn)"
     },
     {
       "name": "closeout_counts_refresh",
@@ -2863,19 +2863,19 @@
       "name": "ledger_wellformed_test",
       "value": "Unit test: LEDGER.json parses, every claim has non-empty name/value/unit/source (value may be scalar), no duplicate names",
       "unit": "bool",
-      "source": "test:ledger_claims_well_formed (tsn-driver test262)"
+      "source": "test:ledger_claims_well_formed (kiln-driver test262)"
     },
     {
       "name": "d1_str_param_inference",
       "value": "Unanimous Str call sites infer a Str param; string methods lower on it (up('ab')/up('cd') -> AB/CD). Probe pass now placeholders StrCall on Num receivers",
       "unit": "bool",
-      "source": "test:d1_str_param_inference (tsn-lower-dyn)"
+      "source": "test:d1_str_param_inference (kiln-lower-dyn)"
     },
     {
       "name": "wasm_obj_array_print_driver",
       "value": "Driver wasm case: array of objects whole print ([object Object],[object Object]) through the CLI-shaped harness",
       "unit": "bool",
-      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+      "source": "test:d1_executes_on_wasm (kiln-driver differential)"
     },
     {
       "name": "sealed_operand_kind_errs",
@@ -2887,37 +2887,37 @@
       "name": "d1_chained_oob_guard",
       "value": "a[9].x on Obj array traps via GUARD in RefVm (Err, never garbage); in-range string field prints",
       "unit": "bool",
-      "source": "test:d1_chained_get_oob_guard_err (tsn-lower-dyn)"
+      "source": "test:d1_chained_get_oob_guard_err (kiln-lower-dyn)"
     },
     {
       "name": "d0_big_stack_depth_bounds",
       "value": "on_big_stack depth bounds: f(15000) prints 15000, f(25000) Errs 'D0 call depth exceeded' (limit 20000)",
       "unit": "bool",
-      "source": "test:d0_big_stack_deep_recursion (tsn-lower-dyn)"
+      "source": "test:d0_big_stack_deep_recursion (kiln-lower-dyn)"
     },
     {
       "name": "d1_mixed_phi_arridx_store_errs",
       "value": "Bool+Obj phi merge Errs (kind mismatch); field store through checked get (a[0].x = 5) Errs explicitly ('field store on kind ArrIdx') while D0 executes",
       "unit": "bool",
-      "source": "test:d1_mixed_phi_and_arridx_store_errs (tsn-lower-dyn); CLI probes"
+      "source": "test:d1_mixed_phi_and_arridx_store_errs (kiln-lower-dyn); CLI probes"
     },
     {
       "name": "wasm_guard_aux02_identity",
       "value": "Number cast (GUARD aux 0) on wasm is identity with no guard import; executes (42) through the driver harness",
       "unit": "bool",
-      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+      "source": "test:d1_executes_on_wasm (kiln-driver differential)"
     },
     {
       "name": "d1_arridx_field_store",
       "value": "a[0].x = 5 through a checked get lowers (GUARD elem + STORE_SLOT) and reads back 5 on D0/RefVm; OOB traps via GUARD",
       "unit": "bool",
-      "source": "test:d1_arridx_field_store_and_obj_index (tsn-lower-dyn)"
+      "source": "test:d1_arridx_field_store_and_obj_index (kiln-lower-dyn)"
     },
     {
       "name": "d1_computed_obj_access_err",
       "value": "Computed object access o[\"inner\"] Errs explicitly in D1 (string index operand unsupported; dot access is FieldGet)",
       "unit": "bool",
-      "source": "test:d1_arridx_field_store_and_obj_index (tsn-lower-dyn)"
+      "source": "test:d1_arridx_field_store_and_obj_index (kiln-lower-dyn)"
     },
     {
       "name": "sealed_mixed_bool_obj_ternary_err",
@@ -2929,67 +2929,67 @@
       "name": "d1_nested_checked_store",
       "value": "m[i][j] = v through checked-get chains (outer flag gates inner bounds-checked STORE_ARR); in-range matches D0 (9/2); OOB store skips in D1 (D0 Errs - recorded B3 divergence)",
       "unit": "bool",
-      "source": "test:d1_nested_store_and_obj_param_mutation (tsn-lower-dyn)"
+      "source": "test:d1_nested_store_and_obj_param_mutation (kiln-lower-dyn)"
     },
     {
       "name": "d1_obj_param_mutation",
       "value": "Helper mutating a passed object field (Obj param, FieldSet same kind) verified on RefVm (42)",
       "unit": "bool",
-      "source": "test:d1_nested_store_and_obj_param_mutation (tsn-lower-dyn)"
+      "source": "test:d1_nested_store_and_obj_param_mutation (kiln-lower-dyn)"
     },
     {
       "name": "wasm_print_obj_driver",
       "value": "Wasm PRINT_OBJ host stub + case: console.log(obj) prints [object Object] through the driver harness",
       "unit": "bool",
-      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+      "source": "test:d1_executes_on_wasm (kiln-driver differential)"
     },
     {
       "name": "d1_return_inference_fixpoint",
       "value": "Param and return inference iterate to a fixed point (probe-collect returns under seeds, then strict relower, <=3 rounds): helper returning its mutated Obj param now works (42/42 on D0/RefVm)",
       "unit": "bool",
-      "source": "test:d1_obj_param_return (tsn-lower-dyn)"
+      "source": "test:d1_obj_param_return (kiln-lower-dyn)"
     },
     {
       "name": "d1_nested_store_kind_mismatch_pin",
       "value": "m[0][0] = string on a Num matrix Errs explicitly (nested store kind mismatch)",
       "unit": "bool",
-      "source": "test:d1_nested_store_and_obj_param_mutation (tsn-lower-dyn)"
+      "source": "test:d1_nested_store_and_obj_param_mutation (kiln-lower-dyn)"
     },
     {
       "name": "wasm_checked_store",
       "value": "Checked array store (bounds split + STORE_ARR) executes on wasm through the driver harness (m[1][0] = 9 prints 9)",
       "unit": "bool",
-      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+      "source": "test:d1_executes_on_wasm (kiln-driver differential)"
     },
     {
       "name": "d1_nested_shape_param",
       "value": "Nested-shape Obj param (o.inner.v) works via two-pass inference; probe FieldGet placeholder is Num (fabricated Obj{shape:0} caused 'FieldGet without recorded kinds')",
       "unit": "bool",
-      "source": "test:d1_nested_shape_param_and_arridx_return_err (tsn-lower-dyn)"
+      "source": "test:d1_nested_shape_param_and_arridx_return_err (kiln-lower-dyn)"
     },
     {
       "name": "d1_arridx_return_err_pin",
       "value": "Returning a checked-get element Errs explicitly even with inference active",
       "unit": "bool",
-      "source": "test:d1_nested_shape_param_and_arridx_return_err (tsn-lower-dyn)"
+      "source": "test:d1_nested_shape_param_and_arridx_return_err (kiln-lower-dyn)"
     },
     {
       "name": "wasm_fieldset_keep",
       "value": "Compound field store (o.x += 41) executes on wasm through the driver harness (42)",
       "unit": "bool",
-      "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+      "source": "test:d1_executes_on_wasm (kiln-driver differential)"
     },
     {
       "name": "d1_obj_delete_json_errs",
       "value": "delete on static-shape object and JSON.stringify of object Err explicitly in D1 (D0 executes both)",
       "unit": "bool",
-      "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (tsn-lower-dyn)"
+      "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (kiln-lower-dyn)"
     },
     {
       "name": "d1_arr_obj_param",
       "value": "Arr{leaf:Obj} param inferred from unanimous call sites; xs[0].x chain works (7)",
       "unit": "bool",
-      "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (tsn-lower-dyn)"
+      "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (kiln-lower-dyn)"
     },
     {
       "name": "d1_jsonparse_schema_revisit_nogo",
@@ -3007,7 +3007,7 @@
       "name": "d1_closure_capture_err",
       "value": "Obj-capturing closure Errs at LoadCell in D1 (explicit, named)",
       "unit": "bool",
-      "source": "test:d1_err_surface_pins (tsn-lower-dyn)"
+      "source": "test:d1_err_surface_pins (kiln-lower-dyn)"
     },
     {
       "name": "d1_json_schema_design_note",
@@ -3041,7 +3041,7 @@
     },
     {
       "name": "json_stringify_obj_op",
-      "value": "LIR JSON_STRINGIFY_OBJ=104 with shared serializer (tsn_lir::serialize_obj_fields/json_escape): RefVm arm, clif host+shape wrapper, both stencils, wasm emit+import. Flat static-shape objects serialize byte-identical to D0/Node on RefVm/Clif/stencil; wasm wiring verified with a memory-reading registration",
+      "value": "LIR JSON_STRINGIFY_OBJ=104 with shared serializer (kiln_lir::serialize_obj_fields/json_escape): RefVm arm, clif host+shape wrapper, both stencils, wasm emit+import. Flat static-shape objects serialize byte-identical to D0/Node on RefVm/Clif/stencil; wasm wiring verified with a memory-reading registration",
       "unit": "bool",
       "source": "tests:d1_json_stringify_flat (RefVm/Clif/stencil), json_stringify_obj_under_wasmtime (cg-patch)"
     },
@@ -3049,13 +3049,13 @@
       "name": "d1_json_stringify_flat",
       "value": "D1 JsonStringify arm: flat Obj{Num,Bool,Str,IdxStr} fields only; indent/replacer and nested/void fields Err explicitly",
       "unit": "bool",
-      "source": "test:d1_json_stringify_flat (tsn-lower-dyn)"
+      "source": "test:d1_json_stringify_flat (kiln-lower-dyn)"
     },
     {
       "name": "d1_json_parse_schema_cast",
       "value": "Schema'd JSON.parse in D1: cast-preserving JsonParseShape bytecode, shape kinds recorded at lowering (DynModule.shape_kinds), D1 emits JSON_PARSE and fields read with kinds; uncast parse still Errs; D0 dynamic parse unchanged (41/hi on D0/RefVm/Clif)",
       "unit": "bool",
-      "source": "test:d1_json_parse_schema_cast (tsn-lower-dyn)"
+      "source": "test:d1_json_parse_schema_cast (kiln-lower-dyn)"
     },
     {
       "name": "d1_nested_stringify_nogo",
@@ -3071,7 +3071,7 @@
     },
     {
       "name": "json_escape_str_op",
-      "value": "LIR JSON_ESCAPE_STR=105 across RefVm/Clif/both stencils/wasm (host tsn_json_escape_str via shared tsn_lir::json_escape)",
+      "value": "LIR JSON_ESCAPE_STR=105 across RefVm/Clif/both stencils/wasm (host kiln_json_escape_str via shared kiln_lir::json_escape)",
       "unit": "bool",
       "source": "tests:d1_json_stringify_nested, d1_executes_on_wasm"
     },
@@ -3079,31 +3079,31 @@
       "name": "d1_nested_stringify",
       "value": "Nested Obj fields in D1 JSON.stringify via lowering-side composition (STR_CONCAT + escape + recursion, depth cap 8): byte-identical to D0/Node on RefVm/Clif/stencil/wasm; Arr fields still explicit Errs",
       "unit": "bool",
-      "source": "test:d1_json_stringify_nested (tsn-lower-dyn); wasm case in d1_executes_on_wasm"
+      "source": "test:d1_json_stringify_nested (kiln-lower-dyn); wasm case in d1_executes_on_wasm"
     },
     {
       "name": "d1_stringify_array_fields",
       "value": "Array fields in D1 JSON.stringify compose via a lowering-time index loop (acc/idx temp slots, bounds-guaranteed LOAD_ARR): flat/nested/empty arrays byte-identical to D0/Node",
       "unit": "bool",
-      "source": "test:d1_json_stringify_array_fields (tsn-lower-dyn)"
+      "source": "test:d1_json_stringify_array_fields (kiln-lower-dyn)"
     },
     {
       "name": "d1_within_fn_try_catch",
       "value": "Within-fn try/catch slice: SetupTry/EndTry/Throw lower to handler branches (stack truncate + snapshot); fns containing calls Err at SetupTry (cross-frame throw unsupported); throws inside catch bodies Err (handler consumed, recorded limitation); bare throws Err",
       "unit": "bool",
-      "source": "test:d1_within_fn_try_catch (tsn-lower-dyn)"
+      "source": "test:d1_within_fn_try_catch (kiln-lower-dyn)"
     },
     {
       "name": "d1_rethrow_in_catch",
       "value": "Handler stack restored at catch entry (saved at SetupTry): throw inside catch propagates to outer handler (7/1 matches D0); block-split-at-Throw interaction verified",
       "unit": "bool",
-      "source": "test:d1_rethrow_in_catch (tsn-lower-dyn)"
+      "source": "test:d1_rethrow_in_catch (kiln-lower-dyn)"
     },
     {
       "name": "d1_nested_field_store_param",
       "value": "o.inner.x = 9 through an Obj param works in D1 (9) on RefVm",
       "unit": "bool",
-      "source": "test:d1_rethrow_in_catch (tsn-lower-dyn)"
+      "source": "test:d1_rethrow_in_catch (kiln-lower-dyn)"
     },
     {
       "name": "d1_parse_nested_fields_nogo",
@@ -3115,7 +3115,7 @@
       "name": "d1_globals_ops",
       "value": "D1 module globals via LOAD_GLOBAL/STORE_GLOBAL (106/107): packed (module_id<<16|idx) host-backed store (RefVm static + clif host statics, typed f64/i64 accessors; stencils and wasm emit call the same hosts). Kinds inferred from unanimous store sites; mixed-kind stores Err. Verified RefVm/Clif/stencil/wasm (42/yo)",
       "unit": "bool",
-      "source": "test:d1_globals_num_str_obj (tsn-lower-dyn); wasm case in d1_executes_on_wasm"
+      "source": "test:d1_globals_num_str_obj (kiln-lower-dyn); wasm case in d1_executes_on_wasm"
     },
     {
       "name": "globals_tdz_divergence",
@@ -3127,37 +3127,49 @@
       "name": "d1_cross_frame_throws",
       "value": "Cross-frame throws via reserved exception cell (packed globals 0xFFFE value / 0xFFFF flag): Throw stores+returns, every Call site flag-checks and dispatches to innermost handler or propagates; uncaught in main traps via GUARD. Verified vs D0 (7/1), uncaught numeric traps",
       "unit": "bool",
-      "source": "test:d1_within_fn_try_catch (cross-frame section) (tsn-lower-dyn); CLI probes xf1/xf2"
+      "source": "test:d1_within_fn_try_catch (cross-frame section) (kiln-lower-dyn); CLI probes xf1/xf2"
     },
     {
       "name": "d1_cross_frame_string_throw",
       "value": "String throw across frames caught+printed (exc-kind seed Str dispatch load)",
       "unit": "bool",
-      "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
+      "source": "test:d1_cross_frame_string_and_nested_rethrow (kiln-lower-dyn)"
     },
     {
       "name": "d1_nested_rethrow_via_call",
       "value": "Call inside inner catch throwing to outer handler works (call-check dispatch with restored handler stack): prints 3",
       "unit": "bool",
-      "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
+      "source": "test:d1_cross_frame_string_and_nested_rethrow (kiln-lower-dyn)"
     },
     {
       "name": "d1_obj_global_aliasing",
       "value": "Two helpers mutating/reading one Obj global through the host store alias correctly (3)",
       "unit": "bool",
-      "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
+      "source": "test:d1_cross_frame_string_and_nested_rethrow (kiln-lower-dyn)"
     },
     {
       "name": "d1_mixed_throw_kinds_err",
       "value": "Module throwing multiple kinds (Num+Obj): cross-frame dispatch has no unanimous exc kind, so lowering Errs explicitly (probe residue) instead of printing reinterpreted bits (silent garbage found by probe, fixed in FK)",
       "unit": "bool",
-      "source": "test:d1_mixed_throw_kinds_err (tsn-lower-dyn)"
+      "source": "test:d1_mixed_throw_kinds_err (kiln-lower-dyn)"
     },
     {
       "name": "try_finally_explicit_err",
-      "value": "try/finally is an explicit syntax-level error in both tiers (converter ctx.err); pinned at tsn-syntax level",
+      "value": "try/finally is an explicit syntax-level error in both tiers (converter ctx.err); pinned at kiln-syntax level",
       "unit": "bool",
-      "source": "test:try_finally_is_explicit_error (tsn-syntax)"
+      "source": "test:try_finally_is_explicit_error (kiln-syntax)"
+    },
+    {
+      "name": "kiln_rename_complete",
+      "value": "All code/manifests/envelope/claim-sources renamed tsn->Kiln (crates kiln-*, binary kiln, KILN_* env, kiln_* host symbols, kiln_main entry, wasm module kiln); ARCHITECTURE.MD and historical STATUS rows preserved as records",
+      "unit": "bool",
+      "source": "test:workspace builds as kiln-* (kiln-driver binary kiln); docs/competitive/tsn-typenoon-2026-12-14.md"
+    },
+    {
+      "name": "competitive_teardown_recorded",
+      "value": "typenoon/tsn teardown committed: independent convergence (no copied vocabulary), brand collision on tsn name/domain, their compile-time Achilles heel, remaining Kiln moats listed",
+      "unit": "bool",
+      "source": "docs/competitive/tsn-typenoon-2026-12-14.md"
     }
   ],
   "perf": {
@@ -3188,32 +3200,32 @@
     },
     "losses_published": [
       "hello CLI cold start 32.5ms vs v8 <=1ms AOT target (CLI includes tsgo spawn + JIT compile; AOT image/startup path not built in M1)",
-      "tsn build repeat 31.1ms vs <=30ms no-op target (no incremental cache/store yet)",
+      "kiln build repeat 31.1ms vs <=30ms no-op target (no incremental cache/store yet)",
       "string_build_clif (1224us) slower than string_build_t0 (694us): host concat copies the growing string O(n^2) with leaked allocations",
       "json_decode_100_t0 (10.6us) faster than clif path (34.6us): JIT host JSON parse + registry indirection; T0 direct decode is leaner at this size",
       "D0 self/mutual-capturing closures form Rc cycles (BindCapture) that leak for the interpreter lifetime; accepted skeleton behavior (no drop-cycle collection)"
     ],
     "vs_node": {
-      "fib25_steady": "tsn clif 535us vs Node ~400us per fib(25) steady-state (in-process x20 elapsed 8ms) => ~1.34x Node, inside the 2x exit gate; recorded actual, not a promise"
+      "fib25_steady": "kiln clif 535us vs Node ~400us per fib(25) steady-state (in-process x20 elapsed 8ms) => ~1.34x Node, inside the 2x exit gate; recorded actual, not a promise"
     },
     "q1": {
-      "aegraph_spike": "GO for pure-run LIR optimization (CSE + IEEE-sound identities + const folding via analysis). Measured on duplicate-expr program: 13->13 insts at tiny size (renames replace copies), 49->48 on nbody example via tsn run --opt; correctness by RefVm+Cranelift equivalence tests. NO float reassociation and NO x+0.0 folding (signed-zero unsound) \u2014 recorded as the spike's main negative result.",
+      "aegraph_spike": "GO for pure-run LIR optimization (CSE + IEEE-sound identities + const folding via analysis). Measured on duplicate-expr program: 13->13 insts at tiny size (renames replace copies), 49->48 on nbody example via kiln run --opt; correctness by RefVm+Cranelift equivalence tests. NO float reassociation and NO x+0.0 folding (signed-zero unsound) \u2014 recorded as the spike's main negative result.",
       "stencil": "copy-and-patch compile 4.4us median vs Cranelift 55.1us for fib module (~12.6x faster load compile, aarch64, subset only). Stencil runtime not yet benched vs Cranelift steady state.",
       "dispatch": "TS-level models behind same LIR: direct 134.9us (2 dispatches/iter), witness-id 29.1us (1/iter), inline-existential 638.7us (1/iter + per-iter inline alloc). Iteration work differs \u2014 do not read as pure dispatch overhead ratio. True indirect-call witness awaits CALL_INDIRECT LIR op (follow-up)."
     },
     "q1_rows_456": {
       "forge_ir": "NO-GO/deferred with evidence (docs/forge-ir-spike.md); Cranelift remains release backend",
       "section_diff": "per-function sections still missing (whole-module __text today) \u2014 recorded requirement in docs/peregrine-section-diff.md",
-      "oxide_seam": "drift D-1..D-4 recorded in docs/oxide-seam-verification.md; tsn adapter landed (tsn-driver::oxide_seam), oxide-side thin adapter is oxide-repo work"
+      "oxide_seam": "drift D-1..D-4 recorded in docs/oxide-seam-verification.md; kiln adapter landed (kiln-driver::oxide_seam), oxide-side thin adapter is oxide-repo work"
     },
     "q1_wedge_rows": {
       "wedge": "decodeInto reuses caller object (no destination allocation); CG host streams fields without DOM; RefVm/T0 use DOM parse (oracle). Bench: clif 9.0ms vs t0 11.5ms per 20k decodes. Stencil backend does not support JsonDecodeInto yet (explicit Err).",
       "bitwise_bug_found_by_skeleton": "LIR bitwise/shift results now materialize TO_NUM_I back to f64; regression-pinned by test262 bitwise case + differential still 200/200",
-      "typeoracle": "GO tsrs as subprocess dev-oracle via TSN_TSGO (10/10 d.ts agreement); NO-GO defer in-process crates (not on crates.io)"
+      "typeoracle": "GO tsrs as subprocess dev-oracle via KILN_TSGO (10/10 d.ts agreement); NO-GO defer in-process crates (not on crates.io)"
     },
     "q1_rows_789_10": {
       "d0": "skeleton only: direct calls, name-resolved fields via interned shapes, no dynamic shape addition (explicit error), fuel cap 50M steps. Differential: 8 untyped cases vs Node identical.",
-      "per_function_sections": "cranelift-object per_function_section(true) + symbol-granularity diff (Mach-O symbols carry no size; derived from sorted addresses). tsn build now emits per-function sections.",
+      "per_function_sections": "cranelift-object per_function_section(true) + symbol-granularity diff (Mach-O symbols carry no size; derived from sorted addresses). kiln build now emits per-function sections.",
       "call_indirect": "LIR op 81/82 across RefVm (synthetic fnptrs), Cranelift (func_addr + call_indirect), stencil (blr via slot). True witness bench: table clif 357.8us / patch 211.8us / existential clif 619.5us per 20k dispatches; direct baseline 121.2us per 40k direct calls. Shapes differ per bench \u2014 recorded raw."
     }
   },
@@ -3231,8 +3243,8 @@
     "pct": 100.0,
     "gate": ">=98%",
     "tiers": [
-      "T0 (tsn-interp)",
-      "Cranelift JIT via tsn-cg-clif",
+      "T0 (kiln-interp)",
+      "Cranelift JIT via kiln-cg-clif",
       "Node v26.15.0 on tsgo-7.0.2-compiled JS"
     ]
   },

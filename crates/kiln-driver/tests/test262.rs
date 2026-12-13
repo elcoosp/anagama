@@ -1,0 +1,1188 @@
+//! test262 SKELETON harness (Q1 row 3 decision record in STATUS.md).
+//!
+//! This is NOT the official test262 suite (not vendored: ~1GB checkout
+//! decision deferred). It mimics test262 conventions — self-contained
+//! cases with an expected printed value, run through Node (oracle),
+//! T0, and Cranelift — over the subset our TC39-relevant surface covers
+//! today: numeric ops, control flow, arrays, objects, strings, unions.
+//! Official test262 adoption needs the D-tier (Q2); this skeleton proves
+//! the harness shape and the three-way comparison plumbing.
+
+use kiln_cg::Scalar;
+use kiln_driver::{compile_clif, compile_source};
+use std::process::Command;
+
+struct Case {
+    name: &'static str,
+    ts: &'static str,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "math-intrinsics-typed",
+        ts: "export function calc(): number { return Math.floor(3.7) + Math.abs(-5) + Math.min(2, 9) + Math.max(4, 1) + Math.sqrt(16); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "json-parse-typed",
+        ts: "export type Rec = {a: number, b: number};\nexport function calc(): number { const o: Rec = JSON.parse(\"{\\\"a\\\":20,\\\"b\\\":22}\") as Rec; return o.a + o.b; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "arith-precedence",
+        ts: "export function calc(): number { return 2 + 3 * 4 - 10 / 5; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "modulo-neg",
+        ts: "export function calc(): number { return -7 % 3; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "bitwise",
+        ts: "export function calc(): number { return (12 & 10) | (1 << 3); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "loop-sum",
+        ts: "export function calc(): number { let s: number = 0; for (let i: number = 0; i < 100; i++) { s = s + i; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "while-countdown",
+        ts: "export function calc(): number { let n: number = 10; let s: number = 0; while (n > 0) { s = s + n; n = n - 1; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "array-index-sum",
+        ts: "export function calc(): number { const a: number[] = [5, -2, 9, 4]; let s: number = 0; for (let i: number = 0; i < a.length; i++) { s = s + a[i]; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "object-fields",
+        ts: "export type P = {x: number, y: number};\nexport function calc(): number { const p: P = {x: 6, y: 7}; return p.x * p.y; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-concat",
+        ts: "export function calc(): string { let s: string = \"a\"; for (let i: number = 0; i < 3; i++) { s = s + \"b\"; } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "union-tag",
+        ts: "export type U = {kind: string, v: number} | {kind: string, w: number};\nexport function calc(): number { const u: U = {kind: \"b\", w: 41}; if (u.kind === \"a\") { return u.v; } return u.w + 1; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "recursion-fib",
+        ts: "export function f(n: number): number { if (n < 2) { return n; } return f(n - 1) + f(n - 2); }\nexport function calc(): number { return f(18); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "nested-if",
+        ts: "export function calc(): number { let a: number = 3; if (a > 1) { if (a > 2) { a = a * 10; } else { a = a + 1; } } else { a = 0; } return a; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-eq",
+        ts: "export function calc(): number { const s: string = \"route\"; if (s === \"route\") { return 1; } return 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "float-div",
+        ts: "export function calc(): number { return 7 / 2; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "array-assign",
+        ts: "export function calc(): number { const a: number[] = [1, 2, 3]; a[1] = 20; return a[0] + a[1] + a[2]; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "field-mutate",
+        ts: "export type C = {n: number};\nexport function calc(): number { const c: C = {n: 5}; c.n = c.n + 37; return c.n; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "ternary",
+        ts: "export function calc(): number { const x: number = 5; return x > 3 ? x * 2 : x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "logical-and",
+        ts: "export function calc(): number { const a: boolean = true; const b: boolean = false; if (a && !b) { return 9; } return 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "object-in-array",
+        ts: "export type P = {x: number, y: number};\nexport function calc(): number { const a: P[] = [{x: 1, y: 20}, {x: 3, y: 4}]; return a[0].y + a[1].x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-concat-len",
+        ts: "export function calc(): number { const s: string = \"ab\" + \"cd\"; return s.length; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-length",
+        ts: "export function calc(): number { const s: string = \"route\"; return s.length; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "param-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport function firstY(a: P[]): number { return a[0].y; }\nexport function calc(): number { const a: P[] = [{x: 1, y: 42}]; return firstY(a); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "returned-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport function make(): P[] { return [{x: 1, y: 42}]; }\nexport function calc(): number { const a: P[] = make(); return a[0].y; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "field-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport type W = {items: P[]};\nexport function calc(): number { const w: W = {items: [{x: 1, y: 42}]}; return w.items[0].y; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "nested-array-sum",
+        ts: "export function calc(): number { const a: number[][] = [[1, 2], [3, 4]]; let s: number = 0; for (let i: number = 0; i < a.length; i++) { for (let j: number = 0; j < a[i].length; j++) { s = s + a[i][j]; } } return s; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "nested-param-array-of-objects",
+        ts: "export type P = {x: number, y: number};\nexport function second(a: P[][]): number { return a[0][1].y; }\nexport function calc(): number { const a: P[][] = [[{x: 1, y: 2}, {x: 3, y: 42}]]; return second(a); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "post-inc",
+        ts: "export function calc(): number { let i: number = 0; i++; i++; i++; return i; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "object-is-typed",
+        ts: "export function calc(): number { let r: number = 0; if (Object.is(0 / 0, 0 / 0)) { r = r + 1; } if (Object.is(0, -0)) { r = r + 10; } if (Object.is(0, 0)) { r = r + 100; } return r; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "union-null-eq-typed",
+        ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; const p: U = {x: 1}; return (o === null ? 1 : 0) + (p === null ? 10 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "sealed-and-bool-typed",
+        ts: "export function calc(): number { const x: boolean = 5 > 3 && 2 > 1; return x ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-union-eq-typed",
+        ts: "export type U = string | string;\nexport function calc(): number { const s: U = \"x\"; return s === \"x\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "union-eq-typed",
+        ts: "export type U = {x: number} | {y: number};\nexport function calc(): number { const a: U = {x: 1}; const b: U = a; const c: U = {x: 1}; return (a === b ? 1 : 0) + (a === c ? 10 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "typeof-degen-union-typed",
+        ts: "export type U = number | number;\nexport function calc(): number { const x: U = 3; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "typeof-union-obj-typed",
+        ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; return typeof o === \"object\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "null-typed",
+        ts: "export function calc(): number { const x = null; return x === null ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "typeof-typed",
+        ts: "export function calc(): number { let x: number = 5; return typeof x === \"number\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "obj-length-field-typed",
+        ts: "export function calc(): number { const o = {length: 42}; return o.length; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "ushr-negative-typed",
+        ts: "export function calc(): number { return -1 >>> 33; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "shift-overflow-typed",
+        ts: "export function calc(): number { return 1 << 31; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "shift-mask-typed",
+        ts: "export function calc(): number { let x: number = 1; x <<= 33; return x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "pow-typed",
+        ts: "export function calc(): number { let x: number = 2; x **= 3; return x + 2 ** 3; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "array-identity-typed",
+        ts: "export function calc(): number { const a: number[] = [1]; const b: number[] = a; const c: number[] = [1]; return (a === b ? 10 : 0) + (a === c ? 1 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "object-identity-typed",
+        ts: "export type P = {x: number};\nexport function calc(): number { const o: P = {x: 1}; const p: P = o; const q: P = {x: 1}; return (o === p ? 10 : 0) + (o === q ? 1 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "shadow-assign-typed",
+        ts: "export function calc(): number { let x: number = 1; { x = 5; } { let x: number = 2; x = 9; } return x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "block-shadow-typed",
+        ts: "export function calc(): number { let x: number = 1; { let x: number = 2; } return x; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "switch-typed",
+        ts: "export function calc(): number { let r: number = 0; switch (2) { case 1: r = 10; break; case 2: r = 20; break; default: r = 30; break; } switch (9) { case 1: r = 1; break; default: r = 99; break; } return r; }\nconsole.log(calc());\n",
+    },
+];
+
+fn tsgo_bin() -> Option<std::path::PathBuf> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)?
+        .to_path_buf();
+    let p = root.join("tools/tsgo-dist/lib/tsc");
+    if p.exists() { Some(p) } else { None }
+}
+
+fn node_bin() -> Option<String> {
+    let out = Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[test]
+fn sealed_union_null_err() {
+    // Null comparison on a union-typed operand is an explicit
+    // sealed Err (no tag discrimination yet) — never a wrong fold.
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type U = number | null;\nexport function f(x: U): number { return x === null ? 1 : 0; }\nconsole.log(f(null));\n",
+    );
+    assert!(r.is_err(), "sealed union-null comparison must Err");
+}
+
+#[test]
+fn sealed_scalar_union_eq_err() {
+    // Equality on scalar unions has no runtime tag in the sealed
+    // tier: explicit Err instead of a wrong Cmp (Batch CZ).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type U = number | string;\nexport function f(x: U): number { return x === 1 ? 1 : 0; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "sealed scalar-union equality must Err");
+}
+
+#[test]
+fn sealed_mixed_union_typeof_err() {
+    // Mixed unions have no static typeof (no runtime tags yet):
+    // explicit sealed Err, never a wrong fold (Batch CV).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type U = number | {x: number};\nexport function f(v: U): number { return typeof v === \"number\" ? 1 : 0; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "sealed mixed-union typeof must Err");
+    let r = compile_source(
+        "export type U = string | boolean;\nexport function f(v: U): number { return typeof v === \"string\" ? 1 : 0; }\nconsole.log(f(\"x\"));\n",
+    );
+    assert!(r.is_err(), "sealed string|bool union typeof must Err");
+    let r = compile_source(
+        "export function f(): number { return Object.is(1, 1) ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed Object.is compiles (Batch CW)");
+}
+
+#[test]
+fn sealed_null_err_and_logical_stmt() {
+    // Sealed null literal now compiles (TIR Null, Batch CR);
+    // logical assignment expressions Err (stmt form desugars).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const x = null; return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed null compiles");
+    // Statement-level logical assignment desugars to If+Assign in
+    // the converter, which the sealed tier handles.
+    let r = compile_source(
+        "export function f(): number { let x: number = 0; x ||= 5; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed stmt logical assign compiles via desugar");
+}
+
+#[test]
+fn sealed_mixed_ternary_err() {
+    // Untagged ternary joins with differing branch types Err
+    // explicitly instead of misprinting one branch (Batch EL).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const x = 0 && true; return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "mixed-type && must Err");
+    let r = compile_source(
+        "export function f(): string { let s: string = \"ab\"; const t = true ? s : 1; return s; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "string/number ternary must Err");
+}
+
+#[test]
+fn ledger_claims_well_formed() {
+    // No tooling: a plain unit test over the committed LEDGER.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .to_path_buf();
+    let text = std::fs::read_to_string(root.join("LEDGER.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let claims = v["claims"].as_array().unwrap();
+    assert!(!claims.is_empty());
+    for c in claims {
+        for k in ["name", "value", "unit", "source"] {
+            // `value` may be a JSON scalar (bool/number) for
+            // measured claims; everything must be present.
+            let present = match &c[k] {
+                serde_json::Value::String(s) => !s.is_empty(),
+                v => !v.is_null(),
+            };
+            assert!(present, "claim missing {k}: {c}");
+        }
+    }
+    let mut names: Vec<&str> = claims.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    let n = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), n, "duplicate claim names");
+}
+
+#[test]
+fn sealed_mixed_bool_obj_ternary_err() {
+    // Obj vs Bool branches: no tagged union, explicit Err
+    // (Batch EU; the D1 counterpart is a leader-merge Err).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(c: boolean): number { const x = c ? {a: 1} : true; return 0; }\nconsole.log(f(true));\n",
+    );
+    assert!(r.is_err(), "mixed Obj/Bool ternary must Err");
+}
+
+#[test]
+fn sealed_operand_kind_errs() {
+    // Non-numeric operands where the sealed subset has no
+    // coercion: explicit Errs instead of verifier-invalid LIR
+    // (Batch ES). Any stays allowed as the dynamic fallback.
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { return Math.floor(\"3\"); }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "Math.floor(Str) must Err");
+    let r =
+        compile_source("export function f(): number { return 1 * \"2\"; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "mixed-type arithmetic must Err");
+    let r = compile_source("export function f(): number { return 1 - true; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "bool arithmetic must Err");
+}
+
+#[test]
+fn sealed_optional_ternary_nogo() {
+    // `c ? o : null` joins Obj with Null: LIR typing cannot represent
+    // the union (F64 vs Ptr/i64 slots) and a non-null static type would
+    // hide the null at runtime (segfault probe). Explicit Err pinned;
+    // needs tagged unions (docs/union-tagging.md). Batch EM.
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type P = {x: number};\nexport function f(c: boolean): number { const o: P = {x: 5}; const q = c ? o : null; return q === null ? 0 : 1; }\nconsole.log(f(true));\n",
+    );
+    assert!(r.is_err(), "optional-pattern ternary must Err until tagged");
+}
+
+#[test]
+fn sealed_string_method_err() {
+    // Sealed member calls are limited to console.log /
+    // JSON.parse(cast) / Math.* / Object.is — string methods
+    // Err explicitly (kiln-lower M1 subset surface, Batch DP).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const s: string = \"ab\"; const t = s.toUpperCase(); return t === \"AB\" ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed string method must Err explicitly");
+}
+
+#[test]
+fn sealed_array_method_err() {
+    // Array methods hit the same M1 member-call Err surface as
+    // string methods (index assignment/length are separate ops).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1]; a.push(2); return a[0]; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed array method must Err explicitly");
+}
+
+#[test]
+fn sealed_arity_and_shape_errs() {
+    // Arity checks (Math.*, Object.is), bare JSON.parse without
+    // schema cast, and excess-property on typed literals are
+    // explicit sealed Errs (kiln-lower surface, Batch DQ).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { return Math.floor(1.5, 2); }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "Math.floor wrong arity must Err");
+    let r = compile_source(
+        "export function f(): number { return Object.is(1) ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "Object.is wrong arity must Err");
+    let r = compile_source(
+        "export function f(): number { const o = JSON.parse(\"{\\\"a\\\":1}\"); return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "bare JSON.parse must Err (add as T)");
+    let r = compile_source(
+        "export type P = {x: number};\nexport function f(): number { const o: P = {x: 1, y: 2}; return o.x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "excess property must Err");
+}
+
+#[test]
+fn sealed_host_call_errs() {
+    // Host intrinsics enforce arity in kiln-lower; unknown
+    // callees Err explicitly (never silently dropped).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const s = readTextFile(); return s.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "readTextFile wrong arity must Err");
+    let r =
+        compile_source("export function f(): number { return nosuchfn(1); }\nconsole.log(f());\n");
+    assert!(r.is_err(), "call to unknown function must Err");
+    let r = compile_source(
+        "export function f(): number { const t: number = nowMs(1); return t; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "nowMs wrong arity must Err");
+}
+
+#[test]
+fn sealed_assign_target_errs() {
+    // Field assignment on non-objects, index assignment on
+    // non-arrays: explicit sealed Errs (kiln-lower targets).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const x: number = 1; x.y = 2; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "field assignment on number must Err");
+    let r = compile_source(
+        "export function f(): number { const x: number = 1; x[0] = 2; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "index assignment on number must Err");
+}
+
+#[test]
+fn sealed_loop_control_errs() {
+    // break/continue outside loops: explicit sealed Errs.
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source("export function f(): number { break; return 0; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "break outside loop must Err");
+    let r =
+        compile_source("export function f(): number { continue; return 0; }\nconsole.log(f());\n");
+    assert!(r.is_err(), "continue outside loop must Err");
+}
+
+#[test]
+fn sealed_binop_and_json_errs() {
+    // String+non-string, JSON.parse cast to a non-object type,
+    // and decodeInto into a non-object destination are all
+    // explicit sealed Errs (kiln-lower surface, Batch DS).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const s: string = \"a\" + 1; return s.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "string + number must Err in sealed tier");
+    let r = compile_source(
+        "export function f(): number { const x = JSON.parse(\"{\\\"a\\\":1}\") as number; return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "JSON.parse cast to non-object must Err");
+    let r = compile_source(
+        "export function f(): number { const x: number = 0; decodeInto(\"{\\\"a\\\":1}\", x); return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "decodeInto non-object destination must Err");
+    let r = compile_source(
+        "export type U = number | string;\nexport function f(x: U): number { return Object.is(x, 1) ? 1 : 0; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "Object.is on union operand must Err");
+    let r = compile_source(
+        "export function g(): number { return 1; }\nexport function f(): number { g() = 2; return 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "unsupported assignment target must Err");
+}
+
+#[test]
+fn sealed_param_shape_errs() {
+    // Rest and default parameters are D0-only: the sealed
+    // signature pass Errs explicitly (kiln-lower lower_module).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(...rest: number[]): number { return rest.length; }\nconsole.log(f(1, 2));\n",
+    );
+    assert!(r.is_err(), "sealed rest parameter must Err");
+    let r = compile_source(
+        "export function f(x: number = 1): number { return x; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed default parameter must Err");
+}
+
+#[test]
+fn err_message_snapshots() {
+    // Consolidated Err-message substrings across tiers: sealed
+    // unknown-function and break-outside-loop messages (D0's
+    // break message is pinned in kiln-lower-dyn tests).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r =
+        compile_source("export function f(): number { return nosuchfn(1); }\nconsole.log(f());\n");
+    let e = match r {
+        Err(es) => es.join(";"),
+        Ok(_) => panic!("expected Err"),
+    };
+    assert!(
+        e.contains("unknown function {name}") || e.contains("nosuchfn"),
+        "got: {e}"
+    );
+    let r = compile_source("export function f(): number { break; return 0; }\nconsole.log(f());\n");
+    let e = match r {
+        Err(es) => es.join(";"),
+        Ok(_) => panic!("expected Err"),
+    };
+    assert!(e.contains("break outside loop"), "got: {e}");
+}
+
+#[test]
+fn arguments_sealed_err() {
+    // Sealed tier has no `arguments` binding (env miss) — explicit
+    // Err pinned (D0 supports it, Batch BM/BN).
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(a: number): number { return arguments[0]; }\nconsole.log(f(1));\n",
+    );
+    assert!(r.is_err(), "sealed arguments must Err, got ok");
+}
+
+#[test]
+fn test262_skeleton_subset() {
+    unsafe { std::env::set_var("KILN_NO_TSGO", "1") };
+    let node = node_bin();
+    let dir = std::env::temp_dir().join(format!("kiln-t262-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut passed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for case in CASES {
+        let p = match compile_source(case.ts) {
+            Ok(p) => p,
+            Err(e) => {
+                failures.push(format!("{}: compile {e:?}", case.name));
+                continue;
+            }
+        };
+        let (t0v, lines0) = kiln_driver::run_t0(&p, "main", &[]).unwrap();
+        let _ = t0v;
+        let t0_line = lines0.join("\n");
+        let mut c = match compile_clif(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                failures.push(format!("{}: clif compile {e}", case.name));
+                continue;
+            }
+        };
+        let clif_val = c.call("calc", &[]).unwrap();
+        let clif_line = match clif_val {
+            Scalar::F64(n) => kiln_interp::Value::Num(n).to_display(),
+            // String results: compare by length (host string layout [len][bytes]).
+            Scalar::Ptr(ptr) => format!("len={}", kiln_cg_clif::host::str_len_pub(ptr)),
+            _ => "void".into(),
+        };
+        let t0_cmp = if matches!(clif_val, Scalar::Ptr(_)) {
+            format!("len={}", t0_line.len())
+        } else {
+            t0_line.clone()
+        };
+        // Node oracle on the type-erased twin.
+        let node_line: Option<String> = node.as_ref().map(|bin| {
+            let mut f = dir.join(format!("{}.js", case.name));
+            let compiled = tsgo_bin().map(|tsgo| {
+                let tsf = dir.join(format!("{}.ts", case.name));
+                std::fs::write(&tsf, case.ts).unwrap();
+                let _out = Command::new(&tsgo)
+                    .args([
+                        tsf.to_str().unwrap(),
+                        "--outDir",
+                        dir.to_str().unwrap(),
+                        "--module",
+                        "commonjs",
+                        "--target",
+                        "es2022",
+                    ])
+                    .output()
+                    .unwrap();
+                let produced = dir.join(format!("{}.js", case.name));
+                if produced.exists() {
+                    f = produced;
+                    true
+                } else {
+                    false
+                }
+            });
+            if compiled != Some(true) {
+                f = dir.join(format!("{}.mjs", case.name));
+                // Fallback: strip type-alias lines + `: number|string|boolean` annotations.
+                let erased: String = case
+                    .ts
+                    .lines()
+                    .filter(|l| {
+                        let l = l.trim();
+                        !(l.starts_with("export type ") || l.starts_with("type "))
+                    })
+                    .map(|l| {
+                        l.replace(": number", "")
+                            .replace(": string", "")
+                            .replace(": boolean", "")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                std::fs::write(&f, erased).unwrap();
+            }
+            let out = Command::new(bin).arg(&f).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        });
+        let ok = t0_cmp == clif_line && node_line.as_deref().map(|n| n == t0_line).unwrap_or(true);
+        if ok {
+            passed += 1;
+        } else {
+            failures.push(format!(
+                "{}: t0={t0_line:?} clif={clif_line:?} node={node_line:?}",
+                case.name
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    println!(
+        "test262-skeleton: {passed}/{} passed (node={})",
+        CASES.len(),
+        node.is_some()
+    );
+    for f in &failures {
+        println!("FAIL {f}");
+    }
+    assert_eq!(
+        passed,
+        CASES.len(),
+        "skeleton subset must pass fully; failures={failures:?}"
+    );
+}
+
+const D0_CASES: &[(&str, &str)] = &[
+    (
+        "d0-fib",
+        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(15));\n",
+    ),
+    (
+        "d0-loop-squares",
+        "let t = 0;\nfor (let i = 0; i < 5; i++) { t = t + i * i; }\nconsole.log(t);\n",
+    ),
+    (
+        "d0-array-sum",
+        "const a = [10, 20, 30];\nlet s = 0;\nfor (let i = 0; i < a.length; i++) { s = s + a[i]; }\nconsole.log(s);\nconsole.log(a.length);\n",
+    ),
+    (
+        "d0-object-mutate",
+        "const o = {x: 5, y: 7};\no.x = o.x + 20;\nconsole.log(o.x + o.y);\n",
+    ),
+    (
+        "d0-string-build",
+        "let s = \"ab\";\nfor (let i = 0; i < 3; i++) { s = s + \"c\"; }\nconsole.log(s);\n",
+    ),
+    (
+        "d0-while",
+        "let n = 5;\nlet s = 0;\nwhile (n > 0) { s = s + n; n = n - 1; }\nconsole.log(s);\n",
+    ),
+    (
+        "d0-ternary-logic",
+        "const x = 7;\nconsole.log(x > 3 ? x * 2 : x);\nconsole.log(x > 3 && x < 10);\n",
+    ),
+    (
+        "d0-try-catch",
+        "let x = 0;\ntry { throw 41; } catch (e) { x = e + 1; }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-shape-transition",
+        "const o = {x: 1};\no.y = 42;\nconsole.log(o.x + o.y);\nconsole.log(o.y);\n",
+    ),
+    (
+        "d0-string-eq-len",
+        "const s = \"route\";\nconsole.log(s === \"route\");\nconsole.log(s.length);\n",
+    ),
+    (
+        "d0-nested-object",
+        "const o = {p: {q: 42}};\nconsole.log(o.p.q);\n",
+    ),
+    (
+        "d0-array-of-objects",
+        "const a = [{v: 1}, {v: 2}];\nconsole.log(a[0].v + a[1].v);\n",
+    ),
+    (
+        "d0-closure-capture",
+        "function make(n) { return function () { return n + 1; }; }\nconst f = make(41);\nconsole.log(f());\n",
+    ),
+    (
+        "d0-string-index",
+        "const s = \"route\";\nconsole.log(s[0]);\nconsole.log(s[4]);\n",
+    ),
+    (
+        "d0-string-methods",
+        "const s = \"  Route  \";\nconsole.log(s.trim().toLowerCase());\nconsole.log(s.trim().includes(\"out\"));\nconsole.log(s.slice(2, 6));\nconsole.log(s.toUpperCase().trim());\n",
+    ),
+    (
+        "d0-string-slice-neg",
+        "const s = \"route\";\nconsole.log(s.slice(-2));\nconsole.log(s.slice(0, -1));\nconsole.log(s.slice(9).length);\n",
+    ),
+    (
+        "d0-object-method-samename",
+        "const o = {trim: function () { return \"obj\"; }};\nconsole.log(o.trim());\n",
+    ),
+    (
+        "d0-array-methods",
+        "const a = [10, 20, 30];\nconsole.log(a.push(40));\nconsole.log(a.length);\nconsole.log(a.pop());\nconsole.log(a.join(\"-\"));\nconsole.log(a.indexOf(20));\nconsole.log(a.indexOf(99));\n",
+    ),
+    (
+        "d0-string-indexof",
+        "const s = \"route\";\nconsole.log(s.indexOf(\"ut\"));\nconsole.log(s.indexOf(\"zz\"));\n",
+    ),
+    (
+        "d0-object-push-samename",
+        "const o = {push: function (x) { return x + 1; }};\nconsole.log(o.push(41));\n",
+    ),
+    (
+        "d0-string-breadth",
+        "const s = \"route\";\nconsole.log(s.charAt(0));\nconsole.log(s.charAt(99).length);\nconsole.log(s.substring(3, 1));\nconsole.log(s.substring(0 - 2, 3));\nconsole.log(s.replace(\"ut\", \"XX\"));\nconsole.log(s.replace(\"zz\", \"q\"));\n",
+    ),
+    (
+        "d0-array-concat-flat",
+        "const a = [1, 2];\nconst b = a.concat([30, 40], 50);\nconsole.log(b.length);\nconsole.log(b[3]);\nconsole.log(b[4]);\nconst c = [[1, 2], [3], 4].flat();\nconsole.log(c.length);\nconsole.log(c.join(\"-\"));\n",
+    ),
+    (
+        "d0-nan-condition",
+        "const n = 0 / 0;\nif (n) { console.log(\"then\"); } else { console.log(\"else\"); }\nlet i = 0;\nwhile (n) { i = i + 1; }\nconsole.log(i);\n",
+    ),
+    (
+        "d0-and-values",
+        "console.log(0 && 5);\nconsole.log(2 && 5);\nconsole.log(\"\" && 5);\nconsole.log(\"x\" && 5);\n",
+    ),
+    (
+        "d0-do-while",
+        "let i = 0;\ndo { i = i + 1; } while (i < 3);\nconsole.log(i);\n;;\ndebugger;\nconsole.log(\"after\");\n",
+    ),
+    (
+        "d0-for-of-string",
+        "const s = \"route\";\nfor (const c of s) { console.log(c); }\n",
+    ),
+    (
+        "d0-switch",
+        "let x = 2;\nlet r = 0;\nswitch (x) { case 1: r = 10; break; case 2: r = 20; break; default: r = 30; break; }\nconsole.log(r);\nswitch (9) { case 1: r = 1; break; default: r = 99; break; }\nconsole.log(r);\n",
+    ),
+    (
+        "d0-for-in",
+        "const a = [10, 20, 30];\nfor (const k in a) { console.log(k); }\nconsole.log(\"done\");\n",
+    ),
+    (
+        "d0-labeled",
+        "let s = 0;\nouter: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) { continue outer; } s = s + 1; } }\nconsole.log(s);\nblk: { console.log(\"in\"); break blk; console.log(\"never\"); }\nconsole.log(\"out\");\n",
+    ),
+    (
+        "d0-for-in-object",
+        "const o = {a: 1, b: 2};\nfor (const k in o) { console.log(k); }\n",
+    ),
+    (
+        "d0-string-builtin",
+        "console.log(String(42));\nconsole.log(String(1.5));\nconsole.log(\"n=\" + 42);\nconsole.log(String(true));\nconsole.log(7 + \"!\");\n",
+    ),
+    (
+        "d0-template-literal",
+        "const n = 42;\nconsole.log(`v=${n}!`);\nconsole.log(`plain`);\n",
+    ),
+    (
+        "d0-obj-length",
+        "const o = {length: 42};\nconsole.log(o.length);\nconst p = {a: 1};\nconsole.log(p.length);\nconst arr = [1, 2, 3];\nconsole.log(arr.length);\nconsole.log(\"route\".length);\n",
+    ),
+    (
+        "d0-arg-forms",
+        "function sum(a) { return a[0] + a[1]; }\nconsole.log(sum([1, 2]));\nfunction get(o) { return o.x; }\nconsole.log(get({x: 9}));\nconsole.log(true ? 1 : 2);\nconsole.log([3, 4][1]);\n",
+    ),
+    (
+        "d0-tagged-template",
+        "function tag(s, v) { return s[0] + v + s[1]; }\nconsole.log(tag`a${42}b`);\n",
+    ),
+    (
+        "d0-nested-fn-decl",
+        "function outer() {\n  function inner(x) { return x + 1; }\n  return inner(41);\n}\nconsole.log(outer());\nfunction outer2() {\n  let n = 41;\n  function inner2() { return n + 1; }\n  return inner2();\n}\nconsole.log(outer2());\n",
+    ),
+    (
+        "d0-fn-hoist",
+        "function outer() {\n  return inner() + inner2();\n  function inner() { return 20; }\n  function inner2() { return 22; }\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-nested-recursion",
+        "function outer() {\n  function fact(n) { return n < 2 ? 1 : n * fact(n - 1); }\n  return fact(5);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-nested-mutual",
+        "function outer() {\n  function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\n  function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\n  return isEven(10);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-mutual-cross-block",
+        "function outer() {\n  let n = 7;\n  {\n    function isEven(m) { return m === 0 ? true : isOdd(m - 1); }\n    function isOdd(m) { return m === 0 ? false : isEven(m - 1); }\n    return isOdd(n);\n  }\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-counter-closure",
+        "function make() {\n  let n = 0;\n  function inc() { n = n + 1; return n; }\n  return inc;\n}\nconst c = make();\nconsole.log(c());\nconsole.log(c());\n",
+    ),
+    (
+        "d0-loop-body-cells",
+        "function outer() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    let j = i * 10;\n    function g() { return j; }\n    fs.push(g);\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-loop-var-cells",
+        "function outer() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    function g() { return i; }\n    fs.push(g);\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-loop-nested-block-cells",
+        "function outer() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    if (i >= 0) {\n      let j = i * 10;\n      function g() { return j; }\n      fs.push(g);\n    }\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-block-shadow",
+        "let x = 1;\n{ let x = 2; console.log(x); }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-while-shared-var",
+        "function outer() {\n  let n = 0;\n  const fs = [];\n  let i = 0;\n  while (i < 3) {\n    n = n + 1;\n    function g() { return n; }\n    fs.push(g);\n    i = i + 1;\n  }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-forin-key-cells",
+        "function outer() {\n  const fs = [];\n  const o = {a: 1, b: 2};\n  for (const k in o) {\n    function g() { return k; }\n    fs.push(g);\n  }\n  return fs[0]() + fs[1]();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-param-shadow",
+        "function outer(x) {\n  function inner(x) { return x + 1; }\n  return inner(41) + x;\n}\nconsole.log(outer(1));\n",
+    ),
+    (
+        "d0-catch-shadow",
+        "let e = 10;\ntry { throw 20; } catch (e) { console.log(e); }\nconsole.log(e);\n",
+    ),
+    (
+        "d0-forof-shadow",
+        "let v = \"outer\";\nfor (const v of [1, 2]) { console.log(v); }\nconsole.log(v);\n",
+    ),
+    (
+        "d0-shadow-assign",
+        "let x = 1;\n{ let x = 2; x = x + 10; console.log(x); }\nconsole.log(x);\n{ let x = 5; x++; console.log(x); }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-nested-fn-shadow",
+        "function f(x) { return x + 1; }\nfunction outer() {\n  function f(x) { return x < 2 ? x : f(x - 1) + 1; }\n  return f(20);\n}\nconsole.log(outer());\nconsole.log(f(1));\n",
+    ),
+    (
+        "d0-arrow-param-shadow",
+        "let x = 5;\nconst g = (x) => x + 1;\nconsole.log(g(41));\nconsole.log(x);\n",
+    ),
+    (
+        "d0-shadow-callee",
+        "function g(x) { return x + 1; }\nfunction outer() {\n  let g = (x) => x * 10;\n  return g(4);\n}\nconsole.log(outer());\nconsole.log(g(1));\n",
+    ),
+    (
+        "d0-rename-collision",
+        "let x__s0 = 100;\nlet x = 1;\n{ let x = 2; console.log(x); console.log(x__s0); }\nconsole.log(x);\nconsole.log(x__s0);\n",
+    ),
+    (
+        "d0-rename-collision-rev",
+        "let x = 1;\n{ let x = 2; let x__s0 = 3; console.log(x); console.log(x__s0); }\nconsole.log(x);\n",
+    ),
+    (
+        "d0-shadow-capture",
+        "function outer() {\n  let n = 1;\n  {\n    let n = 2;\n    function get() { return n; }\n    console.log(get());\n    n = 3;\n    console.log(get());\n  }\n  console.log(n);\n}\nouter();\n",
+    ),
+    (
+        "d0-arguments-obj",
+        "function f(a, b) { return arguments[0] + arguments[1] + arguments.length; }\nconsole.log(f(10, 20));\n",
+    ),
+    (
+        "d0-closure-arguments",
+        "function outer() {\n  function inner(a) { return arguments.length + arguments[2]; }\n  return inner(1, 2, 3);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-rest-params",
+        "function f(a, ...rest) { return a + rest.length + rest[0] + rest[1]; }\nconsole.log(f(10, 20, 30));\nfunction h(...rest) { return rest.length; }\nconsole.log(h());\nfunction outer() {\n  function g(...xs) { return xs.length; }\n  return g(1, 2, 3, 4);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-arguments-extras",
+        "function f(a) { return arguments.length; }\nconsole.log(f(1, 2, 3, 4, 5));\n",
+    ),
+    (
+        "d0-arguments-unmapped",
+        "function f(a) { arguments[0] = 99; return a; }\nconsole.log(f(1));\n",
+    ),
+    (
+        "d0-rest-capture",
+        "function outer(...xs) {\n  function get() { return xs[1]; }\n  return get();\n}\nconsole.log(outer(10, 20, 30));\n",
+    ),
+    (
+        "d0-spread-call",
+        "function add3(a, b, c) { return a + b + c; }\nconsole.log(add3(...[1, 2, 3]));\nconsole.log(add3(0, ...[4, 5]));\n",
+    ),
+    (
+        "d0-default-params",
+        "function f(x = 10, y = x + 1) { return x + y; }\nconsole.log(f());\nconsole.log(f(1));\nconsole.log(f(1, 2));\nconsole.log(f(undefined, 5));\n",
+    ),
+    (
+        "d0-spread-dynamic",
+        "function add3(a, b, c) { return a + b + c; }\nconst xs = [1, 2];\nconsole.log(add3(0, ...xs));\nconsole.log(add3(...xs, 3));\nconst s = \"ab\";\nfunction cat3(a, b, c) { return a + b + c; }\nconsole.log(cat3(...s, \"!\"));\n",
+    ),
+    (
+        "d0-array-spread",
+        "const a = [1, ...[2, 3], 4];\nconsole.log(a[0] + a[1] + a[2] + a[3] + a.length);\nconst xs = [5, 6];\nconst b = [0, ...xs, 7];\nconsole.log(b[1] + b[2] + b[3] + b.length);\n",
+    ),
+    (
+        "d0-spread-multi",
+        "function cat5(a, b, c, d, e) { return a + b + c + d + e; }\nconst xs = [1, 2];\nconst ys = [3];\nconsole.log(cat5(...xs, ...ys, 4, 5));\nconsole.log(...[1, 2, 3]);\n",
+    ),
+    (
+        "d0-method-spreads",
+        "const a = [3];\na.push(...[1, 2]);\nconsole.log(a[0] + a[1] + a[2] + a.length);\nconsole.log(Math.max(...[1, 9, 4]));\nconst s = \"route\";\nconsole.log(s.indexOf(...[\"ou\"]));\nconsole.log([1, 2].concat(...[[3], [4]])[3]);\n",
+    ),
+    (
+        "d0-default-order",
+        "function outer() {\n  let calls = 0;\n  function g() { calls = calls + 1; return 10; }\n  function f(a = g(), b = a + 1) { return a + b + calls; }\n  return f() * 100 + f(20);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-globals-shared",
+        "let calls = 0;\nfunction g() { calls = calls + 1; return 10; }\nfunction f(a = g(), b = a + 1) { return a + b + calls; }\nconsole.log(f());\nconsole.log(f(20));\nconsole.log(calls);\n",
+    ),
+    (
+        "d0-spread-order",
+        "const log = [];\nfunction t(x) { log.push(x); return x; }\nfunction f(a, b, c) { return a + b + c; }\nconsole.log(f(t(1), ...[t(2)], t(3)));\nconsole.log(log.join(\"-\"));\n",
+    ),
+    (
+        "d0-object-method-spread",
+        "const o = {v: 0};\no.m = function (a, b) { return a * 10 + b; };\nconsole.log(o.m(...[2, 3]));\n",
+    ),
+    (
+        "d0-global-closure-live",
+        "let g = 1;\nfunction outer() {\n  function get() { return g; }\n  g = 2;\n  return get();\n}\nconsole.log(outer());\nconsole.log(g);\n",
+    ),
+    (
+        "d0-global-capture-before-let",
+        "function outer() {\n  function get() { return g; }\n  return get;\n}\nconst h = outer();\nlet g = 5;\nconsole.log(h());\n",
+    ),
+    (
+        "d0-spread-arguments",
+        "function g(a, b) { return a + b; }\nfunction f() { return g(...arguments); }\nconsole.log(f(3, 4));\n",
+    ),
+    (
+        "d0-reference-identity",
+        "function f() { return arguments === arguments; }\nconsole.log(f());\nconst a = [1];\nconsole.log(a === a);\nconsole.log(a === [1]);\nconst o = {x: 1};\nconsole.log(o === o);\nconsole.log(o !== o);\n",
+    ),
+    (
+        "d0-nan-negzero-eq",
+        "console.log(0 / 0 === 0 / 0);\nconst a = [0 / 0];\nconsole.log(a.indexOf(0 / 0));\nconsole.log(0 === -0);\nconst b = [0];\nconsole.log(b.indexOf(-0));\n",
+    ),
+    (
+        "d0-function-identity",
+        "function make() {\n  function g() { return 1; }\n  return g;\n}\nconst a = make();\nconst b = make();\nconsole.log(a === a);\nconsole.log(a === b);\nconsole.log(a !== b);\n",
+    ),
+    (
+        "d0-constructor-new",
+        "function Point(x, y) { this.x = x; this.y = y; }\nconst p = new Point(3, 4);\nconsole.log(p.x + p.y);\nconsole.log(p.x * p.y);\nfunction Counter() { this.n = 0; }\nconst c = new Counter();\nc.n = c.n + 5;\nconsole.log(c.n);\n",
+    ),
+    (
+        "d0-array-includes",
+        "const a = [1, 0 / 0, 3];\nconsole.log(a.includes(0 / 0));\nconsole.log(a.includes(3));\nconsole.log(a.includes(9));\nconsole.log(a.indexOf(0 / 0));\n",
+    ),
+    (
+        "d0-constructor-override",
+        "function F() { this.x = 1; return {y: 2}; }\nconst o = new F();\nconsole.log(o.y);\nconsole.log(o.x === undefined);\nfunction G() { this.x = 7; return 5; }\nconst g2 = new G();\nconsole.log(g2.x);\n",
+    ),
+    (
+        "d0-arrow-this-capture",
+        "function Counter() {\n  this.n = 0;\n  const inc = () => { this.n = this.n + 1; };\n  inc();\n  inc();\n}\nconst c = new Counter();\nconsole.log(c.n);\n",
+    ),
+    (
+        "d0-method-this",
+        "const o = {v: 41};\no.m = function () { return this.v + 1; };\nconsole.log(o.m());\nconsole.log(o.m());\n",
+    ),
+    (
+        "d0-ctor-this-reads",
+        "function F() { console.log(this === undefined); this.x = 3; }\nconst o = new F();\nconsole.log(o.x);\n",
+    ),
+    (
+        "d0-array-field-reads",
+        "const a = [1];\nconsole.log(a.foo);\nconsole.log(\"route\".foo);\nconsole.log(a.length);\n",
+    ),
+    (
+        "d0-array-props",
+        "const a = [10, 20];\na.foo = 99;\nconsole.log(a.foo);\nconsole.log(a[\"foo\"]);\nconsole.log(a.length);\na[\"bar\"] = 7;\nconsole.log(a.bar);\n",
+    ),
+    (
+        "d0-json-stringify",
+        "console.log(JSON.stringify({a: 1, b: [1, 2]}));\nconsole.log(JSON.stringify([1, \"x\", true, undefined]));\nconsole.log(JSON.stringify(\"hi\\n\"));\nconsole.log(JSON.stringify(undefined));\n",
+    ),
+    (
+        "d0-array-length-assign",
+        "const a = [1, 2, 3];\na.length = 1;\nconsole.log(a.length);\nconsole.log(a[1] === undefined);\na.length = 3;\nconsole.log(a.length);\nconsole.log(a[2] === undefined);\n",
+    ),
+    (
+        "d0-arguments-props",
+        "function f() { arguments.foo = 42; return arguments.foo; }\nconsole.log(f(1));\n",
+    ),
+    (
+        "d0-json-parse",
+        "const o = JSON.parse(\"{\\\"a\\\": 1, \\\"b\\\": [2, 3]}\");\nconsole.log(o.a + o.b[1]);\nconsole.log(JSON.parse(\"[1, 2]\")[0]);\nconsole.log(JSON.parse(\"null\") === null);\n",
+    ),
+    (
+        "d0-length-compound",
+        "const a = [1, 2];\na.length += 1;\nconsole.log(a.length);\nconsole.log(a[2] === undefined);\n",
+    ),
+    (
+        "d0-member-postinc",
+        "const a = [1, 2];\nconsole.log(a[0]++);\nconsole.log(a[0]);\nconst o = {n: 5};\nconsole.log(o.n++);\nconsole.log(o.n);\na.length++;\nconsole.log(a.length);\n",
+    ),
+    (
+        "d0-stringify-indent",
+        "console.log(JSON.stringify({a: 1, b: [2]}, null, 2));\nconsole.log(JSON.stringify([1, 2], null, \"--\"));\nconsole.log(JSON.stringify({a: 1, b: 2}, null, 2));\n",
+    ),
+    (
+        "d0-incdec-forms",
+        "let x = 5;\nconsole.log(++x);\nconsole.log(x++);\nconsole.log(x);\nconsole.log(--x);\nconsole.log(x--);\nconsole.log(x);\nconst o = {n: 10};\nconsole.log(++o.n);\nconsole.log(o.n--);\nconsole.log(o.n);\n",
+    ),
+    (
+        "d0-stringify-replacer",
+        "console.log(JSON.stringify({a: 1, b: 2}, (k, v) => k === \"b\" ? 99 : v));\nconsole.log(JSON.stringify({a: 1, b: 2, c: 3}, [\"a\", \"c\"]));\n",
+    ),
+    (
+        "d0-compound-ops",
+        "let x = 2;\nx **= 3;\nconsole.log(x);\nx <<= 1;\nconsole.log(x);\nx &= 12;\nconsole.log(x);\nx |= 3;\nconsole.log(x);\nx ^= 5;\nconsole.log(x);\nx %= 4;\nconsole.log(x);\nconsole.log(2 ** 10);\n",
+    ),
+    (
+        "d0-logical-assign",
+        "let a = 0;\na ||= 5;\nconsole.log(a);\na &&= 7;\nconsole.log(a);\nlet b = undefined;\nb ??= 9;\nconsole.log(b);\nlet c = 3;\nc ??= 9;\nconsole.log(c);\nconst o = {n: 0};\no.n ||= 4;\nconsole.log(o.n);\n",
+    ),
+    (
+        "d0-replacer-state",
+        "let calls = 0;\nconsole.log(JSON.stringify({a: 1}, (k, v) => { calls = calls + 1; return v; }));\nconsole.log(calls);\n",
+    ),
+    (
+        "d0-delete-op",
+        "const o = {a: 1, b: 2};\nconsole.log(delete o.a);\nconsole.log(o.a === undefined);\nconsole.log(o.b);\nconst arr = [1, 2];\ndelete arr[0];\nconsole.log(arr[0] === undefined);\nconsole.log(arr.length);\n",
+    ),
+    (
+        "d0-compound-single-eval",
+        "let calls = 0;\nconst holder = {n: 1};\nfunction obj() { calls = calls + 1; return holder; }\nobj().n += 5;\nconsole.log(calls);\nconsole.log(holder.n);\n",
+    ),
+    (
+        "d0-global-compound",
+        "let g = 1;\ng += 5;\nconsole.log(g);\ng **= 2;\nconsole.log(g);\n",
+    ),
+    (
+        "d0-shift-mask",
+        "console.log(1 << 33);\nconsole.log(256 >> 33);\nconsole.log(-1 >>> 33);\n",
+    ),
+    (
+        "d0-bitwise-coerce",
+        "console.log(\"12\" | 0);\nconsole.log(\"0x10\" | 0);\nconsole.log([5] | 0);\nconsole.log([1, 2] | 0);\nconsole.log(undefined | 0);\nconsole.log(\"\" | 0);\nconsole.log(1 << -1);\nconsole.log(1 << 1.5);\nconsole.log(8 >> -1);\n",
+    ),
+    (
+        "d0-assign-expr",
+        "let x = 1;\nconsole.log(x = 42);\nconsole.log(x);\nconsole.log(x += 8);\nconsole.log(x &&= 7);\nconsole.log(x ||= 9);\nlet y = undefined;\nconsole.log(y ??= 3);\nconst o = {n: 1};\nconsole.log(o.n = 5);\nconsole.log(o.n);\n",
+    ),
+    (
+        "d0-logical-assign-expr",
+        "let a = 0;\nconsole.log(a ||= 5);\nconsole.log(a &&= 7);\nlet b = undefined;\nconsole.log(b ??= 9);\nlet calls = 0;\nconst holder = {n: 0};\nfunction obj() { calls = calls + 1; return holder; }\nconsole.log(obj().n ||= 4);\nconsole.log(calls);\nconsole.log(holder.n);\n",
+    ),
+    (
+        "d0-typeof",
+        "console.log(typeof 1);\nconsole.log(typeof \"s\");\nconsole.log(typeof true);\nconsole.log(typeof undefined);\nconsole.log(typeof null);\nconsole.log(typeof [1]);\nconst o = {};\nconsole.log(typeof o);\nfunction f() {}\nconsole.log(typeof f);\n",
+    ),
+    (
+        "d0-typeof-captured-null",
+        "function outer() {\n  let x = null;\n  function get() { return typeof x; }\n  return get();\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "d0-object-is",
+        "console.log(Object.is(0 / 0, 0 / 0));\nconsole.log(Object.is(0, -0));\nconsole.log(Object.is(0, 0));\nconsole.log(Object.is(\"a\", \"a\"));\nconsole.log(Object.is(null, undefined));\n",
+    ),
+    (
+        "d0-typeof-merge",
+        "console.log(typeof (5 && true));\nconsole.log(typeof (0 && true));\nconsole.log(typeof (\"\" && 1));\n",
+    ),
+    (
+        "d0-nested-store",
+        "const m = [[1, 2], [3, 4]];\nm[1][0] = 9;\nconsole.log(m[1][0]);\nconsole.log(m[0][1]);\n",
+    ),
+    (
+        "d0-obj-param-mutate",
+        "function bump(o) { o.x = o.x + 1; }\nconst o = {x: 41};\nbump(o);\nconsole.log(o.x);\n",
+    ),
+    (
+        "d0-union-local-void",
+        "function f() { let x = undefined; x = 5; return x; }\nconsole.log(f());\n",
+    ),
+    (
+        "d0-union-local-null",
+        "function f() { let o = null; o = {x: 1}; return o.x; }\nconsole.log(f());\n",
+    ),
+    (
+        "d0-array-assign",
+        "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
+    ),
+];
+
+#[test]
+fn d0_subset_vs_node() {
+    let node = node_bin();
+    let Some(node_bin) = node else {
+        eprintln!(
+            "node unavailable: D0-vs-Node comparison skipped (D0 self-consistency still checked)"
+        );
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("kiln-d0-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, src) in D0_CASES {
+        let outcome = kiln_syntax::parse_source(src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{name}: parse {hard:?}");
+        let m =
+            kiln_lower_dyn::lower_dyn(&outcome.module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut vm = kiln_lower_dyn::DynVm::new(&m);
+        vm.call("main", &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let d0_out = vm.output.join("\n");
+        let f = dir.join(format!("{name}.mjs"));
+        std::fs::write(&f, src).unwrap();
+        let run = Command::new(&node_bin).arg(&f).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{name}: node {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        assert_eq!(d0_out, node_out, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_host_sim_determinism() {
+    let src = "const a = random();\nconst b = random();\nconst t1 = nowMs();\nconst t2 = nowMs();\nconst txt = readTextFile(\"/data/msg.txt\");\nconsole.log(t2 - t1);\nconsole.log(txt);\nconsole.log(a === b);\n";
+    let run = |seed: u64| -> Vec<String> {
+        let outcome = kiln_syntax::parse_source(src);
+        let m = kiln_lower_dyn::lower_dyn(&outcome.module).unwrap();
+        let host = kiln_host::SimHost::new(seed).with_file("/data/msg.txt", "hello-sim");
+        let mut vm = kiln_lower_dyn::DynVm::new(&m).with_host(Box::new(host));
+        vm.call("main", &[]).unwrap();
+        vm.output.clone()
+    };
+    let r1 = run(7);
+    let r2 = run(7);
+    assert_eq!(r1, r2, "same seed must replay byte-identically");
+    assert_eq!(
+        r1[0], "1",
+        "virtual clock steps by 1ms per nowMs call: {r1:?}"
+    );
+    assert_eq!(r1[1], "hello-sim");
+    assert_eq!(r1[2], "false", "distinct random draws");
+
+    // Capability denial surfaces as a D0 error, not a silent empty read.
+    let outcome =
+        kiln_syntax::parse_source("const t = readTextFile(\"/etc/passwd\");\nconsole.log(t);\n");
+    let m = kiln_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let host = kiln_host::SimHost::new(1)
+        .with_file("/etc/passwd", "x")
+        .deny_all();
+    let mut vm = kiln_lower_dyn::DynVm::new(&m).with_host(Box::new(host));
+    let err = vm.call("main", &[]).unwrap_err();
+    assert!(err.contains("capability denied"), "{err}");
+    let _ = kiln_host::SimHost::new(0); // keep trait in scope for Host methods above
+}

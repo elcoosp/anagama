@@ -1,0 +1,16 @@
+[package]
+name = "kiln-interp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-rt = { path = "../kiln-rt" }
+kiln-repr = { path = "../kiln-repr" }
+kiln-host = { path = "../kiln-host" }
+kiln-std = { path = "../kiln-std" }
+kiln-tir = { path = "../kiln-tir" }
+
+[dev-dependencies]
+kiln-syntax = { path = "../kiln-syntax" }
+kiln-types = { path = "../kiln-types" }
+kiln-lower = { path = "../kiln-lower" }

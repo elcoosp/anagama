@@ -3,163 +3,163 @@
   "spec": "docs/ARCHITECTURE.MD v8, section 1.3",
   "crates": [
     {
-      "name": "tsn-syntax",
+      "name": "kiln-syntax",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: oxc wrapper, stable NodeIds, ADR-30 interface hash from explicit export types"
     },
     {
-      "name": "tsn-types",
+      "name": "kiln-types",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: TypeOracle trait + tsgo subprocess adapter (serialized resolved-type dump)"
     },
     {
-      "name": "tsn-seal",
+      "name": "kiln-seal",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: S/G/D classification, guard synthesis specs at any/as/JSON boundaries"
     },
     {
-      "name": "tsn-tir",
+      "name": "kiln-tir",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: TIR v0 typed CFG SSA, validator, text format, serde, certificates"
     },
     {
-      "name": "tsn-lower",
+      "name": "kiln-lower",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: syntax+resolved types -> TIR, stratum-M ABI shapes"
     },
     {
-      "name": "tsn-interp",
+      "name": "kiln-interp",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: T0 executor (semantic oracle)"
     },
     {
-      "name": "tsn-lir",
+      "name": "kiln-lir",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: LIR 32-byte insts, block params, verifier, reference interp, TIR->LIR lowering"
     },
     {
-      "name": "tsn-db",
+      "name": "kiln-db",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: salsa query graph, analysis units, early cutoff at interface hashes"
     },
     {
-      "name": "tsn-repr",
+      "name": "kiln-repr",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "Q2 formalized: stratum-M ABI authority (abi_of pure), lattice join, int-demand interval analysis; stratum-W reporting only (no clone emission yet)"
     },
     {
-      "name": "tsn-opt",
+      "name": "kiln-opt",
       "category": "compiler-core",
       "decision": "keep",
-      "milestone": "Q1 row 1 spike landed: aegraph on cranelift-egraph 0.91.1 over pure LIR runs (CSE + IEEE-sound identities, cost extraction, use-renaming); opt-in via tsn --opt"
+      "milestone": "Q1 row 1 spike landed: aegraph on cranelift-egraph 0.91.1 over pure LIR runs (CSE + IEEE-sound identities, cost extraction, use-renaming); opt-in via kiln --opt"
     },
     {
-      "name": "tsn-cg",
+      "name": "kiln-cg",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "M1: Backend trait + safety-check validator"
     },
     {
-      "name": "tsn-cg-clif",
+      "name": "kiln-cg-clif",
       "category": "codegen-adapter",
       "decision": "keep",
       "milestone": "M1: Cranelift through LIR, ADR-20 rooting-safe emitter use, JIT + object emit; cranelift-egraph deferred to Q1 spike (version unification conflict, see STATUS.md)"
     },
     {
-      "name": "tsn-cg-patch",
+      "name": "kiln-cg-patch",
       "category": "codegen-adapter",
       "decision": "keep",
       "milestone": "Q1 prototype + x86_64 stencils (SysV, non-Windows): same LIR subset as aarch64; execution tests run on x86_64 CI hosts, byte-structure tests run everywhere"
     },
     {
-      "name": "tsn-cg-forge",
+      "name": "kiln-cg-forge",
       "category": "codegen-adapter",
       "decision": "defer",
       "milestone": "deferred: Q1 spike NO-GO/deferred \u2014 Forge artifact unavailable in-environment (docs/forge-ir-spike.md); ADR-11 gate not triggered; no directory yet"
     },
     {
-      "name": "tsn-cg-llvm",
+      "name": "kiln-cg-llvm",
       "category": "codegen-adapter",
       "decision": "defer",
       "milestone": "deferred: LLVM feature/oracle only; OFF in sandbox (ADR-46); no directory yet"
     },
     {
-      "name": "tsn-link",
+      "name": "kiln-link",
       "category": "compiler-core",
       "decision": "keep",
-      "milestone": "Q1 row 2 prototype: section-diff API over Mach-O/ELF objects (tsn-link crate) vs peregrine clone-and-patch; full linker deferred"
+      "milestone": "Q1 row 2 prototype: section-diff API over Mach-O/ELF objects (kiln-link crate) vs peregrine clone-and-patch; full linker deferred"
     },
     {
-      "name": "tsn-dev",
+      "name": "kiln-dev",
       "category": "product",
       "decision": "keep",
       "milestone": "ADR-32 sketch: DevSession indirection over compiled generations, per-fn patch routing, patched==fresh differential"
     },
     {
-      "name": "tsn-rt",
+      "name": "kiln-rt",
       "category": "runtime-core",
       "decision": "keep",
       "milestone": "Q2 core + migration slice: arena/caged refs/interning landed; interp rt-mode (ObjectNew/FieldGet/FieldSet/JSON decode via RtHeap, side table for non-scalars) differential-tested; collect over arena via RtHeap::collect"
     },
     {
-      "name": "tsn-gc",
+      "name": "kiln-gc",
       "category": "runtime-core",
       "decision": "keep",
       "milestone": "Q4 spike prototype landed early: sticky-mark precise GC, remembered-set barrier, young/old tenuring; not yet wired into T0/D0 heaps"
     },
     {
-      "name": "tsn-std",
+      "name": "kiln-std",
       "category": "runtime-core",
       "decision": "keep",
       "milestone": "Q2 core: Math intrinsics (abs/floor/ceil/sqrt/min/max/imul) single eval table across T0/LIR/Cranelift/D0/stencils"
     },
     {
-      "name": "tsn-host",
+      "name": "kiln-host",
       "category": "runtime-core",
       "decision": "keep",
       "milestone": "Q2 v0: Host trait (time/random/fs/print), RealHost + deterministic SimHost, cap table; wired into T0/LIR/Cranelift/D0 HostCall/HOST_IO"
     },
     {
-      "name": "tsn-dyn",
+      "name": "kiln-dyn",
       "category": "runtime-core",
       "decision": "keep",
       "milestone": "Q2 spike landed: DynamicRealm trait + rquickjs behind quickjs feature (default off); GO as exotic-tail candidate, not linked by default"
     },
     {
-      "name": "tsn-store",
+      "name": "kiln-store",
       "category": "compiler-core",
       "decision": "keep",
-      "milestone": "Q2 v0: chained-id CAS + two-level manifest, wired into tsn build no-op path (store hit skips object emit)"
+      "milestone": "Q2 v0: chained-id CAS + two-level manifest, wired into kiln build no-op path (store hit skips object emit)"
     },
     {
-      "name": "tsn-driver",
+      "name": "kiln-driver",
       "category": "product",
       "decision": "keep",
-      "milestone": "M1: tsn build/run/explain for hello + fib/nbody + sealed JSON-decode-100 micro"
+      "milestone": "M1: kiln build/run/explain for hello + fib/nbody + sealed JSON-decode-100 micro"
     },
     {
-      "name": "tsn-claims",
+      "name": "kiln-claims",
       "category": "tool",
       "decision": "keep",
       "milestone": "M1: explain v0 boundary ledger, doc-claim markers, LEDGER wiring"
     },
     {
-      "name": "tsn-lower-dyn",
+      "name": "kiln-lower-dyn",
       "category": "compiler-core",
       "decision": "keep",
-      "milestone": "Q1 D0 skeleton landed: bytecode interp for untyped numeric/control/string/object subset (tsn run --tier d0); full D0/DynModule breadth is Q2"
+      "milestone": "Q1 D0 skeleton landed: bytecode interp for untyped numeric/control/string/object subset (kiln run --tier d0); full D0/DynModule breadth is Q2"
     },
     {
-      "name": "tsn-npm",
+      "name": "kiln-npm",
       "category": "compiler-core",
       "decision": "keep",
       "milestone": "Q2 resolver v0 landed: exports/imports/main, conditions, patterns, encapsulation, format detection (no network, no .d.ts discovery yet)"

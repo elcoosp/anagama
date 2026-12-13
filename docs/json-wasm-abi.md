@@ -8,8 +8,8 @@ cg-patch (parse) and driver pipeline (parse + decodeInto) tests.
 
 Clif host functions already define the de-facto ABI:
 
-- `tsn_json_parse(src_ptr, names_ptr, types_ptr, n) -> obj_ptr`
-- `tsn_json_decode_into(src_ptr, names_ptr, types_ptr, n, obj_ptr) -> obj_ptr`
+- `kiln_json_parse(src_ptr, names_ptr, types_ptr, n) -> obj_ptr`
+- `kiln_json_decode_into(src_ptr, names_ptr, types_ptr, n, obj_ptr) -> obj_ptr`
 
 Memory contracts (shared with the rest of the CG host layer):
 
@@ -18,7 +18,7 @@ Memory contracts (shared with the rest of the CG host layer):
   field, in shape order.
 - `types_ptr` points to an i64 array of per-field codes:
   `0` = f64 number, `1` = string, `2` = bool (see
-  `tsn-cg-clif/src/host.rs::tsn_json_parse`).
+  `kiln-cg-clif/src/host.rs::kiln_json_parse`).
 - Parsing is flat-schema only: nested objects/arrays as field values
   are guard failures on native tiers too (recorded limit).
 
@@ -26,10 +26,10 @@ Memory contracts (shared with the rest of the CG host layer):
 
 Identical contracts, i32 pointers (the wasm emitter's established
 convention for string/array pointers; LIR i64 pointers are wrapped at
-call boundaries exactly as `tsn_print_str`/`tsn_alloc_arr` already do):
+call boundaries exactly as `kiln_print_str`/`kiln_alloc_arr` already do):
 
-- `tsn_json_parse(src: i32, names: i32, types: i32, n: i32) -> i32`
-- `tsn_json_decode_into(src: i32, names: i32, types: i32, n: i32, obj: i32) -> i32`
+- `kiln_json_parse(src: i32, names: i32, types: i32, n: i32) -> i32`
+- `kiln_json_decode_into(src: i32, names: i32, types: i32, n: i32, obj: i32) -> i32`
 
 Emitter work (the only production-code change):
 
@@ -53,7 +53,7 @@ Emitter work (the only production-code change):
 Host implementations (test-side, wasmtime `func_wrap` in cg-patch /
 driver harnesses): mirror the Clif host logic over linear memory —
 read the source string, read names/types tables, parse with the
-existing `tsn_lir::json` parser (host-side Rust, not wasm code),
+existing `kiln_lir::json` parser (host-side Rust, not wasm code),
 allocate the result object in the harness bump allocator with the
 standard field-slot layout. A future production wasm host (WASI-style)
 would implement the same contract once; no LIR or Clif changes.
@@ -68,7 +68,7 @@ would implement the same contract once; no LIR or Clif changes.
 - Type-code fidelity: LIR `LTy` for a field is lossy (Ptr conflates
   string/object/array). The emitter must follow the same rule the
   Clif backend uses when it materializes its tables — confirm the
-  exact mapping against `tsn-cg-clif`'s JSON table construction
+  exact mapping against `kiln-cg-clif`'s JSON table construction
   before implementing, and pin it with a differential test
   (same JSON input, same decoded fields, host vs wasm).
 - Streaming decode (`decodeInto` wedge semantics, no-alloc cert):

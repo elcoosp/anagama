@@ -1,0 +1,202 @@
+//! `kiln-host` v0: capability layer at the host-call boundary (ADR-37/44).
+//!
+//! Every host effect (time, randomness, file reads, printing) goes through
+//! the `Host` trait. Production binds `RealHost`; tests and deterministic
+//! replay bind `SimHost` (seeded PRNG, virtual clock, in-memory FS).
+//! Authority is an unforgeable host object handed to the VM once
+//! (ADR-44 pattern) — never ambient global state consulted per-opcode.
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub trait Host {
+    fn now_ms(&mut self) -> i64;
+    fn random_f64(&mut self) -> f64;
+    fn read_file(&mut self, path: &str) -> Result<String, String>;
+    fn print(&mut self, text: &str);
+}
+
+#[derive(Debug, Clone)]
+pub struct CapTable {
+    /// Allowed read prefixes (empty = deny all reads in RealHost terms;
+    /// the dev default `allow_all` is explicit, never implicit).
+    pub read_prefixes: Vec<String>,
+}
+
+impl CapTable {
+    pub fn allow_all() -> Self {
+        Self {
+            read_prefixes: vec!["/".into()],
+        }
+    }
+    pub fn none() -> Self {
+        Self {
+            read_prefixes: Vec::new(),
+        }
+    }
+    pub fn allows(&self, path: &str) -> bool {
+        self.read_prefixes.iter().any(|p| path.starts_with(p))
+    }
+}
+
+/// Production host: wall clock, OS randomness entropy via splitmix seeded
+/// from time, real filesystem reads gated by the cap table.
+pub struct RealHost {
+    pub caps: CapTable,
+    rng_state: u64,
+}
+
+impl RealHost {
+    pub fn new(caps: CapTable) -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9);
+        Self {
+            caps,
+            rng_state: seed ^ 0x2545_F491_4F6C_DD1D,
+        }
+    }
+    pub fn allow_all() -> Self {
+        Self::new(CapTable::allow_all())
+    }
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+impl Host for RealHost {
+    fn now_ms(&mut self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+    fn random_f64(&mut self) -> f64 {
+        (splitmix(&mut self.rng_state) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: read {path}"));
+        }
+        std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
+    }
+    fn print(&mut self, text: &str) {
+        println!("{text}");
+    }
+}
+
+/// Deterministic simulator host (ADR-37): seeded PRNG, virtual clock that
+/// advances by a fixed step per `now_ms` call, in-memory filesystem.
+/// Same seed + same program = byte-identical outputs and clock readings.
+pub struct SimHost {
+    pub caps: CapTable,
+    rng_state: u64,
+    clock_ms: i64,
+    pub files: BTreeMap<String, String>,
+    pub out: Vec<String>,
+    pub calls: Vec<String>,
+}
+
+impl SimHost {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            caps: CapTable::allow_all(),
+            rng_state: seed ^ 0x2545_F491_4F6C_DD1D,
+            clock_ms: 1_700_000_000_000,
+            files: BTreeMap::new(),
+            out: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+    pub fn with_file(mut self, path: &str, content: &str) -> Self {
+        self.files.insert(path.to_string(), content.to_string());
+        self
+    }
+    pub fn deny_all(mut self) -> Self {
+        self.caps = CapTable::none();
+        self
+    }
+}
+
+impl Host for SimHost {
+    fn now_ms(&mut self) -> i64 {
+        self.calls.push("now_ms".into());
+        let t = self.clock_ms;
+        self.clock_ms += 1;
+        t
+    }
+    fn random_f64(&mut self) -> f64 {
+        self.calls.push("random".into());
+        (splitmix(&mut self.rng_state) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        self.calls.push(format!("read_file:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: read {path}"));
+        }
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("no such file: {path}"))
+    }
+    fn print(&mut self, text: &str) {
+        self.out.push(text.to_string());
+    }
+}
+
+/// Host-call kinds shared across tiers (TIR/LIR/D0 encodings).
+pub const HOST_NOW_MS: u8 = 0;
+pub const HOST_RANDOM: u8 = 1;
+pub const HOST_READ_FILE: u8 = 2;
+
+pub fn host_name(kind: u8) -> Option<&'static str> {
+    Some(match kind {
+        HOST_NOW_MS => "kiln_now_ms",
+        HOST_RANDOM => "kiln_random_f64",
+        HOST_READ_FILE => "kiln_read_file",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_is_deterministic() {
+        let run = |seed: u64| {
+            let mut h = SimHost::new(seed).with_file("/data.txt", "hello");
+            let mut s = Vec::new();
+            for _ in 0..3 {
+                s.push(h.now_ms());
+                s.push(h.random_f64().to_bits() as i64);
+            }
+            s.push(h.read_file("/data.txt").unwrap().len() as i64);
+            s
+        };
+        assert_eq!(run(42), run(42));
+        assert_ne!(run(42), run(43));
+    }
+
+    #[test]
+    fn caps_gate_reads() {
+        let mut h = SimHost::new(1).with_file("/etc/passwd", "x").deny_all();
+        assert!(
+            h.read_file("/etc/passwd")
+                .unwrap_err()
+                .contains("capability denied")
+        );
+        let mut h2 = SimHost::new(1).with_file("/data/x.txt", "y");
+        h2.caps = CapTable {
+            read_prefixes: vec!["/data/".into()],
+        };
+        assert!(h2.read_file("/data/x.txt").is_ok());
+        assert!(h2.read_file("/etc/passwd").is_err());
+    }
+}

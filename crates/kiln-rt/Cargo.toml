@@ -1,0 +1,14 @@
+[package]
+name = "kiln-rt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-gc = { path = "../kiln-gc" }
+kiln-repr = { path = "../kiln-repr" }
+
+[dev-dependencies]
+kiln-syntax = { path = "../kiln-syntax" }
+kiln-types = { path = "../kiln-types" }
+kiln-lower = { path = "../kiln-lower" }
+kiln-interp = { path = "../kiln-interp" }

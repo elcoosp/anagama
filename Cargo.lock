@@ -1130,6 +1130,303 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-cg"
+version = "0.1.0"
+dependencies = [
+ "kiln-lir",
+ "serde",
+]
+
+[[package]]
+name = "kiln-cg-clif"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-object",
+ "divan",
+ "kiln-cg",
+ "kiln-host",
+ "kiln-interp",
+ "kiln-lir",
+ "kiln-lower",
+ "kiln-std",
+ "kiln-syntax",
+ "kiln-types",
+ "memchr",
+ "target-lexicon",
+]
+
+[[package]]
+name = "kiln-cg-patch"
+version = "0.1.0"
+dependencies = [
+ "divan",
+ "kiln-cg",
+ "kiln-cg-clif",
+ "kiln-host",
+ "kiln-lir",
+ "kiln-lower",
+ "kiln-lower-dyn",
+ "kiln-std",
+ "kiln-syntax",
+ "kiln-types",
+ "wasm-encoder 0.264.0",
+ "wasmtime",
+]
+
+[[package]]
+name = "kiln-claims"
+version = "0.1.0"
+dependencies = [
+ "kiln-seal",
+ "kiln-syntax",
+ "kiln-tir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kiln-db"
+version = "0.1.0"
+dependencies = [
+ "kiln-lir",
+ "kiln-lower",
+ "kiln-seal",
+ "kiln-syntax",
+ "kiln-tir",
+ "kiln-types",
+ "salsa",
+ "serde",
+]
+
+[[package]]
+name = "kiln-dev"
+version = "0.1.0"
+dependencies = [
+ "kiln-cg",
+ "kiln-cg-clif",
+ "kiln-driver",
+ "kiln-lir",
+]
+
+[[package]]
+name = "kiln-driver"
+version = "0.1.0"
+dependencies = [
+ "divan",
+ "kiln-cg",
+ "kiln-cg-clif",
+ "kiln-cg-patch",
+ "kiln-claims",
+ "kiln-host",
+ "kiln-interp",
+ "kiln-lir",
+ "kiln-lower",
+ "kiln-lower-dyn",
+ "kiln-opt",
+ "kiln-seal",
+ "kiln-store",
+ "kiln-syntax",
+ "kiln-tir",
+ "kiln-types",
+ "serde",
+ "serde_json",
+ "wasmtime",
+]
+
+[[package]]
+name = "kiln-dyn"
+version = "0.1.0"
+dependencies = [
+ "rquickjs",
+]
+
+[[package]]
+name = "kiln-gc"
+version = "0.1.0"
+dependencies = [
+ "divan",
+]
+
+[[package]]
+name = "kiln-host"
+version = "0.1.0"
+
+[[package]]
+name = "kiln-interp"
+version = "0.1.0"
+dependencies = [
+ "kiln-host",
+ "kiln-lower",
+ "kiln-repr",
+ "kiln-rt",
+ "kiln-std",
+ "kiln-syntax",
+ "kiln-tir",
+ "kiln-types",
+]
+
+[[package]]
+name = "kiln-link"
+version = "0.1.0"
+dependencies = [
+ "kiln-cg-clif",
+ "kiln-driver",
+ "object",
+ "serde",
+]
+
+[[package]]
+name = "kiln-lir"
+version = "0.1.0"
+dependencies = [
+ "foldhash",
+ "hashbrown 0.17.2",
+ "kiln-host",
+ "kiln-interp",
+ "kiln-lower",
+ "kiln-repr",
+ "kiln-std",
+ "kiln-syntax",
+ "kiln-tir",
+ "kiln-types",
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "kiln-lower"
+version = "0.1.0"
+dependencies = [
+ "kiln-host",
+ "kiln-seal",
+ "kiln-std",
+ "kiln-syntax",
+ "kiln-tir",
+ "kiln-types",
+]
+
+[[package]]
+name = "kiln-lower-dyn"
+version = "0.1.0"
+dependencies = [
+ "kiln-cg",
+ "kiln-cg-clif",
+ "kiln-cg-patch",
+ "kiln-host",
+ "kiln-interp",
+ "kiln-lir",
+ "kiln-std",
+ "kiln-syntax",
+ "serde",
+]
+
+[[package]]
+name = "kiln-npm"
+version = "0.1.0"
+dependencies = [
+ "kiln-lower",
+ "kiln-seal",
+ "kiln-syntax",
+ "kiln-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kiln-opt"
+version = "0.1.0"
+dependencies = [
+ "cranelift-egraph",
+ "cranelift-entity 0.91.1",
+ "divan",
+ "kiln-cg",
+ "kiln-cg-clif",
+ "kiln-driver",
+ "kiln-lir",
+ "kiln-lower",
+ "kiln-syntax",
+ "kiln-types",
+]
+
+[[package]]
+name = "kiln-repr"
+version = "0.1.0"
+dependencies = [
+ "kiln-lower",
+ "kiln-syntax",
+ "kiln-tir",
+ "kiln-types",
+]
+
+[[package]]
+name = "kiln-rt"
+version = "0.1.0"
+dependencies = [
+ "kiln-gc",
+ "kiln-interp",
+ "kiln-lower",
+ "kiln-repr",
+ "kiln-syntax",
+ "kiln-types",
+]
+
+[[package]]
+name = "kiln-seal"
+version = "0.1.0"
+dependencies = [
+ "kiln-syntax",
+ "serde",
+]
+
+[[package]]
+name = "kiln-std"
+version = "0.1.0"
+
+[[package]]
+name = "kiln-store"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "kiln-syntax"
+version = "0.1.0"
+dependencies = [
+ "foldhash",
+ "hashbrown 0.17.2",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "serde",
+]
+
+[[package]]
+name = "kiln-tir"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "kiln-types"
+version = "0.1.0"
+dependencies = [
+ "kiln-syntax",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2232,303 +2529,6 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
-
-[[package]]
-name = "tsn-cg"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsn-lir",
-]
-
-[[package]]
-name = "tsn-cg-clif"
-version = "0.1.0"
-dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-object",
- "divan",
- "memchr",
- "target-lexicon",
- "tsn-cg",
- "tsn-host",
- "tsn-interp",
- "tsn-lir",
- "tsn-lower",
- "tsn-std",
- "tsn-syntax",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-cg-patch"
-version = "0.1.0"
-dependencies = [
- "divan",
- "tsn-cg",
- "tsn-cg-clif",
- "tsn-host",
- "tsn-lir",
- "tsn-lower",
- "tsn-lower-dyn",
- "tsn-std",
- "tsn-syntax",
- "tsn-types",
- "wasm-encoder 0.264.0",
- "wasmtime",
-]
-
-[[package]]
-name = "tsn-claims"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tsn-seal",
- "tsn-syntax",
- "tsn-tir",
-]
-
-[[package]]
-name = "tsn-db"
-version = "0.1.0"
-dependencies = [
- "salsa",
- "serde",
- "tsn-lir",
- "tsn-lower",
- "tsn-seal",
- "tsn-syntax",
- "tsn-tir",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-dev"
-version = "0.1.0"
-dependencies = [
- "tsn-cg",
- "tsn-cg-clif",
- "tsn-driver",
- "tsn-lir",
-]
-
-[[package]]
-name = "tsn-driver"
-version = "0.1.0"
-dependencies = [
- "divan",
- "serde",
- "serde_json",
- "tsn-cg",
- "tsn-cg-clif",
- "tsn-cg-patch",
- "tsn-claims",
- "tsn-host",
- "tsn-interp",
- "tsn-lir",
- "tsn-lower",
- "tsn-lower-dyn",
- "tsn-opt",
- "tsn-seal",
- "tsn-store",
- "tsn-syntax",
- "tsn-tir",
- "tsn-types",
- "wasmtime",
-]
-
-[[package]]
-name = "tsn-dyn"
-version = "0.1.0"
-dependencies = [
- "rquickjs",
-]
-
-[[package]]
-name = "tsn-gc"
-version = "0.1.0"
-dependencies = [
- "divan",
-]
-
-[[package]]
-name = "tsn-host"
-version = "0.1.0"
-
-[[package]]
-name = "tsn-interp"
-version = "0.1.0"
-dependencies = [
- "tsn-host",
- "tsn-lower",
- "tsn-repr",
- "tsn-rt",
- "tsn-std",
- "tsn-syntax",
- "tsn-tir",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-link"
-version = "0.1.0"
-dependencies = [
- "object",
- "serde",
- "tsn-cg-clif",
- "tsn-driver",
-]
-
-[[package]]
-name = "tsn-lir"
-version = "0.1.0"
-dependencies = [
- "foldhash",
- "hashbrown 0.17.2",
- "memchr",
- "serde",
- "tsn-host",
- "tsn-interp",
- "tsn-lower",
- "tsn-repr",
- "tsn-std",
- "tsn-syntax",
- "tsn-tir",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-lower"
-version = "0.1.0"
-dependencies = [
- "tsn-host",
- "tsn-seal",
- "tsn-std",
- "tsn-syntax",
- "tsn-tir",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-lower-dyn"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsn-cg",
- "tsn-cg-clif",
- "tsn-cg-patch",
- "tsn-host",
- "tsn-interp",
- "tsn-lir",
- "tsn-std",
- "tsn-syntax",
-]
-
-[[package]]
-name = "tsn-npm"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tsn-lower",
- "tsn-seal",
- "tsn-syntax",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-opt"
-version = "0.1.0"
-dependencies = [
- "cranelift-egraph",
- "cranelift-entity 0.91.1",
- "divan",
- "tsn-cg",
- "tsn-cg-clif",
- "tsn-driver",
- "tsn-lir",
- "tsn-lower",
- "tsn-syntax",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-repr"
-version = "0.1.0"
-dependencies = [
- "tsn-lower",
- "tsn-syntax",
- "tsn-tir",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-rt"
-version = "0.1.0"
-dependencies = [
- "tsn-gc",
- "tsn-interp",
- "tsn-lower",
- "tsn-repr",
- "tsn-syntax",
- "tsn-types",
-]
-
-[[package]]
-name = "tsn-seal"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tsn-syntax",
-]
-
-[[package]]
-name = "tsn-std"
-version = "0.1.0"
-
-[[package]]
-name = "tsn-store"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.11.3",
-]
-
-[[package]]
-name = "tsn-syntax"
-version = "0.1.0"
-dependencies = [
- "foldhash",
- "hashbrown 0.17.2",
- "oxc_allocator",
- "oxc_ast",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "serde",
-]
-
-[[package]]
-name = "tsn-tir"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "tsn-types"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
- "serde_json",
- "tsn-syntax",
-]
 
 [[package]]
 name = "twox-hash"

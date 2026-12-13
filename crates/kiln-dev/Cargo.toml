@@ -1,0 +1,12 @@
+[package]
+name = "kiln-dev"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-cg = { path = "../kiln-cg" }
+kiln-cg-clif = { path = "../kiln-cg-clif" }
+kiln-lir = { path = "../kiln-lir" }
+
+[dev-dependencies]
+kiln-driver = { path = "../kiln-driver" }

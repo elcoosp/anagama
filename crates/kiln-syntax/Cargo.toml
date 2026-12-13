@@ -1,0 +1,14 @@
+[package]
+name = "kiln-syntax"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+oxc_parser = { version = "=0.162.0" }
+oxc_ast = { version = "=0.162.0" }
+oxc_semantic = { version = "=0.162.0" }
+oxc_span = { version = "=0.162.0" }
+oxc_allocator = { version = "=0.162.0" }
+serde = { version = "=1.0.230", features = ["derive"] }
+hashbrown = { version = "=0.17.2" }
+foldhash = { version = "=0.2.0" }

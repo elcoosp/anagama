@@ -1,0 +1,39 @@
+[package]
+name = "kiln-driver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-host = { path = "../kiln-host" }
+kiln-syntax = { path = "../kiln-syntax" }
+kiln-types = { path = "../kiln-types" }
+kiln-seal = { path = "../kiln-seal" }
+kiln-tir = { path = "../kiln-tir" }
+kiln-lower = { path = "../kiln-lower" }
+kiln-interp = { path = "../kiln-interp" }
+kiln-lir = { path = "../kiln-lir" }
+kiln-cg = { path = "../kiln-cg" }
+kiln-cg-clif = { path = "../kiln-cg-clif" }
+kiln-cg-patch = { path = "../kiln-cg-patch" }
+kiln-claims = { path = "../kiln-claims" }
+kiln-opt = { path = "../kiln-opt" }
+kiln-lower-dyn = { path = "../kiln-lower-dyn" }
+kiln-store = { path = "../kiln-store" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
+# Test-only (wasm-e2e feature): execute --wasm artifacts under wasmtime.
+wasmtime = { version = "=51.0.1", optional = true }
+
+[[bin]]
+name = "kiln"
+path = "src/main.rs"
+
+[features]
+wasm-e2e = ["dep:wasmtime"]
+
+[dev-dependencies]
+divan = "=0.1.21"
+
+[[bench]]
+name = "pipeline"
+harness = false

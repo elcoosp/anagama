@@ -1,0 +1,8 @@
+[package]
+name = "kiln-cg"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kiln-lir = { path = "../kiln-lir" }
+serde = { version = "=1.0.230", features = ["derive"] }

@@ -1,0 +1,4423 @@
+//! `kiln-lower-dyn`: D0 skeleton (Q1 row 3 decision, ADR-50) — a bytecode
+//! interpreter for the *untyped* numeric/control/string/object subset.
+//! This is the D-tier semantic oracle in embryo: stack-machine bytecode
+//! over tagged values (reusing kiln-interp's `Value`), direct names only.
+//! NOT full ES semantics: no prototypes, getters, closures, `this`, or
+//! JSON (explicit errors, never silent wrong answers).
+
+pub mod d1;
+
+use kiln_interp::Value;
+use kiln_syntax::{BinOpKind, Expr, Stmt, StmtKind, SyntaxModule};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ByteInst {
+    ConstNum(f64),
+    ConstBool(bool),
+    ConstStr(String),
+    ConstVoid,
+    ConstNull,
+    LoadLocal(u32),
+    StoreLocal(u32),
+    /// Declaration store (VarDecl/ForIn key/catch param/FnDecl):
+    /// initializes a TDZ slot without the TDZ-write check.
+    StoreLocalDecl(u32),
+    Dup,
+    Dup2,
+    Pop,
+    BinOp(BinOpKind),
+    Neg,
+    Not,
+    Jump(u32),
+    JumpIfFalse(u32),
+    Call {
+        func: u32,
+        argc: u32,
+    },
+    MakeClosure {
+        func: u32,
+        ncaptures: u32,
+    },
+    CallValue {
+        argc: u32,
+    },
+    /// Direct call with spreads: stack = seg0, arr1, seg1, ..., arrk,
+    /// segk where counts[i] = len(seg_i) (len = spreads+1).
+    CallSpread {
+        func: u32,
+        counts: Vec<u32>,
+    },
+    /// Value call with spreads (callee below the arg block).
+    CallValueSpread {
+        counts: Vec<u32>,
+    },
+    /// `new fv(args)`: stack = fv, args..., obj (ObjectNew on top).
+    NewCallValue {
+        argc: u32,
+    },
+    /// Method call callee.member(args): stack = recv, fv, args...
+    CallValueThis {
+        argc: u32,
+    },
+    /// Method call with spreads (recv below fv below arg block).
+    CallValueThisSpread {
+        counts: Vec<u32>,
+    },
+    /// console.log with spreads (same stack layout as CallSpread).
+    PrintSpread {
+        counts: Vec<u32>,
+    },
+    /// TDZ read of a later/self parameter from a default (Node
+    /// ReferenceError class).
+    TdzThrow,
+    Intrinsic(u8),
+    HostIo(u8),
+    ArrCallSpread {
+        method: String,
+        counts: Vec<u32>,
+    },
+    StrCallSpread {
+        method: String,
+        counts: Vec<u32>,
+    },
+    IntrinsicSpread {
+        code: u8,
+        counts: Vec<u32>,
+    },
+    HostIoSpread {
+        kind: u8,
+        counts: Vec<u32>,
+    },
+    /// JSON.stringify pop -> serialized string (or Void at top level);
+    /// indent is the per-level unit (empty = compact).
+    JsonStringify {
+        indent: String,
+        has_replacer: bool,
+    },
+    /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
+    JsonParse,
+    /// JSON.parse with a static cast shape (Batch FD): D0 parses
+    /// dynamically (ignores the shape); D1 emits JSON_PARSE with
+    /// the interned dyn shape id.
+    JsonParseShape {
+        shape: u32,
+    },
+    /// Object.is(a, b) SameValue -> Bool.
+    ObjectIs,
+    SetupTry {
+        catch_pc: u32,
+    },
+    EndTry,
+    Throw,
+    Return,
+    Print {
+        argc: u32,
+    },
+    ArrayNew {
+        len: u32,
+    },
+    ArrayGet,
+    ArraySet,
+    ArrayLen,
+    /// `.length` member access: Arr/Str -> length; Obj -> own
+    /// "length" field (missing reads undefined, as in JS).
+    MemberLength,
+    /// Integer-to-string materialization for for-in key bindings.
+    IntToStr,
+    /// JS ToString(x) via Value::to_display (the `String()` builtin).
+    ToString,
+    /// Jump if popped value is undefined (Void) — default-param prologue.
+    JumpIfUndefined(u32),
+    /// Jump if popped value is nullish (Void/Tdz) — logical assign.
+    JumpIfNullish(u32),
+    /// Swap top two stack values.
+    Swap,
+    /// Pop value, push JS typeof string.
+    Typeof,
+    /// Push the cell itself (for closure capture of a cell local).
+    LoadCell(u32),
+    LoadGlobal(u32),
+    /// LoadGlobal that degrades TDZ to Void (closure capture loads:
+    /// creation must not throw for a TDZ binding).
+    LoadGlobalCapture(u32),
+    StoreGlobal(u32),
+    /// Replace locals[i] with a fresh cell (per-iteration loop-body
+    /// bindings: closures from prior iterations keep their cell).
+    ReboxLocal(u32),
+    /// Fresh cell carrying locals[i]'s current value (per-iteration
+    /// loop-variable bindings: the next iteration's env copies the
+    /// previous value, closures keep their iteration's cell).
+    ReboxLocalKeep(u32),
+    /// Patch locals[target]'s closure capture[capture] to
+    /// locals[value_local] (FnDecl self/mutual recursion after
+    /// hoisted creation).
+    BindCapture {
+        target: u32,
+        capture: u32,
+        value_local: u32,
+    },
+    /// Pops coll, then idx; pushes the idx-th enumerable key as a
+    /// string (array/string: the index; object: the idx-th field
+    /// name in shape order). For-in key materialization.
+    ForInKey,
+    /// Length for for-in bounds: array/string length, object field
+    /// count (distinct from ArrayLen so `obj.length` stays a field
+    /// read, not a field count).
+    CollLen,
+    /// Direct string-method call on a receiver (toUpperCase, toLowerCase,
+    /// trim, includes, slice). Receiver is below the args on the stack.
+    /// Object receivers fall back to calling the same-named field.
+    StrCall {
+        method: String,
+        argc: u32,
+    },
+    /// Direct array-method call (push/pop/join/indexOf); receiver below
+    /// args on the stack. Object receivers fall back to the same-named
+    /// closure field; String receivers support indexOf only.
+    ArrCall {
+        method: String,
+        argc: u32,
+    },
+    ObjectNew {
+        shape: u32,
+    },
+    FieldGet(String),
+    FieldSet(String),
+    FieldSetKeep(String),
+    DeleteField(String),
+    DeleteIndex,
+    ArraySetKeep,
+    FieldSetDup(String),
+    ArraySetDup,
+}
+
+#[derive(Debug, Clone)]
+pub struct DynFn {
+    pub name: String,
+    pub params: Vec<String>,
+    pub locals: Vec<String>,
+    /// Parallel to locals: true = boxed cell local (live capture).
+    pub cell_locals: Vec<bool>,
+    /// Index of the rest parameter in locals, if any.
+    pub rest_index: Option<usize>,
+    /// 1 when locals[0] is the implicit `this` slot (constructor
+    /// templates whose body references `this`); params includes it.
+    pub this_offset: usize,
+    /// Arrow templates cannot be used with `new`.
+    pub non_constructible: bool,
+    pub code: Vec<ByteInst>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DynModule {
+    pub functions: Vec<DynFn>,
+    /// Field kinds for JSON.parse cast shapes by dyn shape id
+    /// (Batch FD; D0 ignores, D1 seeds Obj field kinds).
+    pub(crate) shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>>,
+    /// Top-level declared names shared as globals (VarDecl + FnDecl
+    /// at module top level, post-rename).
+    pub globals: Vec<String>,
+    /// Interned field-name lists (hidden-class shapes); object values
+    /// carry the shape id in `Value::Obj.shape`.
+    pub shapes: Vec<Vec<String>>,
+}
+
+impl DynModule {
+    pub fn function(&self, name: &str) -> Option<&DynFn> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+}
+
+struct Lower {
+    fn_index: HashMap<String, u32>,
+    shapes: Vec<Vec<String>>,
+    shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>>,
+    templates: Rc<RefCell<Vec<(u32, DynFn)>>>,
+    next_template: Rc<Cell<u32>>,
+    code: Vec<ByteInst>,
+    locals: Vec<String>,
+    /// Local names captured by nested closures (boxed as cells).
+    cell_names: Vec<String>,
+    /// Global name -> DynVm.globals index (top-level declarations).
+    global_index: std::collections::HashMap<String, u32>,
+    /// Names declared in THIS frame (excl. globals): globals resolve
+    /// to LoadGlobal only when not frame-declared.
+    declared: Vec<String>,
+    tmp_seq: u32,
+    loops: Vec<LoopCtx>,
+    pending_labels: Vec<String>,
+    errors: Vec<String>,
+    try_depth: usize,
+}
+
+struct LoopCtx {
+    #[allow(dead_code)]
+    start: usize,
+    try_depth: usize,
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+    /// Labels attached to this context (loop or labeled block).
+    labels: Vec<String>,
+    /// false for labeled blocks (continue to them is an error;
+    /// unlabeled break/continue skip them).
+    is_loop: bool,
+}
+
+impl Lower {
+    fn emit(&mut self, inst: ByteInst) -> usize {
+        self.code.push(inst);
+        self.code.len() - 1
+    }
+    fn global_slot(&self, name: &str) -> Option<u32> {
+        if self.declared.iter().any(|d| d == name) {
+            None
+        } else {
+            self.global_index.get(name).copied()
+        }
+    }
+    fn local(&mut self, name: &str) -> u32 {
+        if let Some(i) = self.locals.iter().position(|n| n == name) {
+            return i as u32;
+        }
+        self.locals.push(name.to_string());
+        (self.locals.len() - 1) as u32
+    }
+    fn collect_locals(stmts: &[Stmt], locals: &mut Vec<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl { name, .. } => {
+                    if !locals.contains(name) {
+                        locals.push(name.clone());
+                    }
+                }
+                StmtKind::If { then, els, .. } => {
+                    Self::collect_locals(then, locals);
+                    Self::collect_locals(els, locals);
+                }
+                StmtKind::While { body, .. } => Self::collect_locals(body, locals),
+                StmtKind::For { init, body, .. } => {
+                    Self::collect_locals(std::slice::from_ref(init.as_ref()), locals);
+                    Self::collect_locals(body, locals);
+                }
+                StmtKind::ForIn { name, body, .. } => {
+                    if !locals.contains(name) {
+                        locals.push(name.clone());
+                    }
+                    Self::collect_locals(body, locals);
+                }
+                StmtKind::Block(ss) => Self::collect_locals(ss, locals),
+                StmtKind::Labeled { body, .. } => {
+                    Self::collect_locals(std::slice::from_ref(body.as_ref()), locals)
+                }
+                StmtKind::FnDecl { name, body, .. } => {
+                    if !locals.contains(name) {
+                        locals.push(name.clone());
+                    }
+                    Self::collect_locals(body, locals);
+                }
+                _ => {}
+            }
+        }
+    }
+    /// Default-parameter prologue: for each param with a default,
+    /// if the slot is still undefined, evaluate and store. A default
+    /// referencing itself or a later param is a TDZ error (Node
+    /// ReferenceError): emit TdzThrow on that path instead.
+    fn emit_defaults(
+        &mut self,
+        defaults: &[Option<Expr>],
+        param_names: &[String],
+        this_offset: usize,
+    ) {
+        for (i, d) in defaults.iter().enumerate() {
+            if let Some(e) = d {
+                let li = (i + this_offset) as u32;
+                self.emit(ByteInst::LoadLocal(li));
+                let jf = self.emit(ByteInst::JumpIfUndefined(u32::MAX));
+                let j = self.emit(ByteInst::Jump(u32::MAX));
+                let def_start = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfUndefined(def_start);
+                let probe = Stmt {
+                    id: 0,
+                    kind: StmtKind::ExprStmt(e.clone()),
+                };
+                let free = free_vars(
+                    &[probe],
+                    &param_names[..i.min(param_names.len())],
+                    &self.fn_index,
+                );
+                let tdz = free
+                    .iter()
+                    .any(|n| param_names[i.min(param_names.len())..].contains(n));
+                if tdz {
+                    self.emit(ByteInst::TdzThrow);
+                } else {
+                    self.expr(e);
+                    self.emit(ByteInst::StoreLocal(li));
+                }
+                let end = self.code.len() as u32;
+                self.code[j] = ByteInst::Jump(end);
+                let _ = li;
+            }
+        }
+    }
+    fn closure_expr(
+        &mut self,
+        params: &[String],
+        body: &[Stmt],
+        rest: Option<usize>,
+        defaults: &[Option<Expr>],
+        arrow: bool,
+        self_name: Option<&str>,
+    ) -> Vec<String> {
+        let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
+        let _ = self_name;
+        let has_this = !arrow && captures.iter().any(|c| c == "this");
+        if has_this {
+            captures.retain(|c| c != "this");
+        }
+        let this_offset = if has_this { 1 } else { 0 };
+        let tmpl_params: Vec<String> = if has_this {
+            let mut v = vec!["this".to_string()];
+            v.extend(params.iter().cloned());
+            v
+        } else {
+            params.to_vec()
+        };
+        let template_idx = self.next_template.get();
+        self.next_template.set(template_idx + 1);
+        let mut sub_locals: Vec<String> = tmpl_params.clone();
+        sub_locals.extend(captures.iter().cloned());
+        Lower::collect_locals(body, &mut sub_locals);
+        // Template cell locals: names captured by closures nested in
+        // the template, plus captures arriving as cells from here.
+        let mut sub_cells = captured_names(body, &self.fn_index);
+        for cap in &captures {
+            if self.cell_names.contains(cap) && !sub_cells.contains(cap) {
+                sub_cells.push(cap.clone());
+            }
+        }
+        let mut sub = Lower {
+            fn_index: self.fn_index.clone(),
+            shapes: self.shapes.clone(),
+            shape_kinds: self.shape_kinds.clone(),
+            templates: self.templates.clone(),
+            next_template: self.next_template.clone(),
+            code: Vec::new(),
+            locals: sub_locals.clone(),
+            cell_names: sub_cells,
+            global_index: self.global_index.clone(),
+            tmp_seq: self.tmp_seq,
+            declared: sub_locals
+                .iter()
+                .filter(|n| !self.global_index.contains_key(*n))
+                .cloned()
+                .collect(),
+            loops: Vec::new(),
+            pending_labels: Vec::new(),
+            errors: Vec::new(),
+            try_depth: 0,
+        };
+        sub.emit_defaults(defaults, params, this_offset);
+        sub.stmts(body);
+        sub.emit(ByteInst::ConstVoid);
+        sub.emit(ByteInst::Return);
+        self.shapes = sub.shapes.clone();
+        self.shape_kinds = sub.shape_kinds.clone();
+        self.errors.extend(sub.errors.iter().cloned());
+        let tmpl = DynFn {
+            name: format!("__closure_{template_idx}"),
+            params: tmpl_params.clone(),
+            locals: sub.locals.clone(),
+            cell_locals: sub
+                .locals
+                .iter()
+                .map(|n| sub.cell_names.contains(n))
+                .collect(),
+            rest_index: rest.map(|r| r + this_offset),
+            this_offset,
+            non_constructible: arrow,
+            code: sub.code,
+        };
+        self.templates.borrow_mut().push((template_idx, tmpl));
+        for cap in &captures {
+            if let Some(gi) = self.global_slot(cap) {
+                self.emit(ByteInst::LoadGlobalCapture(gi));
+                continue;
+            }
+            let i = self.local(cap);
+            if self.cell_names.contains(cap) {
+                self.emit(ByteInst::LoadCell(i));
+            } else {
+                self.emit(ByteInst::LoadLocal(i));
+            }
+        }
+        self.emit(ByteInst::MakeClosure {
+            func: template_idx,
+            ncaptures: captures.len() as u32,
+        });
+        captures
+    }
+
+    fn emit_load_ident(&mut self, n: &str) {
+        if let Some(gi) = self.global_slot(n) {
+            self.emit(ByteInst::LoadGlobal(gi));
+        } else {
+            let i = self.local(n);
+            self.emit(ByteInst::LoadLocal(i));
+        }
+    }
+    fn emit_store_ident(&mut self, n: &str) {
+        if let Some(gi) = self.global_slot(n) {
+            self.emit(ByteInst::StoreGlobal(gi));
+        } else {
+            if !self.locals.iter().any(|x| x == n) {
+                self.errors
+                    .push(format!("D0: assignment to undeclared name {n} (strict)"));
+            }
+            let i = self.local(n);
+            self.emit(ByteInst::StoreLocal(i));
+        }
+    }
+    fn emit_spread_args(&mut self, args: &[Expr]) {
+        for a in args {
+            match a {
+                Expr::Spread(inner) => self.expr(inner),
+                other => self.expr(other),
+            }
+        }
+    }
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Num(n) => {
+                self.emit(ByteInst::ConstNum(*n));
+            }
+            Expr::Str(s) => {
+                self.emit(ByteInst::ConstStr(s.clone()));
+            }
+            Expr::Bool(b) => {
+                self.emit(ByteInst::ConstBool(*b));
+            }
+            Expr::Ident(n) => {
+                if let Some(gi) = self.global_slot(n) {
+                    self.emit(ByteInst::LoadGlobal(gi));
+                } else if self.locals.iter().any(|x| x == n) {
+                    let i = self.local(n);
+                    self.emit(ByteInst::LoadLocal(i));
+                } else if n == "null" {
+                    self.emit(ByteInst::ConstNull);
+                } else if n == "undefined" {
+                    // JS global `undefined` binding: reads as undefined
+                    // (ConstVoid) unless shadowed by a declared local.
+                    self.emit(ByteInst::ConstVoid);
+                } else if let Some(idx) = self.fn_index.get(n).copied() {
+                    // Top-level function referenced as a value.
+                    self.emit(ByteInst::MakeClosure {
+                        func: idx,
+                        ncaptures: 0,
+                    });
+                } else {
+                    let i = self.local(n);
+                    self.emit(ByteInst::LoadLocal(i));
+                }
+            }
+            Expr::BinOp(op, a, b) => {
+                self.expr(a);
+                self.expr(b);
+                self.emit(ByteInst::BinOp(*op));
+            }
+            Expr::UnaryNeg(x) => {
+                self.expr(x);
+                self.emit(ByteInst::Neg);
+            }
+            Expr::UnaryNot(x) => {
+                self.expr(x);
+                self.emit(ByteInst::Not);
+            }
+            Expr::Typeof(inner) => {
+                self.expr(inner);
+                self.emit(ByteInst::Typeof);
+            }
+            Expr::LogicalAssign { target, op, value } => {
+                use kiln_syntax::LogAssignOp;
+                match &**target {
+                    Expr::Ident(n) => {
+                        self.emit_load_ident(n);
+                        self.emit(ByteInst::Dup);
+                        match op {
+                            LogAssignOp::And => {
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit_store_ident(n);
+                                let end = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(end);
+                            }
+                            LogAssignOp::Or => {
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(store_at);
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit_store_ident(n);
+                                let end = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(end);
+                            }
+                            LogAssignOp::Nullish => {
+                                let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfNullish(store_at);
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit_store_ident(n);
+                                let end = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(end);
+                            }
+                        }
+                    }
+                    Expr::Member(obj, f) => {
+                        let tmp = format!("__logtmp_o_{}", self.tmp_seq);
+                        self.tmp_seq += 1;
+                        self.expr(obj);
+                        let ti = self.local(&tmp);
+                        self.emit(ByteInst::StoreLocalDecl(ti));
+                        self.emit(ByteInst::LoadLocal(ti));
+                        self.emit(ByteInst::Dup);
+                        if f == "length" {
+                            self.emit(ByteInst::MemberLength);
+                        } else {
+                            self.emit(ByteInst::FieldGet(f.clone()));
+                        }
+                        // stack: [obj, cur]
+                        match op {
+                            LogAssignOp::And => {
+                                self.emit(ByteInst::Dup);
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::FieldSetKeep(f.clone()));
+                                let jend = self.emit(ByteInst::Jump(u32::MAX));
+                                let falsy_at = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(falsy_at);
+                                // falsy land: [obj, cur] -> Swap, Pop -> [cur]
+                                self.emit(ByteInst::Swap);
+                                self.emit(ByteInst::Pop);
+                                let end = self.code.len() as u32;
+                                self.code[jend] = ByteInst::Jump(end);
+                            }
+                            LogAssignOp::Or | LogAssignOp::Nullish => {
+                                self.emit(ByteInst::Dup);
+                                let (jf_idx, store_at_placeholder) = match op {
+                                    LogAssignOp::Or => {
+                                        let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                        (jf, true)
+                                    }
+                                    _ => {
+                                        let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                                        (jf, true)
+                                    }
+                                };
+                                let _ = store_at_placeholder;
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                if matches!(op, LogAssignOp::Or) {
+                                    self.code[jf_idx] = ByteInst::JumpIfFalse(store_at);
+                                } else {
+                                    self.code[jf_idx] = ByteInst::JumpIfNullish(store_at);
+                                }
+                                self.emit(ByteInst::Pop);
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::FieldSetKeep(f.clone()));
+                                let jend = self.emit(ByteInst::Jump(u32::MAX));
+                                let swap_at = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(swap_at);
+                                self.emit(ByteInst::Swap);
+                                self.emit(ByteInst::Pop);
+                                let end = self.code.len() as u32;
+                                self.code[jend] = ByteInst::Jump(end);
+                            }
+                        }
+                    }
+                    Expr::Index(obj, idx) => {
+                        let tmp_o = format!("__logtmp_o_{}", self.tmp_seq);
+                        self.tmp_seq += 1;
+                        let tmp_i = format!("__logtmp_i_{}", self.tmp_seq);
+                        self.tmp_seq += 1;
+                        self.expr(obj);
+                        let toi = self.local(&tmp_o);
+                        self.emit(ByteInst::StoreLocalDecl(toi));
+                        self.expr(idx);
+                        let tii = self.local(&tmp_i);
+                        self.emit(ByteInst::StoreLocalDecl(tii));
+                        self.emit(ByteInst::LoadLocal(toi));
+                        self.emit(ByteInst::LoadLocal(tii));
+                        self.emit(ByteInst::ArrayGet);
+                        match op {
+                            LogAssignOp::And => {
+                                self.emit(ByteInst::Dup);
+                                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                                self.emit(ByteInst::Pop);
+                                self.emit(ByteInst::LoadLocal(toi));
+                                self.emit(ByteInst::LoadLocal(tii));
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::ArraySetKeep);
+                                let end = self.code.len() as u32;
+                                self.code[jf] = ByteInst::JumpIfFalse(end);
+                            }
+                            LogAssignOp::Or | LogAssignOp::Nullish => {
+                                self.emit(ByteInst::Dup);
+                                let jf = match op {
+                                    LogAssignOp::Or => self.emit(ByteInst::JumpIfFalse(u32::MAX)),
+                                    _ => self.emit(ByteInst::JumpIfNullish(u32::MAX)),
+                                };
+                                let j = self.emit(ByteInst::Jump(u32::MAX));
+                                let store_at = self.code.len() as u32;
+                                self.code[jf] = if matches!(op, LogAssignOp::Or) {
+                                    ByteInst::JumpIfFalse(store_at)
+                                } else {
+                                    ByteInst::JumpIfNullish(store_at)
+                                };
+                                self.emit(ByteInst::Pop);
+                                self.emit(ByteInst::LoadLocal(toi));
+                                self.emit(ByteInst::LoadLocal(tii));
+                                self.expr(value);
+                                self.emit(ByteInst::Dup);
+                                self.emit(ByteInst::ArraySetKeep);
+                                let end = self.code.len() as u32;
+                                self.code[j] = ByteInst::Jump(end);
+                            }
+                        }
+                    }
+                    other => {
+                        let _ = other;
+                        self.errors
+                            .push("D0: logical assignment target unsupported".into());
+                        self.emit(ByteInst::ConstVoid);
+                    }
+                }
+            }
+            Expr::AssignVal(target, value) => match &**target {
+                Expr::Ident(n) => {
+                    self.expr(value);
+                    if let Some(gi) = self.global_slot(n) {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    } else {
+                        if !self.locals.iter().any(|x| x == n) {
+                            self.errors
+                                .push(format!("D0: assignment to undeclared name {n} (strict)"));
+                        }
+                        self.emit(ByteInst::Dup);
+                        let i = self.local(n);
+                        self.emit(ByteInst::StoreLocal(i));
+                    }
+                }
+                Expr::Member(obj, f) => {
+                    self.expr(obj);
+                    self.expr(value);
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::FieldSetKeep(f.clone()));
+                }
+                Expr::Index(obj, idx) => {
+                    self.expr(obj);
+                    self.expr(idx);
+                    self.expr(value);
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::ArraySetKeep);
+                }
+                other => {
+                    let _ = other;
+                    self.errors
+                        .push("D0: assignment-expression target unsupported".into());
+                    self.emit(ByteInst::ConstVoid);
+                }
+            },
+            Expr::Delete(inner) => match &**inner {
+                Expr::Member(obj, f) => {
+                    self.expr(obj);
+                    self.emit(ByteInst::DeleteField(f.clone()));
+                }
+                Expr::Index(obj, idx) => {
+                    self.expr(obj);
+                    self.expr(idx);
+                    self.emit(ByteInst::DeleteIndex);
+                }
+                _ => {
+                    self.errors
+                        .push("D0: delete of non-member target unsupported".into());
+                    self.emit(ByteInst::ConstBool(true));
+                }
+            },
+            Expr::IncDecMember {
+                obj,
+                key,
+                delta,
+                prefix,
+            } => {
+                self.expr(obj);
+                match key {
+                    kiln_syntax::MemberKey::Field(f) if f == "length" => {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::MemberLength);
+                        if *prefix {
+                            self.emit(ByteInst::ConstNum(*delta));
+                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::FieldSetDup("length".to_string()));
+                        } else {
+                            self.emit(ByteInst::Dup);
+                            self.emit(ByteInst::ConstNum(*delta));
+                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::FieldSetKeep("length".to_string()));
+                        }
+                    }
+                    kiln_syntax::MemberKey::Field(f) => {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::FieldGet(f.clone()));
+                        if *prefix {
+                            self.emit(ByteInst::ConstNum(*delta));
+                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::FieldSetDup(f.clone()));
+                        } else {
+                            self.emit(ByteInst::Dup);
+                            self.emit(ByteInst::ConstNum(*delta));
+                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::FieldSetKeep(f.clone()));
+                        }
+                    }
+                    kiln_syntax::MemberKey::Index(idx) => {
+                        self.expr(idx);
+                        self.emit(ByteInst::Dup2);
+                        self.emit(ByteInst::ArrayGet);
+                        if *prefix {
+                            // [obj, idx, old] -> [obj, idx, new]; Dup-store.
+                            self.emit(ByteInst::ConstNum(*delta));
+                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::ArraySetDup);
+                        } else {
+                            // [obj, idx, old] -> Dup/Add -> [obj, idx, old, new].
+                            self.emit(ByteInst::Dup);
+                            self.emit(ByteInst::ConstNum(*delta));
+                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::ArraySetKeep);
+                        }
+                    }
+                }
+            }
+            Expr::IncDec {
+                name: n,
+                delta,
+                prefix,
+            } => {
+                if self.global_slot(n).is_none() && !self.locals.iter().any(|x| x == n) {
+                    self.errors
+                        .push(format!("D0: increment of undeclared name {n} (strict)"));
+                }
+                if let Some(gi) = self.global_slot(n) {
+                    self.emit(ByteInst::LoadGlobal(gi));
+                    if *prefix {
+                        self.emit(ByteInst::ConstNum(*delta));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    } else {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::ConstNum(*delta));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    }
+                } else {
+                    let i = self.local(n);
+                    self.emit(ByteInst::LoadLocal(i));
+                    if *prefix {
+                        self.emit(ByteInst::ConstNum(*delta));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreLocal(i));
+                    } else {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::ConstNum(*delta));
+                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::StoreLocal(i));
+                    }
+                }
+            }
+            Expr::Call(callee, args) => {
+                // Segment counts around spreads (None = no spread).
+                let spread_counts: Option<Vec<u32>> = {
+                    let mut counts = Vec::new();
+                    let mut cur = 0u32;
+                    let mut any = false;
+                    for a in args.iter() {
+                        if matches!(a, Expr::Spread(_)) {
+                            any = true;
+                            counts.push(cur);
+                            cur = 0;
+                        } else {
+                            cur += 1;
+                        }
+                    }
+                    if any {
+                        counts.push(cur);
+                        Some(counts)
+                    } else {
+                        None
+                    }
+                };
+                if let Expr::Member(obj, m) = &**callee {
+                    if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::PrintSpread {
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::Print {
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if matches!(&**obj, Expr::Ident(n) if n == "Math")
+                        && let Some(kind) = kiln_std::IntrinsicKind::from_math_name(m)
+                    {
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::IntrinsicSpread {
+                                    code: kind.code(),
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::Intrinsic(kind.code()));
+                            }
+                        }
+                        return;
+                    }
+                    if matches!(
+                        m.as_str(),
+                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat"
+                    ) {
+                        self.expr(obj);
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::ArrCallSpread {
+                                    method: m.clone(),
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::ArrCall {
+                                    method: m.clone(),
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    if matches!(
+                        m.as_str(),
+                        "toUpperCase"
+                            | "toLowerCase"
+                            | "trim"
+                            | "includes"
+                            | "slice"
+                            | "charAt"
+                            | "substring"
+                            | "replace"
+                    ) {
+                        self.expr(obj);
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::StrCallSpread {
+                                    method: m.clone(),
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::StrCall {
+                                    method: m.clone(),
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    if spread_counts.is_some() {
+                        self.errors
+                            .push("D0: spread in JSON.parse calls unsupported".into());
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if m == "stringify" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
+                        if args.is_empty() || args.len() > 3 || spread_counts.is_some() {
+                            self.errors
+                                .push("D0: JSON.stringify arity/spread unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        let has_replacer = args.len() >= 2;
+                        let indent = match args.get(2) {
+                            None => String::new(),
+                            Some(Expr::Num(n)) => " ".repeat((*n as usize).min(10)),
+                            Some(Expr::Str(s)) => s.chars().take(10).collect(),
+                            Some(Expr::Ident(n)) if n == "undefined" => String::new(),
+                            _ => {
+                                self.errors
+                                    .push("D0: JSON.stringify space must be a literal".into());
+                                self.emit(ByteInst::ConstVoid);
+                                return;
+                            }
+                        };
+                        self.expr(&args[0]);
+                        if has_replacer {
+                            self.expr(&args[1]);
+                        }
+                        self.emit(ByteInst::JsonStringify {
+                            indent,
+                            has_replacer,
+                        });
+                        return;
+                    }
+                    if m == "is" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
+                        if args.len() != 2 || spread_counts.is_some() {
+                            self.errors
+                                .push("D0: Object.is arity/spread unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.expr(&args[1]);
+                        self.emit(ByteInst::ObjectIs);
+                        return;
+                    }
+                    if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
+                        if args.len() != 1 {
+                            self.errors.push("D0: JSON.parse arity unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::JsonParse);
+                        return;
+                    }
+                }
+                if let Expr::Ident(name) = &**callee
+                    && !self.locals.iter().any(|x| x == name)
+                    && !self.fn_index.contains_key(name)
+                {
+                    let hk = match name.as_str() {
+                        "nowMs" => Some(kiln_host::HOST_NOW_MS),
+                        "random" => Some(kiln_host::HOST_RANDOM),
+                        "readTextFile" => Some(kiln_host::HOST_READ_FILE),
+                        _ => None,
+                    };
+                    if let Some(kind) = hk {
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::HostIoSpread {
+                                    kind,
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::HostIo(kind));
+                            }
+                        }
+                        return;
+                    }
+                    if spread_counts.is_some() {
+                        self.errors
+                            .push("D0: spread in String() calls unsupported".into());
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if name == "String" {
+                        // JS String(): no args -> "", else ToString
+                        // of the first argument.
+                        if let Some(a) = args.first() {
+                            self.expr(a);
+                            self.emit(ByteInst::ToString);
+                        } else {
+                            self.emit(ByteInst::ConstStr(String::new()));
+                        }
+                        return;
+                    }
+                }
+                if let Expr::Ident(name) = &**callee {
+                    if self.locals.iter().any(|x| x == name) {
+                        self.expr(callee);
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::CallValueSpread {
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::CallValue {
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(idx) = self.fn_index.get(name).copied() {
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::CallSpread {
+                                    func: idx,
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::Call {
+                                    func: idx,
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    self.errors
+                        .push(format!("D0 skeleton: call to unknown function {name}"));
+                    self.emit(ByteInst::ConstVoid);
+                    return;
+                }
+                // Generic callee expression: evaluate to a function value, call it.
+                // Member callees keep the receiver for `this` binding:
+                // obj, Dup, FieldGet -> stack [recv, fv, args...].
+                let member_field = match &**callee {
+                    Expr::Member(obj, field) => Some((obj.as_ref(), field.clone())),
+                    _ => None,
+                };
+                if let Some((obj, field)) = member_field {
+                    self.expr(obj);
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::FieldGet(field));
+                    match &spread_counts {
+                        Some(counts) => {
+                            self.emit_spread_args(args);
+                            self.emit(ByteInst::CallValueThisSpread {
+                                counts: counts.clone(),
+                            });
+                        }
+                        None => {
+                            for a in args {
+                                self.expr(a);
+                            }
+                            self.emit(ByteInst::CallValueThis {
+                                argc: args.len() as u32,
+                            });
+                        }
+                    }
+                    return;
+                }
+                self.expr(callee);
+                match &spread_counts {
+                    Some(counts) => {
+                        self.emit_spread_args(args);
+                        self.emit(ByteInst::CallValueSpread {
+                            counts: counts.clone(),
+                        });
+                    }
+                    None => {
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::CallValue {
+                            argc: args.len() as u32,
+                        });
+                    }
+                }
+            }
+            Expr::New(callee, args) => {
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.errors
+                        .push("D0: spread in new expressions unsupported".into());
+                    self.emit(ByteInst::ConstVoid);
+                    return;
+                }
+                self.expr(callee);
+                for a in args {
+                    self.expr(a);
+                }
+                let empty_idx = match self.shapes.iter().position(|s| s.is_empty()) {
+                    Some(i) => i,
+                    None => {
+                        self.shapes.push(Vec::new());
+                        self.shapes.len() - 1
+                    }
+                };
+                self.emit(ByteInst::ObjectNew {
+                    shape: empty_idx as u32,
+                });
+                self.emit(ByteInst::NewCallValue {
+                    argc: args.len() as u32,
+                });
+            }
+            Expr::Member(obj, field) => {
+                self.expr(obj);
+                if field == "length" {
+                    self.emit(ByteInst::MemberLength);
+                } else {
+                    self.emit(ByteInst::FieldGet(field.clone()));
+                }
+            }
+            Expr::Index(obj, idx) => {
+                self.expr(obj);
+                self.expr(idx);
+                self.emit(ByteInst::ArrayGet);
+            }
+            Expr::ObjectLit(fields) => {
+                for (_, v) in fields {
+                    self.expr(v);
+                }
+                let names: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+                let shape = match self.shapes.iter().position(|s| *s == names) {
+                    Some(i) => i as u32,
+                    None => {
+                        self.shapes.push(names);
+                        (self.shapes.len() - 1) as u32
+                    }
+                };
+                self.emit(ByteInst::ObjectNew { shape });
+            }
+            Expr::ArrayLit(es) => {
+                for e in es {
+                    self.expr(e);
+                }
+                self.emit(ByteInst::ArrayNew {
+                    len: es.len() as u32,
+                });
+            }
+            Expr::Spread(_) => {
+                self.errors
+                    .push("D0: spread outside call arguments unsupported".into());
+                self.emit(ByteInst::ConstVoid);
+            }
+            Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+                arrow,
+            } => {
+                self.closure_expr(params, body, *rest, defaults, *arrow, None);
+            }
+            Expr::TypeCast(inner, ty) => {
+                // Schema'd JSON.parse (Batch FD): `JSON.parse(s) as
+                // {a: number, ...}` with all-scalar fields interns a
+                // dyn shape and emits JsonParseShape; D0 ignores the
+                // shape, D1 seeds field kinds from it.
+                let cast_shape = match (&**inner, ty) {
+                    (Expr::Call(callee, args), kiln_syntax::TyExpr::Obj(fields))
+                        if args.len() == 1
+                            && matches!(&**callee, Expr::Member(o, m) if m == "parse" && matches!(&**o, Expr::Ident(n) if n == "JSON")) =>
+                    {
+                        let mut kinds: Vec<crate::d1::Kind> = Vec::new();
+                        let mut ok = true;
+                        for (_, fty) in fields {
+                            match fty {
+                                kiln_syntax::TyExpr::Num => kinds.push(crate::d1::Kind::Num),
+                                kiln_syntax::TyExpr::Bool => kinds.push(crate::d1::Kind::Bool),
+                                kiln_syntax::TyExpr::Str | kiln_syntax::TyExpr::Literal(_) => {
+                                    kinds.push(crate::d1::Kind::Str)
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let names: Vec<String> =
+                                fields.iter().map(|(n, _)| n.clone()).collect();
+                            let sid = match self.shapes.iter().position(|s| *s == names) {
+                                Some(i) => i as u32,
+                                None => {
+                                    self.shapes.push(names);
+                                    (self.shapes.len() - 1) as u32
+                                }
+                            };
+                            match self.shape_kinds.get(&sid) {
+                                Some(prev) if *prev != kinds => {
+                                    self.errors.push(format!(
+                                        "D0: JSON.parse cast shape kind conflict at shape {sid}"
+                                    ));
+                                    None
+                                }
+                                _ => {
+                                    self.shape_kinds.insert(sid, kinds);
+                                    Some(sid)
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match cast_shape {
+                    Some(sid) => {
+                        if let Expr::Call(_, args) = &**inner {
+                            self.expr(&args[0]);
+                        }
+                        self.emit(ByteInst::JsonParseShape { shape: sid });
+                    }
+                    None => self.expr(inner),
+                }
+            }
+            Expr::Ternary(c, a, b) => {
+                self.expr(c);
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.expr(a);
+                let j = self.emit(ByteInst::Jump(u32::MAX));
+                let else_start = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(else_start);
+                self.expr(b);
+                let end = self.code.len() as u32;
+                self.code[j] = ByteInst::Jump(end);
+            }
+        }
+    }
+    /// Emit per-iteration re-boxing for cell locals declared
+    /// directly in a loop body (JS let/const-per-iteration for
+    /// body bindings; the loop variable itself stays shared —
+    /// pinned divergence, see STATUS Batch BE).
+    fn rebox_body_declared(&mut self, body: &[Stmt]) {
+        fn collect(ss: &[Stmt], out: &mut Vec<String>) {
+            for s in ss {
+                match &s.kind {
+                    StmtKind::VarDecl { name, .. } | StmtKind::FnDecl { name, .. } => {
+                        if !out.contains(name) {
+                            out.push(name.clone());
+                        }
+                    }
+                    StmtKind::Block(inner) => collect(inner, out),
+                    StmtKind::If { then, els, .. } => {
+                        collect(then, out);
+                        collect(els, out);
+                    }
+                    StmtKind::TryCatch {
+                        body, catch_body, ..
+                    } => {
+                        collect(body, out);
+                        collect(catch_body, out);
+                    }
+                    StmtKind::Labeled { body, .. } => {
+                        collect(std::slice::from_ref(body.as_ref()), out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut names = Vec::new();
+        collect(body, &mut names);
+        for name in &names {
+            if self.cell_names.contains(name) {
+                let i = self.local(name);
+                self.emit(ByteInst::ReboxLocal(i));
+            }
+        }
+    }
+    fn stmts(&mut self, ss: &[Stmt]) {
+        // Hoist direct nested function declarations to block entry
+        // (JS semantics): emit closure creation + store for each
+        // FnDecl before any other statement in this list.
+        let mut hoisted: Vec<(String, u32, Vec<String>)> = Vec::new();
+        for s in ss {
+            if let StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest,
+                defaults,
+            } = &s.kind
+            {
+                let captures = self.closure_expr(params, body, *rest, defaults, false, Some(name));
+                let i = self.local(name);
+                self.emit(ByteInst::StoreLocalDecl(i));
+                hoisted.push((name.clone(), i, captures));
+            }
+        }
+        // Second pass: bind self/mutual captures now that every
+        // hoisted closure is stored in its local.
+        for (_, target_local, captures) in &hoisted {
+            for (ci, capname) in captures.iter().enumerate() {
+                if let Some((_, src_local, _)) = hoisted.iter().find(|(n, _, _)| n == capname) {
+                    self.emit(ByteInst::BindCapture {
+                        target: *target_local,
+                        capture: ci as u32,
+                        value_local: *src_local,
+                    });
+                }
+            }
+        }
+        for s in ss {
+            self.stmt(s);
+        }
+    }
+    fn stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::VarDecl { name, init, .. } => {
+                self.expr(init);
+                if let Some(gi) = self.global_slot(name) {
+                    self.emit(ByteInst::StoreGlobal(gi));
+                } else {
+                    let i = self.local(name);
+                    self.emit(ByteInst::StoreLocalDecl(i));
+                }
+            }
+            StmtKind::FnDecl { .. } => {
+                // Normally already emitted by the stmts() hoist pass.
+                // Re-emitting here covers single-statement contexts
+                // that bypass stmts() (e.g. a labeled FnDecl body):
+                // a fresh closure store at the declaration point is
+                // semantically harmless (same template shape).
+                if let StmtKind::FnDecl {
+                    name,
+                    params,
+                    body,
+                    rest,
+                    defaults,
+                } = &s.kind
+                {
+                    let captures =
+                        self.closure_expr(params, body, *rest, defaults, false, Some(name));
+                    let i = self.local(name);
+                    self.emit(ByteInst::StoreLocalDecl(i));
+                    if let Some(cap) = captures.iter().position(|c| c == name) {
+                        self.emit(ByteInst::BindCapture {
+                            target: i,
+                            capture: cap as u32,
+                            value_local: i,
+                        });
+                    }
+                }
+            }
+            StmtKind::Assign { target, value } => match target {
+                Expr::Ident(n) => {
+                    self.expr(value);
+                    if let Some(gi) = self.global_slot(n) {
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    } else {
+                        if !self.locals.iter().any(|x| x == n) {
+                            self.errors
+                                .push(format!("D0: assignment to undeclared name {n} (strict)"));
+                        }
+                        let i = self.local(n);
+                        self.emit(ByteInst::StoreLocal(i));
+                    }
+                }
+                Expr::Member(obj, field) => {
+                    self.expr(obj);
+                    self.expr(value);
+                    self.emit(ByteInst::FieldSet(field.clone()));
+                }
+                Expr::Index(obj, idx) => {
+                    self.expr(obj);
+                    self.expr(idx);
+                    self.expr(value);
+                    self.emit(ByteInst::ArraySet);
+                }
+                _ => self
+                    .errors
+                    .push("D0 skeleton: unsupported assignment target".into()),
+            },
+            StmtKind::ExprStmt(e) => {
+                self.expr(e);
+                self.emit(ByteInst::Pop);
+            }
+            StmtKind::Return(v) => {
+                match v {
+                    Some(e) => self.expr(e),
+                    None => {
+                        self.emit(ByteInst::ConstVoid);
+                    }
+                }
+                self.emit(ByteInst::Return);
+            }
+            StmtKind::If { cond, then, els } => {
+                self.expr(cond);
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.stmts(then);
+                if els.is_empty() {
+                    let end = self.code.len() as u32;
+                    self.code[jf] = ByteInst::JumpIfFalse(end);
+                } else {
+                    let j = self.emit(ByteInst::Jump(u32::MAX));
+                    let else_start = self.code.len() as u32;
+                    self.code[jf] = ByteInst::JumpIfFalse(else_start);
+                    self.stmts(els);
+                    let end = self.code.len() as u32;
+                    self.code[j] = ByteInst::Jump(end);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                let start = self.code.len();
+                self.loops.push(LoopCtx {
+                    start,
+                    try_depth: self.try_depth,
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                    labels: std::mem::take(&mut self.pending_labels),
+                    is_loop: true,
+                });
+                self.expr(cond);
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.rebox_body_declared(body);
+                self.stmts(body);
+                self.emit(ByteInst::Jump(start as u32));
+                let end = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(end);
+                let ctx = self.loops.pop().unwrap();
+                for b in ctx.breaks {
+                    self.code[b] = ByteInst::Jump(end);
+                }
+                for c in ctx.continues {
+                    self.code[c] = ByteInst::Jump(start as u32);
+                }
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                self.stmt(init);
+                // Per-iteration loop-variable binding (when the init
+                // declares a captured local): fresh cell carrying the
+                // current value at iteration entry (below) and again
+                // before the update (next iteration's env).
+                let loop_var_cell = match &init.kind {
+                    StmtKind::VarDecl { name, .. } if self.cell_names.contains(name) => {
+                        Some(self.local(name))
+                    }
+                    _ => None,
+                };
+                if let Some(i) = loop_var_cell {
+                    self.emit(ByteInst::ReboxLocalKeep(i));
+                }
+                let start = self.code.len();
+                self.loops.push(LoopCtx {
+                    start,
+                    try_depth: self.try_depth,
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                    labels: std::mem::take(&mut self.pending_labels),
+                    is_loop: true,
+                });
+                self.expr(cond);
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.rebox_body_declared(body);
+                self.stmts(body);
+                let cont_target = self.code.len();
+                if let Some(i) = loop_var_cell {
+                    self.emit(ByteInst::ReboxLocalKeep(i));
+                }
+                self.stmt(update);
+                self.emit(ByteInst::Jump(start as u32));
+                let end = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(end);
+                let ctx = self.loops.pop().unwrap();
+                for b in ctx.breaks {
+                    self.code[b] = ByteInst::Jump(end);
+                }
+                for c in ctx.continues {
+                    self.code[c] = ByteInst::Jump(cont_target as u32);
+                }
+            }
+            StmtKind::ForIn { name, coll, body } => {
+                // Desugar: $coll = coll; $idx = 0;
+                // for (; $idx < $coll.length; $idx++) { const name = String($idx); body }
+                // (keys are strings in JS; IntToStr materializes them)
+                let uid = self.code.len();
+                let coll_name = format!("__forin_coll_{uid}");
+                let idx_name = format!("__forin_idx_{uid}");
+                self.expr(coll);
+                let ci = self.local(&coll_name);
+                self.emit(ByteInst::StoreLocalDecl(ci));
+                self.emit(ByteInst::ConstNum(0.0));
+                let ii = self.local(&idx_name);
+                self.emit(ByteInst::StoreLocalDecl(ii));
+                let start = self.code.len();
+                self.loops.push(LoopCtx {
+                    start,
+                    try_depth: self.try_depth,
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                    labels: std::mem::take(&mut self.pending_labels),
+                    is_loop: true,
+                });
+                self.emit(ByteInst::LoadLocal(ii));
+                self.emit(ByteInst::LoadLocal(ci));
+                self.emit(ByteInst::CollLen);
+                self.emit(ByteInst::BinOp(BinOpKind::Lt));
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.emit(ByteInst::LoadLocal(ci));
+                self.emit(ByteInst::LoadLocal(ii));
+                self.emit(ByteInst::ForInKey);
+                let vi = self.local(name);
+                if self.cell_names.contains(name) {
+                    self.emit(ByteInst::ReboxLocal(vi));
+                }
+                self.emit(ByteInst::StoreLocalDecl(vi));
+                self.stmts(body);
+                let cont_target = self.code.len();
+                self.emit(ByteInst::LoadLocal(ii));
+                self.emit(ByteInst::ConstNum(1.0));
+                self.emit(ByteInst::BinOp(BinOpKind::Add));
+                self.emit(ByteInst::StoreLocal(ii));
+                self.emit(ByteInst::Jump(start as u32));
+                let end = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(end);
+                let ctx = self.loops.pop().unwrap();
+                for b in ctx.breaks {
+                    self.code[b] = ByteInst::Jump(end);
+                }
+                for c in ctx.continues {
+                    self.code[c] = ByteInst::Jump(cont_target as u32);
+                }
+            }
+            StmtKind::Labeled { label, body } => {
+                match &body.kind {
+                    // Labels on a directly-enclosed loop attach to the
+                    // loop context (pending_labels drained there).
+                    StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. } => {
+                        self.pending_labels.push(label.clone());
+                        self.stmt(body);
+                    }
+                    // Any other statement: a labeled block context.
+                    // `break label` jumps to its end; unlabeled jumps
+                    // skip it; `continue label` is an error.
+                    _ => {
+                        self.loops.push(LoopCtx {
+                            start: usize::MAX,
+                            try_depth: self.try_depth,
+                            breaks: Vec::new(),
+                            continues: Vec::new(),
+                            labels: vec![label.clone()],
+                            is_loop: false,
+                        });
+                        self.stmt(body);
+                        let end = self.code.len() as u32;
+                        let ctx = self.loops.pop().unwrap();
+                        for b in ctx.breaks {
+                            self.code[b] = ByteInst::Jump(end);
+                        }
+                    }
+                }
+            }
+            StmtKind::Block(ss) => self.stmts(ss),
+            StmtKind::Throw(e) => {
+                self.expr(e);
+                self.emit(ByteInst::Throw);
+            }
+            StmtKind::TryCatch {
+                body,
+                param,
+                catch_body,
+            } => {
+                let setup = self.emit(ByteInst::SetupTry { catch_pc: u32::MAX });
+                self.try_depth += 1;
+                self.stmts(body);
+                self.try_depth -= 1;
+                self.emit(ByteInst::EndTry);
+                let jmp = self.emit(ByteInst::Jump(u32::MAX));
+                let catch_start = self.code.len() as u32;
+                self.code[setup] = ByteInst::SetupTry {
+                    catch_pc: catch_start,
+                };
+                if let Some(pname) = param {
+                    let i = self.local(pname);
+                    self.emit(ByteInst::StoreLocalDecl(i));
+                } else {
+                    self.emit(ByteInst::Pop);
+                }
+                self.stmts(catch_body);
+                let end = self.code.len() as u32;
+                self.code[jmp] = ByteInst::Jump(end);
+            }
+            StmtKind::Break | StmtKind::LabeledBreak(_) => {
+                let label = match &s.kind {
+                    StmtKind::LabeledBreak(l) => Some(l.clone()),
+                    _ => None,
+                };
+                // Innermost matching context: unlabeled -> innermost
+                // loop; labeled -> innermost context carrying the
+                // label (shadowing = first match from the top).
+                let target = self.loops.iter().rposition(|ctx| match &label {
+                    Some(l) => ctx.labels.contains(l),
+                    None => ctx.is_loop,
+                });
+                if let Some(i) = target
+                    && self.try_depth > self.loops[i].try_depth
+                {
+                    self.errors
+                        .push("D0 skeleton: break across try boundary unsupported".into());
+                }
+                let j = self.emit(ByteInst::Jump(u32::MAX));
+                match target {
+                    Some(i) => self.loops[i].breaks.push(j),
+                    None => match &label {
+                        Some(l) => self.errors.push(format!("D0: break to unknown label {l}")),
+                        None => self.errors.push("D0 skeleton: break outside loop".into()),
+                    },
+                }
+            }
+            StmtKind::Continue | StmtKind::LabeledContinue(_) => {
+                let label = match &s.kind {
+                    StmtKind::LabeledContinue(l) => Some(l.clone()),
+                    _ => None,
+                };
+                let target = self.loops.iter().rposition(|ctx| match &label {
+                    Some(l) => ctx.labels.contains(l),
+                    None => ctx.is_loop,
+                });
+                if let Some(i) = target
+                    && !self.loops[i].is_loop
+                {
+                    self.errors.push(format!(
+                        "D0: continue to non-loop label {}",
+                        label.as_deref().unwrap_or("")
+                    ));
+                }
+                if let Some(i) = target
+                    && self.try_depth > self.loops[i].try_depth
+                {
+                    self.errors
+                        .push("D0 skeleton: continue across try boundary unsupported".into());
+                }
+                let j = self.emit(ByteInst::Jump(u32::MAX));
+                match target {
+                    Some(i) if self.loops[i].is_loop => self.loops[i].continues.push(j),
+                    _ => match &label {
+                        Some(l) if target.is_none() => self
+                            .errors
+                            .push(format!("D0: continue to unknown label {l}")),
+                        _ => {
+                            if target.is_none() {
+                                self.errors
+                                    .push("D0 skeleton: continue outside loop".into())
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
+    let mut fn_index: HashMap<String, u32> = HashMap::new();
+    for (i, f) in module.functions.iter().enumerate() {
+        fn_index.insert(f.name.clone(), i as u32);
+    }
+    if !module.toplevel.is_empty() {
+        fn_index.insert("main".into(), module.functions.len() as u32);
+    }
+    let mut errors = Vec::new();
+    // Global bindings: top-level VarDecl/FnDecl names (post-rename).
+    let mut globals: Vec<String> = Vec::new();
+    for s in &module.toplevel {
+        let n = match &s.kind {
+            StmtKind::VarDecl { name, .. } => Some(name.clone()),
+            StmtKind::FnDecl { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(n) = n
+            && !globals.contains(&n)
+        {
+            globals.push(n);
+        }
+    }
+    let global_index: std::collections::HashMap<String, u32> = globals
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i as u32))
+        .collect();
+    let mut functions = Vec::new();
+    let mut all_shapes: Vec<Vec<String>> = Vec::new();
+    let mut all_shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>> =
+        std::collections::HashMap::new();
+    let templates: Rc<RefCell<Vec<(u32, DynFn)>>> = Rc::new(RefCell::new(Vec::new()));
+    let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
+    let mut lower_one = |name: &str,
+                         params: Vec<String>,
+                         rest_index: Option<usize>,
+                         defaults: Vec<Option<Expr>>,
+                         body: &[Stmt],
+                         fn_index: &HashMap<String, u32>|
+     -> DynFn {
+        let has_this = fn_free_vars(body, &params, &defaults, fn_index)
+            .iter()
+            .any(|c| c == "this");
+        let this_offset = if has_this { 1 } else { 0 };
+        let tmpl_params: Vec<String> = if has_this {
+            let mut v = vec!["this".to_string()];
+            v.extend(params.iter().cloned());
+            v
+        } else {
+            params.clone()
+        };
+        let mut locals: Vec<String> = tmpl_params.clone();
+        Lower::collect_locals(body, &mut locals);
+        let cell_names = captured_names(body, fn_index);
+        let declared: Vec<String> = locals
+            .iter()
+            .filter(|n| !global_index.contains_key(*n))
+            .cloned()
+            .collect();
+        let mut lo = Lower {
+            fn_index: fn_index.clone(),
+            shapes: all_shapes.clone(),
+            shape_kinds: all_shape_kinds.clone(),
+            templates: templates.clone(),
+            next_template: next_template.clone(),
+            code: Vec::new(),
+            locals,
+            cell_names,
+            global_index: global_index.clone(),
+            tmp_seq: 0,
+            declared,
+            loops: Vec::new(),
+            pending_labels: Vec::new(),
+            errors: Vec::new(),
+            try_depth: 0,
+        };
+        lo.emit_defaults(&defaults, &params, this_offset);
+        lo.stmts(body);
+        all_shapes = lo.shapes.clone();
+        all_shape_kinds = lo.shape_kinds.clone();
+        errors.extend(lo.errors.iter().cloned());
+        lo.emit(ByteInst::ConstVoid);
+        lo.emit(ByteInst::Return);
+        DynFn {
+            name: name.to_string(),
+            params: tmpl_params,
+            rest_index: rest_index.map(|r| r + this_offset),
+            this_offset,
+            non_constructible: false,
+            locals: lo.locals.clone(),
+            cell_locals: lo
+                .locals
+                .iter()
+                .map(|n| lo.cell_names.contains(n))
+                .collect(),
+            code: lo.code,
+        }
+    };
+    for f in &module.functions {
+        let params: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+        functions.push(lower_one(
+            &f.name,
+            params,
+            f.rest,
+            f.defaults.clone(),
+            &f.body,
+            &fn_index,
+        ));
+    }
+    if !module.toplevel.is_empty() {
+        functions.push(lower_one(
+            "main",
+            vec![],
+            None,
+            vec![],
+            &module.toplevel,
+            &fn_index,
+        ));
+    }
+    // Closure templates reserve indices starting at fn_index.len() (the
+    // position right after the named functions + main); append them in
+    // index order so MakeClosure.func resolves. (Push order differs for
+    // closures nested inside closures, hence the sort.)
+    {
+        let mut tmpls: Vec<(u32, DynFn)> = templates.borrow_mut().drain(..).collect();
+        tmpls.sort_by_key(|(i, _)| *i);
+        functions.extend(tmpls.into_iter().map(|(_, f)| f));
+    }
+    if errors.is_empty() {
+        Ok(DynModule {
+            functions,
+            globals,
+            shapes: all_shapes,
+            shape_kinds: all_shape_kinds,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) -> Vec<String> {
+    let mut bound: Vec<String> = params.to_vec();
+    let mut free: Vec<String> = Vec::new();
+    fn use_name(
+        name: &str,
+        bound: &[String],
+        free: &mut Vec<String>,
+        fn_index: &HashMap<String, u32>,
+    ) {
+        if bound.iter().any(|b| b == name) {
+            return;
+        }
+        if fn_index.contains_key(name) || name == "console" || name == "JSON" {
+            return;
+        }
+        if !free.iter().any(|f| f == name) {
+            free.push(name.to_string());
+        }
+    }
+    fn walk_expr(
+        e: &Expr,
+        bound: &mut Vec<String>,
+        free: &mut Vec<String>,
+        fn_index: &HashMap<String, u32>,
+    ) {
+        match e {
+            Expr::Ident(n) => use_name(n, bound, free, fn_index),
+            Expr::BinOp(_, a, b) => {
+                walk_expr(a, bound, free, fn_index);
+                walk_expr(b, bound, free, fn_index);
+            }
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::TypeCast(a, _) => {
+                walk_expr(a, bound, free, fn_index)
+            }
+            Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
+            Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
+            Expr::Typeof(e) => walk_expr(e, bound, free, fn_index),
+            Expr::LogicalAssign { target, value, .. } => {
+                walk_expr(target, bound, free, fn_index);
+                walk_expr(value, bound, free, fn_index);
+            }
+            Expr::AssignVal(t, v) => {
+                walk_expr(t, bound, free, fn_index);
+                walk_expr(v, bound, free, fn_index);
+            }
+            Expr::IncDecMember { obj, key, .. } => {
+                walk_expr(obj, bound, free, fn_index);
+                if let kiln_syntax::MemberKey::Index(idx) = key {
+                    walk_expr(idx, bound, free, fn_index);
+                }
+            }
+            Expr::Call(c, args) => {
+                walk_expr(c, bound, free, fn_index);
+                for a in args {
+                    walk_expr(a, bound, free, fn_index);
+                }
+            }
+            Expr::Member(o, _) => walk_expr(o, bound, free, fn_index),
+            Expr::Index(o, i) => {
+                walk_expr(o, bound, free, fn_index);
+                walk_expr(i, bound, free, fn_index);
+            }
+            Expr::ObjectLit(fs) => {
+                for (_, v) in fs {
+                    walk_expr(v, bound, free, fn_index);
+                }
+            }
+            Expr::ArrayLit(es) => {
+                for e in es {
+                    walk_expr(e, bound, free, fn_index);
+                }
+            }
+            Expr::Ternary(a, b, c) => {
+                walk_expr(a, bound, free, fn_index);
+                walk_expr(b, bound, free, fn_index);
+                walk_expr(c, bound, free, fn_index);
+            }
+            Expr::Spread(e) => walk_expr(e, bound, free, fn_index),
+            Expr::New(c, args) => {
+                walk_expr(c, bound, free, fn_index);
+                for a in args {
+                    walk_expr(a, bound, free, fn_index);
+                }
+            }
+            Expr::FnExpr {
+                params,
+                body,
+                defaults,
+                ..
+            } => {
+                let inner = fn_free_vars(body, params, defaults, fn_index);
+                for n in inner {
+                    use_name(&n, bound, free, fn_index);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(
+        stmts: &[Stmt],
+        bound: &mut Vec<String>,
+        free: &mut Vec<String>,
+        fn_index: &HashMap<String, u32>,
+    ) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl { name, init, .. } => {
+                    walk_expr(init, bound, free, fn_index);
+                    if !bound.contains(name) {
+                        bound.push(name.clone());
+                    }
+                }
+                StmtKind::FnDecl {
+                    name,
+                    params,
+                    body,
+                    defaults,
+                    ..
+                } => {
+                    // Params bound inside; the decl name itself is
+                    // NOT bound for the body walk, so recursion reads
+                    // it as a capture (snapshot semantics record the
+                    // limitation: self-recursion via the decl name
+                    // captures the hoisted closure value).
+                    let mut inner: Vec<String> = params.clone();
+                    for d in defaults.iter().flatten() {
+                        walk_expr(d, &mut inner, free, fn_index);
+                    }
+                    walk_stmts(body, &mut inner, free, fn_index);
+                    if !bound.contains(name) {
+                        bound.push(name.clone());
+                    }
+                }
+                StmtKind::Assign { target, value } => {
+                    walk_expr(value, bound, free, fn_index);
+                    match target {
+                        Expr::Ident(n) => use_name(n, bound, free, fn_index),
+                        Expr::Member(o, _) => walk_expr(o, bound, free, fn_index),
+                        Expr::Index(o, i) => {
+                            walk_expr(o, bound, free, fn_index);
+                            walk_expr(i, bound, free, fn_index);
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::ExprStmt(e) | StmtKind::Return(Some(e)) => {
+                    walk_expr(e, bound, free, fn_index)
+                }
+                StmtKind::If { cond, then, els } => {
+                    walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(then, bound, free, fn_index);
+                    walk_stmts(els, bound, free, fn_index);
+                }
+                StmtKind::While { cond, body } => {
+                    walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(body, bound, free, fn_index);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    walk_stmts(std::slice::from_ref(body.as_ref()), bound, free, fn_index)
+                }
+                StmtKind::ForIn { name, coll, body } => {
+                    walk_expr(coll, bound, free, fn_index);
+                    bound.push(name.clone());
+                    walk_stmts(body, bound, free, fn_index);
+                }
+                StmtKind::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                } => {
+                    walk_stmts(std::slice::from_ref(init.as_ref()), bound, free, fn_index);
+                    walk_expr(cond, bound, free, fn_index);
+                    walk_stmts(body, bound, free, fn_index);
+                    walk_stmts(std::slice::from_ref(update.as_ref()), bound, free, fn_index);
+                }
+                StmtKind::Block(ss) => walk_stmts(ss, bound, free, fn_index),
+                _ => {}
+            }
+        }
+    }
+    walk_stmts(body, &mut bound, &mut free, fn_index);
+    free
+}
+
+/// Free vars of a function body plus its parameter defaults
+/// (defaults can capture enclosing locals too).
+fn fn_free_vars(
+    body: &[Stmt],
+    params: &[String],
+    defaults: &[Option<Expr>],
+    fn_index: &HashMap<String, u32>,
+) -> Vec<String> {
+    let mut out = free_vars(body, params, fn_index);
+    for d in defaults.iter().flatten() {
+        let probe = Stmt {
+            id: 0,
+            kind: StmtKind::ExprStmt(d.clone()),
+        };
+        for n in free_vars(&[probe], params, fn_index) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Names captured by nested closures declared anywhere in `body`
+/// (without descending into those closures' bodies — their own
+/// free_vars already capture transitive needs). These locals are
+/// boxed as cells so captures see live bindings.
+fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String> {
+    fn add(acc: &mut Vec<String>, names: &[String]) {
+        for n in names {
+            if !acc.contains(n) {
+                acc.push(n.clone());
+            }
+        }
+    }
+    fn walk_expr(e: &Expr, acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
+        match e {
+            Expr::Spread(e) => walk_expr(e, acc, fn_index),
+            Expr::Delete(e) => walk_expr(e, acc, fn_index),
+            Expr::Typeof(e) => walk_expr(e, acc, fn_index),
+            Expr::LogicalAssign { target, value, .. } => {
+                walk_expr(target, acc, fn_index);
+                walk_expr(value, acc, fn_index);
+            }
+            Expr::AssignVal(t, v) => {
+                walk_expr(t, acc, fn_index);
+                walk_expr(v, acc, fn_index);
+            }
+            Expr::IncDecMember { obj, key, .. } => {
+                walk_expr(obj, acc, fn_index);
+                if let kiln_syntax::MemberKey::Index(idx) = key {
+                    walk_expr(idx, acc, fn_index);
+                }
+            }
+            Expr::New(c, args) => {
+                walk_expr(c, acc, fn_index);
+                for a in args {
+                    walk_expr(a, acc, fn_index);
+                }
+            }
+            Expr::FnExpr {
+                params,
+                body,
+                defaults,
+                ..
+            } => {
+                let f = fn_free_vars(body, params, defaults, fn_index);
+                add(acc, &f);
+            }
+            Expr::BinOp(_, a, b) => {
+                walk_expr(a, acc, fn_index);
+                walk_expr(b, acc, fn_index);
+            }
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::TypeCast(a, _) => {
+                walk_expr(a, acc, fn_index)
+            }
+            Expr::Call(c, args) => {
+                walk_expr(c, acc, fn_index);
+                for a in args {
+                    walk_expr(a, acc, fn_index);
+                }
+            }
+            Expr::Member(o, _) => walk_expr(o, acc, fn_index),
+            Expr::Index(o, i) => {
+                walk_expr(o, acc, fn_index);
+                walk_expr(i, acc, fn_index);
+            }
+            Expr::ObjectLit(fs) => {
+                for (_, v) in fs {
+                    walk_expr(v, acc, fn_index);
+                }
+            }
+            Expr::ArrayLit(es) => {
+                for e in es {
+                    walk_expr(e, acc, fn_index);
+                }
+            }
+            Expr::Ternary(a, b, c) => {
+                walk_expr(a, acc, fn_index);
+                walk_expr(b, acc, fn_index);
+                walk_expr(c, acc, fn_index);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[Stmt], acc: &mut Vec<String>, fn_index: &HashMap<String, u32>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl { init, .. } => walk_expr(init, acc, fn_index),
+                StmtKind::FnDecl {
+                    params,
+                    body,
+                    defaults,
+                    ..
+                } => {
+                    let f = fn_free_vars(body, params, defaults, fn_index);
+                    add(acc, &f);
+                }
+                StmtKind::Assign { target, value } => {
+                    walk_expr(value, acc, fn_index);
+                    match target {
+                        Expr::Member(o, _) => walk_expr(o, acc, fn_index),
+                        Expr::Index(o, i) => {
+                            walk_expr(o, acc, fn_index);
+                            walk_expr(i, acc, fn_index);
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::ExprStmt(e) | StmtKind::Return(Some(e)) => walk_expr(e, acc, fn_index),
+                StmtKind::If { cond, then, els } => {
+                    walk_expr(cond, acc, fn_index);
+                    walk_stmts(then, acc, fn_index);
+                    walk_stmts(els, acc, fn_index);
+                }
+                StmtKind::While { cond, body } => {
+                    walk_expr(cond, acc, fn_index);
+                    walk_stmts(body, acc, fn_index);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    walk_stmts(std::slice::from_ref(body.as_ref()), acc, fn_index)
+                }
+                StmtKind::ForIn { coll, body, .. } => {
+                    walk_expr(coll, acc, fn_index);
+                    walk_stmts(body, acc, fn_index);
+                }
+                StmtKind::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                } => {
+                    walk_stmts(std::slice::from_ref(init.as_ref()), acc, fn_index);
+                    walk_expr(cond, acc, fn_index);
+                    walk_stmts(body, acc, fn_index);
+                    walk_stmts(std::slice::from_ref(update.as_ref()), acc, fn_index);
+                }
+                StmtKind::Block(ss) => walk_stmts(ss, acc, fn_index),
+                StmtKind::Throw(e) => walk_expr(e, acc, fn_index),
+                StmtKind::TryCatch {
+                    body, catch_body, ..
+                } => {
+                    walk_stmts(body, acc, fn_index);
+                    walk_stmts(catch_body, acc, fn_index);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut acc = Vec::new();
+    walk_stmts(body, &mut acc, fn_index);
+    acc
+}
+
+// ---------------- D0 interpreter ----------------
+
+/// Max D0 call depth. The DynVm recurses in Rust per JS call
+/// (several Rust frames per level), so this bound must stay well
+/// under the smallest native stacks in use: at 4096 the process
+/// aborted with a stack overflow before the guard fired
+/// (measured Batch DV: release main thread overflowed between
+/// depth 3200-4000, debug main thread 1200-1600, and a libtest
+/// thread already overflowed at 512). 128 keeps worst-case
+/// native use small on every embedding; deeper recursion Errs
+/// explicitly (Node allows ~10^4 frames — recorded divergence;
+/// explicit-stack frames are the structural fix, deferred).
+pub const MAX_CALL_DEPTH: usize = 128;
+
+pub struct DynVm<'m> {
+    pub module: &'m DynModule,
+    host: Option<Box<dyn kiln_host::Host>>,
+    pub output: Vec<String>,
+    depth: usize,
+    depth_limit: usize,
+    /// Runtime shape table (cloned from the module; FieldSet may append
+    /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
+    shapes: RefCell<Vec<Vec<String>>>,
+    globals: Vec<Value>,
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Num(n) => *n != 0.0 && !n.is_nan(),
+        Value::Str(s) => !s.is_empty(),
+        Value::Void => false,
+        _ => true,
+    }
+}
+
+/// Pop after-args, the spread array/string, and before-args;
+/// return the flattened argv in order.
+fn expand_spread_counts(stack: &mut Vec<Value>, counts: &[u32]) -> Result<Vec<Value>, String> {
+    // Pop segments/arrays from the top in reverse order.
+    let mut parts_rev: Vec<Vec<Value>> = Vec::new();
+    for (idx, seg_n) in counts.iter().enumerate().rev() {
+        let mut seg = Vec::new();
+        for _ in 0..*seg_n {
+            seg.push(stack.pop().ok_or("D0 stack underflow")?);
+        }
+        seg.reverse();
+        parts_rev.push(seg);
+        if idx > 0 {
+            let arr = stack.pop().ok_or("D0 stack underflow")?;
+            let elems: Vec<Value> = match &arr {
+                Value::Arr(a) => a.borrow().elems.clone(),
+                Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                _ => return Err("D0 spread of non-iterable".into()),
+            };
+            parts_rev.push(elems);
+        }
+    }
+    parts_rev.reverse();
+    Ok(parts_rev.concat())
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn as_num(v: &Value) -> Result<f64, String> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        _ => Err(format!("expected number, got {}", v.kind_name())),
+    }
+}
+
+/// Direct-call string methods (ByteInst::StrCall on a Str receiver).
+/// JS semantics for the ASCII/common cases; arity/type errors are Errs.
+fn arr_method_value(
+    a: &std::rc::Rc<std::cell::RefCell<kiln_interp::ArrVal>>,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    match method {
+        "push" => {
+            // JS push is variadic: push(...items) appends all.
+            let mut b = a.borrow_mut();
+            for v in args {
+                b.elems.push(v.clone());
+            }
+            Ok(Value::Num(b.elems.len() as f64))
+        }
+        "pop" => {
+            if !args.is_empty() {
+                return Err("D0 array pop bad arity".into());
+            }
+            Ok(a.borrow_mut().elems.pop().unwrap_or(Value::Void))
+        }
+        "join" => {
+            if args.len() > 1 {
+                return Err("D0 array join bad arity".into());
+            }
+            let sep = match args.first() {
+                None => ",".to_string(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "D0 array join separator must be string, got {}",
+                        other.kind_name()
+                    ));
+                }
+            };
+            let parts: Vec<String> = a
+                .borrow()
+                .elems
+                .iter()
+                .map(|v| match v {
+                    Value::Void => String::new(),
+                    _ => v.to_display(),
+                })
+                .collect();
+            Ok(Value::Str(parts.join(&sep)))
+        }
+        "indexOf" => {
+            if args.len() != 1 {
+                return Err("D0 array indexOf bad arity".into());
+            }
+            let pos = a.borrow().elems.iter().position(|v| dyn_eq(v, &args[0]));
+            Ok(Value::Num(match pos {
+                Some(i) => i as f64,
+                None => -1.0,
+            }))
+        }
+        "includes" => {
+            if args.len() != 1 {
+                return Err("D0 array includes bad arity".into());
+            }
+            // SameValueZero: NaN matches NaN (unlike indexOf).
+            let found = a.borrow().elems.iter().any(|v| {
+                matches!((v, &args[0]), (Value::Num(x), Value::Num(y)) if x.is_nan() && y.is_nan())
+                    || dyn_eq(v, &args[0])
+            });
+            Ok(Value::Bool(found))
+        }
+        "concat" => {
+            let mut out: Vec<Value> = a.borrow().elems.clone();
+            for arg in args {
+                match arg {
+                    Value::Arr(other) => out.extend(other.borrow().elems.iter().cloned()),
+                    v => out.push(v.clone()),
+                }
+            }
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+                kiln_interp::ArrVal::new(out),
+            ))))
+        }
+        "flat" => {
+            if args.len() > 1 {
+                return Err("D0 array flat bad arity".into());
+            }
+            let depth = match args.first() {
+                None => 1i64,
+                Some(v) => as_num(v)? as i64,
+            };
+            fn flatten_into(out: &mut Vec<Value>, elems: &[Value], depth: i64) {
+                for v in elems {
+                    match v {
+                        Value::Arr(inner) if depth > 0 => {
+                            flatten_into(out, &inner.borrow().elems.clone(), depth - 1)
+                        }
+                        _ => out.push(v.clone()),
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            flatten_into(&mut out, &a.borrow().elems.clone(), depth);
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+                kiln_interp::ArrVal::new(out),
+            ))))
+        }
+        other => Err(format!("D0 unsupported array method {other}")),
+    }
+}
+
+fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, String> {
+    let arity = |want: std::ops::RangeInclusive<usize>| -> Result<(), String> {
+        if want.contains(&args.len()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "D0 string method {method} bad arity {}",
+                args.len()
+            ))
+        }
+    };
+    let arg_str = |i: usize| -> Result<String, String> {
+        match &args[i] {
+            Value::Str(v) => Ok(v.clone()),
+            other => Err(format!(
+                "D0 string method {method} arg must be string, got {}",
+                other.kind_name()
+            )),
+        }
+    };
+    let arg_num = |i: usize| -> Result<f64, String> { as_num(&args[i]) };
+    Ok(match method {
+        "toUpperCase" => {
+            arity(0..=0)?;
+            Value::Str(s.to_uppercase())
+        }
+        "toLowerCase" => {
+            arity(0..=0)?;
+            Value::Str(s.to_lowercase())
+        }
+        "trim" => {
+            arity(0..=0)?;
+            Value::Str(s.trim().to_string())
+        }
+        "includes" => {
+            arity(1..=1)?;
+            Value::Bool(s.contains(&arg_str(0)?))
+        }
+        "slice" => {
+            arity(1..=2)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let norm = |mut v: f64| -> usize {
+                if v.is_nan() {
+                    v = 0.0;
+                }
+                let v = v.trunc() as i64;
+                let v = if v < 0 { len + v } else { v };
+                v.clamp(0, len) as usize
+            };
+            let start = norm(arg_num(0)?);
+            let end = if args.len() > 1 {
+                norm(arg_num(1)?)
+            } else {
+                len as usize
+            };
+            if start >= end {
+                Value::Str(String::new())
+            } else {
+                Value::Str(chars[start..end].iter().collect())
+            }
+        }
+        "charAt" => {
+            arity(1..=1)?;
+            let i = arg_num(0)?.trunc();
+            let ch = if i < 0.0 {
+                String::new()
+            } else {
+                s.chars()
+                    .nth(i as usize)
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            };
+            Value::Str(ch)
+        }
+        "substring" => {
+            arity(1..=2)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let norm = |v: f64| -> usize {
+                if v.is_nan() {
+                    0
+                } else {
+                    (v.trunc() as i64).clamp(0, len) as usize
+                }
+            };
+            let mut a = norm(arg_num(0)?);
+            let mut b = if args.len() > 1 {
+                norm(arg_num(1)?)
+            } else {
+                len as usize
+            };
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            Value::Str(chars[a..b].iter().collect())
+        }
+        "replace" => {
+            arity(2..=2)?;
+            let needle = arg_str(0)?;
+            let repl_raw = arg_str(1)?;
+            // Replacement $-patterns: only $$ and $& are interpreted;
+            // capture-group patterns are an explicit Err in this slice.
+            let mut repl = String::new();
+            let mut it = repl_raw.chars().peekable();
+            while let Some(c) = it.next() {
+                if c != '$' {
+                    repl.push(c);
+                    continue;
+                }
+                match it.next() {
+                    Some('$') => repl.push('$'),
+                    Some('&') => repl.push_str(&needle),
+                    _ => return Err("D0 string replace: unsupported $-pattern".into()),
+                }
+            }
+            match s.find(&needle) {
+                None => Value::Str(s.to_string()),
+                Some(byte) => {
+                    let mut out = String::with_capacity(s.len());
+                    out.push_str(&s[..byte]);
+                    out.push_str(&repl);
+                    out.push_str(&s[byte + needle.len()..]);
+                    Value::Str(out)
+                }
+            }
+        }
+        other => return Err(format!("D0 unsupported string method {other}")),
+    })
+}
+
+/// SameValue (Object.is): NaN equals NaN; +0 and -0 differ.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => {
+            (x.is_nan() && y.is_nan())
+                || ((*x == *y) && (*x != 0.0 || x.is_sign_positive() == y.is_sign_positive()))
+        }
+        _ => dyn_eq(a, b),
+    }
+}
+
+fn dyn_eq(a: &Value, b: &Value) -> bool {
+    // Strict equality incl. reference identity for aggregates (indexOf).
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Void, Value::Void) => true,
+        (Value::Null, Value::Null) => true,
+        (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
+        (
+            Value::Obj {
+                shape: s1,
+                fields: f1,
+            },
+            Value::Obj {
+                shape: s2,
+                fields: f2,
+            },
+        ) => Rc::ptr_eq(s1, s2) && Rc::ptr_eq(f1, f2),
+        (
+            Value::ObjRt {
+                heap: h1, rref: r1, ..
+            },
+            Value::ObjRt {
+                heap: h2, rref: r2, ..
+            },
+        ) => Rc::ptr_eq(h1, h2) && r1 == r2,
+        (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
+        (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
+    use BinOpKind as B;
+    let cmp = |r: bool| Value::Bool(r);
+    Ok(match op {
+        B::Add => {
+            if let (Value::Str(s), t) = (&x, &y) {
+                Value::Str(format!("{s}{}", t.to_display()))
+            } else if let (s, Value::Str(t)) = (&x, &y) {
+                Value::Str(format!("{}{}", s.to_display(), t))
+            } else {
+                Value::Num(as_num(&x)? + as_num(&y)?)
+            }
+        }
+        B::Sub => Value::Num(as_num(&x)? - as_num(&y)?),
+        B::Mul => Value::Num(as_num(&x)? * as_num(&y)?),
+        B::Div => Value::Num(as_num(&x)? / as_num(&y)?),
+        B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
+        B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
+        B::BitOr => {
+            Value::Num((kiln_interp::to_int32_js(&x) | kiln_interp::to_int32_js(&y)) as f64)
+        }
+        B::BitAnd => {
+            Value::Num((kiln_interp::to_int32_js(&x) & kiln_interp::to_int32_js(&y)) as f64)
+        }
+        B::BitXor => {
+            Value::Num((kiln_interp::to_int32_js(&x) ^ kiln_interp::to_int32_js(&y)) as f64)
+        }
+        B::Shl => Value::Num(
+            (kiln_interp::to_int32_js(&x) << (kiln_interp::to_int32_js(&y) as u32 & 31)) as f64,
+        ),
+        B::Shr => Value::Num(
+            (kiln_interp::to_int32_js(&x) >> (kiln_interp::to_int32_js(&y) as u32 & 31)) as f64,
+        ),
+        B::UShr => Value::Num(
+            ((kiln_interp::to_int32_js(&x) as u32) >> (kiln_interp::to_int32_js(&y) as u32 & 31))
+                as f64,
+        ),
+        B::Eq | B::Ne => {
+            let eq = match (&x, &y) {
+                (Value::Num(a), Value::Num(b)) => a == b,
+                (Value::Str(a), Value::Str(b)) => a == b,
+                (Value::Bool(a), Value::Bool(b)) => a == b,
+                (Value::Void, Value::Void) => true,
+                (Value::Null, Value::Null) => true,
+                (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
+                (
+                    Value::Obj {
+                        shape: s1,
+                        fields: f1,
+                    },
+                    Value::Obj {
+                        shape: s2,
+                        fields: f2,
+                    },
+                ) => Rc::ptr_eq(s1, s2) && Rc::ptr_eq(f1, f2),
+                (
+                    Value::ObjRt {
+                        heap: h1, rref: r1, ..
+                    },
+                    Value::ObjRt {
+                        heap: h2, rref: r2, ..
+                    },
+                ) => Rc::ptr_eq(h1, h2) && r1 == r2,
+                (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
+                (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            };
+            cmp(if op == B::Eq { eq } else { !eq })
+        }
+        B::Lt | B::Le | B::Gt | B::Ge => {
+            let r = match (&x, &y) {
+                (Value::Str(a), Value::Str(b)) => match op {
+                    B::Lt => a < b,
+                    B::Le => a <= b,
+                    B::Gt => a > b,
+                    _ => a >= b,
+                },
+                _ => {
+                    let (m, n) = (as_num(&x)?, as_num(&y)?);
+                    match op {
+                        B::Lt => m < n,
+                        B::Le => m <= n,
+                        B::Gt => m > n,
+                        _ => m >= n,
+                    }
+                }
+            };
+            cmp(r)
+        }
+    })
+}
+
+/// Internal control flow: thrown values unwind to the nearest handler;
+/// plain errors (type errors, fuel) are fatal to the D0 run.
+#[derive(Debug)]
+pub enum DynFlow {
+    Throw(Value),
+    Error(String),
+}
+impl From<String> for DynFlow {
+    fn from(s: String) -> Self {
+        DynFlow::Error(s)
+    }
+}
+impl From<&str> for DynFlow {
+    fn from(s: &str) -> Self {
+        DynFlow::Error(s.to_string())
+    }
+}
+
+fn unwind(
+    handlers: &mut Vec<(usize, usize)>,
+    stack: &mut Vec<Value>,
+    pc: &mut usize,
+    v: Value,
+) -> Result<(), DynFlow> {
+    match handlers.pop() {
+        Some((catch_pc, slen)) => {
+            stack.truncate(slen);
+            stack.push(v);
+            *pc = catch_pc;
+            Ok(())
+        }
+        None => Err(DynFlow::Throw(v)),
+    }
+}
+
+/// Depth bound used by on_big_stack (256MB native stack:
+/// ~6KB/level worst-case debug frames leave ample headroom).
+pub const BIG_STACK_DEPTH_LIMIT: usize = 20_000;
+pub const BIG_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// Run `f` with a fresh DynVm on a thread with a large native
+/// stack and a raised call-depth limit. The VM is created
+/// inside the thread (DynVm is !Send due to Rc interiors, so a
+/// live VM cannot move across threads; DynModule refs are
+/// shared). CLI entry points use this so ordinary deep
+/// recursion (thousands of frames) works in D0; library
+/// callers on caller-managed threads keep MAX_CALL_DEPTH.
+pub fn on_big_stack<R, F>(module: &DynModule, f: F) -> R
+where
+    F: FnOnce(DynVm<'_>) -> R + Send,
+    R: Send,
+{
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(BIG_STACK_SIZE)
+            .spawn_scoped(scope, move || {
+                let vm = DynVm::new(module).with_depth_limit(BIG_STACK_DEPTH_LIMIT);
+                f(vm)
+            })
+            .expect("spawn big-stack thread")
+            .join()
+            .expect("big-stack thread panicked")
+    })
+}
+
+impl<'m> DynVm<'m> {
+    pub fn new(module: &'m DynModule) -> Self {
+        Self {
+            module,
+            output: Vec::new(),
+            depth: 0,
+            depth_limit: MAX_CALL_DEPTH,
+            host: None,
+            shapes: RefCell::new(module.shapes.clone()),
+            globals: vec![Value::Tdz; module.globals.len()],
+        }
+    }
+
+    /// Override the call-depth bound (default MAX_CALL_DEPTH).
+    /// Only raise this on threads with proportionally large
+    /// stacks (see on_big_stack); the VM recurses natively.
+    pub fn with_depth_limit(mut self, limit: usize) -> Self {
+        self.depth_limit = limit;
+        self
+    }
+
+    pub fn with_host(mut self, host: Box<dyn kiln_host::Host>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    fn json_stringify_top(
+        &mut self,
+        v: &Value,
+        indent: &str,
+        replacer: &Value,
+    ) -> Result<Value, DynFlow> {
+        // Holder for the root call is a synthetic {"": v} object.
+        let holder_names = vec!["".to_string()];
+        let shape_id = {
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.iter().position(|s| *s == holder_names) {
+                Some(i) => i as u32,
+                None => {
+                    shapes.push(holder_names);
+                    (shapes.len() - 1) as u32
+                }
+            }
+        };
+        let holder = Value::Obj {
+            shape: Rc::new(std::cell::Cell::new(shape_id)),
+            fields: Rc::new(RefCell::new(vec![v.clone()])),
+        };
+        match self.json_ser_prop(&holder, "", v, replacer, 0, indent) {
+            Ok(Some(s)) => Ok(Value::Str(s)),
+            Ok(None) => Ok(Value::Void),
+            Err(e) => Err(DynFlow::Error(e)),
+        }
+    }
+    fn json_ser_prop(
+        &mut self,
+        holder: &Value,
+        key: &str,
+        val: &Value,
+        replacer: &Value,
+        depth: usize,
+        indent: &str,
+    ) -> Result<Option<String>, String> {
+        let val = if let Value::Fn(_) = replacer {
+            self.call_json_replacer(replacer, holder, key, val)?
+        } else {
+            val.clone()
+        };
+        self.json_ser(&val, replacer, depth, indent)
+    }
+    fn call_json_replacer(
+        &mut self,
+        replacer: &Value,
+        holder: &Value,
+        key: &str,
+        val: &Value,
+    ) -> Result<Value, String> {
+        let Value::Fn(cl) = replacer else {
+            return Ok(val.clone());
+        };
+        let tmpl = self
+            .module
+            .functions
+            .get(cl.func as usize)
+            .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+            .clone();
+        let argv = vec![Value::Str(key.to_string()), val.clone()];
+        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        if tmpl.this_offset == 1 && !locals2.is_empty() {
+            locals2[0] = holder.clone();
+        }
+        let ncopy = argv
+            .len()
+            .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+        for i in 0..ncopy {
+            locals2[tmpl.this_offset + i] = argv[i].clone();
+        }
+        for (k, c) in cl.captures.borrow().iter().enumerate() {
+            if tmpl.params.len() + k < locals2.len() {
+                locals2[tmpl.params.len() + k] = c.clone();
+            }
+        }
+        // Replacer runs on THIS vm (shared globals/output/shapes):
+        // depth is bounded by the caller's json_ser depth guard.
+        if self.depth > self.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&tmpl, locals2, &argv);
+        self.depth -= 1;
+        match r {
+            Ok(v) => Ok(v),
+            Err(DynFlow::Throw(v)) => Err(format!("replacer threw: {}", v.to_display())),
+            Err(DynFlow::Error(e)) => Err(e),
+        }
+    }
+    fn json_ser(
+        &mut self,
+        v: &Value,
+        replacer: &Value,
+        depth: usize,
+        indent: &str,
+    ) -> Result<Option<String>, String> {
+        if depth > 100 {
+            return Err("TypeError: converting circular structure to JSON".into());
+        }
+        Ok(match v {
+            Value::Null => Some("null".to_string()),
+            Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) => None,
+            Value::Num(n) => {
+                if n.is_finite() {
+                    Some(Value::Num(*n).to_display())
+                } else {
+                    Some("null".to_string())
+                }
+            }
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Str(s) => Some(json_quote(s)),
+            Value::Arr(a) => {
+                let elems: Vec<Value> = a.borrow().elems.clone();
+                let mut parts = Vec::new();
+                for (i, e) in elems.iter().enumerate() {
+                    let key = i.to_string();
+                    let sv = self
+                        .json_ser_prop(v, &key, e, replacer, depth + 1, indent)?
+                        .unwrap_or_else(|| "null".to_string());
+                    parts.push(sv);
+                }
+                if indent.is_empty() || parts.is_empty() {
+                    Some(format!("[{}]", parts.join(",")))
+                } else {
+                    let inner = indent.repeat(depth + 1);
+                    let outer = indent.repeat(depth);
+                    Some(format!(
+                        "[\n{}{}\n{}]",
+                        inner,
+                        parts.join(&format!(",\n{inner}")),
+                        outer
+                    ))
+                }
+            }
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let b = fields.borrow();
+                let mut parts = Vec::new();
+                for (i, name) in names.iter().enumerate() {
+                    if let Value::Arr(wl) = replacer {
+                        let allowed = wl
+                            .borrow()
+                            .elems
+                            .iter()
+                            .any(|e| matches!(e, Value::Str(s) if s == name));
+                        if !allowed {
+                            continue;
+                        }
+                    }
+                    let fv = b.get(i).cloned().unwrap_or(Value::Void);
+                    if let Some(sv) =
+                        self.json_ser_prop(v, name, &fv, replacer, depth + 1, indent)?
+                    {
+                        let sep = if indent.is_empty() { ":" } else { ": " };
+                        parts.push(format!("{}{}{}", json_quote(name), sep, sv));
+                    }
+                }
+                if indent.is_empty() || parts.is_empty() {
+                    Some(format!("{{{}}}", parts.join(",")))
+                } else {
+                    let inner = indent.repeat(depth + 1);
+                    let outer = indent.repeat(depth);
+                    Some(format!(
+                        "{{\n{}{}\n{}}}",
+                        inner,
+                        parts.join(&format!(",\n{inner}")),
+                        outer
+                    ))
+                }
+            }
+            Value::ObjRt { .. } => None,
+        })
+    }
+    fn dyn_json_to_value(&self, j: &kiln_interp::Json) -> Value {
+        use kiln_interp::Json;
+        match j {
+            Json::Num(n) => Value::Num(*n),
+            Json::Bool(b) => Value::Bool(*b),
+            Json::Str(s) => Value::Str(s.clone()),
+            Json::Void => Value::Null,
+            Json::Arr(a) => Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                a.iter().map(|e| self.dyn_json_to_value(e)).collect(),
+            )))),
+            Json::Obj(m) => {
+                let names: Vec<String> = m.keys().cloned().collect();
+                let shape_id = {
+                    let mut shapes = self.shapes.borrow_mut();
+                    match shapes.iter().position(|s| *s == names) {
+                        Some(i) => i as u32,
+                        None => {
+                            shapes.push(names.clone());
+                            (shapes.len() - 1) as u32
+                        }
+                    }
+                };
+                let fields: Vec<Value> = names
+                    .iter()
+                    .map(|n| self.dyn_json_to_value(&m[n]))
+                    .collect();
+                Value::Obj {
+                    shape: Rc::new(std::cell::Cell::new(shape_id)),
+                    fields: Rc::new(RefCell::new(fields)),
+                }
+            }
+        }
+    }
+
+    fn dyn_delete_field(&mut self, obj: &Value, name: &str) -> Result<(), DynFlow> {
+        match obj {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                if let Some(idx) = names.iter().position(|n| n == name) {
+                    let mut new_names = names.clone();
+                    new_names.remove(idx);
+                    let id = {
+                        let mut shapes = self.shapes.borrow_mut();
+                        match shapes.iter().position(|s| *s == new_names) {
+                            Some(i) => i as u32,
+                            None => {
+                                shapes.push(new_names);
+                                (shapes.len() - 1) as u32
+                            }
+                        }
+                    };
+                    shape.set(id);
+                    fields.borrow_mut().remove(idx);
+                }
+                Ok(())
+            }
+            Value::Arr(a) => {
+                if name == "length" {
+                    return Err("TypeError: Cannot delete property 'length' of array".into());
+                }
+                a.borrow_mut().props.retain(|(n, _)| n != name);
+                Ok(())
+            }
+            Value::Str(_) => Ok(()),
+            _ => Err("D0 delete on unsupported value".into()),
+        }
+    }
+    fn dyn_delete_index(&mut self, obj: &Value, idx: &Value) -> Result<(), DynFlow> {
+        match (obj, idx) {
+            (Value::Arr(a), Value::Num(n)) => {
+                let i = *n as usize;
+                let mut b = a.borrow_mut();
+                if i < b.elems.len() && *n >= 0.0 && *n == n.trunc() {
+                    b.elems[i] = Value::Void;
+                }
+                Ok(())
+            }
+            (Value::Arr(a), Value::Str(name)) => {
+                if name == "length" {
+                    return Err("TypeError: Cannot delete property 'length' of array".into());
+                }
+                a.borrow_mut().props.retain(|(n, _)| n != name);
+                Ok(())
+            }
+            (Value::Obj { .. }, Value::Str(name)) => self.dyn_delete_field(obj, name),
+            (Value::Str(_), _) => Ok(()),
+            _ => Err("D0 delete index on unsupported value".into()),
+        }
+    }
+    fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        let Value::Arr(a) = arr else {
+            return Err("D0 index-set on non-array".into());
+        };
+        if let Value::Str(name) = idx {
+            if name == "length" {
+                let n = as_num(&val)?;
+                if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                    return Err("RangeError: Invalid array length".into());
+                }
+                a.borrow_mut().elems.resize(n as usize, Value::Void);
+            } else {
+                a.borrow_mut().set_prop(name, val);
+            }
+            return Ok(());
+        }
+        let i = as_num(idx)? as usize;
+        let mut b = a.borrow_mut();
+        if i >= b.elems.len() {
+            return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
+        }
+        b.elems[i] = val;
+        Ok(())
+    }
+    fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
+        if let Value::Arr(a) = obj {
+            if name == "length" {
+                let n = as_num(&val)?;
+                if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                    return Err("RangeError: Invalid array length".into());
+                }
+                a.borrow_mut().elems.resize(n as usize, Value::Void);
+                return Ok(());
+            }
+            a.borrow_mut().set_prop(name, val);
+            return Ok(());
+        }
+        let Value::Obj { shape, fields } = obj else {
+            return Err("D0 field set on non-object".into());
+        };
+        let idx = {
+            let mut shapes = self.shapes.borrow_mut();
+            let cur = shape.get() as usize;
+            let cur_names = shapes.get(cur).cloned().unwrap_or_default();
+            match cur_names.iter().position(|n| n == name) {
+                Some(i) => i,
+                None => {
+                    let mut names = cur_names.clone();
+                    names.push(name.to_string());
+                    let id = match shapes.iter().position(|s| *s == names) {
+                        Some(i) => i as u32,
+                        None => {
+                            shapes.push(names);
+                            (shapes.len() - 1) as u32
+                        }
+                    };
+                    shape.set(id);
+                    shapes[id as usize].len() - 1
+                }
+            }
+        };
+        let mut b = fields.borrow_mut();
+        while b.len() <= idx {
+            b.push(Value::Void);
+        }
+        b[idx] = val;
+        Ok(())
+    }
+
+    fn shape_names(&self, shape: u32) -> Vec<String> {
+        self.shapes
+            .borrow()
+            .get(shape as usize)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        self.call_dyn(name, args).map_err(|f| match f {
+            DynFlow::Throw(v) => format!("uncaught throw: {}", v.to_display()),
+            DynFlow::Error(e) => e,
+        })
+    }
+
+    fn call_dyn(&mut self, name: &str, args: &[Value]) -> Result<Value, DynFlow> {
+        if self.depth > self.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        let f = self
+            .module
+            .function(name)
+            .ok_or_else(|| format!("no function {name}"))?
+            .clone();
+        self.depth += 1;
+        let r = self.exec(&f, args);
+        self.depth -= 1;
+        r
+    }
+
+    fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
+        let mut locals: Vec<Value> = vec![Value::Tdz; f.locals.len()];
+        for (i, a) in args.iter().enumerate() {
+            // Extra arguments beyond the declared locals are ignored
+            // (JS-like); never index past the locals vec.
+            if i < locals.len() {
+                locals[i] = a.clone();
+            }
+        }
+        self.exec_prepared(f, locals, args)
+    }
+
+    fn exec_prepared(
+        &mut self,
+        f: &DynFn,
+        mut locals: Vec<Value>,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        if locals.len() < f.locals.len() {
+            locals.resize(f.locals.len(), Value::Tdz);
+        }
+        // `arguments` binding (unless a parameter occupies the
+        // name): the full argv slice, extras included.
+        if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
+            && pos >= f.params.len()
+        {
+            locals[pos] = Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                argv.to_vec(),
+            ))));
+        }
+        // Rest parameter: trailing argv as an array (rest_index is
+        // a locals index; argv excludes any `this` slot).
+        if let Some(ri) = f.rest_index
+            && ri < locals.len()
+        {
+            let ai = ri.saturating_sub(f.this_offset);
+            let tail: Vec<Value> = if ai < argv.len() {
+                argv[ai..].to_vec()
+            } else {
+                Vec::new()
+            };
+            locals[ri] = Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(tail))));
+        }
+        // Box cell locals (skip slots that already carry a shared cell).
+        for (i, is_cell) in f.cell_locals.iter().enumerate() {
+            if *is_cell && i < locals.len() && !matches!(locals[i], Value::Cell(_)) {
+                let v = std::mem::replace(&mut locals[i], Value::Void);
+                locals[i] = Value::Cell(Rc::new(RefCell::new(v)));
+            }
+        }
+        let mut stack: Vec<Value> = Vec::new();
+        let mut pc: usize = 0;
+        let mut steps: u64 = 0;
+        let mut handlers: Vec<(usize, usize)> = Vec::new();
+        macro_rules! invoke_obj_method {
+            ($slf:ident, $stack:ident, $method:expr, $argv:expr, $recv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
+                let names = $slf.shape_names($shape.get());
+                let idx = names
+                    .iter()
+                    .position(|n| n.as_str() == $method.as_str())
+                    .ok_or_else(|| format!("D0 object has no method {}", $method))?;
+                let fv = $fields
+                    .borrow()
+                    .get(idx)
+                    .cloned()
+                    .ok_or("D0 method field missing")?;
+                let Value::Fn(cl) = &fv else {
+                    return Err("D0 method field is not a function".into());
+                };
+                let tmpl = $slf
+                    .module
+                    .functions
+                    .get(cl.func as usize)
+                    .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                    .clone();
+                let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                if tmpl.this_offset == 1 && !locals2.is_empty() {
+                    locals2[0] = $recv.clone();
+                }
+                let ncopy = $argv
+                    .len()
+                    .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                for i in 0..ncopy {
+                    locals2[tmpl.this_offset + i] = $argv[i].clone();
+                }
+                for (k, c) in cl.captures.borrow().iter().enumerate() {
+                    if tmpl.params.len() + k < locals2.len() {
+                        locals2[tmpl.params.len() + k] = c.clone();
+                    }
+                }
+                if $slf.depth > $slf.depth_limit {
+                    return Err("D0 call depth exceeded".into());
+                }
+                $slf.depth += 1;
+                let r = $slf.exec_prepared(&tmpl, locals2, &$argv);
+                $slf.depth -= 1;
+                match r {
+                    Ok(v) => $stack.push(v),
+                    Err(DynFlow::Throw(v)) => unwind(&mut $handlers, &mut $stack, &mut $pc, v)?,
+                    Err(e) => return Err(e),
+                }
+            }};
+        }
+        loop {
+            steps += 1;
+            if steps > 50_000_000 {
+                return Err("D0 step limit exceeded (fuel)".into());
+            }
+            let inst = f.code.get(pc).ok_or("D0 pc out of bounds")?.clone();
+            pc += 1;
+            match inst {
+                ByteInst::ConstNum(n) => stack.push(Value::Num(n)),
+                ByteInst::ConstBool(b) => stack.push(Value::Bool(b)),
+                ByteInst::ConstStr(s) => stack.push(Value::Str(s)),
+                ByteInst::ConstVoid => stack.push(Value::Void),
+                ByteInst::ConstNull => stack.push(Value::Null),
+                ByteInst::LoadLocal(i) => {
+                    let v = locals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 local index out of bounds")?;
+                    let v = if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
+                        match v {
+                            Value::Cell(c) => c.borrow().clone(),
+                            other => other,
+                        }
+                    } else {
+                        v
+                    };
+                    if matches!(v, Value::Tdz) && (i as usize) >= f.params.len() {
+                        return Err(
+                            "ReferenceError: cannot access before initialization (local TDZ)"
+                                .into(),
+                        );
+                    }
+                    stack.push(v);
+                }
+                ByteInst::Swap => {
+                    let n = stack.len();
+                    if n < 2 {
+                        return Err("D0 stack underflow".into());
+                    }
+                    stack.swap(n - 2, n - 1);
+                }
+                ByteInst::JumpIfNullish(target) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(v, Value::Void | Value::Tdz | Value::Null) {
+                        pc = target as usize;
+                    }
+                }
+                ByteInst::Typeof => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let s = match &v {
+                        Value::Cell(c) => match &*c.borrow() {
+                            Value::Num(_) => "number",
+                            Value::Bool(_) => "boolean",
+                            Value::Str(_) => "string",
+                            Value::Fn(_) => "function",
+                            Value::Void | Value::Tdz => "undefined",
+                            Value::Null => "object",
+                            _ => "object",
+                        },
+                        Value::Num(_) => "number",
+                        Value::Bool(_) => "boolean",
+                        Value::Str(_) => "string",
+                        Value::Fn(_) => "function",
+                        Value::Void | Value::Tdz => "undefined",
+                        _ => "object",
+                    };
+                    stack.push(Value::Str(s.to_string()));
+                }
+                ByteInst::JumpIfUndefined(target) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(v, Value::Void | Value::Tdz) {
+                        pc = target as usize;
+                    }
+                }
+                ByteInst::LoadGlobal(i) => {
+                    let v = self
+                        .globals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 global index out of bounds")?;
+                    if matches!(v, Value::Tdz) {
+                        return Err(
+                            "ReferenceError: cannot access before initialization (global TDZ)"
+                                .into(),
+                        );
+                    }
+                    stack.push(v);
+                }
+                ByteInst::LoadGlobalCapture(i) => {
+                    let v = self
+                        .globals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 global index out of bounds")?;
+                    stack.push(if matches!(v, Value::Tdz) {
+                        Value::Void
+                    } else {
+                        v
+                    });
+                }
+                ByteInst::StoreGlobal(i) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let slot = self
+                        .globals
+                        .get_mut(i as usize)
+                        .ok_or("D0 global index out of bounds")?;
+                    *slot = v;
+                }
+                ByteInst::LoadCell(i) => {
+                    let v = locals
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or("D0 local index out of bounds")?;
+                    match v {
+                        Value::Cell(_) => stack.push(v),
+                        other => stack.push(Value::Cell(Rc::new(RefCell::new(other)))),
+                    }
+                }
+                ByteInst::ReboxLocal(i) => {
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    *slot = Value::Cell(Rc::new(RefCell::new(Value::Tdz)));
+                }
+                ByteInst::ReboxLocalKeep(i) => {
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    let cur = match &*slot {
+                        Value::Cell(c) => c.borrow().clone(),
+                        other => other.clone(),
+                    };
+                    *slot = Value::Cell(Rc::new(RefCell::new(cur)));
+                }
+                ByteInst::StoreLocalDecl(i) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
+                        if let Value::Cell(c) = slot {
+                            *c.borrow_mut() = v;
+                        } else {
+                            *slot = v;
+                        }
+                    } else {
+                        *slot = v;
+                    }
+                }
+                ByteInst::StoreLocal(i) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let slot = locals
+                        .get_mut(i as usize)
+                        .ok_or("D0 local index out of bounds")?;
+                    if (i as usize) >= f.params.len() {
+                        let cur_tdz = match &*slot {
+                            Value::Cell(c) => matches!(&*c.borrow(), Value::Tdz),
+                            Value::Tdz => true,
+                            _ => false,
+                        };
+                        if cur_tdz {
+                            return Err(
+                                "ReferenceError: cannot assign before initialization (TDZ write)"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
+                        if let Value::Cell(c) = slot {
+                            *c.borrow_mut() = v;
+                        } else {
+                            *slot = v;
+                        }
+                    } else {
+                        *slot = v;
+                    }
+                }
+                ByteInst::Dup2 => {
+                    let n = stack.len();
+                    if n < 2 {
+                        return Err("D0 stack underflow".into());
+                    }
+                    let a = stack[n - 2].clone();
+                    let b = stack[n - 1].clone();
+                    stack.push(a);
+                    stack.push(b);
+                }
+                ByteInst::Dup => {
+                    let v = stack.last().cloned().ok_or("D0 stack underflow")?;
+                    stack.push(v);
+                }
+                ByteInst::Pop => {
+                    stack.pop().ok_or("D0 stack underflow")?;
+                }
+                ByteInst::BinOp(op) => {
+                    let y = stack.pop().ok_or("D0 stack underflow")?;
+                    let x = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(binop(op, x, y)?);
+                }
+                ByteInst::Neg => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Num(-as_num(&v)?));
+                }
+                ByteInst::Not => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Bool(!truthy(&v)));
+                }
+                ByteInst::Jump(t) => pc = t as usize,
+                ByteInst::JumpIfFalse(t) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if !truthy(&v) {
+                        pc = t as usize;
+                    }
+                }
+                ByteInst::HostIo(kind) => {
+                    let host = self
+                        .host
+                        .as_mut()
+                        .ok_or("no host bound (capability unavailable)")?;
+                    let v = match kind {
+                        kiln_host::HOST_NOW_MS => Value::Num(host.now_ms() as f64),
+                        kiln_host::HOST_RANDOM => Value::Num(host.random_f64()),
+                        kiln_host::HOST_READ_FILE => {
+                            let p = stack.pop().ok_or("D0 stack underflow")?;
+                            let Value::Str(path) = &p else {
+                                return Err(DynFlow::Error(
+                                    "readTextFile path must be string".into(),
+                                ));
+                            };
+                            Value::Str(host.read_file(path)?)
+                        }
+                        _ => return Err(DynFlow::Error("bad host io kind".into())),
+                    };
+                    stack.push(v);
+                }
+                ByteInst::Intrinsic(code) => {
+                    let kind =
+                        kiln_std::IntrinsicKind::from_code(code).ok_or("D0 bad intrinsic kind")?;
+                    let mut argv = Vec::new();
+                    for _ in 0..kind.arity() {
+                        argv.push(as_num(&stack.pop().ok_or("D0 stack underflow")?)?);
+                    }
+                    argv.reverse();
+                    stack.push(Value::Num(kiln_std::eval(kind, &argv)));
+                }
+                ByteInst::IntrinsicSpread { code, counts } => {
+                    let kind =
+                        kiln_std::IntrinsicKind::from_code(code).ok_or("D0 bad intrinsic kind")?;
+                    let raw = expand_spread_counts(&mut stack, &counts)?;
+                    let mut argv = Vec::new();
+                    for v in &raw {
+                        argv.push(as_num(v)?);
+                    }
+                    stack.push(Value::Num(kiln_std::eval(kind, &argv)));
+                }
+                ByteInst::JsonStringify {
+                    indent,
+                    has_replacer,
+                } => {
+                    let replacer = if has_replacer {
+                        stack.pop().ok_or("D0 stack underflow")?
+                    } else {
+                        Value::Void
+                    };
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(self.json_stringify_top(&v, &indent, &replacer)?);
+                }
+                ByteInst::ObjectIs => {
+                    let b = stack.pop().ok_or("D0 stack underflow")?;
+                    let a = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Bool(same_value(&a, &b)));
+                }
+                ByteInst::JsonParse | ByteInst::JsonParseShape { .. } => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Str(text) = &v else {
+                        return Err("D0 JSON.parse arg must be string".into());
+                    };
+                    let parsed = kiln_interp::parse_json(text)
+                        .map_err(|e| DynFlow::Error(format!("SyntaxError: {e}")))?;
+                    stack.push(self.dyn_json_to_value(&parsed));
+                }
+                ByteInst::HostIoSpread { kind, counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let host = self
+                        .host
+                        .as_mut()
+                        .ok_or("no host bound (capability unavailable)")?;
+                    let v = match kind {
+                        kiln_host::HOST_NOW_MS => Value::Num(host.now_ms() as f64),
+                        kiln_host::HOST_RANDOM => Value::Num(host.random_f64()),
+                        kiln_host::HOST_READ_FILE => {
+                            let p = argv.first().ok_or("D0 stack underflow")?;
+                            let Value::Str(path) = p else {
+                                return Err(DynFlow::Error(
+                                    "readTextFile path must be string".into(),
+                                ));
+                            };
+                            Value::Str(host.read_file(path)?)
+                        }
+                        _ => return Err(DynFlow::Error("bad host io kind".into())),
+                    };
+                    stack.push(v);
+                }
+                ByteInst::SetupTry { catch_pc } => {
+                    handlers.push((catch_pc as usize, stack.len()));
+                }
+                ByteInst::EndTry => {
+                    handlers.pop();
+                }
+                ByteInst::Throw => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    unwind(&mut handlers, &mut stack, &mut pc, v)?;
+                }
+                ByteInst::MakeClosure { func, ncaptures } => {
+                    let mut caps = Vec::new();
+                    for _ in 0..ncaptures {
+                        caps.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    caps.reverse();
+                    stack.push(Value::Fn(Rc::new(kiln_interp::ClosureVal {
+                        func,
+                        captures: Rc::new(RefCell::new(caps)),
+                    })));
+                }
+                ByteInst::BindCapture {
+                    target,
+                    capture,
+                    value_local,
+                } => {
+                    let v = locals
+                        .get(value_local as usize)
+                        .cloned()
+                        .ok_or("D0 BindCapture value_local out of range")?;
+                    let tv = locals
+                        .get(target as usize)
+                        .cloned()
+                        .ok_or("D0 BindCapture target out of range")?;
+                    let tv_unwrapped = match &tv {
+                        Value::Cell(c) => c.borrow().clone(),
+                        other => other.clone(),
+                    };
+                    if let Value::Fn(cl) = &tv_unwrapped {
+                        let mut caps = cl.captures.borrow_mut();
+                        let slot = caps
+                            .get_mut(capture as usize)
+                            .ok_or("D0 BindCapture capture out of range")?;
+                        *slot = v;
+                    } else {
+                        return Err("D0 BindCapture target is non-function".into());
+                    }
+                }
+                ByteInst::CallSpread { func, counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let callee = self
+                        .module
+                        .functions
+                        .get(func as usize)
+                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?
+                        .clone();
+                    match self.call_dyn(&callee.name.clone(), &argv) {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::NewCallValue { argc } => {
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 new on non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    if tmpl.non_constructible {
+                        return Err("TypeError: arrow function is not a constructor".into());
+                    }
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    if tmpl.this_offset == 1 && !locals2.is_empty() {
+                        locals2[0] = obj.clone();
+                    }
+                    let ncopy = argv
+                        .len()
+                        .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                    for i in 0..ncopy {
+                        locals2[tmpl.this_offset + i] = argv[i].clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => {
+                            let is_obj = matches!(
+                                v,
+                                Value::Obj { .. }
+                                    | Value::ObjRt { .. }
+                                    | Value::Arr(_)
+                                    | Value::Fn(_)
+                            );
+                            stack.push(if is_obj { v } else { obj });
+                        }
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::CallValueThis { argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    if tmpl.this_offset == 1 && !locals2.is_empty() {
+                        locals2[0] = recv.clone();
+                    }
+                    let ncopy = argv
+                        .len()
+                        .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                    for i in 0..ncopy {
+                        locals2[tmpl.this_offset + i] = argv[i].clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::CallValueThisSpread { counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    if tmpl.this_offset == 1 && !locals2.is_empty() {
+                        locals2[0] = recv.clone();
+                    }
+                    let ncopy = argv
+                        .len()
+                        .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+                    for i in 0..ncopy {
+                        locals2[tmpl.this_offset + i] = argv[i].clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::CallValueSpread { counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+                        locals2[i] = a.clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::CallValue { argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Fn(cl) = &fv else {
+                        return Err("D0 call of non-function value".into());
+                    };
+                    let tmpl = self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+                        .clone();
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+                        locals2[i] = a.clone();
+                    }
+                    for (k, c) in cl.captures.borrow().iter().enumerate() {
+                        if tmpl.params.len() + k < locals2.len() {
+                            locals2[tmpl.params.len() + k] = c.clone();
+                        }
+                    }
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    self.depth -= 1;
+                    match r {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::Call { func, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let callee = self
+                        .module
+                        .functions
+                        .get(func as usize)
+                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?
+                        .clone();
+                    match self.call_dyn(&callee.name.clone(), &argv) {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::Return => {
+                    return Ok(stack.pop().unwrap_or(Value::Void));
+                }
+                ByteInst::PrintSpread { counts } => {
+                    let vals = expand_spread_counts(&mut stack, &counts)?;
+                    self.output.push(
+                        vals.iter()
+                            .map(|v| v.to_display())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                ByteInst::TdzThrow => {
+                    return Err("ReferenceError: cannot access before initialization (TDZ)".into());
+                }
+                ByteInst::Print { argc } => {
+                    let mut vals = Vec::new();
+                    for _ in 0..argc {
+                        vals.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    vals.reverse();
+                    self.output.push(
+                        vals.iter()
+                            .map(|v| v.to_display())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                ByteInst::ArrayNew { len } => {
+                    let mut elems = Vec::new();
+                    for _ in 0..len {
+                        elems.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    elems.reverse();
+                    stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                        elems,
+                    )))));
+                }
+                ByteInst::ArrayGet => {
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Value::Str(s) = &arr {
+                        let i = as_num(&idx)? as usize;
+                        let ch = s
+                            .chars()
+                            .nth(i)
+                            .map(|c| Value::Str(c.to_string()))
+                            .unwrap_or(Value::Void);
+                        stack.push(ch);
+                        continue;
+                    }
+                    if let Value::Obj { shape, fields } = &arr {
+                        // Computed member access on objects: o[k]
+                        // with a string key reads the named field
+                        // (missing reads undefined, as FieldGet).
+                        let Value::Str(name) = &idx else {
+                            return Err("D0 object index with non-string key".into());
+                        };
+                        let names = self.shape_names(shape.get());
+                        match names.iter().position(|n| n == name) {
+                            Some(i) => {
+                                stack.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void))
+                            }
+                            None => stack.push(Value::Void),
+                        }
+                        continue;
+                    }
+                    let Value::Arr(a) = &arr else {
+                        return Err("D0 index on non-array".into());
+                    };
+                    if let Value::Str(name) = &idx {
+                        let v = a.borrow().prop(name).unwrap_or(Value::Void);
+                        stack.push(v);
+                        continue;
+                    }
+                    let i = as_num(&idx)? as usize;
+                    stack.push(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void));
+                }
+                ByteInst::ArraySet => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_array_set(&arr, &idx, val)?;
+                }
+                ByteInst::ArraySetKeep => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let old = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_array_set(&arr, &idx, val)?;
+                    stack.push(old);
+                }
+                ByteInst::ArrayLen => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let n = match &v {
+                        Value::Arr(a) => a.borrow().elems.len() as f64,
+                        Value::Str(s) => s.chars().count() as f64,
+                        _ => return Err("D0 length on non-array/string".into()),
+                    };
+                    stack.push(Value::Num(n));
+                }
+                ByteInst::MemberLength => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    match &v {
+                        Value::Arr(a) => stack.push(Value::Num(a.borrow().elems.len() as f64)),
+                        Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
+                        Value::Obj { shape, fields } => {
+                            let names = self.shape_names(shape.get());
+                            match names.iter().position(|n| n == "length") {
+                                Some(i) => stack
+                                    .push(fields.borrow().get(i).cloned().unwrap_or(Value::Void)),
+                                None => stack.push(Value::Void),
+                            }
+                        }
+                        _ => return Err("D0 .length on unsupported value".into()),
+                    }
+                }
+                ByteInst::ToString => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Str(v.to_display()));
+                }
+                ByteInst::IntToStr => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let n = as_num(&v)?;
+                    stack.push(Value::Str((n.trunc() as i64).to_string()));
+                }
+                ByteInst::CollLen => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let n = match &v {
+                        Value::Arr(a) => a.borrow().elems.len() as f64,
+                        Value::Str(s) => s.chars().count() as f64,
+                        Value::Obj { shape, .. } => self.shape_names(shape.get()).len() as f64,
+                        Value::ObjRt { shape, .. } => self.shape_names(shape.get()).len() as f64,
+                        _ => return Err("D0 for-in length on non-collection".into()),
+                    };
+                    stack.push(Value::Num(n));
+                }
+                ByteInst::ForInKey => {
+                    let idxv = stack.pop().ok_or("D0 stack underflow")?;
+                    let coll = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = as_num(&idxv)? as i64;
+                    let key = match &coll {
+                        Value::Arr(_) | Value::Str(_) => idx.to_string(),
+                        Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
+                            let names = self.shape_names(shape.get());
+                            match names.get(idx as usize) {
+                                Some(n) => n.clone(),
+                                None => return Err("D0 for-in key index out of range".into()),
+                            }
+                        }
+                        _ => return Err("D0 for-in over non-collection".into()),
+                    };
+                    stack.push(Value::Str(key));
+                }
+                ByteInst::StrCall { method, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    match &recv {
+                        Value::Str(s) => {
+                            stack.push(str_method_value(s, &method, &argv)?);
+                        }
+                        Value::Arr(a) if method == "includes" || method == "indexOf" => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
+                        }
+                        Value::Obj { shape, fields } => {
+                            invoke_obj_method!(
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
+                            );
+                        }
+                        _ => {
+                            return Err(
+                                format!("D0 string method {method} on non-string value").into()
+                            );
+                        }
+                    }
+                }
+                ByteInst::StrCallSpread { method, counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    match &recv {
+                        Value::Str(s) => {
+                            stack.push(str_method_value(s, &method, &argv)?);
+                        }
+                        Value::Arr(a) if method == "includes" || method == "indexOf" => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
+                        }
+                        Value::Obj { shape, fields } => {
+                            invoke_obj_method!(
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
+                            );
+                        }
+                        _ => {
+                            return Err(
+                                format!("D0 string method {method} on non-string value").into()
+                            );
+                        }
+                    }
+                }
+                ByteInst::ArrCall { method, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    match &recv {
+                        Value::Arr(a) => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
+                        }
+                        Value::Str(s) if method == "includes" => {
+                            stack.push(str_method_value(s, &method, &argv)?);
+                        }
+                        Value::Str(s) if method == "indexOf" => {
+                            if argv.len() != 1 {
+                                return Err("D0 string indexOf bad arity".into());
+                            }
+                            let Value::Str(needle) = &argv[0] else {
+                                return Err("D0 string indexOf arg must be string".into());
+                            };
+                            let n = match s.find(needle.as_str()) {
+                                Some(byte) => s[..byte].chars().count() as f64,
+                                None => -1.0,
+                            };
+                            stack.push(Value::Num(n));
+                        }
+                        Value::Obj { shape, fields } => {
+                            invoke_obj_method!(
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
+                            );
+                        }
+                        _ => {
+                            return Err(
+                                format!("D0 array method {method} on non-array value").into()
+                            );
+                        }
+                    }
+                }
+                ByteInst::ArrCallSpread { method, counts } => {
+                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    match &recv {
+                        Value::Arr(a) => {
+                            stack.push(arr_method_value(a, &method, &argv)?);
+                        }
+                        Value::Str(s) if method == "indexOf" => {
+                            if argv.len() != 1 {
+                                return Err("D0 string indexOf bad arity".into());
+                            }
+                            let Value::Str(needle) = &argv[0] else {
+                                return Err("D0 string indexOf arg must be string".into());
+                            };
+                            let n = match s.find(needle.as_str()) {
+                                Some(byte) => s[..byte].chars().count() as f64,
+                                None => -1.0,
+                            };
+                            stack.push(Value::Num(n));
+                        }
+                        Value::Obj { shape, fields } => {
+                            invoke_obj_method!(
+                                self, stack, method, argv, recv, shape, fields, handlers, pc
+                            );
+                        }
+                        _ => {
+                            return Err(
+                                format!("D0 array method {method} on non-array value").into()
+                            );
+                        }
+                    }
+                }
+                ByteInst::ObjectNew { shape } => {
+                    let n = self
+                        .module
+                        .shapes
+                        .get(shape as usize)
+                        .map(|s| s.len())
+                        .ok_or("D0 bad shape")?;
+                    let mut vals = Vec::new();
+                    for _ in 0..n {
+                        vals.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    vals.reverse();
+                    stack.push(Value::Obj {
+                        shape: Rc::new(Cell::new(shape)),
+                        fields: Rc::new(RefCell::new(vals)),
+                    });
+                }
+                ByteInst::FieldGet(name) => {
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(obj, Value::Arr(_) | Value::Str(_)) {
+                        // JS: missing property on array/string reads
+                        // undefined — except the poisoned callee/caller
+                        // accessors (arguments.callee throws in strict
+                        // mode; plain arrays lose here — recorded).
+                        // Named props on arrays read through (Batch CG).
+                        if name == "callee" || name == "caller" {
+                            return Err(format!(
+                                "TypeError: '{name}' is a poisoned accessor (strict)"
+                            )
+                            .into());
+                        }
+                        let v = if let Value::Arr(a) = &obj {
+                            a.borrow().prop(&name).unwrap_or(Value::Void)
+                        } else {
+                            Value::Void
+                        };
+                        stack.push(v);
+                        continue;
+                    }
+                    let Value::Obj { shape, fields } = &obj else {
+                        return Err("D0 field access on non-object".into());
+                    };
+                    let names = self.shape_names(shape.get());
+                    match names.iter().position(|n| n == &name) {
+                        Some(idx) => {
+                            stack.push(fields.borrow().get(idx).cloned().unwrap_or(Value::Void))
+                        }
+                        None => stack.push(Value::Void), // JS: missing property reads undefined
+                    }
+                }
+                ByteInst::FieldSetDup(name) => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_field_set(&obj, &name, val.clone())?;
+                    stack.push(val);
+                }
+                ByteInst::ArraySetDup => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_array_set(&arr, &idx, val.clone())?;
+                    stack.push(val);
+                }
+                ByteInst::FieldSet(name) => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_field_set(&obj, &name, val)?;
+                }
+                ByteInst::DeleteField(name) => {
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_delete_field(&obj, &name)?;
+                    stack.push(Value::Bool(true));
+                }
+                ByteInst::DeleteIndex => {
+                    let idx = stack.pop().ok_or("D0 stack underflow")?;
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_delete_index(&obj, &idx)?;
+                    stack.push(Value::Bool(true));
+                }
+                ByteInst::FieldSetKeep(name) => {
+                    let val = stack.pop().ok_or("D0 stack underflow")?;
+                    let old = stack.pop().ok_or("D0 stack underflow")?;
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    self.dyn_field_set(&obj, &name, val)?;
+                    stack.push(old);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run(src: &str) -> (Value, Vec<String>) {
+        let out = kiln_syntax::parse_source(src);
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{:?}", hard);
+        let m = lower_dyn(&out.module).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut vm = DynVm::new(&m);
+        let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
+        (v, vm.output)
+    }
+    #[test]
+    fn d0_oob_local_is_err_not_panic() {
+        // Hand-built malformed module: LoadLocal past the locals vec must
+        // surface as a coded Err, not a panic (index-hardening audit).
+        let m = DynModule {
+            functions: vec![DynFn {
+                name: "main".into(),
+                params: vec![],
+                locals: vec![],
+                cell_locals: vec![],
+                rest_index: None,
+                this_offset: 0,
+                non_constructible: false,
+                code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
+            }],
+            globals: vec![],
+            shapes: vec![],
+            shape_kinds: Default::default(),
+        };
+        let mut vm = DynVm::new(&m);
+        let err = vm.call("main", &[]).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        let m = DynModule {
+            functions: vec![DynFn {
+                name: "main".into(),
+                params: vec!["x".into()],
+                locals: vec!["x".into()],
+                cell_locals: vec![],
+                rest_index: None,
+                this_offset: 0,
+                non_constructible: false,
+                code: vec![
+                    ByteInst::ConstNum(1.0),
+                    ByteInst::StoreLocal(2),
+                    ByteInst::Return,
+                ],
+            }],
+            globals: vec![],
+            shapes: vec![],
+            shape_kinds: Default::default(),
+        };
+        let mut vm = DynVm::new(&m);
+        let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // Excess call arguments are ignored (JS-like), not a panic.
+        let m = DynModule {
+            functions: vec![DynFn {
+                name: "main".into(),
+                params: vec!["x".into()],
+                locals: vec!["x".into()],
+                cell_locals: vec![],
+                rest_index: None,
+                this_offset: 0,
+                non_constructible: false,
+                code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
+            }],
+            globals: vec![],
+            shapes: vec![],
+            shape_kinds: Default::default(),
+        };
+        let mut vm = DynVm::new(&m);
+        let v = vm
+            .call("main", &[Value::Num(7.0), Value::Num(8.0), Value::Num(9.0)])
+            .unwrap();
+        assert!(matches!(v, Value::Num(x) if x == 7.0), "{v:?}");
+    }
+
+    #[test]
+    fn d0_fib_and_loops() {
+        let (_, lines) = run(
+            "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(15));\n",
+        );
+        assert_eq!(lines, vec!["610"]);
+    }
+
+    #[test]
+    fn d0_call_depth_and_fuel_pins() {
+        // Unbounded recursion Errs with call-depth (never a
+        // native stack-overflow abort — Batch DV regression pin:
+        // the guard used to sit above the overflow threshold).
+        let out = kiln_syntax::parse_source("function f() { return f(); }\nconsole.log(f());\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("call depth"), "got: {e}");
+        // Infinite loop trips the step fuel deterministically.
+        let out = kiln_syntax::parse_source("while (true) {}\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("step limit"), "got: {e}");
+        // Depth just under the limit still computes.
+        let (_, lines) =
+            run("function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(100));\n");
+        assert_eq!(lines, vec!["100"]);
+    }
+
+    #[test]
+    fn d0_big_stack_deep_recursion() {
+        // Default thread: depth >128 Errs cleanly (DV pin).
+        // On the big-stack helper the same program recurses
+        // thousands deep and returns the exact count.
+        let out = kiln_syntax::parse_source(
+            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(5000));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let lines: Vec<String> = on_big_stack(&m, |mut vm| {
+            let r = vm.call("main", &[]);
+            let out = vm.output.clone();
+            match r {
+                Ok(_) => out,
+                Err(e) => vec![format!("ERR {e}")],
+            }
+        });
+        assert_eq!(lines, vec!["5000"]);
+        // Just under the 20000 limit succeeds; beyond it Errs.
+        let out = kiln_syntax::parse_source(
+            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(15000));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let lines: Vec<String> = on_big_stack(&m, |mut vm| {
+            let r = vm.call("main", &[]);
+            let out = vm.output.clone();
+            match r {
+                Ok(_) => out,
+                Err(e) => vec![format!("ERR {e}")],
+            }
+        });
+        assert_eq!(lines, vec!["15000"]);
+        let out = kiln_syntax::parse_source(
+            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; }\nconsole.log(f(25000));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let lines: Vec<String> = on_big_stack(&m, |mut vm| {
+            let r = vm.call("main", &[]);
+            let out = vm.output.clone();
+            match r {
+                Ok(_) => out,
+                Err(e) => vec![format!("ERR {e}")],
+            }
+        });
+        assert_eq!(lines, vec!["ERR D0 call depth exceeded"]);
+    }
+
+    #[test]
+    fn d0_lowering_error_pins() {
+        // Every errors.push site in D0 lowering Errs explicitly
+        // (never a silent drop): JSON.parse arity, break to
+        // unknown label, break outside loop, continue to a
+        // non-loop label.
+        let err_of = |src: &str| -> String {
+            let out = kiln_syntax::parse_source(src);
+            lower_dyn(&out.module).unwrap_err().join(";")
+        };
+        let e = err_of("function f() { return JSON.parse(\"{}\", null); }\n");
+        assert!(e.contains("JSON.parse arity"), "got: {e}");
+        let e = err_of("foo: while (true) { break bar; }\n");
+        assert!(e.contains("unknown label"), "got: {e}");
+        let e = err_of("function f() { break; }\n");
+        assert!(e.contains("break outside loop"), "got: {e}");
+        let e = err_of("foo: { continue foo; }\n");
+        assert!(e.contains("non-loop label"), "got: {e}");
+    }
+
+    #[test]
+    fn d0_as_any_cast() {
+        // TS `as any` casts convert away in kiln-syntax; D0 then
+        // executes the underlying value dynamically. (Node .mjs
+        // cannot parse `as`, so this pin is DynVm vs recorded
+        // oracle; oracle verified via node -e on the cast-free
+        // equivalent: 42 / number.)
+        let (_, lines) = run(
+            "function f() { const x = 41 as any; console.log(x + 1); console.log(typeof x); }\nconsole.log(f());\n",
+        );
+        assert_eq!(lines, vec!["42", "number", "undefined"]);
+    }
+}
