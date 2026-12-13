@@ -3483,6 +3483,12 @@
       "value": "Async arrow and function expressions desugar onto Promise chains (straight-line awaits, incl. concise bodies); generators remain explicit Errs",
       "unit": "bool",
       "source": "CLI async3/async4 probes vs Node"
+    },
+    {
+      "name": "continuation_closeout_counts_gx",
+      "value": "Close-out at Batch GX: 575 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 30/30 pristine corpus libs pinned-run in D0, cold-target check green (10.3s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch GX row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
