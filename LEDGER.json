@@ -3489,6 +3489,18 @@
       "value": "Close-out at Batch GX: 575 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 30/30 pristine corpus libs pinned-run in D0, cold-target check green (10.3s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GX row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_x",
+      "value": "Corpus expanded to 30 pristine libs; object-assign and es6-error run in kiln D0 with Node-identical probe output; lodash.pickby pinned Err (regex backreferences unsupported) \u2014 29/30 pinned-run",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "var_hoisting_and_fn_identity",
+      "value": "Converter pre-declares block function declarations (JS instantiation order); dyn stmts() no longer re-emits hoisted FnDecls (single closure identity for proto links); var globals initialize undefined (globals_var tracking through require remap); nested templates carry source fn names; Object.getOwnPropertyNames/getPrototypeOf/setPrototypeOf + hasOwnProperty sentinels; new String() wrapper objects",
+      "unit": "bool",
+      "source": "CLI es6b/oa probes vs Node; kiln-lower-dyn lib suite"
     }
   ],
   "perf": {

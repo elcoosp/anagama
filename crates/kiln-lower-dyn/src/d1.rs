@@ -6931,14 +6931,15 @@ mod tests {
     }
 
     #[test]
-    fn new_string_runtime_errs() {
-        // Boxed primitives have no constructor in D0: NewCallValue
-        // on a non-function callee Errs at runtime.
-        let src = "function f() { const s = new String(\"x\"); return s; }\n";
+    fn new_string_wrapper_runs() {
+        // Batch GV: `new String(x)` builds a wrapper object
+        // (index fields + length) in D0.
+        let src = "function f() { const s = new String(\"xy\"); return s.length; }\n";
         let out = kiln_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
-        assert!(d0.call("f", &[]).is_err());
+        let v = d0.call("f", &[]).unwrap();
+        assert!(matches!(v, kiln_interp::Value::Num(n) if n == 2.0), "{v:?}");
     }
 
     #[test]
@@ -7768,6 +7769,7 @@ mod tests {
         let m = crate::DynModule {
             functions: vec![f],
             globals: vec![],
+            globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
         };

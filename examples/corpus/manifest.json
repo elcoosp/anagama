@@ -523,6 +523,60 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Depends on wrappy (vendored); package.json main resolution exercised."
+    },
+    {
+      "name": "object-assign",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-rJgTQnkUnH1sFw8yT6VSU3zD3sWmu6sZhIseY8VX+GRu3P6F7Fu+JNDoXfklElbLJSnc3FUQHVe4cU5hj+BcUg==",
+      "entry": "vendor/object-assign/index.js",
+      "entry_bytes": 2108,
+      "entry_sha256": "e02cb9714ef6e561e971fe400644330212f07ca86120587199470d8b759a4b7c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst out = module.exports({}, {a: 1}, {b: 2});\nconsole.log(out.a + out.b);\n",
+      "expected_node_output": [
+        "3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Native Object.assign path taken (sentinel); feature-detect probes (new String, getOwnPropertyNames) exercised at load."
+    },
+    {
+      "name": "lodash.pickby",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-AZV+GsS/6ckvPOVQPXSiFFacKvKB4kOQu6ynt9wz0F3LO4R9Ij4K1ddYsIytDpSgLz88JHd9P+oaLeej5/Sl7Q==",
+      "entry": "vendor/lodash.pickby/index.js",
+      "entry_bytes": 64343,
+      "entry_sha256": "b4656d246fd0a93670033bbd2a564e3e04ffc49795f7d1e23b677e75874ad61f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst picked = module.exports({a: 1, b: 2, c: 3}, function(v) { return v > 1; });\nconsole.log(picked.b + picked.c);\nconsole.log(picked.a);\n",
+      "expected_node_output": [
+        "5",
+        "undefined"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "backreferences are not supported"
+      ],
+      "losses": "Regex backreferences/lookahead unsupported by regex crate (compile-time SyntaxError, explicit)."
+    },
+    {
+      "name": "es6-error",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-Um/+FxMr9CISWh0bi5Zv0iOD+4cFh5qLeks1qhAopKVAJw3drgKbKySikp7wGhDL0HPeaja0P5ULZrxLkniUVg==",
+      "entry": "vendor/es6-error/lib/index.js",
+      "entry_bytes": 2703,
+      "entry_sha256": "fab494e9dcb8947590affad026865408b00785365d452a9b7a7eeeeeda9d981d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst E = module.exports;\nconst e = new E(\"boom\");\nconsole.log(e.message);\nconsole.log(e.name);\nconsole.log(e instanceof E);\nconsole.log(e instanceof Error);\n",
+      "expected_node_output": [
+        "boom",
+        "ExtendableError",
+        "true",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Transpiled inheritance via Object.create/setPrototypeOf/__proto__ reads; captureStackTrace absent (guarded upstream)."
     }
   ]
 }

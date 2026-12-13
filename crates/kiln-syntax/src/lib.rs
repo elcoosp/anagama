@@ -174,6 +174,9 @@ pub enum StmtKind {
         name: String,
         ty: Option<TyExpr>,
         init: Expr,
+        /// True for `var` declarations (hoisted: reads before
+        /// the declaration statement yield undefined, not TDZ).
+        is_var: bool,
     },
     Assign {
         target: Expr,
@@ -414,6 +417,7 @@ impl Ctx {
             || name == "Boolean"
             || name == "process"
             || name == "Buffer"
+            || name == "RegExp"
             || name == "Promise"
             || name == "queueMicrotask"
             || name == "exports";
@@ -590,7 +594,12 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                         names.push(raw);
                         decl_stmts.push(Stmt {
                             id: ctx.id(),
-                            kind: StmtKind::VarDecl { name, ty, init },
+                            kind: StmtKind::VarDecl {
+                                name,
+                                ty,
+                                init,
+                                is_var: v.kind == VariableDeclarationKind::Var,
+                            },
                         });
                     }
                     if ok {
@@ -623,6 +632,7 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                 module.toplevel.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
+                        is_var: false,
                         name: tmp.clone(),
                         ty: None,
                         init: Expr::Call(
@@ -658,6 +668,7 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                         module.toplevel.push(Stmt {
                             id: ctx.id(),
                             kind: StmtKind::VarDecl {
+                                is_var: false,
                                 name: local,
                                 ty: None,
                                 init,
@@ -909,12 +920,18 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
         let temp = format!("__await_{}", ctx.id());
         let mut found: Vec<Expr> = Vec::new();
         let new_stmt = match &stmt.kind {
-            StmtKind::VarDecl { name: n, ty, init } => Stmt {
+            StmtKind::VarDecl {
+                name: n,
+                ty,
+                init,
+                is_var,
+            } => Stmt {
                 id: stmt.id,
                 kind: StmtKind::VarDecl {
                     name: n.clone(),
                     ty: ty.clone(),
                     init: replace_awaits_expr(init, &temp, &mut found),
+                    is_var: *is_var,
                 },
             },
             StmtKind::Assign { target, value } => Stmt {
@@ -1046,11 +1063,13 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         .as_ref()
         .map(|a| convert_ty(ctx, &a.type_annotation));
     let mut body = match &f.body {
-        Some(b) => b
-            .statements
-            .iter()
-            .filter_map(|s| convert_stmt(ctx, s))
-            .collect(),
+        Some(b) => {
+            predeclare_fn_decls(ctx, &b.statements);
+            b.statements
+                .iter()
+                .filter_map(|s| convert_stmt(ctx, s))
+                .collect()
+        }
         None => Vec::new(),
     };
     if f.r#async {
@@ -1136,8 +1155,22 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
     }
 }
 
+/// Pre-declare direct function declarations in a statement
+/// list (Batch GV): JS instantiates them at block entry, so
+/// name resolution must see them regardless of textual order.
+fn predeclare_fn_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
+    for s in stmts {
+        if let Statement::FunctionDeclaration(f) = s
+            && let Some(id) = &f.id
+        {
+            ctx.declare(&id.name);
+        }
+    }
+}
+
 fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
     ctx.push_scope();
+    predeclare_fn_decls(ctx, &b.body);
     let out: Vec<Stmt> = b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect();
     ctx.pop_scope();
     out
@@ -1215,6 +1248,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                             vec![Stmt {
                                 id: ctx.id(),
                                 kind: StmtKind::VarDecl {
+                                    is_var: false,
                                     name: tmp.clone(),
                                     ty: None,
                                     init: (**obj).clone(),
@@ -1231,6 +1265,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                                 Stmt {
                                     id: ctx.id(),
                                     kind: StmtKind::VarDecl {
+                                        is_var: false,
                                         name: tmp_o.clone(),
                                         ty: None,
                                         init: (**obj).clone(),
@@ -1239,6 +1274,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                                 Stmt {
                                     id: ctx.id(),
                                     kind: StmtKind::VarDecl {
+                                        is_var: false,
                                         name: tmp_i.clone(),
                                         ty: None,
                                         init: (**idx).clone(),
@@ -1350,6 +1386,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     let mut out_stmts: Vec<Stmt> = vec![Stmt {
                         id: ctx.id(),
                         kind: StmtKind::VarDecl {
+                            is_var: false,
                             name: tmp.clone(),
                             ty: None,
                             init: init_expr,
@@ -1380,6 +1417,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         out_stmts.push(Stmt {
                             id: ctx.id(),
                             kind: StmtKind::VarDecl {
+                                is_var: false,
                                 name: local,
                                 ty: None,
                                 init: Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name),
@@ -1420,7 +1458,12 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 };
                 stmts.push(Stmt {
                     id: ctx.id(),
-                    kind: StmtKind::VarDecl { name, ty, init },
+                    kind: StmtKind::VarDecl {
+                        name,
+                        ty,
+                        init,
+                        is_var: v.kind == VariableDeclarationKind::Var,
+                    },
                 });
             }
             if stmts.len() == 1 {
@@ -1479,6 +1522,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                                     name,
                                     ty,
                                     init: init_e,
+                                    is_var: v.kind == VariableDeclarationKind::Var,
                                 },
                             });
                         }
@@ -1571,6 +1615,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let mut body: Vec<Stmt> = vec![Stmt {
                 id: ctx.id(),
                 kind: StmtKind::VarDecl {
+                    is_var: false,
                     name,
                     ty: None,
                     init: Expr::Index(
@@ -1588,6 +1633,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         Stmt {
                             id: ctx.id(),
                             kind: StmtKind::VarDecl {
+                                is_var: false,
                                 name: coll_name.clone(),
                                 ty: None,
                                 init: coll_expr,
@@ -1596,6 +1642,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         Stmt {
                             id: ctx.id(),
                             kind: StmtKind::VarDecl {
+                                is_var: false,
                                 name: idx_name.clone(),
                                 ty: None,
                                 init: Expr::Num(0.0),
@@ -1813,6 +1860,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
+                        is_var: false,
                         name: disc_name,
                         ty: None,
                         init: disc_expr,
@@ -2323,11 +2371,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
             let mut body = match &f.body {
-                Some(b) => b
-                    .statements
-                    .iter()
-                    .filter_map(|s| convert_stmt(ctx, s))
-                    .collect(),
+                Some(b) => {
+                    predeclare_fn_decls(ctx, &b.statements);
+                    b.statements
+                        .iter()
+                        .filter_map(|s| convert_stmt(ctx, s))
+                        .collect()
+                }
                 None => Vec::new(),
             };
             if f.r#async {
@@ -2346,11 +2396,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &a.params);
             let mut body = match &a.body {
-                ArrowFunctionBody::FunctionBody(b) => b
-                    .statements
-                    .iter()
-                    .filter_map(|s| convert_stmt(ctx, s))
-                    .collect(),
+                ArrowFunctionBody::FunctionBody(b) => {
+                    predeclare_fn_decls(ctx, &b.statements);
+                    b.statements
+                        .iter()
+                        .filter_map(|s| convert_stmt(ctx, s))
+                        .collect()
+                }
                 concise => match convert_concise(ctx, concise) {
                     Some(e) => vec![Stmt {
                         id: ctx.id(),

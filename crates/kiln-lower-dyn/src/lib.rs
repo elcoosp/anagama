@@ -276,6 +276,9 @@ pub struct DynModule {
     /// Top-level declared names shared as globals (VarDecl + FnDecl
     /// at module top level, post-rename).
     pub globals: Vec<String>,
+    /// Parallel to `globals`: true for `var`-declared globals
+    /// (hoisted-undefined init instead of TDZ, Batch GV).
+    pub globals_var: Vec<bool>,
     /// Interned field-name lists (hidden-class shapes); object values
     /// carry the shape id in `Value::Obj.shape`.
     pub shapes: Vec<Vec<String>>,
@@ -303,6 +306,10 @@ struct Lower {
     /// to LoadGlobal only when not frame-declared.
     declared: Vec<String>,
     tmp_seq: u32,
+    /// FnDecl names hoisted by the innermost enclosing stmts()
+    /// call (Batch GV): stmt() skips re-emitting those so a
+    /// declaration has exactly one closure identity.
+    hoisted_here: Vec<String>,
     loops: Vec<LoopCtx>,
     pending_labels: Vec<String>,
     errors: Vec<String>,
@@ -457,6 +464,7 @@ impl Lower {
             }
         }
         let mut sub = Lower {
+            hoisted_here: Vec::new(),
             fn_index: self.fn_index.clone(),
             shapes: self.shapes.clone(),
             shape_kinds: self.shape_kinds.clone(),
@@ -485,7 +493,22 @@ impl Lower {
         self.shape_kinds = sub.shape_kinds.clone();
         self.errors.extend(sub.errors.iter().cloned());
         let tmpl = DynFn {
-            name: format!("__closure_{template_idx}"),
+            // Batch GV: source name for fn.name semantics
+            // (converter __sN shadow suffixes stripped).
+            name: self_name
+                .map(|n| {
+                    let base = match n.rfind("__s") {
+                        Some(i)
+                            if !n[i + 3..].is_empty()
+                                && n[i + 3..].chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            &n[..i]
+                        }
+                        _ => n,
+                    };
+                    base.to_string()
+                })
+                .unwrap_or_else(|| format!("__closure_{template_idx}")),
             params: tmpl_params.clone(),
             locals: sub.locals.clone(),
             cell_locals: sub
@@ -588,6 +611,7 @@ impl Lower {
                     || n == "process"
                     || n == "Promise"
                     || n == "queueMicrotask"
+                    || n == "RegExp"
                     || n == "Buffer"
                 {
                     // Batch FR/FT builtin globals (user
@@ -615,6 +639,7 @@ impl Lower {
                             "URIError" => 18,
                             "process" => 19,
                             "Buffer" => 20,
+                            "RegExp" => 24,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -1373,6 +1398,7 @@ impl Lower {
                             | "Boolean"
                             | "Promise"
                             | "queueMicrotask"
+                            | "RegExp"
                     ) || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
@@ -1737,9 +1763,14 @@ impl Lower {
                 }
             }
         }
+        let saved_hoisted = std::mem::replace(
+            &mut self.hoisted_here,
+            hoisted.iter().map(|(n, _, _)| n.clone()).collect(),
+        );
         for s in ss {
             self.stmt(s);
         }
+        self.hoisted_here = saved_hoisted;
     }
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
@@ -1753,6 +1784,15 @@ impl Lower {
                 }
             }
             StmtKind::FnDecl { .. } => {
+                // Batch GV: already hoisted by stmts() — skip the
+                // re-emit so the declaration keeps one identity
+                // (setPrototypeOf/proto links target the hoisted
+                // closure, not a second copy).
+                if let StmtKind::FnDecl { name, .. } = &s.kind
+                    && self.hoisted_here.contains(name)
+                {
+                    return;
+                }
                 // Normally already emitted by the stmts() hoist pass.
                 // Re-emitting here covers single-statement contexts
                 // that bypass stmts() (e.g. a labeled FnDecl body):
@@ -2113,18 +2153,53 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let mut errors = Vec::new();
     // Global bindings: top-level VarDecl/FnDecl names (post-rename).
     let mut globals: Vec<String> = Vec::new();
-    for s in &module.toplevel {
-        let n = match &s.kind {
-            StmtKind::VarDecl { name, .. } => Some(name.clone()),
-            StmtKind::FnDecl { name, .. } => Some(name.clone()),
-            _ => None,
-        };
-        if let Some(n) = n
-            && !globals.contains(&n)
-        {
-            globals.push(n);
+    let mut globals_var: Vec<bool> = Vec::new();
+    // Batch GV: walk nested top-level blocks too (conditional
+    // `var` declarations at module scope are module globals).
+    fn collect_globals(
+        ss: &[kiln_syntax::Stmt],
+        globals: &mut Vec<String>,
+        globals_var: &mut Vec<bool>,
+    ) {
+        for s in ss {
+            let (n, is_var) = match &s.kind {
+                StmtKind::VarDecl { name, is_var, .. } => (Some(name.clone()), *is_var),
+                StmtKind::FnDecl { name, .. } => (Some(name.clone()), false),
+                _ => (None, false),
+            };
+            if let Some(n) = n
+                && !globals.contains(&n)
+            {
+                globals.push(n);
+                globals_var.push(is_var);
+                continue;
+            }
+            match &s.kind {
+                StmtKind::Block(inner) => collect_globals(inner, globals, globals_var),
+                StmtKind::If { then, els, .. } => {
+                    collect_globals(then, globals, globals_var);
+                    collect_globals(els, globals, globals_var);
+                }
+                StmtKind::While { body, .. } => collect_globals(body, globals, globals_var),
+                StmtKind::For { init, body, .. } => {
+                    collect_globals(std::slice::from_ref(init.as_ref()), globals, globals_var);
+                    collect_globals(body, globals, globals_var);
+                }
+                StmtKind::ForIn { body, .. } => collect_globals(body, globals, globals_var),
+                StmtKind::TryCatch {
+                    body, catch_body, ..
+                } => {
+                    collect_globals(body, globals, globals_var);
+                    collect_globals(catch_body, globals, globals_var);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    collect_globals(std::slice::from_ref(body.as_ref()), globals, globals_var)
+                }
+                _ => {}
+            }
         }
     }
+    collect_globals(&module.toplevel, &mut globals, &mut globals_var);
     let global_index: std::collections::HashMap<String, u32> = globals
         .iter()
         .enumerate()
@@ -2163,6 +2238,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             .cloned()
             .collect();
         let mut lo = Lower {
+            hoisted_here: Vec::new(),
             fn_index: fn_index.clone(),
             shapes: all_shapes.clone(),
             shape_kinds: all_shape_kinds.clone(),
@@ -2236,6 +2312,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         Ok(DynModule {
             functions,
             globals,
+            globals_var,
             shapes: all_shapes,
             shape_kinds: all_shape_kinds,
         })
@@ -4034,7 +4111,15 @@ impl<'m> DynVm<'m> {
             depth_limit: MAX_CALL_DEPTH,
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
-            globals: vec![Value::Tdz; module.globals.len()],
+            globals: (0..module.globals.len())
+                .map(|i| {
+                    if module.globals_var.get(i).copied().unwrap_or(false) {
+                        Value::Void
+                    } else {
+                        Value::Tdz
+                    }
+                })
+                .collect(),
             extra_fns: Vec::new(),
             proto_links: std::collections::HashMap::new(),
             closure_cache0: std::collections::HashMap::new(),
@@ -4363,11 +4448,12 @@ impl<'m> DynVm<'m> {
         // Batch GB: string-index assignment on objects is a
         // field set (mime-types map building).
         if let Value::Obj { .. } = arr {
-            if let Value::Str(name) = idx {
-                let name = name.clone();
-                return self.dyn_field_set(arr, &name, val);
-            }
-            return Err("D0 index-set on object with non-string key".into());
+            let name = match idx {
+                Value::Str(name) => name.clone(),
+                Value::Num(n) => num_to_string_radix(*n, 10),
+                _ => return Err("D0 index-set on object with non-string key".into()),
+            };
+            return self.dyn_field_set(arr, &name, val);
         }
         let Value::Arr(a) = arr else {
             return Err("D0 index-set on non-array".into());
@@ -4423,6 +4509,7 @@ impl<'m> DynVm<'m> {
             return Ok(());
         }
         let Value::Obj { shape, fields } = obj else {
+            eprintln!("DEBUG fieldset name={name} obj={obj:?}");
             return Err("D0 field set on non-object".into());
         };
         let idx = {
@@ -5038,6 +5125,120 @@ impl<'m> DynVm<'m> {
                     None => false,
                 };
                 return Ok(Value::Bool(ok));
+            }
+            0xFFFF_FF87 => {
+                // RegExp(pattern[, flags]) callable form.
+                let pattern = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => other.to_display(),
+                    None => String::new(),
+                };
+                let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
+                Self::compile_js_regex(&pattern, &flags)?;
+                return Ok(Self::make_regex_value(&pattern, &flags));
+            }
+            0xFFFF_FF88 => {
+                // Object.getOwnPropertyNames subset.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let mut names: Vec<Value> = Vec::new();
+                match &target {
+                    Value::Obj { shape, .. } => {
+                        for n in self.shape_names(shape.get()) {
+                            names.push(Value::Str(n));
+                        }
+                    }
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        for i in 0..b.elems.len() {
+                            names.push(Value::Str(i.to_string()));
+                        }
+                        for (n, _) in &b.props {
+                            names.push(Value::Str(n.clone()));
+                        }
+                        names.push(Value::Str("length".to_string()));
+                    }
+                    Value::Fn(cl) => {
+                        for (n, _) in cl.props.borrow().iter() {
+                            names.push(Value::Str(n.clone()));
+                        }
+                        names.push(Value::Str("length".to_string()));
+                        names.push(Value::Str("name".to_string()));
+                        names.push(Value::Str("prototype".to_string()));
+                    }
+                    _ => {}
+                }
+                return Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                    names,
+                )))));
+            }
+            0xFFFF_FF89 => {
+                // Object.getPrototypeOf subset.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if let Value::Fn(cl) = &target {
+                    let k = Rc::as_ptr(cl) as usize;
+                    if let Some(p) = self.proto_links.get(&k) {
+                        return Ok(p.clone());
+                    }
+                }
+                if let Some(k) = Self::obj_key(&target)
+                    && let Some(p) = self.proto_links.get(&k)
+                {
+                    return Ok(p.clone());
+                }
+                return Ok(match &target {
+                    Value::Obj { .. }
+                    | Value::Arr(_)
+                    | Value::Fn(_)
+                    | Value::Str(_)
+                    | Value::Num(_)
+                    | Value::Bool(_) => self.object_proto_value(),
+                    _ => Value::Null,
+                });
+            }
+            0xFFFF_FF8A => {
+                // Object.setPrototypeOf(obj, proto)
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let proto = argv.get(1).cloned().unwrap_or(Value::Null);
+                if let Some(k) = Self::obj_key(&target) {
+                    self.proto_links.insert(k, proto);
+                }
+                return Ok(target);
+            }
+            0xFFFF_FF8B => {
+                // String.fromCharCode subset (Batch GV).
+                let s: String = argv
+                    .iter()
+                    .map(|v| {
+                        let n = to_number_js(v) as u32 & 0xFFFF;
+                        char::from_u32(n).unwrap_or('\u{FFFD}')
+                    })
+                    .collect();
+                return Ok(Value::Str(s));
+            }
+            0xFFFF_FF8C => {
+                // hasOwnProperty subset (Batch GV): recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let name = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err("TypeError: property name must be a string".into()),
+                };
+                let has = match &recv {
+                    Value::Obj { shape, .. } => {
+                        self.shape_names(shape.get()).iter().any(|n| n == &name)
+                    }
+                    Value::Fn(cl) => cl.props.borrow().iter().any(|(n, _)| n == &name),
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        b.prop(&name).is_some()
+                            || name
+                                .parse::<usize>()
+                                .map(|i| i < b.elems.len())
+                                .unwrap_or(false)
+                            || name == "length"
+                    }
+                    _ => false,
+                };
+                return Ok(Value::Bool(has));
             }
             0xFFFF_FF85 => {
                 // Object.defineProperty(obj, name, desc) subset:
@@ -5911,13 +6112,21 @@ impl<'m> DynVm<'m> {
         };
         let proto = self.ensure_proto(&ctor);
         if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
+            self.proto_links.insert(k, proto.clone());
         }
         let msg = match argv.first() {
             Some(Value::Str(s)) => s.clone(),
             Some(other) => other.to_display(),
             None => String::new(),
         };
+        let ctor_val = self
+            .closure_cache0
+            .get(&code)
+            .cloned()
+            .unwrap_or(Value::Void);
+        if !matches!(ctor_val, Value::Void) {
+            let _ = self.dyn_field_set(&proto, "constructor", ctor_val);
+        }
         let _ = self.dyn_field_set(&obj, "message", Value::Str(msg));
         let _ = self.dyn_field_set(&obj, "name", Value::Str(name.to_string()));
         obj
@@ -6315,6 +6524,16 @@ impl<'m> DynVm<'m> {
         }))
     }
 
+    /// String constructor sentinel (memoized, Batch GV).
+    fn string_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF48) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF48);
+        self.closure_cache0.insert(0xFFFF_FF48, v.clone());
+        v
+    }
+
     /// Sentinel-func Fn value for builtin dispatch (Batch FR).
     fn sentinel_fn(code: u32) -> Value {
         Value::Fn(Rc::new(kiln_interp::ClosureVal {
@@ -6580,6 +6799,15 @@ impl<'m> DynVm<'m> {
         })
     }
 
+    /// The shared Object.prototype anchor value.
+    fn object_proto_value(&mut self) -> Value {
+        if self.object_proto.is_none() {
+            let q = self.empty_obj();
+            self.object_proto = Some(q);
+        }
+        self.object_proto.clone().unwrap()
+    }
+
     /// The builtin Object constructor singleton (func sentinel
     /// u32::MAX; calling it is an explicit Err downstream).
     fn builtin_object(&mut self) -> Value {
@@ -6596,6 +6824,7 @@ impl<'m> DynVm<'m> {
         // Route through ensure_proto so its .prototype is the anchor.
         let anchor = self.ensure_proto(&cl);
         let _ = self.dyn_field_set(&anchor, "toString", Self::sentinel_fn(0xFFFF_FFC3));
+        let _ = self.dyn_field_set(&anchor, "hasOwnProperty", Self::sentinel_fn(0xFFFF_FF8C));
         self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
@@ -6604,6 +6833,7 @@ impl<'m> DynVm<'m> {
         match v {
             Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
             Value::Arr(a) => Some(Rc::as_ptr(a) as usize),
+            Value::Fn(cl) => Some(Rc::as_ptr(cl) as usize),
             _ => None,
         }
     }
@@ -7299,8 +7529,14 @@ impl<'m> DynVm<'m> {
         // the loaded module keep resolving their home globals
         // when called later from host code.
         let gbase = self.globals.len() as u32;
-        self.globals
-            .resize(self.globals.len() + loaded.globals.len(), Value::Tdz);
+        for i in 0..loaded.globals.len() {
+            let init = if loaded.globals_var.get(i).copied().unwrap_or(false) {
+                Value::Void
+            } else {
+                Value::Tdz
+            };
+            self.globals.push(init);
+        }
         // Append loaded shapes (Batch FU): ObjectNew indices in
         // loaded code remap by this offset.
         let sbase = self.shapes.borrow().len() as u32;
@@ -7978,7 +8214,7 @@ impl<'m> DynVm<'m> {
                         8 => Self::sentinel_fn(0xFFFF_FF45),
                         9 => Self::sentinel_fn(0xFFFF_FF46),
                         10 => Self::sentinel_fn(0xFFFF_FF47),
-                        11 => Self::sentinel_fn(0xFFFF_FF48),
+                        11 => self.string_ctor(),
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
                         19 => self.builtin_process(),
@@ -7986,6 +8222,7 @@ impl<'m> DynVm<'m> {
                         22 => self.promise_ctor(),
                         23 => Self::sentinel_fn(0xFFFF_FFD0),
                         20 => self.buffer_ctor(),
+                        24 => Self::sentinel_fn(0xFFFF_FF87),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -8218,6 +8455,41 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FF87 {
+                        let pattern = match argv.first() {
+                            Some(Value::Str(s)) => s.clone(),
+                            Some(other) => other.to_display(),
+                            None => String::new(),
+                        };
+                        let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
+                        Self::compile_js_regex(&pattern, &flags)?;
+                        stack.push(Self::make_regex_value(&pattern, &flags));
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FF48 {
+                        // new String(x): wrapper object with index
+                        // fields + length (Batch GV).
+                        let s = match argv.first() {
+                            Some(Value::Str(x)) => x.clone(),
+                            Some(other) => other.to_display(),
+                            None => String::new(),
+                        };
+                        let obj = self.empty_obj();
+                        for (i, ch) in s.chars().enumerate() {
+                            let _ = self.dyn_field_set(
+                                &obj,
+                                &i.to_string(),
+                                Value::Str(ch.to_string()),
+                            );
+                        }
+                        let _ = self.dyn_field_set(
+                            &obj,
+                            "length",
+                            Value::Num(s.chars().count() as f64),
+                        );
+                        stack.push(obj);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF61 {
                         let inst = self.new_emitter();
                         stack.push(inst);
@@ -8300,6 +8572,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || cl.func == 0xFFFF_FF8C
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
@@ -8359,6 +8632,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || cl.func == 0xFFFF_FF8C
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
@@ -9214,15 +9488,44 @@ impl<'m> DynVm<'m> {
                             stack.push(Value::Num(n as f64));
                             continue;
                         }
-                        if name == "name"
-                            && let Some(t) = self.tmpl_by_idx(cl.func)
-                        {
-                            stack.push(Value::Str(t.name.clone()));
+                        if name == "__proto__" {
+                            let k = Rc::as_ptr(cl) as usize;
+                            let v = self.proto_links.get(&k).cloned().unwrap_or(Value::Void);
+                            stack.push(v);
                             continue;
+                        }
+                        if name == "name" {
+                            if let Some(t) = self.tmpl_by_idx(cl.func) {
+                                stack.push(Value::Str(t.name.clone()));
+                                continue;
+                            }
+                            let sentinel_name = match cl.func {
+                                0xFFFF_FF90 => Some("Error"),
+                                0xFFFF_FF91 => Some("TypeError"),
+                                0xFFFF_FF92 => Some("RangeError"),
+                                0xFFFF_FF93 => Some("SyntaxError"),
+                                0xFFFF_FF94 => Some("ReferenceError"),
+                                0xFFFF_FF95 => Some("URIError"),
+                                0xFFFF_FFAF => Some("Buffer"),
+                                0xFFFF_FFC8 => Some("Promise"),
+                                _ => None,
+                            };
+                            if let Some(sn) = sentinel_name {
+                                stack.push(Value::Str(sn.to_string()));
+                                continue;
+                            }
                         }
                         if matches!(
                             name.as_str(),
-                            "keys" | "values" | "entries" | "assign" | "create" | "defineProperty"
+                            "keys"
+                                | "values"
+                                | "entries"
+                                | "assign"
+                                | "create"
+                                | "defineProperty"
+                                | "getOwnPropertyNames"
+                                | "getPrototypeOf"
+                                | "setPrototypeOf"
                         ) {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
@@ -9230,9 +9533,20 @@ impl<'m> DynVm<'m> {
                                 "entries" => 0xFFFF_FF82,
                                 "assign" => 0xFFFF_FF83,
                                 "defineProperty" => 0xFFFF_FF85,
+                                "getOwnPropertyNames" => 0xFFFF_FF88,
+                                "getPrototypeOf" => 0xFFFF_FF89,
+                                "setPrototypeOf" => 0xFFFF_FF8A,
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));
+                            continue;
+                        }
+                        if name == "fromCharCode" && cl.func == 0xFFFF_FF48 {
+                            stack.push(Self::sentinel_fn(0xFFFF_FF8B));
+                            continue;
+                        }
+                        if name == "hasOwnProperty" {
+                            stack.push(Self::sentinel_fn(0xFFFF_FF8C));
                             continue;
                         }
                         if name == "apply" {
@@ -9446,6 +9760,7 @@ mod tests {
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
+            globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
         };
@@ -9470,6 +9785,7 @@ mod tests {
                 ],
             }],
             globals: vec![],
+            globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
         };
@@ -9491,6 +9807,7 @@ mod tests {
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],
+            globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
         };
