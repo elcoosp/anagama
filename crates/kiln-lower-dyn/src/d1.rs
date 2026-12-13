@@ -4197,6 +4197,9 @@ fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, St
         B::LooseEq | B::LooseNe => {
             return Err("D1 v0: loose equality unsupported (D0-only, Batch FT)".into());
         }
+        B::In => {
+            return Err("D1 v0: in operator unsupported (D0-only, Batch GI)".into());
+        }
     })
 }
 

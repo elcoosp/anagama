@@ -584,6 +584,7 @@ impl Lower {
                     || n == "SyntaxError"
                     || n == "ReferenceError"
                     || n == "URIError"
+                    || n == "process"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -608,6 +609,7 @@ impl Lower {
                             "SyntaxError" => 16,
                             "ReferenceError" => 17,
                             "URIError" => 18,
+                            "process" => 19,
                             _ => 4,
                         },
                     });
@@ -3080,7 +3082,8 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
             return Err("TypeError: String.match arg must be a RegExp (subset)".into());
         };
-        return DynVm::regex_exec_value(&pattern, &flags, s, flags.contains('g'));
+        return DynVm::regex_exec_value(&pattern, &flags, s, flags.contains('g'), 0, false)
+            .map(|(v, _)| v);
     }
     if matches!(method, "replace" | "search")
         && args
@@ -3370,6 +3373,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
         B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
         B::Instanceof => return Err("instanceof is handled by the VM (proto links)".into()),
+        B::In => return Err("in is handled by the VM (shape lookup)".into()),
         B::LooseEq => Value::Bool(loose_eq(&x, &y)),
         B::LooseNe => Value::Bool(!loose_eq(&x, &y)),
         B::BitOr => {
@@ -4045,22 +4049,36 @@ impl<'m> DynVm<'m> {
         flags: &str,
         subject: &str,
         global: bool,
-    ) -> Result<Value, String> {
+        start_at: usize,
+        exec_mode: bool,
+    ) -> Result<(Value, usize), String> {
         let re = Self::compile_js_regex(pattern, flags)?;
-        if global {
+        if global && !exec_mode {
             let all: Vec<Value> = re
                 .find_iter(subject)
                 .map(|m| Value::Str(m.as_str().to_string()))
                 .collect();
             if all.is_empty() {
-                return Ok(Value::Null);
+                return Ok((Value::Null, 0));
             }
-            return Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
-                all,
-            )))));
+            return Ok((
+                Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(all)))),
+                0,
+            ));
         }
-        match re.captures(subject) {
-            None => Ok(Value::Null),
+        let start_at = if start_at <= subject.len() && subject.is_char_boundary(start_at) {
+            start_at
+        } else if start_at <= subject.len() {
+            let mut s = start_at;
+            while s < subject.len() && !subject.is_char_boundary(s) {
+                s += 1;
+            }
+            s
+        } else {
+            subject.len()
+        };
+        match re.captures_at(subject, start_at) {
+            None => Ok((Value::Null, 0)),
             Some(caps) => {
                 let mut elems: Vec<Value> = Vec::new();
                 for i in 0..caps.len() {
@@ -4070,10 +4088,16 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                let end = caps.get(0).map(|m| m.end()).unwrap_or(start);
                 let mut av = kiln_interp::ArrVal::new(elems);
                 av.set_prop("index", Value::Num(start as f64));
                 av.set_prop("input", Value::Str(subject.to_string()));
-                Ok(Value::Arr(Rc::new(RefCell::new(av))))
+                let next = if flags.contains('g') || flags.contains('y') {
+                    end
+                } else {
+                    start_at
+                };
+                Ok((Value::Arr(Rc::new(RefCell::new(av))), next))
             }
         }
     }
@@ -4082,6 +4106,45 @@ impl<'m> DynVm<'m> {
     /// (url.parse needs the shape table; Batch FY).
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FF96 => {
+                return Ok(Value::Str(
+                    std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| ".".to_string()),
+                ));
+            }
+            0xFFFF_FF5B => {
+                // path.relative subset (Batch GI).
+                let abs = |s: &str| -> String {
+                    if s.starts_with('/') {
+                        posix_normalize(s)
+                    } else {
+                        let base = self.base_dir.to_string_lossy().to_string();
+                        posix_normalize(&format!("{base}/{s}"))
+                    }
+                };
+                let from = abs(&path_arg(argv, 0)?);
+                let to = abs(&path_arg(argv, 1)?);
+                let fseg: Vec<&str> = from.split('/').filter(|x| !x.is_empty()).collect();
+                let tseg: Vec<&str> = to.split('/').filter(|x| !x.is_empty()).collect();
+                let mut i = 0;
+                while i < fseg.len() && i < tseg.len() && fseg[i] == tseg[i] {
+                    i += 1;
+                }
+                let mut out: Vec<String> = Vec::new();
+                for _ in i..fseg.len() {
+                    out.push("..".to_string());
+                }
+                for s in &tseg[i..] {
+                    out.push(s.to_string());
+                }
+                let joined = if out.is_empty() {
+                    ".".to_string()
+                } else {
+                    out.join("/")
+                };
+                return Ok(Value::Str(joined));
+            }
             0xFFFF_FF80..=0xFFFF_FF82 => {
                 // Object.keys/values/entries (Batch GB).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
@@ -4374,6 +4437,35 @@ impl<'m> DynVm<'m> {
         Ok(Self::builtin_call(code, argv)?)
     }
 
+    /// `process` global subset (Batch GI): argv/env/version/
+    /// platform data + cwd() sentinel. env is a creation-time
+    /// snapshot of the host environment (documented subset).
+    fn builtin_process(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF16) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let argv: Vec<Value> = vec![
+            Value::Str("kiln".to_string()),
+            Value::Str(self.base_dir.to_string_lossy().to_string()),
+        ];
+        let _ = self.dyn_field_set(
+            &m,
+            "argv",
+            Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(argv)))),
+        );
+        let env = self.empty_obj();
+        for (k, v) in std::env::vars() {
+            let _ = self.dyn_field_set(&env, &k, Value::Str(v));
+        }
+        let _ = self.dyn_field_set(&m, "env", env);
+        let _ = self.dyn_field_set(&m, "version", Value::Str("v0.0.0-kiln".to_string()));
+        let _ = self.dyn_field_set(&m, "platform", Value::Str("darwin".to_string()));
+        let _ = self.dyn_field_set(&m, "cwd", Self::sentinel_fn(0xFFFF_FF96));
+        self.closure_cache0.insert(0xFFFF_FF16, m.clone());
+        m
+    }
+
     /// Node `path` builtin (posix subset, Batch GA).
     fn builtin_path(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF13) {
@@ -4390,6 +4482,7 @@ impl<'m> DynVm<'m> {
             ("normalize", 0xFFFF_FF58),
             ("parse", 0xFFFF_FF59),
             ("format", 0xFFFF_FF5A),
+            ("relative", 0xFFFF_FF5B),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -4407,6 +4500,7 @@ impl<'m> DynVm<'m> {
         }
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "inherits", Self::sentinel_fn(0xFFFF_FF60));
+        let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FF97));
         self.closure_cache0.insert(0xFFFF_FF14, m.clone());
         m
     }
@@ -4899,6 +4993,61 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF56 => Value::Bool(path_arg(argv, 0)?.starts_with('/')),
             0xFFFF_FF58 => Value::Str(posix_normalize(&path_arg(argv, 0)?)),
+            0xFFFF_FF97 => {
+                // util.format subset (Batch GI): %s %d %j %% only.
+                let fmt_s = arg_display(argv);
+                let mut out = String::new();
+                let mut argi = 1usize;
+                let mut chars = fmt_s.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '%' {
+                        match chars.next() {
+                            Some('s') => {
+                                if argi < argv.len() {
+                                    out.push_str(&argv[argi].to_display());
+                                    argi += 1;
+                                } else {
+                                    out.push_str("%s");
+                                }
+                            }
+                            Some('d') => {
+                                if argi < argv.len() {
+                                    out.push_str(&to_number_js(&argv[argi]).to_string());
+                                    argi += 1;
+                                } else {
+                                    out.push_str("%d");
+                                }
+                            }
+                            Some('j') => {
+                                if argi < argv.len() {
+                                    let v = &argv[argi];
+                                    let rendered = match v {
+                                        Value::Str(s) => format!("\"{s}\""),
+                                        other => other.to_display(),
+                                    };
+                                    out.push_str(&rendered);
+                                    argi += 1;
+                                } else {
+                                    out.push_str("%j");
+                                }
+                            }
+                            Some('%') => out.push('%'),
+                            Some(other) => {
+                                out.push('%');
+                                out.push(other);
+                            }
+                            None => out.push('%'),
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                for extra in argv.iter().skip(argi) {
+                    out.push(' ');
+                    out.push_str(&extra.to_display());
+                }
+                Value::Str(out)
+            }
             0xFFFF_FF30 => Value::Bool(matches!(argv.first(), Some(Value::Arr(_)))),
             0xFFFF_FF44 => Value::Str(encode_uri_js(&arg_display(argv), true)),
             0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
@@ -4985,6 +5134,34 @@ impl<'m> DynVm<'m> {
             }
             _ => Value::Void,
         }
+    }
+
+    /// `key in obj` (Batch GI): own or inherited field presence.
+    fn in_op(&mut self, key: &Value, obj: &Value) -> Result<bool, DynFlow> {
+        let Value::Str(name) = key else {
+            return Err("TypeError: invalid 'in' operand (subset: string keys only)".into());
+        };
+        Ok(match obj {
+            Value::Obj { shape, .. } => {
+                let names = self.shape_names(shape.get());
+                names.iter().any(|n| n == name)
+                    || !matches!(self.proto_lookup(obj, name, 0), Value::Void)
+            }
+            Value::Arr(a) => {
+                let b = a.borrow();
+                b.prop(name).is_some()
+                    || name
+                        .parse::<usize>()
+                        .map(|i| i < b.elems.len())
+                        .unwrap_or(false)
+            }
+            Value::Fn(cl) => {
+                cl.props.borrow().iter().any(|(n, _)| n == name) || name == "prototype"
+            }
+            _ => {
+                return Err("TypeError: Cannot use 'in' operator on non-object".into());
+            }
+        })
     }
 
     /// `lhs instanceof rhs` (Batch FP): rhs must be a function;
@@ -5632,7 +5809,10 @@ impl<'m> DynVm<'m> {
                 ByteInst::BinOp(op) => {
                     let y = stack.pop().ok_or("D0 stack underflow")?;
                     let x = stack.pop().ok_or("D0 stack underflow")?;
-                    if op == kiln_syntax::BinOpKind::Instanceof {
+                    if op == kiln_syntax::BinOpKind::In {
+                        let r = self.in_op(&x, &y)?;
+                        stack.push(Value::Bool(r));
+                    } else if op == kiln_syntax::BinOpKind::Instanceof {
                         let r = self.instance_of(&x, &y)?;
                         stack.push(Value::Bool(r));
                     } else {
@@ -5804,17 +5984,29 @@ impl<'m> DynVm<'m> {
                             Value::Str(s) => s.clone(),
                             other => other.to_display(),
                         };
+                        // Batch GE: lastIndex read/update (g/y).
+                        let start_at = match &recv {
+                            Value::Arr(a) => match a.borrow().prop("lastIndex") {
+                                Some(Value::Num(n)) => n.max(0.0) as usize,
+                                _ => 0,
+                            },
+                            _ => 0,
+                        };
+                        let (r, next) = Self::regex_exec_value(
+                            &pattern,
+                            &flags,
+                            &subject,
+                            flags.contains('g'),
+                            start_at,
+                            true,
+                        )?;
+                        if let Value::Arr(a) = &recv {
+                            a.borrow_mut()
+                                .set_prop("lastIndex", Value::Num(next as f64));
+                        }
                         let r = match method.as_str() {
-                            "test" => {
-                                let re = Self::compile_js_regex(&pattern, &flags)?;
-                                Value::Bool(re.is_match(&subject))
-                            }
-                            _ => Self::regex_exec_value(
-                                &pattern,
-                                &flags,
-                                &subject,
-                                flags.contains('g'),
-                            )?,
+                            "test" => Value::Bool(!matches!(r, Value::Null)),
+                            _ => r,
                         };
                         stack.push(r);
                     } else if let Value::Obj { shape, fields } = &recv {
@@ -5842,6 +6034,7 @@ impl<'m> DynVm<'m> {
                         11 => Self::sentinel_fn(0xFFFF_FF48),
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
+                        19 => self.builtin_process(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);

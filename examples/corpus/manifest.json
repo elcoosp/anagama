@@ -265,6 +265,57 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Probe uses etag match only."
+    },
+    {
+      "name": "content-type",
+      "version": "1.0.5",
+      "integrity_sha512": "sha512-nTjqfcBFEipKdXCv4YDQWCfmcLZKm81ldF0pAopTvyrFGVbcR6P/VAAd5G7N+0tTr8QqiU0tFadD6FK4NtJwOA==",
+      "entry": "vendor/content-type/index.js",
+      "entry_bytes": 5002,
+      "entry_sha256": "7d76ae0f8ecc0a8c053de97b0f695f3fa3df33f692d1bd241307995304e5f63d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.parse(\"text/html; charset=utf-8\").type);\nconsole.log(module.exports.format({type: \"application/json\", parameters: {charset: \"utf-8\"}}));\n",
+      "expected_node_output": [
+        "text/html",
+        "application/json; charset=utf-8"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "RegExp lastIndex honored for global exec (Batch GH)."
+    },
+    {
+      "name": "depd",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-g7nH6P6dyDioJogAAGprGpCtVImJhpPk/roCzdb3fIh61/s/nPsfR6onyMwkCAR/OlC3yBC0lESvUoQEAssIrw==",
+      "entry": "vendor/depd/index.js",
+      "entry_bytes": 10932,
+      "entry_sha256": "4d587a5662e20a7bb9bfe6555afe5987e1b80303a819b447394f37a93297ee91",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(typeof module.exports);\n",
+      "expected_node_output": [
+        "function"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Load-time only probe (process.cwd + path.relative at load); deprecate() call path uses process.emitWarning (unsupported, untested)."
+    },
+    {
+      "name": "etag",
+      "version": "1.8.1",
+      "integrity_sha512": "sha512-aIL5Fx7mawVa300al2BnEE4iNvo1qETxLrPI/o05L7z6go7fCw1J6EQmbK4FmJ2AS7kgVF/KEZWufBfdClMcPg==",
+      "entry": "vendor/etag/index.js",
+      "entry_bytes": 2479,
+      "entry_sha256": "a95a23b9a60726a4522b768c88ad73a7ea2c539d220068227f5510a8ee2008ae",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"hello\"));\n",
+      "expected_node_output": [
+        "\"5-qvTGHdzF6KLavt4PO0gs2a6pQ00\""
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "Cannot find module 'crypto'"
+      ],
+      "losses": "crypto builtin (createHash) is Phase B per docs/node-builtins-stream-buffer.md; fs.Stats also required at load."
     }
   ]
 }

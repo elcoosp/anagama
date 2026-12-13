@@ -300,7 +300,8 @@ impl<'a> FnLower<'a> {
                 | BinOpKind::Gt
                 | BinOpKind::Ge
                 | BinOpKind::LooseEq
-                | BinOpKind::LooseNe => Ty::Bool,
+                | BinOpKind::LooseNe
+                | BinOpKind::In => Ty::Bool,
                 BinOpKind::Add => {
                     let (ta, tb) = (self.infer(env, a), self.infer(env, b));
                     if ta == Ty::Str || tb == Ty::Str {
@@ -680,6 +681,9 @@ impl<'a> FnLower<'a> {
                 "instanceof unsupported in sealed tier (prototype machinery is D0-only, Batch FP)"
                     .into(),
             );
+        }
+        if op == BinOpKind::In {
+            return Err("in operator unsupported in sealed tier (D0 only, Batch GI)".into());
         }
         if matches!(op, BinOpKind::LooseEq | BinOpKind::LooseNe) {
             return Err(

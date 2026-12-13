@@ -3363,6 +3363,18 @@
       "value": "Stream/buffer/crypto/process scoping note: Buffer subset (Arr-backed) and crypto createHash are next-batch feasible; stream is NO-GO until a microtask scheduler exists (design sketch recorded)",
       "unit": "bool",
       "source": "docs/node-builtins-stream-buffer.md"
+    },
+    {
+      "name": "corpus_expansion_v",
+      "value": "Corpus expanded to 18 pristine libs; content-type and depd run in kiln D0 with Node-identical probe output; etag pinned Err (crypto builtin unsupported, Phase B per stream/buffer note)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_in_operator_and_process",
+      "value": "`in` operator in D0 (own+inherited presence), process global subset (argv/env snapshot/version/platform/cwd), path.relative, util.format subset, regex lastIndex honored in exec/test; Error-family ctors from Batch GE complete the surface depd/etag load paths need",
+      "unit": "bool",
+      "source": "CLI probes ct/depd/etag vs Node; corpus content-type/depd runs"
     }
   ],
   "perf": {

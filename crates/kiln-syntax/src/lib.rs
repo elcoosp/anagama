@@ -79,6 +79,7 @@ pub enum BinOpKind {
     Instanceof,
     LooseEq,
     LooseNe,
+    In,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +398,7 @@ impl Ctx {
             || name == "SyntaxError"
             || name == "ReferenceError"
             || name == "URIError"
+            || name == "process"
             || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
@@ -1648,9 +1650,9 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
         BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
         BinaryOperator::Exponential => BinOpKind::Pow,
         BinaryOperator::Instanceof => BinOpKind::Instanceof,
+        BinaryOperator::In => BinOpKind::In,
         BinaryOperator::Equality => BinOpKind::LooseEq,
         BinaryOperator::Inequality => BinOpKind::LooseNe,
-        _ => return None,
     })
 }
 
@@ -1772,10 +1774,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             let op = match binop_kind(b.operator) {
                 Some(o) => o,
                 None => {
-                    ctx.err(format!(
-                        "unsupported binary operator {:?} (in is not in the subset)",
-                        b.operator
-                    ));
+                    ctx.err(format!("unsupported binary operator {:?}", b.operator));
                     return None;
                 }
             };
@@ -2177,10 +2176,7 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
             let op = match binop_kind(b.operator) {
                 Some(o) => o,
                 None => {
-                    ctx.err(format!(
-                        "unsupported binary operator {:?} (in is not in the subset)",
-                        b.operator
-                    ));
+                    ctx.err(format!("unsupported binary operator {:?}", b.operator));
                     return None;
                 }
             };

@@ -35,6 +35,7 @@ fn op_str(op: BinOpKind) -> &'static str {
         BinOpKind::Instanceof => "instanceof",
         BinOpKind::LooseEq => "==",
         BinOpKind::LooseNe => "!=",
+        BinOpKind::In => "in",
     }
 }
 
