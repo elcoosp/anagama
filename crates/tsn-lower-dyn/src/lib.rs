@@ -99,6 +99,12 @@ pub enum ByteInst {
     },
     /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
     JsonParse,
+    /// JSON.parse with a static cast shape (Batch FD): D0 parses
+    /// dynamically (ignores the shape); D1 emits JSON_PARSE with
+    /// the interned dyn shape id.
+    JsonParseShape {
+        shape: u32,
+    },
     /// Object.is(a, b) SameValue -> Bool.
     ObjectIs,
     SetupTry {
@@ -208,6 +214,9 @@ pub struct DynFn {
 #[derive(Debug, Clone)]
 pub struct DynModule {
     pub functions: Vec<DynFn>,
+    /// Field kinds for JSON.parse cast shapes by dyn shape id
+    /// (Batch FD; D0 ignores, D1 seeds Obj field kinds).
+    pub(crate) shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>>,
     /// Top-level declared names shared as globals (VarDecl + FnDecl
     /// at module top level, post-rename).
     pub globals: Vec<String>,
@@ -225,6 +234,7 @@ impl DynModule {
 struct Lower {
     fn_index: HashMap<String, u32>,
     shapes: Vec<Vec<String>>,
+    shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>>,
     templates: Rc<RefCell<Vec<(u32, DynFn)>>>,
     next_template: Rc<Cell<u32>>,
     code: Vec<ByteInst>,
@@ -393,6 +403,7 @@ impl Lower {
         let mut sub = Lower {
             fn_index: self.fn_index.clone(),
             shapes: self.shapes.clone(),
+            shape_kinds: self.shape_kinds.clone(),
             templates: self.templates.clone(),
             next_template: self.next_template.clone(),
             code: Vec::new(),
@@ -415,6 +426,7 @@ impl Lower {
         sub.emit(ByteInst::ConstVoid);
         sub.emit(ByteInst::Return);
         self.shapes = sub.shapes.clone();
+        self.shape_kinds = sub.shape_kinds.clone();
         self.errors.extend(sub.errors.iter().cloned());
         let tmpl = DynFn {
             name: format!("__closure_{template_idx}"),
@@ -1233,7 +1245,69 @@ impl Lower {
             } => {
                 self.closure_expr(params, body, *rest, defaults, *arrow, None);
             }
-            Expr::TypeCast(inner, _) => self.expr(inner),
+            Expr::TypeCast(inner, ty) => {
+                // Schema'd JSON.parse (Batch FD): `JSON.parse(s) as
+                // {a: number, ...}` with all-scalar fields interns a
+                // dyn shape and emits JsonParseShape; D0 ignores the
+                // shape, D1 seeds field kinds from it.
+                let cast_shape = match (&**inner, ty) {
+                    (Expr::Call(callee, args), tsn_syntax::TyExpr::Obj(fields))
+                        if args.len() == 1
+                            && matches!(&**callee, Expr::Member(o, m) if m == "parse" && matches!(&**o, Expr::Ident(n) if n == "JSON")) =>
+                    {
+                        let mut kinds: Vec<crate::d1::Kind> = Vec::new();
+                        let mut ok = true;
+                        for (_, fty) in fields {
+                            match fty {
+                                tsn_syntax::TyExpr::Num => kinds.push(crate::d1::Kind::Num),
+                                tsn_syntax::TyExpr::Bool => kinds.push(crate::d1::Kind::Bool),
+                                tsn_syntax::TyExpr::Str | tsn_syntax::TyExpr::Literal(_) => {
+                                    kinds.push(crate::d1::Kind::Str)
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let names: Vec<String> =
+                                fields.iter().map(|(n, _)| n.clone()).collect();
+                            let sid = match self.shapes.iter().position(|s| *s == names) {
+                                Some(i) => i as u32,
+                                None => {
+                                    self.shapes.push(names);
+                                    (self.shapes.len() - 1) as u32
+                                }
+                            };
+                            match self.shape_kinds.get(&sid) {
+                                Some(prev) if *prev != kinds => {
+                                    self.errors.push(format!(
+                                        "D0: JSON.parse cast shape kind conflict at shape {sid}"
+                                    ));
+                                    None
+                                }
+                                _ => {
+                                    self.shape_kinds.insert(sid, kinds);
+                                    Some(sid)
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match cast_shape {
+                    Some(sid) => {
+                        if let Expr::Call(_, args) = &**inner {
+                            self.expr(&args[0]);
+                        }
+                        self.emit(ByteInst::JsonParseShape { shape: sid });
+                    }
+                    None => self.expr(inner),
+                }
+            }
             Expr::Ternary(c, a, b) => {
                 self.expr(c);
                 let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
@@ -1705,6 +1779,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         .collect();
     let mut functions = Vec::new();
     let mut all_shapes: Vec<Vec<String>> = Vec::new();
+    let mut all_shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>> =
+        std::collections::HashMap::new();
     let templates: Rc<RefCell<Vec<(u32, DynFn)>>> = Rc::new(RefCell::new(Vec::new()));
     let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
     let mut lower_one = |name: &str,
@@ -1736,6 +1812,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         let mut lo = Lower {
             fn_index: fn_index.clone(),
             shapes: all_shapes.clone(),
+            shape_kinds: all_shape_kinds.clone(),
             templates: templates.clone(),
             next_template: next_template.clone(),
             code: Vec::new(),
@@ -1752,6 +1829,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         lo.emit_defaults(&defaults, &params, this_offset);
         lo.stmts(body);
         all_shapes = lo.shapes.clone();
+        all_shape_kinds = lo.shape_kinds.clone();
         errors.extend(lo.errors.iter().cloned());
         lo.emit(ByteInst::ConstVoid);
         lo.emit(ByteInst::Return);
@@ -1805,6 +1883,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             functions,
             globals,
             shapes: all_shapes,
+            shape_kinds: all_shape_kinds,
         })
     } else {
         Err(errors)
@@ -3456,7 +3535,7 @@ impl<'m> DynVm<'m> {
                     let a = stack.pop().ok_or("D0 stack underflow")?;
                     stack.push(Value::Bool(same_value(&a, &b)));
                 }
-                ByteInst::JsonParse => {
+                ByteInst::JsonParse | ByteInst::JsonParseShape { .. } => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Str(text) = &v else {
                         return Err("D0 JSON.parse arg must be string".into());
@@ -4174,6 +4253,7 @@ mod tests {
             }],
             globals: vec![],
             shapes: vec![],
+            shape_kinds: Default::default(),
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[]).unwrap_err();
@@ -4196,6 +4276,7 @@ mod tests {
             }],
             globals: vec![],
             shapes: vec![],
+            shape_kinds: Default::default(),
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
@@ -4215,6 +4296,7 @@ mod tests {
             }],
             globals: vec![],
             shapes: vec![],
+            shape_kinds: Default::default(),
         };
         let mut vm = DynVm::new(&m);
         let v = vm

@@ -3050,6 +3050,24 @@
       "value": "D1 JsonStringify arm: flat Obj{Num,Bool,Str,IdxStr} fields only; indent/replacer and nested/void fields Err explicitly",
       "unit": "bool",
       "source": "test:d1_json_stringify_flat (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_json_parse_schema_cast",
+      "value": "Schema'd JSON.parse in D1: cast-preserving JsonParseShape bytecode, shape kinds recorded at lowering (DynModule.shape_kinds), D1 emits JSON_PARSE and fields read with kinds; uncast parse still Errs; D0 dynamic parse unchanged (41/hi on D0/RefVm/Clif)",
+      "unit": "bool",
+      "source": "test:d1_json_parse_schema_cast (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_nested_stringify_nogo",
+      "value": "NO-GO: nested Obj/Arr fields in D1 stringify need runtime shape tags or lowering-side composition with an escape op - neither exists; flat fields only",
+      "unit": "bool",
+      "source": "analysis 2026-12-13; STATUS Batch FD row 445"
+    },
+    {
+      "name": "d1_globals_census",
+      "value": "Corpus census: 65/115 D0 cases blocked in D1 specifically by globals bytecode (58 StoreGlobal, 5 LoadGlobal, 2 LoadGlobalCapture); only 6 pass outright - globals are the largest single D1 blocker",
+      "unit": "bool",
+      "source": "scripted probe 2026-12-13 (release --tier d1 over D0_CASES); docs/d1-globals.md"
     }
   ],
   "perf": {

@@ -34,7 +34,7 @@ use tsn_syntax::BinOpKind;
 
 /// Scalar element kind of a (possibly nested) D1 array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Leaf {
+pub(crate) enum Leaf {
     Num,
     Bool,
     Str,
@@ -64,7 +64,7 @@ impl Leaf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Num,
     Bool,
     Str,
@@ -205,6 +205,9 @@ struct FnLower {
     phi_slots: HashMap<usize, Vec<PhiSlot>>,
     /// DynModule shape field names by shape id (for ObjectNew).
     dyn_shapes: Vec<Vec<String>>,
+    /// Cast-shape field kinds from the module (Batch FD): seeded
+    /// into obj_kinds at JsonParseShape sites.
+    module_shape_kinds: ObjKindMap,
     /// Shape id -> field kinds recorded at ObjectNew sites in
     /// this fn (Batch EE). Conflicting sites Err.
     obj_kinds: ObjKindMap,
@@ -825,11 +828,12 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // pad unrecorded ids with empty shapes (validate bounds only;
     // allocators use aux field counts). Index 0 keeps the dummy
     // when no dyn shape 0 was recorded.
-    let max_id = merged.keys().max().copied().unwrap_or(0);
+    let max_recorded = merged.keys().max().copied().map(|m| m + 1).unwrap_or(0);
+    let total = std::cmp::max(m.shapes.len(), max_recorded as usize);
     let mut shapes: Vec<LShape> = Vec::new();
-    for sid in 0..=max_id {
-        if let Some(ks) = merged.get(&sid) {
-            let names = m.shapes.get(sid as usize).cloned().unwrap_or_default();
+    for sid in 0..total {
+        if let Some(ks) = merged.get(&(sid as u32)) {
+            let names = m.shapes.get(sid).cloned().unwrap_or_default();
             let fields = names
                 .iter()
                 .zip(ks.iter())
@@ -952,6 +956,7 @@ fn lower_fn_full(
         local_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
         dyn_shapes: module.shapes.clone(),
+        module_shape_kinds: module.shape_kinds.clone(),
         obj_kinds: seeds.seed_kinds.clone(),
         call_sites: Vec::new(),
         probe_obj: seeds.probe,
@@ -2512,6 +2517,36 @@ fn lower_fn_full(
                         };
                         lo.push_k(val_id, vk);
                     }
+                }
+                ByteInst::JsonParseShape { shape } => {
+                    // Schema'd JSON.parse (Batch FD): static shape
+                    // from the cast; scalar fields only (lowering
+                    // interns only those).
+                    let (v, k) = lo.pop_k()?;
+                    if !matches!(k, Kind::Str | Kind::IdxStr) {
+                        return Err(format!(
+                            "D1 v0: JSON.parse arg kind {k:?} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let ks = lo
+                        .module_shape_kinds
+                        .get(shape)
+                        .cloned()
+                        .ok_or("D1 internal: JsonParseShape without kinds")?;
+                    match lo.obj_kinds.get(shape) {
+                        Some(prev) if *prev != ks => {
+                            return Err(format!(
+                                "D1 v0: shape kind conflict at shape {shape} in {}",
+                                f.name
+                            ));
+                        }
+                        _ => {
+                            lo.obj_kinds.insert(*shape, ks);
+                        }
+                    }
+                    let r = lo.fresh(op::JSON_PARSE, LTy::Ptr, v, 0, 0, 0, *shape);
+                    lo.push_k(r, Kind::Obj { shape: *shape });
                 }
                 ByteInst::Intrinsic(code) => {
                     // Math.* intrinsics (Batch ED): HOST_CALL with
@@ -6557,6 +6592,29 @@ mod tests {
     }
 
     #[test]
+    fn d1_json_parse_schema_cast() {
+        use tsn_cg::Backend as _;
+        // Schema'd JSON.parse (Batch FD): cast shape seeds field
+        // kinds; D0 parses dynamically with the same result.
+        let src = "function f() { const o = JSON.parse(\"{\\\"x\\\":41,\\\"s\\\":\\\"hi\\\"}\") as {x: number, s: string}; console.log(o.x); console.log(o.s); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["41", "hi"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "41\nhi\n");
+    }
+
+    #[test]
     fn d1_json_stringify_flat() {
         use tsn_cg::Backend as _;
         // Flat static-shape JSON.stringify (Batch FC): identical
@@ -6718,6 +6776,7 @@ mod tests {
             functions: vec![f],
             globals: vec![],
             shapes: vec![],
+            shape_kinds: Default::default(),
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = tsn_lir::RefVm::new(&lir);

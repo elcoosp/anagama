@@ -33,6 +33,19 @@ minimal slice would require.
 3. FnDecl globals (nested function declarations at top
    level) stay out: they need closure/global binding cells.
 
+## Corpus census (Batch FD probe, 2026-12-13)
+
+Scripted census: all 115 D0_CASES sources run through
+`--tier d1` (release binary). Only 6 pass outright;
+65 are blocked specifically on globals bytecode
+(58 StoreGlobal, 5 LoadGlobal, 2 LoadGlobalCapture —
+first-hit classification), 44 on other surfaces
+(closures/objects/try/etc.). Globals are the single
+largest D1 blocker in the corpus, which strengthens the
+case for option (c) host-backed ops (or (b) with eyes open)
+when prioritized — the census says the feature unblocks
+more programs than any other single D1 slice.
+
 ## Why deferred
 
 Option (a) breaks stencil/wasm parity (no mutable globals);
