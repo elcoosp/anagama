@@ -136,6 +136,9 @@ pub enum ByteInst {
     MemberLength,
     /// Integer-to-string materialization for for-in key bindings.
     IntToStr,
+    /// JS ToNumber (unary plus, Batch FR): Num identity, Bool 1/0,
+    /// Str parsed (trim, empty=0, hex/Infinity), Null 0, else NaN.
+    ToNumber,
     /// JS ToString(x) via Value::to_display (the `String()` builtin).
     ToString,
     /// Jump if popped value is undefined (Void) — default-param prologue.
@@ -206,6 +209,19 @@ pub enum ByteInst {
     /// with same-named caller locals/globals (reads; writes to
     /// seeded copies do not write back — documented subset).
     Eval,
+    /// `require(spec)` (Batch FR): loads a CJS/relative module
+    /// via the host, executes it with isolated globals, pushes
+    /// its `module.exports`.
+    Require,
+    /// Push current `module.exports` top (Batch FR).
+    LoadExports,
+    /// Pop value into current `module.exports` top (Batch FR).
+    StoreExports,
+    /// Push a builtin global singleton (Batch FR): kind 0 =
+    /// Number (sentinel fn), 1 = Math ( sentinel-fn fields obj).
+    LoadBuiltin {
+        kind: u8,
+    },
     /// Push the builtin `Object` constructor singleton (Batch
     /// FP, instanceof RHS only): a sentinel-func Fn whose
     /// prototype is the shared Object.prototype anchor.
@@ -527,6 +543,12 @@ impl Lower {
             Expr::Ident(n) => {
                 if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
+                } else if n == "Number" || n == "Math" {
+                    // Batch FR builtin globals (user declarations
+                    // were renamed away in the converter).
+                    self.emit(ByteInst::LoadBuiltin {
+                        kind: if n == "Number" { 0 } else { 1 },
+                    });
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
@@ -560,6 +582,10 @@ impl Lower {
                     self.expr(b);
                 }
                 self.emit(ByteInst::BinOp(*op));
+            }
+            Expr::UnaryPlus(x) => {
+                self.expr(x);
+                self.emit(ByteInst::ToNumber);
             }
             Expr::UnaryNeg(x) => {
                 self.expr(x);
@@ -756,10 +782,22 @@ impl Lower {
                     }
                 }
                 Expr::Member(obj, f) => {
-                    self.expr(obj);
-                    self.expr(value);
-                    self.emit(ByteInst::Dup);
-                    self.emit(ByteInst::FieldSetKeep(f.clone()));
+                    // Batch FR: `module.exports = v` (unshadowed
+                    // `module`) stores into the exports slot.
+                    let is_exports = f == "exports"
+                        && matches!(&**obj, Expr::Ident(m) if m == "module")
+                        && self.global_slot("module").is_none()
+                        && !self.fn_index.contains_key("module");
+                    if is_exports {
+                        self.expr(value);
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreExports);
+                    } else {
+                        self.expr(obj);
+                        self.expr(value);
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::FieldSetKeep(f.clone()));
+                    }
                 }
                 Expr::Index(obj, idx) => {
                     self.expr(obj);
@@ -1180,6 +1218,17 @@ impl Lower {
                         });
                         return;
                     }
+                    if name == "require" {
+                        if spread_counts.is_some() || args.len() != 1 {
+                            self.errors
+                                .push("D0: require requires exactly one argument".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::Require);
+                        return;
+                    }
                     self.errors
                         .push(format!("D0 skeleton: call to unknown function {name}"));
                     self.emit(ByteInst::ConstVoid);
@@ -1193,6 +1242,28 @@ impl Lower {
                     _ => None,
                 };
                 if let Some((obj, field)) = member_field {
+                    // Batch FR: `module.exports(...)` calls the
+                    // exports value (no `this` fidelity — recorded).
+                    if field == "exports"
+                        && matches!(obj, Expr::Ident(m) if m == "module")
+                        && self.global_slot("module").is_none()
+                        && !self.fn_index.contains_key("module")
+                    {
+                        if spread_counts.is_some() {
+                            self.errors
+                                .push("D0: spread in module.exports call unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.emit(ByteInst::LoadExports);
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::CallValue {
+                            argc: args.len() as u32,
+                        });
+                        return;
+                    }
                     self.expr(obj);
                     self.emit(ByteInst::Dup);
                     self.emit(ByteInst::FieldGet(field));
@@ -1274,6 +1345,16 @@ impl Lower {
                 });
             }
             Expr::Member(obj, field) => {
+                // Batch FR: unshadowed `module.exports` reads the
+                // exports slot.
+                if field == "exports"
+                    && matches!(&**obj, Expr::Ident(m) if m == "module")
+                    && self.global_slot("module").is_none()
+                    && !self.fn_index.contains_key("module")
+                {
+                    self.emit(ByteInst::LoadExports);
+                    return;
+                }
                 self.expr(obj);
                 if field == "length" {
                     self.emit(ByteInst::MemberLength);
@@ -1528,9 +1609,19 @@ impl Lower {
                     }
                 }
                 Expr::Member(obj, field) => {
-                    self.expr(obj);
-                    self.expr(value);
-                    self.emit(ByteInst::FieldSet(field.clone()));
+                    // Batch FR: statement `module.exports = v`.
+                    if field == "exports"
+                        && matches!(&**obj, Expr::Ident(m) if m == "module")
+                        && self.global_slot("module").is_none()
+                        && !self.fn_index.contains_key("module")
+                    {
+                        self.expr(value);
+                        self.emit(ByteInst::StoreExports);
+                    } else {
+                        self.expr(obj);
+                        self.expr(value);
+                        self.emit(ByteInst::FieldSet(field.clone()));
+                    }
                 }
                 Expr::Index(obj, idx) => {
                     self.expr(obj);
@@ -1998,7 +2089,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(a, bound, free, fn_index);
                 walk_expr(b, bound, free, fn_index);
             }
-            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::TypeCast(a, _) => {
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) | Expr::TypeCast(a, _) => {
                 walk_expr(a, bound, free, fn_index)
             }
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
@@ -2225,7 +2316,7 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 walk_expr(a, acc, fn_index);
                 walk_expr(b, acc, fn_index);
             }
-            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::TypeCast(a, _) => {
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) | Expr::TypeCast(a, _) => {
                 walk_expr(a, acc, fn_index)
             }
             Expr::Call(c, args) => {
@@ -2363,6 +2454,12 @@ pub struct DynVm<'m> {
     /// divergence: zero-capture factory-produced closures share
     /// identity across outer calls.
     closure_cache0: std::collections::HashMap<u32, Value>,
+    /// Base directory for require() resolution (Batch FR).
+    base_dir: std::path::PathBuf,
+    /// module.exports stack (Batch FR; require pushes a frame).
+    exports_stack: Vec<Value>,
+    /// Resolved path -> exports memo (Batch FR).
+    require_cache: std::collections::HashMap<String, Value>,
     /// Shared Object.prototype anchor (Batch FP): every
     /// constructor prototype created via ensure_proto chains here.
     object_proto: Option<Value>,
@@ -2421,6 +2518,44 @@ fn json_quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// JS ToNumber subset (Batch FR): strings are trimmed, empty
+/// parses to 0, hex/Infinity literals handled, garbage is NaN
+/// (never Err — matches JS coercion for the scalar cases).
+fn to_number_js(v: &Value) -> f64 {
+    match v {
+        Value::Num(n) => *n,
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Null => 0.0,
+        Value::Void | Value::Tdz => f64::NAN,
+        Value::Cell(c) => to_number_js(&c.borrow().clone()),
+        Value::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return 0.0;
+            }
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                return i64::from_str_radix(hex, 16)
+                    .map(|v| v as f64)
+                    .unwrap_or(f64::NAN);
+            }
+            if t == "Infinity" || t == "+Infinity" {
+                return f64::INFINITY;
+            }
+            if t == "-Infinity" {
+                return f64::NEG_INFINITY;
+            }
+            t.parse::<f64>().unwrap_or(f64::NAN)
+        }
+        _ => f64::NAN,
+    }
 }
 
 fn as_num(v: &Value) -> Result<f64, String> {
@@ -2874,7 +3009,7 @@ where
 
 impl<'m> DynVm<'m> {
     pub fn new(module: &'m DynModule) -> Self {
-        Self {
+        let mut vm = Self {
             module,
             output: Vec::new(),
             depth: 0,
@@ -2886,7 +3021,14 @@ impl<'m> DynVm<'m> {
             proto_links: std::collections::HashMap::new(),
             closure_cache0: std::collections::HashMap::new(),
             object_proto: None,
-        }
+            base_dir: std::path::PathBuf::from("."),
+            exports_stack: Vec::new(),
+            require_cache: std::collections::HashMap::new(),
+        };
+        // CJS default exports is an empty object (Batch FR).
+        let o = vm.empty_obj();
+        vm.exports_stack.push(o);
+        vm
     }
 
     /// Override the call-depth bound (default MAX_CALL_DEPTH).
@@ -2899,6 +3041,12 @@ impl<'m> DynVm<'m> {
 
     pub fn with_host(mut self, host: Box<dyn kiln_host::Host>) -> Self {
         self.host = Some(host);
+        self
+    }
+
+    /// Directory relative require() specs resolve against (Batch FR).
+    pub fn with_base_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.base_dir = dir;
         self
     }
 
@@ -3297,6 +3445,105 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    /// Sentinel-func Fn value for builtin dispatch (Batch FR).
+    fn sentinel_fn(code: u32) -> Value {
+        Value::Fn(Rc::new(kiln_interp::ClosureVal {
+            func: code,
+            captures: Rc::new(RefCell::new(Vec::new())),
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+        }))
+    }
+
+    /// Number builtin (Batch FR): sentinel fn with isFinite /
+    /// isInteger / isSafeInteger sentinel props. Codes:
+    /// ...00 Number(x), ...01 isFinite, ...02 isInteger,
+    /// ...03 isSafeInteger, ...20.. Math methods (see dispatch).
+    fn builtin_number(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF00) {
+            return v.clone();
+        }
+        let cl = Rc::new(kiln_interp::ClosureVal {
+            func: 0xFFFF_FF00,
+            captures: Rc::new(RefCell::new(Vec::new())),
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(vec![
+                ("isFinite".to_string(), Self::sentinel_fn(0xFFFF_FF01)),
+                ("isInteger".to_string(), Self::sentinel_fn(0xFFFF_FF02)),
+                ("isSafeInteger".to_string(), Self::sentinel_fn(0xFFFF_FF03)),
+            ])),
+        });
+        let v = Value::Fn(cl);
+        self.closure_cache0.insert(0xFFFF_FF00, v.clone());
+        v
+    }
+
+    /// Math builtin object (Batch FR): sentinel-fn fields.
+    fn builtin_math(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF10) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("abs", 0xFFFF_FF20u32),
+            ("floor", 0xFFFF_FF21),
+            ("ceil", 0xFFFF_FF22),
+            ("round", 0xFFFF_FF23),
+            ("max", 0xFFFF_FF24),
+            ("min", 0xFFFF_FF25),
+            ("pow", 0xFFFF_FF26),
+            ("sqrt", 0xFFFF_FF27),
+            ("sign", 0xFFFF_FF28),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FF10, m.clone());
+        m
+    }
+
+    /// Sentinel builtin dispatch (Batch FR). Non-number args to
+    /// Number.is* are false (no coercion, per JS); Math methods
+    /// coerce via ToNumber.
+    fn builtin_call(code: u32, argv: &[Value]) -> Result<Value, String> {
+        let n0 = argv.first().map(to_number_js).unwrap_or(0.0);
+        Ok(match code {
+            0xFFFF_FF00 => Value::Num(if argv.is_empty() { 0.0 } else { n0 }),
+            0xFFFF_FF01 => {
+                Value::Bool(matches!(argv.first(), Some(Value::Num(n)) if n.is_finite()))
+            }
+            0xFFFF_FF02 => Value::Bool(
+                matches!(argv.first(), Some(Value::Num(n)) if n.is_finite() && n.trunc() == *n),
+            ),
+            0xFFFF_FF03 => Value::Bool(
+                matches!(argv.first(), Some(Value::Num(n)) if n.is_finite() && n.trunc() == *n && n.abs() <= 9_007_199_254_740_991.0),
+            ),
+            0xFFFF_FF20 => Value::Num(n0.abs()),
+            0xFFFF_FF21 => Value::Num(n0.floor()),
+            0xFFFF_FF22 => Value::Num(n0.ceil()),
+            0xFFFF_FF23 => Value::Num(if n0 >= 0.0 {
+                (n0 + 0.5).floor()
+            } else {
+                (n0 + 0.5).ceil()
+            }),
+            0xFFFF_FF24 => Value::Num(
+                argv.iter()
+                    .map(to_number_js)
+                    .fold(f64::NEG_INFINITY, f64::max),
+            ),
+            0xFFFF_FF25 => Value::Num(argv.iter().map(to_number_js).fold(f64::INFINITY, f64::min)),
+            0xFFFF_FF26 => Value::Num(n0.powf(argv.get(1).map(to_number_js).unwrap_or(0.0))),
+            0xFFFF_FF27 => Value::Num(n0.sqrt()),
+            0xFFFF_FF28 => Value::Num(if n0 > 0.0 {
+                1.0
+            } else if n0 < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }),
+            _ => return Err(format!("D0: unknown builtin sentinel {code:#x}")),
+        })
+    }
+
     /// The builtin Object constructor singleton (func sentinel
     /// u32::MAX; calling it is an explicit Err downstream).
     fn builtin_object(&mut self) -> Value {
@@ -3395,6 +3642,133 @@ impl<'m> DynVm<'m> {
             cur = next;
         }
         Ok(false)
+    }
+
+    /// Load + execute a required module (Batch FR): resolves
+    /// against base_dir/node_modules, remaps its function indices
+    /// into the extra-fn table, swaps in its globals, executes
+    /// its main with a fresh exports frame, restores globals.
+    /// Known limit: static calls inside the loaded module
+    /// resolve by name in the host module (name-based call_dyn).
+    fn require_module(&mut self, spec: &str) -> Result<Value, DynFlow> {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
+        if rel {
+            let p = self.base_dir.join(spec);
+            candidates.push(p.clone());
+            candidates.push(p.with_extension("js"));
+            candidates.push(p.with_extension("ts"));
+            candidates.push(p.join("index.js"));
+        } else {
+            let nm = self.base_dir.join("node_modules").join(spec);
+            candidates.push(nm.join("index.js"));
+            candidates.push(nm.with_extension("js"));
+            candidates.push(nm.clone());
+            candidates.push(std::path::PathBuf::from(spec));
+        }
+        let mut resolved: Option<String> = None;
+        let mut text: Option<String> = None;
+        for cand in &candidates {
+            // Lexically normalize leading `./` so host file maps
+            // and caches see one canonical key (Batch FR).
+            let mut norm = std::path::PathBuf::new();
+            for comp in cand.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::RootDir => norm.push("/"),
+                    other => norm.push(other.as_os_str()),
+                }
+            }
+            let key = norm.to_string_lossy().to_string();
+            if let Some(v) = self.require_cache.get(&key) {
+                return Ok(v.clone());
+            }
+            let host = self
+                .host
+                .as_mut()
+                .ok_or_else(|| DynFlow::Error("require unavailable (no host bound)".into()))?;
+            if let Ok(t) = host.read_file(&key) {
+                resolved = Some(key);
+                text = Some(t);
+                break;
+            }
+        }
+        let (resolved, text) = match (resolved, text) {
+            (Some(r), Some(t)) => (r, t),
+            _ => {
+                return Err(DynFlow::Error(format!(
+                    "Error: Cannot find module '{spec}'"
+                )));
+            }
+        };
+        let out = kiln_syntax::parse_source(&text);
+        let hard: Vec<&String> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        if !hard.is_empty() {
+            let joined = hard
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(DynFlow::Error(format!(
+                "SyntaxError in required module {resolved}: {joined}"
+            )));
+        }
+        let loaded = lower_dyn(&out.module).map_err(|e| {
+            DynFlow::Error(format!(
+                "SyntaxError in required module {resolved}: {}",
+                e.join("; ")
+            ))
+        })?;
+        let base_idx = (self.module.functions.len() + self.extra_fns.len()) as u32;
+        // Append loaded globals after the host's (Batch FR fix):
+        // remap Load/StoreGlobal indices so closures created by
+        // the loaded module keep resolving their home globals
+        // when called later from host code.
+        let gbase = self.globals.len() as u32;
+        self.globals
+            .resize(self.globals.len() + loaded.globals.len(), Value::Tdz);
+        let mut main_tmpl: Option<DynFn> = None;
+        for f in &loaded.functions {
+            let mut nf = f.clone();
+            for inst in nf.code.iter_mut() {
+                match inst {
+                    ByteInst::Call { func, .. }
+                    | ByteInst::CallSpread { func, .. }
+                    | ByteInst::MakeClosure { func, .. }
+                    | ByteInst::MakeClosureMemo { func } => *func += base_idx,
+                    ByteInst::LoadGlobal(gi)
+                    | ByteInst::StoreGlobal(gi)
+                    | ByteInst::LoadGlobalCapture(gi) => *gi += gbase,
+                    _ => {}
+                }
+            }
+            if nf.name == "main" {
+                main_tmpl = Some(nf.clone());
+            }
+            self.extra_fns.push(nf);
+        }
+        let main_tmpl = main_tmpl
+            .ok_or_else(|| DynFlow::Error(format!("required module {resolved} has no main")))?;
+        self.exports_stack.push(Value::Void);
+        if self.depth > self.depth_limit {
+            self.exports_stack.pop();
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&main_tmpl, Vec::new(), &[]);
+        self.depth -= 1;
+        let exports = self.exports_stack.pop().unwrap_or(Value::Void);
+        match r {
+            Ok(_) => {
+                self.require_cache.insert(resolved, exports.clone());
+                Ok(exports)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Runtime-compile a named function from source text (eval /
@@ -3869,6 +4243,35 @@ impl<'m> DynVm<'m> {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     unwind(&mut handlers, &mut stack, &mut pc, v)?;
                 }
+                ByteInst::LoadExports => {
+                    let v = self.exports_stack.last().cloned().unwrap_or(Value::Void);
+                    stack.push(v);
+                }
+                ByteInst::StoreExports => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Some(top) = self.exports_stack.last_mut() {
+                        *top = v;
+                    } else {
+                        self.exports_stack.push(v);
+                    }
+                }
+                ByteInst::Require => {
+                    let spec_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Str(spec) = &spec_v else {
+                        return Err("TypeError: require specifier must be a string".into());
+                    };
+                    let spec = spec.clone();
+                    let v = self.require_module(&spec)?;
+                    stack.push(v);
+                }
+                ByteInst::LoadBuiltin { kind } => {
+                    let v = if kind == 0 {
+                        self.builtin_number()
+                    } else {
+                        self.builtin_math()
+                    };
+                    stack.push(v);
+                }
                 ByteInst::BuiltinObject => {
                     let v = self.builtin_object();
                     stack.push(v);
@@ -4086,6 +4489,11 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
+                    if cl.func >= 0xFFFF_FF00 {
+                        let r = Self::builtin_call(cl.func, &argv)?;
+                        stack.push(r);
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -4124,6 +4532,11 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
+                    if cl.func >= 0xFFFF_FF00 {
+                        let r = Self::builtin_call(cl.func, &argv)?;
+                        stack.push(r);
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -4161,6 +4574,11 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
+                    if cl.func >= 0xFFFF_FF00 {
+                        let r = Self::builtin_call(cl.func, &argv)?;
+                        stack.push(r);
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -4196,6 +4614,11 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
+                    if cl.func >= 0xFFFF_FF00 {
+                        let r = Self::builtin_call(cl.func, &argv)?;
+                        stack.push(r);
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -4364,6 +4787,10 @@ impl<'m> DynVm<'m> {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = as_num(&v)?;
                     stack.push(Value::Str((n.trunc() as i64).to_string()));
+                }
+                ByteInst::ToNumber => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Value::Num(to_number_js(&v)));
                 }
                 ByteInst::CollLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -4674,6 +5101,32 @@ mod tests {
         let m = lower_dyn(&out2.module).unwrap();
         let mut vm = DynVm::new(&m);
         assert!(vm.call("main", &[]).is_err());
+    }
+
+    #[test]
+    fn d0_require_module_loading() {
+        // Batch FR: relative require + module.exports in D0,
+        // resolved through the host file map (SimHost).
+        let out = kiln_syntax::parse_source(
+            "const triple = require(\"./triple.js\");\nconsole.log(triple(14));\nconsole.log(Number.isInteger(3));\nconsole.log(Math.abs(-5));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = kiln_host::SimHost::new(0).with_file(
+            "/modtest/triple.js",
+            "module.exports = function(x) { return x * 3; };\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["42", "true", "5"]);
+        // Missing module is an explicit Err, never a silent Void.
+        let out = kiln_syntax::parse_source("console.log(require(\"nope-xyz\"));\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = kiln_host::SimHost::new(0);
+        let mut vm = DynVm::new(&m).with_host(Box::new(host));
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("Cannot find module"), "{e}");
     }
 
     #[test]

@@ -100,6 +100,7 @@ pub enum Expr {
     Ident(String),
     BinOp(BinOpKind, Box<Expr>, Box<Expr>),
     UnaryNeg(Box<Expr>),
+    UnaryPlus(Box<Expr>),
     UnaryNot(Box<Expr>),
     /// `x++` / `++x` / `x--` / `--x` (delta +-1.0, prefix flag).
     IncDec {
@@ -363,7 +364,13 @@ impl Ctx {
             .scopes
             .iter()
             .any(|s| s.iter().any(|(_, uniq)| uniq == name));
-        let unique = if shadowed || collides_unique {
+        // Batch FR: user-declared `module`/`Number`/`Math`
+        // always rename away, reserving the plain names for the
+        // CJS pseudo-global and builtin globals in dyn lowering.
+        let forced = name == "module" || name == "Number" || name == "Math";
+        let unique = if forced && !collides_unique {
+            format!("{name}__user")
+        } else if shadowed || collides_unique || forced {
             // Skip suffixes already taken by any original or unique
             // name in scope (a user variable literally named
             // `x__s0` must never collide with a generated rename).
@@ -717,6 +724,16 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 // Single-eval temps for member targets: obj/index
                 // expressions evaluate once into temporaries.
                 let (pre_stmts, target) = match &target {
+                    // Batch FR: `module.exports = v` keeps its
+                    // target intact (no temp desugar) so dyn
+                    // lowering can route it to the exports slot;
+                    // shadowing is decided in dyn lowering via
+                    // the frame's declared set.
+                    Expr::Member(obj, f)
+                        if f == "exports" && matches!(&**obj, Expr::Ident(m) if m == "module") =>
+                    {
+                        (Vec::new(), target.clone())
+                    }
                     Expr::Member(obj, f) => {
                         let tmp = format!("__tmp_obj_{}", ctx.id());
                         (
@@ -1409,6 +1426,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             UnaryOperator::Typeof => Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?))),
             UnaryOperator::UnaryNegation => {
                 Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
+            UnaryOperator::UnaryPlus => {
+                Some(Expr::UnaryPlus(Box::new(convert_expr(ctx, &u.argument)?)))
             }
             UnaryOperator::LogicalNot => {
                 Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))

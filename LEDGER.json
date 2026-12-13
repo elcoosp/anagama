@@ -3218,6 +3218,24 @@
       "value": "instanceof executes in D0 via proto-link chain walk incl. builtin Object singleton anchoring; RHS non-callable is TypeError Err; sealed tier and D1 reject explicitly",
       "unit": "bool",
       "source": "test:d0_instanceof_rhs_must_be_callable (kiln-lower-dyn); D0_CASES d0-instanceof (kiln-driver test262); test:instanceof_converts (kiln-syntax)"
+    },
+    {
+      "name": "d0_require_module_loading",
+      "value": "Relative and bare (node_modules) require() load CJS modules in D0 via the host: remapped function indices + appended globals, exports frames, cache; missing module is explicit Err; loaded closures keep home globals",
+      "unit": "bool",
+      "source": "test:d0_require_module_loading (kiln-lower-dyn); CLI bare-require chain probe vs Node (true/true/false/true/false)"
+    },
+    {
+      "name": "corpus_libs_run_isnumber_isodd",
+      "value": "Pristine corpus is-number and is-odd now RUN in kiln D0 with Node-identical probe output (manifest flipped err->run); clsx remains pinned Err (converter gaps)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_builtin_number_math",
+      "value": "Number/Math builtin globals in D0: Number() ToNumber, isFinite/isInteger/isSafeInteger (no coercion), Math abs/floor/ceil/round/max/min/pow/sqrt/sign sentinel dispatch; user declarations renamed away in converter",
+      "unit": "bool",
+      "source": "test:d0_require_module_loading (kiln-lower-dyn, Number.isInteger/Math.abs asserts); CLI numtest probe vs Node"
     }
   ],
   "perf": {

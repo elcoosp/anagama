@@ -44,6 +44,7 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ident(n) => n.clone(),
         Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
         Expr::UnaryNeg(x) => format!("(-{})", emit_expr(x)),
+        Expr::UnaryPlus(x) => format!("(+{})", emit_expr(x)),
         Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
         Expr::IncDec {
             name,
@@ -267,7 +268,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
         match e {
             Expr::TypeCast(_, _) => true,
             Expr::BinOp(_, a, b) | Expr::Index(a, b) => expr(a) || expr(b),
-            Expr::UnaryNeg(a) | Expr::UnaryNot(a) => expr(a),
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) => expr(a),
             Expr::Call(c, args) => expr(c) || args.iter().any(expr),
             Expr::Member(o, _) => expr(o),
             Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),

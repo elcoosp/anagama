@@ -58,8 +58,14 @@ fn real_main() -> ExitCode {
                 // Big-stack thread: deep recursion (thousands of
                 // frames) works; default-thread VMs stay at the
                 // conservative MAX_CALL_DEPTH (Batch DW).
+                let base_dir = std::path::PathBuf::from(&file)
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
                 let (output, result) = kiln_lower_dyn::on_big_stack(&m, |vm| {
-                    let mut vm = vm.with_host(Box::new(kiln_host::RealHost::allow_all()));
+                    let mut vm = vm
+                        .with_host(Box::new(kiln_host::RealHost::allow_all()))
+                        .with_base_dir(base_dir.clone());
                     // Value is !Send (Rc interiors): reduce to () here.
                     let r = vm.call("main", &[]).map(|_| ());
                     (vm.output.clone(), r)

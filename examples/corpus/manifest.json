@@ -11,10 +11,14 @@
       "entry_sha256": "04255e482e181687823a95b207802ddd32e746c65dce4c95a5176fc192735960",
       "node_ext": "cjs",
       "probe_suffix": "\nconsole.log(module.exports(42));\nconsole.log(module.exports(\"3.5\"));\nconsole.log(module.exports(\"x\"));\n",
-      "expected_node_output": ["true", "true", "false"],
-      "expected_kiln": "err",
-      "expected_err_substrings": ["unsupported unary operator"],
-      "losses": "CJS module.exports surface + unary-plus numeric coercion hit converter gaps; no module system yet."
+      "expected_node_output": [
+        "true",
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch FR (require/module.exports in D0). Remaining limits: loaded-module shapes reinterpreted in host table; static calls in loaded modules resolve by name in host module."
     },
     {
       "name": "is-odd",
@@ -25,10 +29,13 @@
       "entry_sha256": "0f9e8227a22ef8abaf1aee8f82d7cc802964d44c9347ed4bbbaf8c427d19a995",
       "node_ext": "cjs",
       "probe_suffix": "\nconsole.log(module.exports(3));\nconsole.log(module.exports(4));\n",
-      "expected_node_output": ["true", "false"],
-      "expected_kiln": "err",
-      "expected_err_substrings": ["call to unknown function require"],
-      "losses": "require()/module system absent; dependency resolution not attempted."
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch FR (require/module.exports in D0). Remaining limits: loaded-module shapes reinterpreted in host table; static calls in loaded modules resolve by name in host module."
     },
     {
       "name": "clsx",
@@ -39,9 +46,14 @@
       "entry_sha256": "d949e5cdbfebc76a6642b1901095e900fc3f2262d8dc0373aa44850a9bc75522",
       "node_ext": "mjs",
       "probe_suffix": "\nconsole.log(clsx(\"a\", {b: true, c: false}, [\"d\", [\"e\"]]));\nconsole.log(clsx(0, 1, \"\"));\n",
-      "expected_node_output": ["a b d e", "1"],
+      "expected_node_output": [
+        "a b d e",
+        "1"
+      ],
       "expected_kiln": "err",
-      "expected_err_substrings": ["without initializer"],
+      "expected_err_substrings": [
+        "without initializer"
+      ],
       "losses": "Minified constructs hit converter gaps: var-without-initializer, for-in init form; ESM export surface untested until those land."
     }
   ]

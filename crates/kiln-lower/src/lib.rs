@@ -308,7 +308,7 @@ impl<'a> FnLower<'a> {
                 _ => Ty::Num,
             },
             Expr::UnaryNot(_) => Ty::Bool,
-            Expr::UnaryNeg(_) => Ty::Num,
+            Expr::UnaryNeg(_) | Expr::UnaryPlus(_) => Ty::Num,
             Expr::IncDec { name, .. } => env_get(env, name).map(|(t, _)| t).unwrap_or(Ty::Num),
             Expr::Member(o, f) => {
                 if f == "length" {
@@ -406,6 +406,16 @@ impl<'a> FnLower<'a> {
             Expr::UnaryNeg(x) => {
                 let v = self.lower_expr(env, x, Some(&Ty::Num))?;
                 Ok(self.emit(Op::Neg(v), true))
+            }
+            Expr::UnaryPlus(x) => {
+                // Sealed subset: identity on numbers only; string
+                // ToNumber coercion is D0-only (Batch FR).
+                match self.infer(env, x) {
+                    Ty::Num | Ty::Any => self.lower_expr(env, x, Some(&Ty::Num)),
+                    t => Err(format!(
+                        "unary plus on {t:?} unsupported in sealed tier (D0 only)"
+                    )),
+                }
             }
             Expr::UnaryNot(x) => {
                 let v = self.lower_expr(env, x, Some(&Ty::Bool))?;
@@ -1355,7 +1365,7 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
                     expr(e, out);
                 }
             }
-            Expr::UnaryNeg(a) | Expr::UnaryNot(a) => expr(a, out),
+            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) => expr(a, out),
             _ => {}
         }
     }

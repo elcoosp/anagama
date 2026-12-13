@@ -99,7 +99,9 @@ fn pristine_corpus_outcomes_pinned() {
         if kiln_errors.is_empty() {
             match kiln_lower_dyn::lower_dyn(&outcome.module) {
                 Ok(m) => {
-                    let mut vm = kiln_lower_dyn::DynVm::new(&m);
+                    let mut vm = kiln_lower_dyn::DynVm::new(&m)
+                        .with_host(Box::new(kiln_host::RealHost::allow_all()))
+                        .with_base_dir(dir.clone());
                     match vm.call("main", &[]) {
                         Ok(_) => ran_output = Some(vm.output.clone()),
                         Err(e) => kiln_errors.push(e),
