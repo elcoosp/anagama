@@ -3008,6 +3008,24 @@
       "value": "Obj-capturing closure Errs at LoadCell in D1 (explicit, named)",
       "unit": "bool",
       "source": "test:d1_err_surface_pins (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_json_schema_design_note",
+      "value": "docs/d1-json-schema.md: sketch for cast-preserving JsonParseShape bytecode + annotation shape interning + D1 arm; estimated 200-350 lines; not implemented",
+      "unit": "bool",
+      "source": "docs/d1-json-schema.md (Batch FA)"
+    },
+    {
+      "name": "d1_jsonstringify_capture_nogo",
+      "value": "NO-GO: reusing PRINT_OBJ output as a Str would need re-entrant output redirection inside the host call (thread-global sink, fragile) - no value-returning serialization exists; a dedicated host op is the honest path (EZ)",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch FA row 440"
+    },
+    {
+      "name": "gate_timings_warm_fa",
+      "value": "Warm gate timings (FA): fmt 0.5s, clippy 0.7s, lib 1.5s (cached), diff+262 21.6s, cg-patch wasm-e2e 3.2s, release 1.3s; claims 495",
+      "unit": "bool",
+      "source": "measurement 2026-12-13 (warm incremental caches)"
     }
   ],
   "perf": {
