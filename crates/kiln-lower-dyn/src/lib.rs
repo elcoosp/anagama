@@ -5021,6 +5021,28 @@ impl<'m> DynVm<'m> {
                 };
                 return Ok(Value::Bool(ok));
             }
+            0xFFFF_FF85 => {
+                // Object.defineProperty(obj, name, desc) subset:
+                // sets desc.value when present; returns obj.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let name = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err("TypeError: property name must be a string".into()),
+                };
+                if let Some(desc) = argv.get(2) {
+                    let v = self.field_get_value(desc, "value");
+                    let has_value = match desc {
+                        Value::Obj { shape, .. } => {
+                            self.shape_names(shape.get()).iter().any(|n| n == "value")
+                        }
+                        _ => false,
+                    };
+                    if has_value {
+                        let _ = self.dyn_field_set(&target, &name, v);
+                    }
+                }
+                return Ok(target);
+            }
             0xFFFF_FF80..=0xFFFF_FF82 => {
                 // Object.keys/values/entries (Batch GB).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
@@ -6086,6 +6108,57 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    /// Node `http` builtin subset (Batch GT): METHODS list.
+    fn builtin_http(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF1C) {
+            return v.clone();
+        }
+        let methods = [
+            "ACL",
+            "BIND",
+            "CHECKOUT",
+            "CONNECT",
+            "COPY",
+            "DELETE",
+            "GET",
+            "HEAD",
+            "LINK",
+            "LOCK",
+            "M-SEARCH",
+            "MERGE",
+            "MKACTIVITY",
+            "MKCALENDAR",
+            "MKCOL",
+            "MOVE",
+            "NOTIFY",
+            "OPTIONS",
+            "PATCH",
+            "POST",
+            "PROPFIND",
+            "PROPPATCH",
+            "PURGE",
+            "PUT",
+            "QUERY",
+            "REBIND",
+            "REPORT",
+            "SEARCH",
+            "SOURCE",
+            "SUBSCRIBE",
+            "TRACE",
+            "UNBIND",
+            "UNLINK",
+            "UNLOCK",
+            "UNSUBSCRIBE",
+        ];
+        let arr = Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+            methods.iter().map(|m| Value::Str(m.to_string())).collect(),
+        ))));
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "METHODS", arr);
+        self.closure_cache0.insert(0xFFFF_FF1C, m.clone());
+        m
+    }
+
     /// Node `url` builtin module shim (Batch FY): { parse, Url }.
     fn builtin_url(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF12) {
@@ -7070,6 +7143,7 @@ impl<'m> DynVm<'m> {
             "buffer" => return Ok(self.builtin_buffer_module()),
             "crypto" => return Ok(self.builtin_crypto()),
             "fs" => return Ok(self.builtin_fs()),
+            "http" => return Ok(self.builtin_http()),
             "stream" => return Ok(self.builtin_stream()),
             "zlib" => return Ok(self.builtin_zlib()),
             _ => {}
@@ -9049,13 +9123,14 @@ impl<'m> DynVm<'m> {
                         }
                         if matches!(
                             name.as_str(),
-                            "keys" | "values" | "entries" | "assign" | "create"
+                            "keys" | "values" | "entries" | "assign" | "create" | "defineProperty"
                         ) {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
                                 "values" => 0xFFFF_FF81,
                                 "entries" => 0xFFFF_FF82,
                                 "assign" => 0xFFFF_FF83,
+                                "defineProperty" => 0xFFFF_FF85,
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));

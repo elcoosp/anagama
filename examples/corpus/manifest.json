@@ -420,6 +420,56 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch GR (stream/zlib shims loaded; destroy() call paths beyond load untested by probe)."
+    },
+    {
+      "name": "array-flatten",
+      "version": "3.0.0",
+      "integrity_sha512": "sha512-zPMVc3ZYlGLNk4mpK1NzP2wg0ml9t7fUgDsayR5Y5rSzxQilzR9FGu/EH2jQOcKSAeAfWeylyW8juy3OkWRvNA==",
+      "entry": "vendor/array-flatten/dist/index.js",
+      "entry_bytes": 600,
+      "entry_sha256": "c0ecfb5710941b56937bd4e43ddc94c4ae4b00b316c66e5e497a55e12d5c312b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.flatten([1, [2, [3]], 4]).join(\",\"));\n",
+      "expected_node_output": [
+        "1,2,3,4"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "CJS dist entry used (ESM dist.es2015 also vendored upstream, not the entry)."
+    },
+    {
+      "name": "isarray",
+      "version": "2.0.5",
+      "integrity_sha512": "sha512-xHjhDr3cNBK0BzdUJSPXZntQUx/mwMS5Rw4A7lPJ90XGAO6ISP/ePDNuo0vhqOZU+UD5JoodwCAAoZQd3FeAKw==",
+      "entry": "vendor/isarray/index.js",
+      "entry_bytes": 132,
+      "entry_sha256": "9b8c691372802da788c9c5f4e1ca2f1ed0b88ab8722176c2aea15e38ec86d249",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1]));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Native Array.isArray path taken (fallback toString.call shim unused)."
+    },
+    {
+      "name": "methods",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-zhHBPBgm2PE0zwsJLiTL3v3O04Hpncv+/i8CVwMqgfFx9g39M+L6KpuV0GMzuMMpizUYIe2BbVixjq6yaB/FlQ==",
+      "entry": "vendor/methods/dist/index.js",
+      "entry_bytes": 269,
+      "entry_sha256": "8c88ff3278908498496006101150dc49c95e4855591f9c43b3e34e31ee4a87b1",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(methods[6]);\nconsole.log(methods.length);\n",
+      "expected_node_output": [
+        "get",
+        "35"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "http builtin shim provides METHODS only (no server surface)."
     }
   ]
 }
