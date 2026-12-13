@@ -3176,6 +3176,30 @@
       "value": "No former-brand mention remains in any tracked text except two upstream oxc variant names in kiln-syntax convert_ty (TS+word type keywords, not brand mentions): spec STATUS history LEDGER rules teardown and root folder all renamed; ARCHITECTURE .MD->.md case rename fixes case-insensitive FS phantom",
       "unit": "bool",
       "source": "docs/competitive/typenoon-2026-12-14.md; STATUS.md Batch FN row 464"
+    },
+    {
+      "name": "d0_eval_runs",
+      "value": "Direct eval of expression strings runs in D0 with caller-local/global seeding (x+5=15, eval(5)=5); syntax errors are explicit Errs; D1 rejects Eval bytecode explicitly",
+      "unit": "bool",
+      "source": "test:d0_eval_function_prototype_wedge (kiln-lower-dyn); D0_CASES d0-eval-expr/d0-eval-nonstring (kiln-driver test262)"
+    },
+    {
+      "name": "d0_function_ctor_runs",
+      "value": "new Function(...) and Function(...) runtime-compile and run in D0 (f(41)=42); non-string parts are TypeError Errs; D1 rejects explicitly",
+      "unit": "bool",
+      "source": "test:d0_eval_function_prototype_wedge (kiln-lower-dyn); D0_CASES d0-function-ctor-new/call (kiln-driver test262)"
+    },
+    {
+      "name": "d0_prototype_inheritance",
+      "value": "F.prototype props inherit to instances (shadowable per-instance), fn own props work, F===F identity via MakeClosureMemo singleton for top-level fn loads; factory identity preserved (d0-function-identity case)",
+      "unit": "bool",
+      "source": "test:d0_eval_function_prototype_wedge (kiln-lower-dyn); D0_CASES d0-proto-inherit/d0-proto-shadow-and-fn-props (kiln-driver test262)"
+    },
+    {
+      "name": "with_statement_explicit_err",
+      "value": "with statement is an explicit converter Err (strict/module parity: Node .mjs also rejects with SyntaxError)",
+      "unit": "bool",
+      "source": "test:with_statement_is_explicit_error (kiln-syntax)"
     }
   ],
   "perf": {

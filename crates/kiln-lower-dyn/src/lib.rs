@@ -37,6 +37,15 @@ pub enum ByteInst {
         func: u32,
         argc: u32,
     },
+    /// Memoized zero-capture closure creation for top-level
+    /// function references-as-values (Batch FO): the same
+    /// template always yields the same ClosureVal, preserving
+    /// identity and shared `.prototype` across loads. Distinct
+    /// from MakeClosure (per-execution freshness for nested
+    /// declarations / factory-produced functions).
+    MakeClosureMemo {
+        func: u32,
+    },
     MakeClosure {
         func: u32,
         ncaptures: u32,
@@ -192,6 +201,16 @@ pub enum ByteInst {
     ArraySetKeep,
     FieldSetDup(String),
     ArraySetDup,
+    /// Direct `eval(src)` (Batch FO): evaluates the string as an
+    /// expression (fallback: statements) in a fresh frame seeded
+    /// with same-named caller locals/globals (reads; writes to
+    /// seeded copies do not write back — documented subset).
+    Eval,
+    /// `Function(params..., body)` / `new Function(...)` (Batch
+    /// FO): runtime-compiles a function from string parts.
+    FunctionCtor {
+        argc: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -514,11 +533,9 @@ impl Lower {
                     // (ConstVoid) unless shadowed by a declared local.
                     self.emit(ByteInst::ConstVoid);
                 } else if let Some(idx) = self.fn_index.get(n).copied() {
-                    // Top-level function referenced as a value.
-                    self.emit(ByteInst::MakeClosure {
-                        func: idx,
-                        ncaptures: 0,
-                    });
+                    // Top-level function referenced as a value:
+                    // memoized singleton (identity + prototype).
+                    self.emit(ByteInst::MakeClosureMemo { func: idx });
                 } else {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
@@ -1119,6 +1136,35 @@ impl Lower {
                         }
                         return;
                     }
+                    // Batch FO wedge: direct eval / Function ctor
+                    // (only when not shadowed by a local or a
+                    // declared function — both checked above).
+                    if name == "eval" {
+                        if spread_counts.is_some() || args.len() != 1 {
+                            self.errors
+                                .push("D0: eval requires exactly one argument".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::Eval);
+                        return;
+                    }
+                    if name == "Function" {
+                        if spread_counts.is_some() {
+                            self.errors
+                                .push("D0: spread in Function constructor unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::FunctionCtor {
+                            argc: args.len() as u32,
+                        });
+                        return;
+                    }
                     self.errors
                         .push(format!("D0 skeleton: call to unknown function {name}"));
                     self.emit(ByteInst::ConstVoid);
@@ -1172,6 +1218,22 @@ impl Lower {
                 }
             }
             Expr::New(callee, args) => {
+                // Batch FO: `new Function(params..., body)` when
+                // Function is not shadowed locally or by a decl.
+                if let Expr::Ident(fname) = &**callee
+                    && fname == "Function"
+                    && !self.locals.iter().any(|x| x == fname)
+                    && !self.fn_index.contains_key(fname)
+                    && !args.iter().any(|a| matches!(a, Expr::Spread(_)))
+                {
+                    for a in args {
+                        self.expr(a);
+                    }
+                    self.emit(ByteInst::FunctionCtor {
+                        argc: args.len() as u32,
+                    });
+                    return;
+                }
                 if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
                     self.errors
                         .push("D0: spread in new expressions unsupported".into());
@@ -2273,6 +2335,19 @@ pub struct DynVm<'m> {
     /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
     shapes: RefCell<Vec<Vec<String>>>,
     globals: Vec<Value>,
+    /// Runtime-compiled functions (eval / Function ctor, Batch
+    /// FO): indices continue after `module.functions`.
+    extra_fns: Vec<DynFn>,
+    /// Instance -> prototype-object links (Batch FO), keyed by
+    /// the instance's fields allocation identity.
+    proto_links: std::collections::HashMap<usize, Value>,
+    /// Zero-capture closure memo (Batch FO): top-level function
+    /// loads re-execute MakeClosure per reference in this
+    /// skeleton; memoizing by template index preserves function
+    /// identity (`F === F`, shared `.prototype`/props). Known
+    /// divergence: zero-capture factory-produced closures share
+    /// identity across outer calls.
+    closure_cache0: std::collections::HashMap<u32, Value>,
 }
 
 fn truthy(v: &Value) -> bool {
@@ -2788,6 +2863,9 @@ impl<'m> DynVm<'m> {
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
             globals: vec![Value::Tdz; module.globals.len()],
+            extra_fns: Vec::new(),
+            proto_links: std::collections::HashMap::new(),
+            closure_cache0: std::collections::HashMap::new(),
         }
     }
 
@@ -2859,9 +2937,7 @@ impl<'m> DynVm<'m> {
             return Ok(val.clone());
         };
         let tmpl = self
-            .module
-            .functions
-            .get(cl.func as usize)
+            .tmpl_by_idx(cl.func)
             .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
             .clone();
         let argv = vec![Value::Str(key.to_string()), val.clone()];
@@ -3104,6 +3180,18 @@ impl<'m> DynVm<'m> {
             a.borrow_mut().set_prop(name, val);
             return Ok(());
         }
+        if let Value::Fn(cl) = obj {
+            if name == "prototype" {
+                *cl.proto.borrow_mut() = Some(val);
+            } else {
+                let mut props = cl.props.borrow_mut();
+                match props.iter_mut().find(|(n, _)| n == name) {
+                    Some(slot) => slot.1 = val,
+                    None => props.push((name.to_string(), val)),
+                }
+            }
+            return Ok(());
+        }
         let Value::Obj { shape, fields } = obj else {
             return Err("D0 field set on non-object".into());
         };
@@ -3142,6 +3230,117 @@ impl<'m> DynVm<'m> {
             .get(shape as usize)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Template lookup including runtime-compiled extras (Batch FO).
+    fn tmpl_by_idx(&self, idx: u32) -> Option<DynFn> {
+        if let Some(f) = self.module.functions.get(idx as usize) {
+            return Some(f.clone());
+        }
+        let base = self.module.functions.len() as u32;
+        self.extra_fns.get((idx - base) as usize).cloned()
+    }
+
+    fn empty_obj(&mut self) -> Value {
+        let idx = {
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.iter().position(|s| s.is_empty()) {
+                Some(i) => i,
+                None => {
+                    shapes.push(Vec::new());
+                    shapes.len() - 1
+                }
+            }
+        };
+        Value::Obj {
+            shape: Rc::new(Cell::new(idx as u32)),
+            fields: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// The closure's prototype object, created on first access.
+    fn ensure_proto(&mut self, cl: &kiln_interp::ClosureVal) -> Value {
+        if let Some(v) = cl.proto.borrow().as_ref() {
+            return v.clone();
+        }
+        let v = self.empty_obj();
+        *cl.proto.borrow_mut() = Some(v.clone());
+        v
+    }
+
+    fn obj_key(v: &Value) -> Option<usize> {
+        match v {
+            Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
+            _ => None,
+        }
+    }
+
+    /// Inherited field lookup through instance -> prototype links
+    /// (Batch FO), depth-capped; missing reads Void (undefined).
+    fn proto_lookup(&self, obj: &Value, name: &str, depth: u32) -> Value {
+        if depth > 16 {
+            return Value::Void;
+        }
+        let Some(key) = Self::obj_key(obj) else {
+            return Value::Void;
+        };
+        let Some(proto) = self.proto_links.get(&key) else {
+            return Value::Void;
+        };
+        match proto {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                match names.iter().position(|n| n.as_str() == name) {
+                    Some(idx) => fields.borrow().get(idx).cloned().unwrap_or(Value::Void),
+                    None => self.proto_lookup(proto, name, depth + 1),
+                }
+            }
+            Value::Fn(cl) => {
+                if name == "prototype" {
+                    cl.proto.borrow().clone().unwrap_or(Value::Void)
+                } else {
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Void)
+                }
+            }
+            _ => Value::Void,
+        }
+    }
+
+    /// Runtime-compile a named function from source text (eval /
+    /// Function ctor, Batch FO). ADR-30 (missing return type)
+    /// errors are filtered, matching the test-harness convention;
+    /// other parse/lowering errors are SyntaxErrors.
+    fn compile_runtime_fn(&mut self, src: &str, fname: &str) -> Result<DynFn, DynFlow> {
+        let out = kiln_syntax::parse_source(src);
+        let hard: Vec<&String> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        if !hard.is_empty() {
+            let joined = hard
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(DynFlow::Error(format!("SyntaxError: {joined}")));
+        }
+        let dynm = lower_dyn(&out.module)
+            .map_err(|e| DynFlow::Error(format!("SyntaxError: {}", e.join("; "))))?;
+        let tmpl = dynm
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .ok_or_else(|| DynFlow::Error(format!("SyntaxError: no function {fname}")))?
+            .clone();
+        self.extra_fns.push(tmpl.clone());
+        Ok(tmpl)
     }
 
     pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
@@ -3236,9 +3435,7 @@ impl<'m> DynVm<'m> {
                     return Err("D0 method field is not a function".into());
                 };
                 let tmpl = $slf
-                    .module
-                    .functions
-                    .get(cl.func as usize)
+                    .tmpl_by_idx(cl.func)
                     .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                     .clone();
                 let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
@@ -3582,6 +3779,94 @@ impl<'m> DynVm<'m> {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     unwind(&mut handlers, &mut stack, &mut pc, v)?;
                 }
+                ByteInst::Eval => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Str(src_owned) = &v else {
+                        stack.push(v);
+                        continue;
+                    };
+                    let src = src_owned.clone();
+                    let expr_src = format!("function __kiln_eval__() {{ return ({}); }}", src);
+                    let stmt_src = format!("function __kiln_eval__() {{ {} }}", src);
+                    let tmpl = match self.compile_runtime_fn(&expr_src, "__kiln_eval__") {
+                        Ok(t) => t,
+                        Err(_) => self.compile_runtime_fn(&stmt_src, "__kiln_eval__")?,
+                    };
+                    // Seed same-named caller locals (reads; cell
+                    // locals stay shared) and host globals.
+                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    for (i, name) in tmpl.locals.iter().enumerate() {
+                        let gval = self
+                            .module
+                            .globals
+                            .iter()
+                            .position(|g| g == name)
+                            .and_then(|gi| self.globals.get(gi))
+                            .filter(|v| !matches!(v, Value::Tdz));
+                        if let Some(v) = gval {
+                            locals2[i] = v.clone();
+                        } else if let Some(pos) = f.locals.iter().position(|n| n == name) {
+                            locals2[i] = locals.get(pos).cloned().unwrap_or(Value::Void);
+                        }
+                    }
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let r = self.exec_prepared(&tmpl, locals2, &[]);
+                    self.depth -= 1;
+                    match r {
+                        Ok(val) => stack.push(val),
+                        Err(DynFlow::Throw(val)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, val)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::FunctionCtor { argc } => {
+                    let mut parts: Vec<Value> = Vec::new();
+                    for _ in 0..argc {
+                        parts.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    parts.reverse();
+                    let mut strs: Vec<String> = Vec::new();
+                    for part in &parts {
+                        let Value::Str(s) = part else {
+                            return Err("TypeError: Function arguments must be strings".into());
+                        };
+                        strs.push(s.clone());
+                    }
+                    let (params, body) = if strs.is_empty() {
+                        (Vec::new(), String::new())
+                    } else {
+                        let body = strs.pop().unwrap();
+                        (strs, body)
+                    };
+                    let src = format!("function __kiln_anon({}) {{ {} }}", params.join(","), body);
+                    let before = self.extra_fns.len();
+                    self.compile_runtime_fn(&src, "__kiln_anon")?;
+                    let func = (self.module.functions.len() + before) as u32;
+                    stack.push(Value::Fn(Rc::new(kiln_interp::ClosureVal {
+                        func,
+                        captures: Rc::new(RefCell::new(Vec::new())),
+                        proto: Rc::new(RefCell::new(None)),
+                        props: Rc::new(RefCell::new(Vec::new())),
+                    })));
+                }
+                ByteInst::MakeClosureMemo { func } => {
+                    if let Some(v) = self.closure_cache0.get(&func) {
+                        stack.push(v.clone());
+                        continue;
+                    }
+                    let clos = Value::Fn(Rc::new(kiln_interp::ClosureVal {
+                        func,
+                        captures: Rc::new(RefCell::new(Vec::new())),
+                        proto: Rc::new(RefCell::new(None)),
+                        props: Rc::new(RefCell::new(Vec::new())),
+                    }));
+                    self.closure_cache0.insert(func, clos.clone());
+                    stack.push(clos);
+                }
                 ByteInst::MakeClosure { func, ncaptures } => {
                     let mut caps = Vec::new();
                     for _ in 0..ncaptures {
@@ -3591,6 +3876,8 @@ impl<'m> DynVm<'m> {
                     stack.push(Value::Fn(Rc::new(kiln_interp::ClosureVal {
                         func,
                         captures: Rc::new(RefCell::new(caps)),
+                        proto: Rc::new(RefCell::new(None)),
+                        props: Rc::new(RefCell::new(Vec::new())),
                     })));
                 }
                 ByteInst::BindCapture {
@@ -3646,13 +3933,17 @@ impl<'m> DynVm<'m> {
                         return Err("D0 new on non-function value".into());
                     };
                     let tmpl = self
-                        .module
-                        .functions
-                        .get(cl.func as usize)
+                        .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     if tmpl.non_constructible {
                         return Err("TypeError: arrow function is not a constructor".into());
+                    }
+                    // Batch FO: link the fresh instance to the
+                    // constructor's prototype object.
+                    let proto = self.ensure_proto(cl);
+                    if let Some(key) = Self::obj_key(&obj) {
+                        self.proto_links.insert(key, proto);
                     }
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
@@ -3702,9 +3993,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     let tmpl = self
-                        .module
-                        .functions
-                        .get(cl.func as usize)
+                        .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
@@ -3742,9 +4031,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     let tmpl = self
-                        .module
-                        .functions
-                        .get(cl.func as usize)
+                        .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
@@ -3781,9 +4068,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     let tmpl = self
-                        .module
-                        .functions
-                        .get(cl.func as usize)
+                        .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
@@ -3818,9 +4103,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     let tmpl = self
-                        .module
-                        .functions
-                        .get(cl.func as usize)
+                        .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
@@ -4174,15 +4457,50 @@ impl<'m> DynVm<'m> {
                         stack.push(v);
                         continue;
                     }
+                    if let Value::Fn(cl) = &obj {
+                        if name == "prototype" {
+                            let p = self.ensure_proto(cl);
+                            stack.push(p);
+                            continue;
+                        }
+                        if name == "length"
+                            && let Some(t) = self.tmpl_by_idx(cl.func)
+                        {
+                            let n = t.params.len().saturating_sub(t.this_offset);
+                            stack.push(Value::Num(n as f64));
+                            continue;
+                        }
+                        if name == "name"
+                            && let Some(t) = self.tmpl_by_idx(cl.func)
+                        {
+                            stack.push(Value::Str(t.name.clone()));
+                            continue;
+                        }
+                        let v = cl
+                            .props
+                            .borrow()
+                            .iter()
+                            .rev()
+                            .find(|(n, _)| n == &name)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or(Value::Void);
+                        stack.push(v);
+                        continue;
+                    }
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field access on non-object".into());
                     };
                     let names = self.shape_names(shape.get());
-                    match names.iter().position(|n| n == &name) {
+                    match names.iter().position(|n| n.as_str() == name) {
                         Some(idx) => {
                             stack.push(fields.borrow().get(idx).cloned().unwrap_or(Value::Void))
                         }
-                        None => stack.push(Value::Void), // JS: missing property reads undefined
+                        None => {
+                            // JS: inherited prototype property, else
+                            // missing property reads undefined.
+                            let v = self.proto_lookup(&obj, &name, 0);
+                            stack.push(v);
+                        }
                     }
                 }
                 ByteInst::FieldSetDup(name) => {
@@ -4242,6 +4560,28 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+    #[test]
+    fn d0_eval_function_prototype_wedge() {
+        // Batch FO: eval / Function / prototype constructs run in
+        // D0 (the competitor rejects them); byte-parity vs Node is
+        // pinned via D0_CASES in kiln-driver's test262 skeleton.
+        let (_v, out) = run("let x = 10;\nconsole.log(eval(\"x+5\"));\nconsole.log(eval(5));\n");
+        assert_eq!(out, vec!["15", "5"]);
+        let (_v, out) =
+            run("const f = new Function(\"x\", \"return x+1;\");\nconsole.log(f(41));\n");
+        assert_eq!(out, vec!["42"]);
+        let (_v, out) = run(
+            "function F() {}\nF.prototype.greet = \"hi\";\nconsole.log(new F().greet);\nconsole.log(F === F);\n",
+        );
+        assert_eq!(out, vec!["hi", "true"]);
+        // Syntax errors inside eval strings are explicit Errs,
+        // never silent misexecutions.
+        let out2 = kiln_syntax::parse_source("console.log(eval(\"1 +\"));\n");
+        let m = lower_dyn(&out2.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        assert!(vm.call("main", &[]).is_err());
+    }
+
     #[test]
     fn d0_oob_local_is_err_not_panic() {
         // Hand-built malformed module: LoadLocal past the locals vec must

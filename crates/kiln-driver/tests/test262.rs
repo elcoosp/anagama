@@ -1112,6 +1112,32 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-array-assign",
         "const a = [1, 2, 3];\na[1] = 20;\nconsole.log(a[0] + a[1] + a[2]);\n",
     ),
+    // Batch FO wedge: constructs the competitor rejects outright
+    // (eval / new Function / prototype mutation) run in D0 with
+    // byte-parity vs Node. `with` is excluded: strict modules
+    // (Node .mjs and kiln alike) reject it — pinned as Err in
+    // kiln-syntax tests instead.
+    (
+        "d0-eval-expr",
+        "console.log(eval(\"1+2\"));\nlet x = 10;\nconsole.log(eval(\"x+5\"));\n",
+    ),
+    ("d0-eval-nonstring", "console.log(eval(5));\n"),
+    (
+        "d0-function-ctor-new",
+        "const f = new Function(\"x\", \"return x+1;\");\nconsole.log(f(41));\n",
+    ),
+    (
+        "d0-function-ctor-call",
+        "const f = Function(\"x\", \"return x+1;\");\nconsole.log(f(41));\nconsole.log(Function(\"return 7;\")());\n",
+    ),
+    (
+        "d0-proto-inherit",
+        "function F() {}\nF.prototype.greet = \"hi\";\nconsole.log(new F().greet);\n",
+    ),
+    (
+        "d0-proto-shadow-and-fn-props",
+        "function F() { this.x = 5; }\nF.prototype.y = 9;\nconst o = new F();\nconsole.log(o.x);\nconsole.log(o.y);\no.y = 1;\nconsole.log(o.y);\nconsole.log(new F().y);\nF.extra = 3;\nconsole.log(F.extra);\n",
+    ),
 ];
 
 #[test]

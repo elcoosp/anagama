@@ -11,6 +11,12 @@ use std::rc::Rc;
 #[derive(Debug, Clone)]
 pub struct ClosureVal {
     pub func: u32,
+    /// The constructor's `prototype` object (created on demand;
+    /// Batch FO). `None` until first `.prototype` access.
+    pub proto: Rc<RefCell<Option<Value>>>,
+    /// Arbitrary own properties set on the function value
+    /// (`f.x = 1`); `prototype` is routed to `proto` instead.
+    pub props: Rc<RefCell<Vec<(String, Value)>>>,
     /// Shared so a hoisted FnDecl closure can patch its own capture
     /// slot to itself after creation (self-recursion; forms an Rc
     /// cycle that leaks for the skeleton interpreter's lifetime).

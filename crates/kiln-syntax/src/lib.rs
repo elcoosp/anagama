@@ -1894,6 +1894,21 @@ mod tests {
     }
 
     #[test]
+    fn with_statement_is_explicit_error() {
+        // `with` is a SyntaxError in strict/module code (Node
+        // .mjs rejects it too); the converter Errs explicitly
+        // rather than executing it (Batch FO).
+        let out = parse_source("const o = {a: 3};\nwith (o) { console.log(a); }\n");
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.contains("unsupported statement")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
     fn generator_async_are_explicit_errors() {
         // Generator/async flags must never be silently ignored.
         for src in [
