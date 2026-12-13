@@ -33,6 +33,8 @@ fn op_str(op: BinOpKind) -> &'static str {
         BinOpKind::Gt => ">",
         BinOpKind::Ge => ">=",
         BinOpKind::Instanceof => "instanceof",
+        BinOpKind::LooseEq => "==",
+        BinOpKind::LooseNe => "!=",
     }
 }
 
@@ -43,6 +45,10 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Bool(b) => b.to_string(),
         Expr::Ident(n) => n.clone(),
         Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
+        Expr::Sequence(es) => format!(
+            "({})",
+            es.iter().map(emit_expr).collect::<Vec<_>>().join(", ")
+        ),
         Expr::UnaryNeg(x) => format!("(-{})", emit_expr(x)),
         Expr::UnaryPlus(x) => format!("(+{})", emit_expr(x)),
         Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
@@ -274,6 +280,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),
             Expr::ArrayLit(es) => es.iter().any(expr),
             Expr::Ternary(a, b, c) => expr(a) || expr(b) || expr(c),
+            Expr::Sequence(es) => es.iter().any(expr),
             Expr::FnExpr { body, .. } => body.iter().any(stmt),
             Expr::IncDec { .. } => false,
             _ => false,

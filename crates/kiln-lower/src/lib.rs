@@ -280,6 +280,7 @@ impl<'a> FnLower<'a> {
 
     fn infer(&mut self, env: &Env, e: &Expr) -> Ty {
         match e {
+            Expr::Sequence(es) => es.last().map(|e| self.infer(env, e)).unwrap_or(Ty::Void),
             Expr::Num(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
@@ -296,7 +297,9 @@ impl<'a> FnLower<'a> {
                 | BinOpKind::Lt
                 | BinOpKind::Le
                 | BinOpKind::Gt
-                | BinOpKind::Ge => Ty::Bool,
+                | BinOpKind::Ge
+                | BinOpKind::LooseEq
+                | BinOpKind::LooseNe => Ty::Bool,
                 BinOpKind::Add => {
                     let (ta, tb) = (self.infer(env, a), self.infer(env, b));
                     if ta == Ty::Str || tb == Ty::Str {
@@ -390,6 +393,9 @@ impl<'a> FnLower<'a> {
         expected: Option<&Ty>,
     ) -> Result<u32, String> {
         match e {
+            Expr::Sequence(_) => {
+                Err("sequence expressions unsupported in sealed tier (D0 only, Batch FT)".into())
+            }
             Expr::Num(n) => Ok(self.emit(Op::ConstNum(*n), true)),
             Expr::Str(s) => Ok(self.emit(Op::ConstStr(s.clone()), true)),
             Expr::Bool(b) => Ok(self.emit(Op::ConstBool(*b), true)),
@@ -655,6 +661,11 @@ impl<'a> FnLower<'a> {
             return Err(
                 "instanceof unsupported in sealed tier (prototype machinery is D0-only, Batch FP)"
                     .into(),
+            );
+        }
+        if matches!(op, BinOpKind::LooseEq | BinOpKind::LooseNe) {
+            return Err(
+                "loose equality unsupported in sealed tier (strict only, D0-only, Batch FT)".into(),
             );
         }
         let cmp = match op {
@@ -1353,6 +1364,11 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
                 expr(a, out);
                 expr(b, out);
                 expr(c, out);
+            }
+            Expr::Sequence(es) => {
+                for e in es {
+                    expr(e, out);
+                }
             }
             Expr::TypeCast(a, _) => expr(a, out),
             Expr::ObjectLit(fs) => {

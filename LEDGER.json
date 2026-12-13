@@ -3242,6 +3242,18 @@
       "value": "Checked gets on global arrays compose in D1 (print/arithmetic/return-through-local/param positions) with D0 parity on RefVm; ArrIdx returns materialize to numbers (NaN OOB)",
       "unit": "bool",
       "source": "test:d1_global_array_checked_gets (kiln-lower-dyn); CLI d1 probes g1-g4 vs Node"
+    },
+    {
+      "name": "corpus_clsx_runs",
+      "value": "Pristine clsx 2.1.1 (minified ESM entry) now runs in kiln D0 with Node-identical probe output; all 3 corpus libs pinned-run",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "converter_multi_declarator_and_loose_eq",
+      "value": "Converter: multi-declarator var/for-init (missing init = undefined), for-init expressions, sequence expressions, export-default desugar to module.exports; loose ==/!= in D0 (subset coercion), sealed/D1 explicit Errs; Array.isArray builtin",
+      "unit": "bool",
+      "source": "test:var_without_initializer_multi_declarator + for_init_without_initializer_is_undefined (kiln-syntax); corpus clsx run"
     }
   ],
   "perf": {

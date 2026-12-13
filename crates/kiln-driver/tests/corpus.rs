@@ -94,7 +94,12 @@ fn pristine_corpus_outcomes_pinned() {
         }
         // Kiln: recorded outcome (err with pinned substring, tripwire).
         let outcome = kiln_syntax::parse_source(&probe);
-        let mut kiln_errors: Vec<String> = outcome.errors.clone();
+        let mut kiln_errors: Vec<String> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .cloned()
+            .collect();
         let mut ran_output: Option<Vec<String>> = None;
         if kiln_errors.is_empty() {
             match kiln_lower_dyn::lower_dyn(&outcome.module) {

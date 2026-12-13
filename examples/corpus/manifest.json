@@ -50,11 +50,9 @@
         "a b d e",
         "1"
       ],
-      "expected_kiln": "err",
-      "expected_err_substrings": [
-        "without initializer"
-      ],
-      "losses": "Minified constructs hit converter gaps: var-without-initializer, for-in init form; ESM export surface untested until those land."
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch FT (multi-declarator/no-init vars, sequence exprs, for-init exprs, export default, loose equality, Array.isArray builtin). Remaining limits: loose-eq object coercion subset only."
     }
   ]
 }

@@ -77,6 +77,8 @@ pub enum BinOpKind {
     Ge,
     Pow,
     Instanceof,
+    LooseEq,
+    LooseNe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +127,9 @@ pub enum Expr {
     Delete(Box<Expr>),
     /// Assignment as an expression: target = value (value result).
     AssignVal(Box<Expr>, Box<Expr>),
+    /// Comma/sequence expression (Batch FT): evaluates each,
+    /// yields the last.
+    Sequence(Vec<Expr>),
     /// Logical assignment as an expression (single-eval lowering):
     /// target &&= v / target ||= v / target ??= v.
     LogicalAssign {
@@ -367,7 +372,7 @@ impl Ctx {
         // Batch FR: user-declared `module`/`Number`/`Math`
         // always rename away, reserving the plain names for the
         // CJS pseudo-global and builtin globals in dyn lowering.
-        let forced = name == "module" || name == "Number" || name == "Math";
+        let forced = name == "module" || name == "Number" || name == "Math" || name == "Array";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
         } else if shadowed || collides_unique || forced {
@@ -478,6 +483,48 @@ pub fn parse_source(source: &str) -> ParseOutcome {
             },
             Statement::ExportNamedDeclaration(_) => {
                 ctx.err("export {} list unsupported in M1 subset");
+            }
+            Statement::ExportDefaultDeclaration(d) => {
+                // Batch FT: `export default expr` desugars to a
+                // `module.exports = expr` assignment (D0 CJS
+                // interop surface); declarations also register
+                // the named function.
+                match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        if let Some(fd) = convert_function(&mut ctx, f) {
+                            let nm = fd.name.clone();
+                            module.functions.push(fd);
+                            module.toplevel.push(Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::ExprStmt(Expr::AssignVal(
+                                    Box::new(Expr::Member(
+                                        Box::new(Expr::Ident("module".to_string())),
+                                        "exports".to_string(),
+                                    )),
+                                    Box::new(Expr::Ident(nm)),
+                                )),
+                            });
+                        }
+                    }
+                    other => {
+                        let e = other.as_expression();
+                        if e.is_none() {
+                            ctx.err("unsupported export default declaration in M1 subset");
+                        }
+                        if let Some(e) = e.and_then(|e| convert_expr(&mut ctx, e)) {
+                            module.toplevel.push(Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::ExprStmt(Expr::AssignVal(
+                                    Box::new(Expr::Member(
+                                        Box::new(Expr::Ident("module".to_string())),
+                                        "exports".to_string(),
+                                    )),
+                                    Box::new(e),
+                                )),
+                            });
+                        }
+                    }
+                }
             }
             other => {
                 if let Some(s) = convert_stmt(&mut ctx, other) {
@@ -859,32 +906,39 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             StmtKind::ExprStmt(convert_expr(ctx, &e.expression)?)
         }
         Statement::VariableDeclaration(v) => {
-            // M1 subset: single declarator with initializer.
-            let d = v.declarations.first()?;
-            let name = match &d.id {
-                BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                _ => {
-                    ctx.err("unsupported binding pattern in variable declarator");
-                    return None;
-                }
-            };
-            let ty = d
-                .type_annotation
-                .as_ref()
-                .map(|a| convert_ty(ctx, &a.type_annotation));
-            // Declare BEFORE converting the initializer: a shadowed
-            // name in the init resolves to the new binding (TDZ slot,
-            // reads Void -> runtime error on numeric use, matching
-            // Node's ReferenceError class; no silent outer read).
-            let name = ctx.declare(&name);
-            let init = match &d.init {
-                Some(e) => convert_expr(ctx, e)?,
-                None => {
-                    ctx.err(format!("variable {name} without initializer unsupported"));
-                    return None;
-                }
-            };
-            StmtKind::VarDecl { name, ty, init }
+            // Multiple declarators desugar to a block of VarDecls;
+            // a missing initializer is `undefined` (Batch FT).
+            let mut stmts: Vec<Stmt> = Vec::new();
+            for d in v.declarations.iter() {
+                let name = match &d.id {
+                    BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                    _ => {
+                        ctx.err("unsupported binding pattern in variable declarator");
+                        return None;
+                    }
+                };
+                let ty = d
+                    .type_annotation
+                    .as_ref()
+                    .map(|a| convert_ty(ctx, &a.type_annotation));
+                // Declare BEFORE converting the initializer: a
+                // shadowed name in the init resolves to the new
+                // binding (TDZ slot, as before).
+                let name = ctx.declare(&name);
+                let init = match &d.init {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                stmts.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl { name, ty, init },
+                });
+            }
+            if stmts.len() == 1 {
+                stmts.pop().unwrap().kind
+            } else {
+                StmtKind::Block(stmts)
+            }
         }
         Statement::ReturnStatement(r) => {
             let v = match &r.argument {
@@ -910,40 +964,61 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let r: Option<StmtKind> = (|| {
                 let init_s = match &forst.init {
                     Some(ForStatementInit::VariableDeclaration(v)) => {
-                        let d = v.declarations.first()?;
-                        let name = match &d.id {
-                            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                            _ => {
-                                ctx.err("unsupported binding pattern in for-init declarator");
-                                return None;
+                        // Batch FT: multiple declarators (block of
+                        // VarDecls); missing initializer = undefined.
+                        let mut decl_stmts: Vec<Stmt> = Vec::new();
+                        for d in v.declarations.iter() {
+                            let name = match &d.id {
+                                BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                                _ => {
+                                    ctx.err("unsupported binding pattern in for-init declarator");
+                                    return None;
+                                }
+                            };
+                            let ty = d
+                                .type_annotation
+                                .as_ref()
+                                .map(|a| convert_ty(ctx, &a.type_annotation));
+                            let name = ctx.declare(&name);
+                            let init_e = match &d.init {
+                                Some(e) => convert_expr(ctx, e)?,
+                                None => Expr::Ident("undefined".to_string()),
+                            };
+                            decl_stmts.push(Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    name,
+                                    ty,
+                                    init: init_e,
+                                },
+                            });
+                        }
+                        if decl_stmts.len() == 1 {
+                            decl_stmts.pop().unwrap()
+                        } else {
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Block(decl_stmts),
                             }
-                        };
-                        let ty = d
-                            .type_annotation
-                            .as_ref()
-                            .map(|a| convert_ty(ctx, &a.type_annotation));
-                        let name = ctx.declare(&name);
-                        let init_e = match &d.init {
-                            Some(e) => convert_expr(ctx, e)?,
-                            None => {
-                                ctx.err("for-init variable without initializer unsupported");
-                                return None;
-                            }
-                        };
-                        Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::VarDecl {
-                                name,
-                                ty,
-                                init: init_e,
-                            },
                         }
                     }
                     Some(other) => {
-                        ctx.err(format!("unsupported for-init {other:?}"));
-                        Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::Block(vec![]),
+                        // Batch FT: expression for-init (`for (t = 0; ...)`)
+                        match other.as_expression() {
+                            Some(e) => {
+                                let e = convert_expr(ctx, e)?;
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::ExprStmt(e),
+                                }
+                            }
+                            None => {
+                                ctx.err(format!("unsupported for-init {other:?}"));
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Block(vec![]),
+                                }
+                            }
                         }
                     }
                     None => Stmt {
@@ -1308,6 +1383,8 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
         BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
         BinaryOperator::Exponential => BinOpKind::Pow,
         BinaryOperator::Instanceof => BinOpKind::Instanceof,
+        BinaryOperator::Equality => BinOpKind::LooseEq,
+        BinaryOperator::Inequality => BinOpKind::LooseNe,
         _ => return None,
     })
 }
@@ -1386,6 +1463,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             let callee = convert_expr(ctx, &c.callee)?;
             let args = convert_call_args(ctx, &c.arguments)?;
             Some(Expr::New(Box::new(callee), args))
+        }
+        Expression::SequenceExpression(s) => {
+            let mut exprs = Vec::new();
+            for e in s.expressions.iter() {
+                exprs.push(convert_expr(ctx, e)?);
+            }
+            Some(Expr::Sequence(exprs))
         }
         Expression::BinaryExpression(b) => {
             let op = match binop_kind(b.operator) {
@@ -1988,15 +2072,22 @@ mod tests {
     }
 
     #[test]
-    fn for_init_without_initializer_errs() {
-        // Batch CE audit fix verification: `for (let i;;)` records
-        // an explicit error instead of silently dropping.
+    fn for_init_without_initializer_is_undefined() {
+        // Batch FT: `for (let i;;)` initializes to undefined
+        // (JS semantics) instead of erroring.
         let out = parse_source("export function f(): number { for (let i;;) {} return 0; }\n");
         assert!(
-            out.errors.iter().any(|e| e.contains("without initializer")),
+            !out.errors.iter().any(|e| e.contains("without initializer")),
             "{:?}",
             out.errors
         );
+    }
+
+    #[test]
+    fn var_without_initializer_multi_declarator() {
+        // Batch FT: `var t, f = 2;` — t is undefined, f is 2.
+        let out = parse_source("export function f(): number { var t, g = 2; return g; }\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
     }
 
     #[test]

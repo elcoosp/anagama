@@ -4194,6 +4194,9 @@ fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, St
             lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0)
         }
         B::Instanceof => return Err("D1 v0: instanceof unsupported (D0-only, Batch FP)".into()),
+        B::LooseEq | B::LooseNe => {
+            return Err("D1 v0: loose equality unsupported (D0-only, Batch FT)".into());
+        }
     })
 }
 

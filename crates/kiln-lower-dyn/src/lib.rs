@@ -543,11 +543,16 @@ impl Lower {
             Expr::Ident(n) => {
                 if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
-                } else if n == "Number" || n == "Math" {
-                    // Batch FR builtin globals (user declarations
-                    // were renamed away in the converter).
+                } else if n == "Number" || n == "Math" || n == "Array" {
+                    // Batch FR/FT builtin globals (user
+                    // declarations were renamed away in the
+                    // converter).
                     self.emit(ByteInst::LoadBuiltin {
-                        kind: if n == "Number" { 0 } else { 1 },
+                        kind: match n.as_str() {
+                            "Number" => 0,
+                            "Math" => 1,
+                            _ => 2,
+                        },
                     });
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
@@ -565,6 +570,19 @@ impl Lower {
                 } else {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
+                }
+            }
+            Expr::Sequence(exprs) => {
+                // Batch FT: evaluate all but the last for effect.
+                let n = exprs.len();
+                for (i, e) in exprs.iter().enumerate() {
+                    self.expr(e);
+                    if i + 1 < n {
+                        self.emit(ByteInst::Pop);
+                    }
+                }
+                if n == 0 {
+                    self.emit(ByteInst::ConstVoid);
                 }
             }
             Expr::BinOp(op, a, b) => {
@@ -2135,6 +2153,11 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(b, bound, free, fn_index);
                 walk_expr(c, bound, free, fn_index);
             }
+            Expr::Sequence(es) => {
+                for e in es {
+                    walk_expr(e, bound, free, fn_index);
+                }
+            }
             Expr::Spread(e) => walk_expr(e, bound, free, fn_index),
             Expr::New(c, args) => {
                 walk_expr(c, bound, free, fn_index);
@@ -2344,6 +2367,11 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 walk_expr(a, acc, fn_index);
                 walk_expr(b, acc, fn_index);
                 walk_expr(c, acc, fn_index);
+            }
+            Expr::Sequence(es) => {
+                for e in es {
+                    walk_expr(e, acc, fn_index);
+                }
             }
             _ => {}
         }
@@ -2849,6 +2877,29 @@ fn dyn_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// JS loose equality subset (Batch FT): null==undefined,
+/// number<->string via ToNumber, bool via ToNumber, object vs
+/// string via display form, same-kind via strict dyn_eq.
+fn loose_eq(a: &Value, b: &Value) -> bool {
+    fn is_undef(v: &Value) -> bool {
+        matches!(v, Value::Void | Value::Null)
+    }
+    if is_undef(a) || is_undef(b) {
+        return is_undef(a) && is_undef(b);
+    }
+    match (a, b) {
+        (Value::Str(_), Value::Num(_))
+        | (Value::Num(_), Value::Str(_))
+        | (Value::Bool(_), _)
+        | (_, Value::Bool(_)) => to_number_js(a) == to_number_js(b),
+        (Value::Str(s), Value::Obj { .. } | Value::ObjRt { .. })
+        | (Value::Obj { .. } | Value::ObjRt { .. }, Value::Str(s)) => {
+            a.to_display() == *s || b.to_display() == *s
+        }
+        _ => dyn_eq(a, b),
+    }
+}
+
 fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
     use BinOpKind as B;
     let cmp = |r: bool| Value::Bool(r);
@@ -2868,6 +2919,8 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
         B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
         B::Instanceof => return Err("instanceof is handled by the VM (proto links)".into()),
+        B::LooseEq => Value::Bool(loose_eq(&x, &y)),
+        B::LooseNe => Value::Bool(!loose_eq(&x, &y)),
         B::BitOr => {
             Value::Num((kiln_interp::to_int32_js(&x) | kiln_interp::to_int32_js(&y)) as f64)
         }
@@ -3455,6 +3508,17 @@ impl<'m> DynVm<'m> {
         }))
     }
 
+    /// Array builtin (Batch FT): object with isArray field.
+    fn builtin_array(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF11) {
+            return v.clone();
+        }
+        let a = self.empty_obj();
+        let _ = self.dyn_field_set(&a, "isArray", Self::sentinel_fn(0xFFFF_FF30));
+        self.closure_cache0.insert(0xFFFF_FF11, a.clone());
+        a
+    }
+
     /// Number builtin (Batch FR): sentinel fn with isFinite /
     /// isInteger / isSafeInteger sentinel props. Codes:
     /// ...00 Number(x), ...01 isFinite, ...02 isInteger,
@@ -3540,6 +3604,7 @@ impl<'m> DynVm<'m> {
             } else {
                 0.0
             }),
+            0xFFFF_FF30 => Value::Bool(matches!(argv.first(), Some(Value::Arr(_)))),
             _ => return Err(format!("D0: unknown builtin sentinel {code:#x}")),
         })
     }
@@ -4265,10 +4330,10 @@ impl<'m> DynVm<'m> {
                     stack.push(v);
                 }
                 ByteInst::LoadBuiltin { kind } => {
-                    let v = if kind == 0 {
-                        self.builtin_number()
-                    } else {
-                        self.builtin_math()
+                    let v = match kind {
+                        0 => self.builtin_number(),
+                        2 => self.builtin_array(),
+                        _ => self.builtin_math(),
                     };
                     stack.push(v);
                 }
