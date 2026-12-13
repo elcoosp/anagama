@@ -3327,6 +3327,12 @@
       "value": "Object.keys/values/entries/assign/create builtin sentinels, Array.sort (default + comparator), String.lastIndexOf/substr, Function.prototype.apply/call; dyn truthy(Null)=false bugfix; this_offset arg-shift bugfix in static/call_fn_value paths",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (media-typer/ee-first runs); D0_CASES d0-null-falsy (kiln-driver test262)"
+    },
+    {
+      "name": "continuation_closeout_counts_gc",
+      "value": "Close-out at Batch GC: 549 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 12/12 pristine corpus libs pinned-run in D0, cold-target check green (12.1s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch GC row; cold-target spot check 2026-12-13"
     }
   ],
   "perf": {
