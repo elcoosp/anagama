@@ -837,6 +837,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     (
                         n.clone(),
                         match k {
+                            Kind::Void => tsn_lir::LTy::Void,
                             Kind::Bool => tsn_lir::LTy::I64,
                             Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. } => {
                                 tsn_lir::LTy::Ptr
@@ -2568,6 +2569,47 @@ fn lower_fn_full(
                     }
                     other => return Err(format!("D1 v0: bad host io kind {other} in {}", f.name)),
                 },
+                ByteInst::JsonStringify {
+                    indent,
+                    has_replacer,
+                } => {
+                    if *has_replacer || !indent.is_empty() {
+                        return Err(format!(
+                            "D1 v0: JSON.stringify indent/replacer unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let (obj, kobj) = lo.pop_k()?;
+                    let Kind::Obj { shape } = kobj else {
+                        return Err(format!(
+                            "D1 v0: JSON.stringify of kind {kobj:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    let kinds = lo
+                        .obj_kinds
+                        .get(&shape)
+                        .cloned()
+                        .ok_or("D1 internal: stringify without recorded kinds")?;
+                    if kinds.iter().any(|k| {
+                        matches!(
+                            k,
+                            Kind::Obj { .. }
+                                | Kind::Arr { .. }
+                                | Kind::Void
+                                | Kind::ArrIdx
+                                | Kind::PhiBool
+                                | Kind::Null
+                        )
+                    }) {
+                        return Err(format!(
+                            "D1 v0: JSON.stringify nested/void fields unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let v = lo.fresh(op::JSON_STRINGIFY_OBJ, LTy::Ptr, obj, 0, 0, 0, shape);
+                    lo.push_k(v, Kind::Str);
+                }
                 ByteInst::ArraySet | ByteInst::ArraySetKeep | ByteInst::ArraySetDup => {
                     // Checked store (Batch EC): bounds-split like
                     // ArrayGet — in-range STORE_ARR, out-of-bounds
@@ -3488,9 +3530,11 @@ mod tests {
         // transitions the shape).
         let e = err_of("function f() { const o = {x: 1, y: 2}; delete o.x; return o.y; }\n");
         assert!(e.contains("DeleteField"), "got: {e}");
-        // JSON.stringify of a static-shape object: explicit Err.
+        // JSON.stringify of a static-shape object now lowers
+        // (Batch FC); returning the string still Errs (D1 returns
+        // are numeric).
         let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o); }\n");
-        assert!(e.contains("JsonStringify"), "got: {e}");
+        assert!(e.contains("return unsupported"), "got: {e}");
         // Arr{leaf:Obj} param: reads xs[0].x through the chain.
         let src = "function first(xs) { return xs[0].x; }\nfunction f() { const a = [{x: 7}]; console.log(first(a)); }\n";
         let out = tsn_syntax::parse_source(src);
@@ -3824,6 +3868,10 @@ mod tests {
             (
                 "tsn_json_parse_shape",
                 tsn_cg_clif::tsn_json_parse_shape as *const () as usize,
+            ),
+            (
+                "tsn_json_stringify_shape",
+                tsn_cg_clif::tsn_json_stringify_shape as *const () as usize,
             ),
             (
                 "tsn_json_decode_into_shape",
@@ -6506,6 +6554,53 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "true\nfalse\ntrue\ntrue\nfalse\nfalse\n"
         );
+    }
+
+    #[test]
+    fn d1_json_stringify_flat() {
+        use tsn_cg::Backend as _;
+        // Flat static-shape JSON.stringify (Batch FC): identical
+        // text on D0, RefVm, Clif, and stencil.
+        let src = "function f() { const o = {x: 41, s: \"hi\", b: true}; console.log(JSON.stringify(o)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["{\"x\":41,\"s\":\"hi\",\"b\":true}"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "{\"x\":41,\"s\":\"hi\",\"b\":true}\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "{\"x\":41,\"s\":\"hi\",\"b\":true}\n"
+        );
+        // Indent and nested fields Err explicitly.
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o, null, 2); }\n");
+        assert!(e.contains("indent/replacer"), "got: {e}");
+        let e = err_of("function f() { const o = {i: {v: 1}}; return JSON.stringify(o); }\n");
+        assert!(e.contains("nested/void"), "got: {e}");
     }
 
     #[test]

@@ -21,6 +21,7 @@ wasmtime = { version = "=51.0.1", optional = true }
 # stencil backend is aarch64-only in this prototype; other hosts return an Err path
 
 [dev-dependencies]
+tsn-lower-dyn = { path = "../tsn-lower-dyn" }
 tsn-syntax = { path = "../tsn-syntax" }
 tsn-types = { path = "../tsn-types" }
 tsn-lower = { path = "../tsn-lower" }

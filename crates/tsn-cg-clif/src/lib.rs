@@ -63,6 +63,11 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::I64, LTy::I64],
         LTy::Ptr,
     ),
+    (
+        "tsn_json_stringify_shape",
+        &[LTy::Ptr, LTy::I64, LTy::I64],
+        LTy::Ptr,
+    ),
     ("tsn_rem_f", &[LTy::F64, LTy::F64], LTy::F64),
     ("tsn_pow_f", &[LTy::F64, LTy::F64], LTy::F64),
     ("tsn_typeof_arridx", &[LTy::I64, LTy::I64], LTy::Ptr),
@@ -112,6 +117,7 @@ fn host_ptr(name: &str) -> usize {
         "tsn_guard_check" => host::tsn_guard_check as *const () as usize,
         "tsn_json_parse" => host::tsn_json_parse as *const () as usize,
         "tsn_json_parse_shape" => tsn_json_parse_shape as *const () as usize,
+        "tsn_json_stringify_shape" => tsn_json_stringify_shape as *const () as usize,
         "tsn_rem_f" => host::tsn_rem_f as *const () as usize,
         "tsn_pow_f" => host::tsn_pow_f as *const () as usize,
         "tsn_typeof_arridx" => host::tsn_typeof_arridx as *const () as usize,
@@ -151,6 +157,13 @@ pub extern "C" fn tsn_json_decode_into_shape(src: i64, obj: i64, shape_idx: i64,
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_json_stringify_shape(obj: i64, shape_idx: i64, n: i64) -> i64 {
+    let (names, types) = shape_names_types(shape_idx, n);
+    let names_ptr = Box::leak(names.into_boxed_slice()).as_mut_ptr() as i64;
+    let types_ptr = Box::leak(types.into_boxed_slice()).as_mut_ptr() as i64;
+    host::tsn_json_stringify_obj(obj, names_ptr, types_ptr, n)
+}
+
 pub extern "C" fn tsn_json_parse_shape(src: i64, shape_idx: i64, n: i64) -> i64 {
     let (names, types) = shape_names_types(shape_idx, n);
     let names_ptr = Box::leak(names.into_boxed_slice()).as_mut_ptr() as i64;
@@ -699,6 +712,15 @@ fn emit_inst<M: ClifModule>(
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }
+        op::JSON_STRINGIFY_OBJ => {
+            let shape_idx = builder.ins().iconst(i64t, inst.aux as i64);
+            let n = builder
+                .ins()
+                .iconst(i64t, lir.shapes[inst.aux as usize].fields.len() as i64);
+            let r = host_call!("tsn_json_stringify_shape", &[va.unwrap(), shape_idx, n]);
+            let v = builder.inst_results(r)[0];
+            def!(v, ptrt);
+        }
         op::NOP => {}
         other => return Err(format!("unsupported LIR op {other} in cranelift backend")),
     }
@@ -849,7 +871,7 @@ pub fn register_json_registry(lir: &LirModule) {
                 LTy::F64 => 0,
                 LTy::Ptr => 1,
                 LTy::I64 => 2,
-                LTy::Void => 0,
+                LTy::Void => 3,
             })
             .collect();
         reg.insert(si as u32, (names, types));

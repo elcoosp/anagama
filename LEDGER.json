@@ -3038,6 +3038,18 @@
       "value": "D0_CASES gains nested-store and obj-param-mutation oracle cases (Node differential): D0 skeleton now 115 cases",
       "unit": "bool",
       "source": "test:d0_subset_vs_node (test262)"
+    },
+    {
+      "name": "json_stringify_obj_op",
+      "value": "LIR JSON_STRINGIFY_OBJ=104 with shared serializer (tsn_lir::serialize_obj_fields/json_escape): RefVm arm, clif host+shape wrapper, both stencils, wasm emit+import. Flat static-shape objects serialize byte-identical to D0/Node on RefVm/Clif/stencil; wasm wiring verified with a memory-reading registration",
+      "unit": "bool",
+      "source": "tests:d1_json_stringify_flat (RefVm/Clif/stencil), json_stringify_obj_under_wasmtime (cg-patch)"
+    },
+    {
+      "name": "d1_json_stringify_flat",
+      "value": "D1 JsonStringify arm: flat Obj{Num,Bool,Str,IdxStr} fields only; indent/replacer and nested/void fields Err explicitly",
+      "unit": "bool",
+      "source": "test:d1_json_stringify_flat (tsn-lower-dyn)"
     }
   ],
   "perf": {

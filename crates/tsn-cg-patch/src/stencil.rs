@@ -186,6 +186,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::PRINT_PHIBOOL => 6,
         op::NOP => 0,
         op::JSON_PARSE => 8,
+        op::JSON_STRINGIFY_OBJ => 8,
         op::JSON_DECODE_INTO => 9,
         op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
@@ -317,6 +318,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_print_phibool",
         "tsn_guard_check",
         "tsn_json_parse_shape",
+        "tsn_json_stringify_shape",
         "tsn_json_decode_into_shape",
         "tsn_print_bool",
         "tsn_print_obj",
@@ -374,6 +376,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::JSON_PARSE => {
                 needed.insert("tsn_json_parse_shape");
+            }
+            op::JSON_STRINGIFY_OBJ => {
+                needed.insert("tsn_json_stringify_shape");
             }
             op::JSON_DECODE_INTO => {
                 needed.insert("tsn_json_decode_into_shape");
@@ -802,6 +807,22 @@ fn emit_inst(
                     _ => push(words, cur, str_x(0, X19, slot(dst))),
                 }
             }
+        }
+        op::JSON_STRINGIFY_OBJ => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, movz_x(1, inst.aux, 0));
+            push(
+                words,
+                cur,
+                movz_x(2, module.shapes[inst.aux as usize].fields.len() as u32, 0),
+            );
+            let addr = base + host_pool_off + host_offsets["tsn_json_stringify_shape"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::JSON_PARSE => {
             load_val(words, cur, LTy::I64, 0, inst.a);

@@ -221,6 +221,10 @@ fn real_main() -> ExitCode {
                             tsn_cg_clif::host::tsn_guard_check as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_json_stringify_shape",
+                            tsn_cg_clif::tsn_json_stringify_shape as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_json_parse_shape",
                             tsn_cg_clif::tsn_json_parse_shape as *const () as usize,
                         );

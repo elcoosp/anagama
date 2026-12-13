@@ -99,6 +99,11 @@ pub mod op {
     /// Print an array (aux = element-kind code: 0 num, 1 bool, 2 str, 3 obj).
     pub const PRINT_ARR: u8 = 94;
     pub const JSON_PARSE: u8 = 100;
+    /// Serialize a flat static-shape object (aux = shape idx) to a
+    /// JSON string value (Batch FC). Field kinds come from the
+    /// module shape table; Void fields are omitted, nested values
+    /// are flattened by the caller-side lowering rules.
+    pub const JSON_STRINGIFY_OBJ: u8 = 104;
     pub const JSON_DECODE_INTO: u8 = 101;
     pub const HOST_CALL: u8 = 102;
     pub const HOST_IO: u8 = 103;
@@ -1252,6 +1257,7 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     | op::ALLOC_ARR
                     | op::NOP => vec![],
                     op::CONST_FN => vec![],
+                    op::JSON_STRINGIFY_OBJ => vec![inst.a],
                     op::CALL_INDIRECT => {
                         let start = inst.imm as usize;
                         let cnt = inst.c as usize;
@@ -1915,6 +1921,21 @@ impl<'m> RefVm<'m> {
                 }
                 set(vals, inst, id);
             }
+            op::JSON_STRINGIFY_OBJ => {
+                let obj_ptr = get(vals, inst.a);
+                let shape = self.module.shapes[inst.aux as usize].clone();
+                let slots: Vec<i64> = match self.heap.get(&obj_ptr) {
+                    Some(HeapObj::Slots(s)) => s.clone(),
+                    _ => Vec::new(),
+                };
+                let text = serialize_obj_fields(
+                    &shape.fields,
+                    |i| slots.get(i).copied(),
+                    |bits| self.str_of(bits),
+                );
+                let id = self.alloc(HeapObj::Str(text));
+                set(vals, inst, id);
+            }
             _ => return Err(format!("unknown LIR op {}", inst.op)),
         }
         Ok(())
@@ -1947,6 +1968,61 @@ impl<'m> RefVm<'m> {
             None => String::new(),
         }
     }
+}
+
+/// JSON string escaping shared by the RefVm serializer and the
+/// clif host serializer (Batch FC), matching D0's json_stringify
+/// escaping rules for the flat-object slice.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serialize flat shape fields to compact JSON (Batch FC).
+/// `get(i)` returns slot bits for field i (None = missing/omitted);
+/// `str_of` resolves string-pointer bits to text. Void fields are
+/// omitted (undefined semantics).
+pub fn serialize_obj_fields(
+    fields: &[(String, LTy)],
+    get: impl Fn(usize) -> Option<i64>,
+    str_of: impl Fn(i64) -> String,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (i, (name, ty)) in fields.iter().enumerate() {
+        if *ty == LTy::Void {
+            continue;
+        }
+        let Some(bits) = get(i) else {
+            continue;
+        };
+        let v = match ty {
+            LTy::F64 => fmt_num(f64::from_bits(bits as u64)),
+            LTy::I64 => {
+                if bits != 0 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            LTy::Ptr => json_escape(&str_of(bits)),
+            LTy::Void => unreachable!(),
+        };
+        parts.push(format!("{}:{}", json_escape(name), v));
+    }
+    format!("{{{}}}", parts.join(","))
 }
 
 pub fn fmt_num(n: f64) -> String {
@@ -2032,12 +2108,13 @@ mod tests {
             ("PRINT_OBJ", op::PRINT_OBJ),
             ("PRINT_ARR", op::PRINT_ARR),
             ("JSON_PARSE", op::JSON_PARSE),
+            ("JSON_STRINGIFY_OBJ", op::JSON_STRINGIFY_OBJ),
             ("JSON_DECODE_INTO", op::JSON_DECODE_INTO),
             ("HOST_CALL", op::HOST_CALL),
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 59, "op const added/removed: update this list");
+        assert_eq!(all.len(), 60, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

@@ -284,6 +284,40 @@ pub extern "C" fn tsn_guard_check(ptr: i64, kind: i64) -> i64 {
 
 /// fields_ptr: i64 array of string-object ptrs; types_ptr: i64 codes 0=f64,1=str,2=bool-i64.
 #[unsafe(no_mangle)]
+/// Serialize a flat object (Batch FC): slots are read from the raw
+/// object pointer; `types` codes are 0=f64, 1=str-ptr, 2=bool-i64,
+/// 3=void (omitted). Shares tsn_lir::serialize_obj_fields with RefVm.
+pub extern "C" fn tsn_json_stringify_obj(obj: i64, names_ptr: i64, types_ptr: i64, n: i64) -> i64 {
+    let n = n.max(0) as usize;
+    let names = unsafe { std::slice::from_raw_parts(names_ptr as *const i64, n) };
+    let types = unsafe { std::slice::from_raw_parts(types_ptr as *const i64, n) };
+    let fields: Vec<(String, tsn_lir::LTy)> = names
+        .iter()
+        .zip(types.iter())
+        .map(|(np, t)| {
+            let name = String::from_utf8_lossy(&unsafe { str_bytes(*np) }).into_owned();
+            let ty = match t {
+                1 => tsn_lir::LTy::Ptr,
+                2 => tsn_lir::LTy::I64,
+                3 => tsn_lir::LTy::Void,
+                _ => tsn_lir::LTy::F64,
+            };
+            (name, ty)
+        })
+        .collect();
+    let slots: Vec<i64> = if obj == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(obj as *const i64, n) }.to_vec()
+    };
+    let text = tsn_lir::serialize_obj_fields(
+        &fields,
+        |i| slots.get(i).copied(),
+        |bits| String::from_utf8_lossy(&unsafe { str_bytes(bits) }).into_owned(),
+    );
+    make_string(&text)
+}
+
 pub extern "C" fn tsn_json_parse(src: i64, names_ptr: i64, types_ptr: i64, n: i64) -> i64 {
     let text_bytes = unsafe { str_bytes(src) };
     let text = String::from_utf8_lossy(&text_bytes).into_owned();

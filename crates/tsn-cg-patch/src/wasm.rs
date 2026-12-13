@@ -253,6 +253,7 @@ impl<'m> Emitter<'m> {
                         op::PRINT_OBJ => needed.push("tsn_print_obj".into()),
                         op::PRINT_ARR => needed.push("tsn_print_arr".into()),
                         op::JSON_PARSE => needed.push("tsn_json_parse".into()),
+                        op::JSON_STRINGIFY_OBJ => needed.push("tsn_json_stringify_shape".into()),
                         op::JSON_DECODE_INTO => needed.push("tsn_json_decode_into".into()),
                         op::HOST_CALL => {
                             let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)
@@ -303,6 +304,10 @@ impl<'m> Emitter<'m> {
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
                 "tsn_print_obj" => (vec![ValType::I32], vec![]),
                 "tsn_print_arr" => (vec![ValType::I32, ValType::I64], vec![]),
+                "tsn_json_stringify_shape" => (
+                    vec![ValType::I64, ValType::I64, ValType::I64],
+                    vec![ValType::I64],
+                ),
                 "tsn_json_parse" => (
                     vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
                     vec![ValType::I32],
@@ -1219,6 +1224,16 @@ impl<'m> Emitter<'m> {
                     _ => insts.extend([Instruction::I64Store(memarg)]),
                 }
             }
+            op::JSON_STRINGIFY_OBJ => {
+                let n = self.module.shapes[inst.aux as usize].fields.len() as i64;
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I64Const(inst.aux as i64),
+                    Instruction::I64Const(n),
+                    Instruction::Call(self.import_map["tsn_json_stringify_shape"]),
+                ]);
+                set_dst!();
+            }
             op::JSON_PARSE => {
                 let (names_addr, types_addr) = self.json_tables[&inst.aux];
                 let n = self.module.shapes[inst.aux as usize].fields.len() as i32;
@@ -1576,6 +1591,97 @@ mod wasm_e2e_tests {
         main.call(&mut store, ()).unwrap();
         let out = store.data().out.lock().unwrap().clone();
         assert_eq!(out, "7\ntrue\n");
+    }
+
+    #[test]
+    fn json_stringify_obj_under_wasmtime() {
+        // JSON_STRINGIFY_OBJ wiring: registration reads slot 0 of
+        // the object as f64 and formats {"x":<n>} into bump memory,
+        // verifying arg order (obj, shape, n) end to end.
+        let src = "function f() { const o = {x: 41}; console.log(JSON.stringify(o)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = tsn_lower_dyn::lower_dyn(&out.module).unwrap();
+        let lir = tsn_lower_dyn::d1::lower_dyn_to_lir(&dynm).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        assert!(
+            module
+                .imports()
+                .any(|i| i.name() == "tsn_json_stringify_shape")
+        );
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_json_stringify_shape",
+                |mut caller: wasmtime::Caller<'_, Harness>, obj: i64, shape: i64, n: i64| -> i64 {
+                    assert_eq!((shape, n), (0, 1));
+                    let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+                    let data = mem.data(&caller);
+                    let bits = i64::from_le_bytes(
+                        data[obj as usize..obj as usize + 8].try_into().unwrap(),
+                    );
+                    let text = format!(
+                        "{{\"x\":{}}}",
+                        tsn_lir::fmt_num(f64::from_bits(bits as u64))
+                    );
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + text.len() as u32;
+                    let mut buf = (text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i64
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_print_str",
+                |mut caller: wasmtime::Caller<'_, Harness>, ptr: i32| {
+                    let s = read_wasm_string(&mut caller, ptr);
+                    caller.data_mut().out.lock().unwrap().push_str(&s);
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_arr",
+                |mut caller: wasmtime::Caller<'_, Harness>, n: i32| -> i32 {
+                    let ptr = caller.data().bump;
+                    caller.data_mut().bump += (n as u32) * 8 + 8;
+                    let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+                    mem.write(&mut caller, ptr as usize, &(n as i64).to_le_bytes())
+                        .unwrap();
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
+                "tsn_alloc_obj",
+                |mut caller: wasmtime::Caller<'_, Harness>, n: i32| -> i32 {
+                    let ptr = caller.data().bump;
+                    caller.data_mut().bump += (n as u32) * 8;
+                    ptr as i32
+                },
+            )
+            .unwrap();
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Harness {
+                bump: 8192,
+                out: Arc::new(Mutex::new(String::new())),
+                files: HashMap::new(),
+            },
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        f.call(&mut store, ()).unwrap();
+        assert_eq!(store.data().out.lock().unwrap().as_str(), "{\"x\":41}\n");
     }
 
     #[test]

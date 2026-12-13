@@ -164,6 +164,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::PRINT_NUM => 8 + 10 + 3 + 2,
         op::PRINT_PHIBOOL => 7 + 8 + 10 + 3 + 2,
         op::JSON_PARSE => 7 + 5 + 5 + 10 + 3 + 2 + 7,
+        op::JSON_STRINGIFY_OBJ => 7 + 5 + 5 + 10 + 3 + 2 + 7,
         op::JSON_DECODE_INTO => 7 + 7 + 5 + 5 + 10 + 3 + 2 + 7,
         op::HOST_IO => match inst.aux as u8 {
             tsn_host::HOST_READ_FILE => 7 + 10 + 3 + 2 + 7,
@@ -280,6 +281,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_print_phibool",
         "tsn_guard_check",
         "tsn_json_parse_shape",
+        "tsn_json_stringify_shape",
         "tsn_json_decode_into_shape",
         "tsn_print_bool",
         "tsn_print_obj",
@@ -338,6 +340,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::JSON_PARSE => {
                 needed.insert("tsn_json_parse_shape");
+            }
+            op::JSON_STRINGIFY_OBJ => {
+                needed.insert("tsn_json_stringify_shape");
             }
             op::JSON_DECODE_INTO => {
                 needed.insert("tsn_json_decode_into_shape");
@@ -879,6 +884,18 @@ fn emit_inst(
                 put!(&load_reg(0, inst.a));
                 put!(&store_reg(0, dst));
             }
+        }
+        op::JSON_STRINGIFY_OBJ => {
+            put!(&load_reg(7, inst.a)); // rdi = obj
+            put!(&[0xBE]); // mov esi, shape idx
+            out[*cur..*cur + 4].copy_from_slice(&inst.aux.to_le_bytes());
+            *cur += 4;
+            put!(&[0xBA]); // mov edx, field count
+            let n = module.shapes[inst.aux as usize].fields.len() as u32;
+            out[*cur..*cur + 4].copy_from_slice(&n.to_le_bytes());
+            *cur += 4;
+            host_call!("tsn_json_stringify_shape");
+            put!(&store_reg(0, dst));
         }
         op::JSON_PARSE => {
             put!(&load_reg(7, inst.a)); // rdi = src
