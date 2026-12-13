@@ -3459,6 +3459,12 @@
       "value": "Corpus expanded to 27 pristine libs; array-flatten/isarray/methods run in kiln D0 with Node-identical probe output (27/27 pinned-run); http METHODS shim + Object.defineProperty subset shipped",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "continuation_closeout_counts_gu",
+      "value": "Close-out at Batch GU: 571 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 27/27 pristine corpus libs pinned-run in D0, cold-target check green (10.5s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch GU row; cold-target spot check 2026-12-13"
     }
   ],
   "perf": {
