@@ -3501,6 +3501,12 @@
       "value": "Converter pre-declares block function declarations (JS instantiation order); dyn stmts() no longer re-emits hoisted FnDecls (single closure identity for proto links); var globals initialize undefined (globals_var tracking through require remap); nested templates carry source fn names; Object.getOwnPropertyNames/getPrototypeOf/setPrototypeOf + hasOwnProperty sentinels; new String() wrapper objects",
       "unit": "bool",
       "source": "CLI es6b/oa probes vs Node; kiln-lower-dyn lib suite"
+    },
+    {
+      "name": "continuation_closeout_counts_gz",
+      "value": "Close-out at Batch GZ: 578 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 33 pristine corpus libs (32 pinned-run, lodash.pickby pinned Err), cold-target check green (11.7s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch GZ row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
