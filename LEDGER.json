@@ -3122,6 +3122,12 @@
       "value": "Recorded divergence: D1 globals are zero-initialized (loads before initializer store read 0/null) where D0 throws TDZ ReferenceError - same class as D1 local TDZ NO-GO",
       "unit": "bool",
       "source": "analysis 2026-12-13; STATUS Batch FI row 454"
+    },
+    {
+      "name": "d1_cross_frame_throws",
+      "value": "Cross-frame throws via reserved exception cell (packed globals 0xFFFE value / 0xFFFF flag): Throw stores+returns, every Call site flag-checks and dispatches to innermost handler or propagates; uncaught in main traps via GUARD. Verified vs D0 (7/1), uncaught numeric traps",
+      "unit": "bool",
+      "source": "test:d1_within_fn_try_catch (cross-frame section) (tsn-lower-dyn); CLI probes xf1/xf2"
     }
   ],
   "perf": {

@@ -150,6 +150,7 @@ type LowerFullOut = (
     Vec<(usize, Kind)>,
     bool,
     std::collections::HashMap<u32, Kind>,
+    Vec<Kind>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,9 +238,11 @@ struct FnLower {
     /// Catch block -> handler stack restored on entry (Batch FH:
     /// throws inside a catch body propagate to the outer handler).
     catch_handlers: std::collections::HashMap<usize, Vec<(usize, usize)>>,
-    /// This fn contains a call instruction (try blocks then Err:
-    /// cross-frame unwind is unsupported, recorded NO-GO).
-    has_call: bool,
+    /// Module-wide unanimous thrown kind (Batch FJ): seeds dispatch
+    /// loads at call sites. None = mixed/unknown (F64 fallback).
+    exc_kind: Option<Kind>,
+    /// Thrown kinds recorded at Throw sites (inference input).
+    throw_kinds: Vec<Kind>,
     globals_id: u32,
     global_kinds: Vec<Kind>,
     /// Global index -> store kinds recorded in this fn (inference).
@@ -297,10 +300,14 @@ impl FnLower {
         Ok(self.pop_k()?.0)
     }
     fn pop_k(&mut self) -> Result<(u32, Kind), String> {
-        let v = self
-            .stack
-            .pop()
-            .ok_or_else(|| "D1 stack underflow (malformed bytecode)".to_string())?;
+        let v = self.stack.pop().ok_or_else(|| {
+            format!(
+                "D1 stack underflow (malformed bytecode) stack={} kinds={} block={}",
+                self.stack.len(),
+                self.kinds.len(),
+                self.cur_block
+            )
+        })?;
         let k = self.kinds.pop().unwrap_or(Kind::Num);
         Ok((v, k))
     }
@@ -653,10 +660,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut probe_used_fns: Vec<String> = Vec::new();
     let mut merged: ObjKindMap = HashMap::new();
     let mut all_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
+    let mut all_throw_kinds: Vec<Kind> = Vec::new();
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
-        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk) = lower_fn_full(
+        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds) = lower_fn_full(
             m,
             f,
             LowerSeeds {
@@ -668,6 +676,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 callee_param_kinds: &std::collections::HashMap::new(),
                 globals_id,
                 global_kinds: Vec::new(),
+                exc_kind: None,
             },
         )?;
         for (gi, gk) in gsk {
@@ -690,6 +699,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         if !probe_used && let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
             ret_assign.insert(fi as u32, k);
         }
+        all_throw_kinds.extend(thr_kinds.iter().copied());
         if probe_used {
             probe_used_fns.push(f.name.clone());
         }
@@ -718,7 +728,16 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // each other (a helper returning its Obj param), so iterate to a
     // fixed point (bounded: at most 3 strict rounds).
     #[allow(unused_assignments)]
-    let mut functions: Vec<LirFunction> = Vec::new();
+    // Module-wide unanimous thrown kind (Batch FJ cross-frame):
+    // seeds exception-cell dispatch loads in caller frames.
+    let module_exc_kind: Option<Kind> = {
+        let first = all_throw_kinds.first().copied();
+        match first {
+            Some(k) if all_throw_kinds.iter().all(|x| *x == k) => Some(k),
+            _ => None,
+        }
+    };
+    let mut functions: Vec<LirFunction>;
     let mut rounds = 0;
     loop {
         let mut param_assign: Vec<Vec<Kind>> = m
@@ -778,7 +797,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     .unwrap_or(Kind::Num)
             })
             .collect();
-        if !any_obj_param && ret_assign.is_empty() && merged_global_kinds.is_empty() {
+        if !any_obj_param
+            && ret_assign.is_empty()
+            && merged_global_kinds.is_empty()
+            && module_exc_kind.is_none()
+        {
             if let Some(name) = probe_used_fns.first() {
                 return Err(format!(
                     "D1 v0: field access on kind Num unsupported in {name}"
@@ -803,7 +826,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // unanimous Obj return even in probe mode).
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (_func, _t, _kinds, _s, ret_kinds, _p, _g) = lower_fn_full(
+            let (_func, _t, _kinds, _s, ret_kinds, _p, _g, _thr) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -815,6 +838,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     callee_param_kinds: &callee_params,
                     globals_id,
                     global_kinds: global_seed.clone(),
+                    exc_kind: module_exc_kind,
                 },
             )?;
             if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
@@ -825,7 +849,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         let mut new_rets: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (func, _t, kinds, _s, ret_kinds, _p, _g) = lower_fn_full(
+            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -837,6 +861,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     callee_param_kinds: &callee_params,
                     globals_id,
                     global_kinds: global_seed.clone(),
+                    exc_kind: module_exc_kind,
                 },
             )?;
             for (sid, ks) in &kinds {
@@ -932,7 +957,7 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
-    let (func, temps, _kinds, _sites, _rets, _probe, _g) = lower_fn_full(
+    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr) = lower_fn_full(
         module,
         f,
         LowerSeeds {
@@ -944,6 +969,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             callee_param_kinds: &std::collections::HashMap::new(),
             globals_id: 0,
             global_kinds: Vec::new(),
+            exc_kind: None,
         },
     )?;
     Ok((func, temps))
@@ -958,6 +984,8 @@ struct LowerSeeds<'a> {
     call_ret_kinds: &'a std::collections::HashMap<u32, Kind>,
     own_ret_kind: Kind,
     callee_param_kinds: &'a std::collections::HashMap<u32, Vec<Kind>>,
+    /// Module-wide unanimous thrown kind (Batch FJ), if any.
+    exc_kind: Option<Kind>,
     /// Module instance id for packed global indices (Batch FI).
     globals_id: u32,
     /// Global kinds by index (empty in probe pass A).
@@ -1023,15 +1051,8 @@ fn lower_fn_full(
         callee_param_kinds: seeds.callee_param_kinds.clone(),
         handlers: Vec::new(),
         catch_handlers: std::collections::HashMap::new(),
-        has_call: f.code.iter().any(|i| {
-            matches!(
-                i,
-                ByteInst::Call { .. }
-                    | ByteInst::CallValue { .. }
-                    | ByteInst::CallValueThis { .. }
-                    | ByteInst::NewCallValue { .. }
-            )
-        }),
+        exc_kind: seeds.exc_kind,
+        throw_kinds: Vec::new(),
         phi_slots: HashMap::new(),
     };
     // entry block: allocate locals array + store params
@@ -1081,6 +1102,18 @@ fn lower_fn_full(
         lo.stack.clear();
         lo.kinds.clear();
         lo.init_phi(bi + 1)?;
+        // Catch entry with no recorded predecessor (empty try body, or
+        // probe pass where call dispatches are skipped): seed the
+        // thrown slot so StoreLocalDecl pops a defined SSA (Batch FJ).
+        if lo.stack.is_empty() && lo.catch_handlers.contains_key(&(bi + 1)) {
+            let ek = lo.exc_kind.unwrap_or(Kind::Num);
+            let d = match ek {
+                Kind::Str | Kind::IdxStr => lo.const_str(""),
+                Kind::Obj { .. } | Kind::Arr { .. } => lo.const_i(0),
+                _ => lo.const_f(0.0),
+            };
+            lo.push_k(d, ek);
+        }
         if let Some(saved) = lo.catch_handlers.get(&(bi + 1)).cloned() {
             lo.handlers = saved;
         }
@@ -2103,6 +2136,89 @@ fn lower_fn_full(
                     };
                     let v = lo.fresh(op::CALL, rty, 0, 0, *argc, start, *func);
                     lo.push_k(v, rk);
+                    // Exception check (Batch FJ): if the callee threw
+                    // (cell flag set), dispatch to the innermost handler
+                    // or propagate (return dummy / GUARD trap in main).
+                    if !lo.probe_obj {
+                        let packed_flag = (lo.globals_id << 16) | 0xFFFF;
+                        let packed_val = (lo.globals_id << 16) | 0xFFFE;
+                        let saved_stack = lo.stack.clone();
+                        let saved_kinds = lo.kinds.clone();
+                        let flag_v = lo.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
+                        let zero_f = lo.const_f(0.0);
+                        let ne = lo.fresh(op::CMP_F, LTy::I64, flag_v, zero_f, 0, 0, 1);
+                        let disp_b = lo.blocks.len();
+                        lo.blocks.push(LBlock {
+                            param_tys: vec![],
+                            param_ids: vec![],
+                            insts: Vec::new(),
+                            term: LTerm::Return(None),
+                        });
+                        let cont_b = lo.blocks.len();
+                        lo.blocks.push(LBlock {
+                            param_tys: vec![],
+                            param_ids: vec![],
+                            insts: Vec::new(),
+                            term: LTerm::Return(None),
+                        });
+                        let cur = lo.cur_block;
+                        lo.blocks[cur].term = LTerm::CondBranch {
+                            cond: ne,
+                            then_block: disp_b,
+                            then_args: vec![],
+                            else_block: cont_b,
+                            else_args: vec![],
+                        };
+                        lo.cur_block = disp_b;
+                        if let Some((catch_block, height)) = lo.handlers.last().copied() {
+                            let ek = lo.exc_kind.unwrap_or(Kind::Num);
+                            let ty = match ek {
+                                Kind::Num | Kind::Bool => LTy::F64,
+                                _ => LTy::Ptr,
+                            };
+                            let lv = lo.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed_val);
+                            let zf = lo.const_f(0.0);
+                            lo.emit(LInst::new(
+                                op::STORE_GLOBAL,
+                                LTy::F64,
+                                u32::MAX,
+                                zf,
+                                0,
+                                0,
+                                0,
+                                packed_flag,
+                            ));
+                            while lo.stack.len() > height {
+                                lo.stack.pop();
+                                lo.kinds.pop();
+                            }
+                            lo.push_k(lv, ek);
+                            lo.snapshot(catch_block)?;
+                            lo.blocks[disp_b].term = LTerm::Branch {
+                                block: catch_block,
+                                args: vec![],
+                            };
+                        } else if f.name == "main" {
+                            let z = lo.const_i(0);
+                            let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
+                            let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
+                                lo.const_i(0)
+                            } else {
+                                lo.const_f(0.0)
+                            };
+                            lo.blocks[disp_b].term = LTerm::Return(Some(dummy));
+                        } else {
+                            let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
+                                lo.const_i(0)
+                            } else {
+                                lo.const_f(0.0)
+                            };
+                            lo.blocks[disp_b].term = LTerm::Return(Some(dummy));
+                        }
+                        lo.stack = saved_stack;
+                        lo.kinds = saved_kinds;
+                        lo.cur_block = cont_b;
+                    }
                 }
                 ByteInst::StrCall { method, argc } => {
                     let mut argvk = Vec::new();
@@ -3445,15 +3561,8 @@ fn lower_fn_full(
                     }
                 }
                 ByteInst::SetupTry { catch_pc } => {
-                    // Within-fn try/catch slice (Batch FF): leaf fns
-                    // only — a call inside the try could throw across
-                    // frames, which the compiled model cannot unwind.
-                    if lo.has_call {
-                        return Err(format!(
-                            "D1 v0: try block containing calls unsupported in {} (cross-frame throw)",
-                            f.name
-                        ));
-                    }
+                    // Within-fn try/catch (Batch FF); calls inside the
+                    // try are flag-checked at their sites (Batch FJ).
                     let catch_block = *block_of
                         .get(&(*catch_pc as usize))
                         .ok_or("D1 bad catch target")?
@@ -3474,23 +3583,106 @@ fn lower_fn_full(
                     let _ = lo.handlers.pop();
                 }
                 ByteInst::Throw => {
+                    // Cross-frame throws (Batch FJ): the value+flag go
+                    // to the reserved exception cell (packed global
+                    // slots 0xFFFE/0xFFFF); callers check the flag after
+                    // every call and dispatch or propagate. Local
+                    // handlers load back from the cell.
                     let (v, k) = lo.pop_k()?;
-                    let Some((catch_block, height)) = lo.handlers.pop() else {
-                        return Err(format!(
-                            "D1 v0: throw outside try unsupported in {}",
-                            f.name
+                    lo.throw_kinds.push(k);
+                    let packed_val = (lo.globals_id << 16) | 0xFFFE;
+                    let packed_flag = (lo.globals_id << 16) | 0xFFFF;
+                    let vty = match k {
+                        Kind::Num | Kind::Bool => LTy::F64,
+                        _ => LTy::Ptr,
+                    };
+                    let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
+                        lo.const_i(0)
+                    } else {
+                        lo.const_f(0.0)
+                    };
+                    if lo.probe_obj {
+                        // Probe: keep sim heights consistent for the
+                        // catch phi (dummy of the thrown kind), record
+                        // the handler snapshot, branch like strict.
+                        if let Some((catch_block, height)) = lo.handlers.last().copied() {
+                            let dv = match k {
+                                Kind::Str | Kind::IdxStr => lo.const_str(""),
+                                Kind::Obj { .. } | Kind::Arr { .. } => lo.const_i(0),
+                                _ => lo.const_f(0.0),
+                            };
+                            let dk = if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                                Kind::Num
+                            } else {
+                                k
+                            };
+                            while lo.stack.len() > height {
+                                lo.stack.pop();
+                                lo.kinds.pop();
+                            }
+                            lo.push_k(dv, dk);
+                            lo.snapshot(catch_block)?;
+                            lo.blocks[lo.cur_block].term = LTerm::Branch {
+                                block: catch_block,
+                                args: vec![],
+                            };
+                        } else {
+                            lo.blocks[lo.cur_block].term = LTerm::Return(Some(dummy));
+                        }
+                    } else {
+                        lo.emit(LInst::new(
+                            op::STORE_GLOBAL,
+                            vty,
+                            u32::MAX,
+                            v,
+                            0,
+                            0,
+                            0,
+                            packed_val,
                         ));
-                    };
-                    while lo.stack.len() > height {
-                        lo.stack.pop();
-                        lo.kinds.pop();
+                        let one = lo.const_f(1.0);
+                        lo.emit(LInst::new(
+                            op::STORE_GLOBAL,
+                            LTy::F64,
+                            u32::MAX,
+                            one,
+                            0,
+                            0,
+                            0,
+                            packed_flag,
+                        ));
+                        if let Some((catch_block, height)) = lo.handlers.pop() {
+                            let lv = lo.fresh(op::LOAD_GLOBAL, vty, 0, 0, 0, 0, packed_val);
+                            let zero_f = lo.const_f(0.0);
+                            lo.emit(LInst::new(
+                                op::STORE_GLOBAL,
+                                LTy::F64,
+                                u32::MAX,
+                                zero_f,
+                                0,
+                                0,
+                                0,
+                                packed_flag,
+                            ));
+                            while lo.stack.len() > height {
+                                lo.stack.pop();
+                                lo.kinds.pop();
+                            }
+                            lo.push_k(lv, k);
+                            lo.snapshot(catch_block)?;
+                            lo.blocks[lo.cur_block].term = LTerm::Branch {
+                                block: catch_block,
+                                args: vec![],
+                            };
+                        } else if f.name == "main" {
+                            // Uncaught in main: GUARD trap (fatal).
+                            let z = lo.const_i(0);
+                            let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
+                            lo.blocks[lo.cur_block].term = LTerm::Return(Some(dummy));
+                        } else {
+                            lo.blocks[lo.cur_block].term = LTerm::Return(Some(dummy));
+                        }
                     }
-                    lo.push_k(v, k);
-                    lo.snapshot(catch_block)?;
-                    lo.blocks[lo.cur_block].term = LTerm::Branch {
-                        block: catch_block,
-                        args: vec![],
-                    };
                     // Split: fallthrough insts after Throw (EndTry,
                     // Jump) continue in a fresh block — the range loop
                     // keeps simulating, and their terminator must not
@@ -3643,6 +3835,7 @@ fn lower_fn_full(
     let probe_used = lo.probe_used;
     let return_kinds = std::mem::take(&mut lo.return_kinds);
     let global_store_kinds = std::mem::take(&mut lo.global_store_kinds);
+    let throw_kinds = std::mem::take(&mut lo.throw_kinds);
     Ok((
         LirFunction {
             name: f.name.clone(),
@@ -3671,6 +3864,7 @@ fn lower_fn_full(
         return_kinds,
         probe_used,
         global_store_kinds,
+        throw_kinds,
     ))
 }
 
@@ -7018,6 +7212,28 @@ mod tests {
     }
 
     #[test]
+    fn d1_obj_and_array_globals() {
+        // Obj-typed and array globals through helpers (Batch FJ).
+        let src =
+            "let o = {x: 41};\nfunction f() { console.log(o.x); o.x = 42; console.log(o.x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["41", "42"]);
+        let src = "let a = [1, 2];\nfunction bump() { a[0] = 9; }\nfunction f() { bump(); console.log(a[0]); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["9"]);
+    }
+
+    #[test]
     fn d1_globals_num_str_obj() {
         use tsn_cg::Backend as _;
         // Module globals (Batch FI): Num/Str inferred from stores,
@@ -7157,17 +7373,47 @@ mod tests {
         let mut vm2 = tsn_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         assert_eq!(vm2.output, d0.output);
-        let err_of = |src: &str| -> String {
+        let _err_of = |src: &str| -> String {
             let out = tsn_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        let e = err_of("function f() { throw 5; }\n");
-        assert!(e.contains("throw outside try"), "got: {e}");
-        let e = err_of(
+        // Bare throw in a non-main fn lowers (cell + propagate-return).
+        let out = tsn_syntax::parse_source("function f() { throw 5; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(
+            lower_dyn_to_lir(&dynm).is_ok(),
+            "bare throw lowers: {:?}",
+            lower_dyn_to_lir(&dynm).err()
+        );
+        // Calls inside try now lower too (flag-checked dispatch).
+        let out = tsn_syntax::parse_source(
             "function g() { return 1; }\nfunction f() { try { g(); } catch (e) { console.log(0); } return 0; }\n",
         );
-        assert!(e.contains("cross-frame"), "got: {e}");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(
+            lower_dyn_to_lir(&dynm).is_ok(),
+            "try-with-call lowers: {:?}",
+            lower_dyn_to_lir(&dynm).err()
+        );
+        // Cross-frame catch (Batch FJ): callee throws, caller catches.
+        let src = "function boom() { throw {code: 7}; }\nfunction f() { try { boom(); } catch (e) { console.log(e.code); } console.log(1); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["7", "1"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        // Uncaught throw reaching main traps (GUARD), never silent.
+        let out = tsn_syntax::parse_source("throw 5;\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("guard failed"), "got: {e}");
     }
 
     #[test]
