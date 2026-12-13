@@ -7360,6 +7360,41 @@ mod tests {
     }
 
     #[test]
+    fn d1_cross_frame_string_and_nested_rethrow() {
+        // String throw across frames (exc-kind seed Str) and a call
+        // in an inner catch rethrowing to the outer handler (Batch FJ).
+        let src = "function boom() { throw \"s\"; }\nfunction f() { try { boom(); } catch (e) { console.log(e); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["s"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let src = "function boom2() { throw {code: 3}; }\nfunction f() { try { try { throw {code: 7}; } catch (e) { boom2(); } } catch (e2) { console.log(e2.code); } }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["3"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        // Two helpers aliasing one Obj global through the host store.
+        let src = "let o = {x: 1};\nfunction inc() { o.x = o.x + 1; }\nfunction show() { return o.x; }\nfunction f() { inc(); inc(); console.log(show()); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["3"]);
+    }
+
+    #[test]
     fn d1_within_fn_try_catch() {
         // Leaf-fn try/catch (Batch FF): thrown object caught and its
         // field read; calls inside try and bare throws Err.

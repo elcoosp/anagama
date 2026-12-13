@@ -3128,6 +3128,24 @@
       "value": "Cross-frame throws via reserved exception cell (packed globals 0xFFFE value / 0xFFFF flag): Throw stores+returns, every Call site flag-checks and dispatches to innermost handler or propagates; uncaught in main traps via GUARD. Verified vs D0 (7/1), uncaught numeric traps",
       "unit": "bool",
       "source": "test:d1_within_fn_try_catch (cross-frame section) (tsn-lower-dyn); CLI probes xf1/xf2"
+    },
+    {
+      "name": "d1_cross_frame_string_throw",
+      "value": "String throw across frames caught+printed (exc-kind seed Str dispatch load)",
+      "unit": "bool",
+      "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_nested_rethrow_via_call",
+      "value": "Call inside inner catch throwing to outer handler works (call-check dispatch with restored handler stack): prints 3",
+      "unit": "bool",
+      "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_obj_global_aliasing",
+      "value": "Two helpers mutating/reading one Obj global through the host store alias correctly (3)",
+      "unit": "bool",
+      "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
     }
   ],
   "perf": {
