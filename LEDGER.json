@@ -3291,6 +3291,18 @@
       "value": "encodeURIComponent/decodeURIComponent/encodeURI/decodeURI/String builtin globals; String.split/charCodeAt; replace(regex,string|callback) and Array.map(callback) via shared call_fn_value; surrogate regex escapes degrade to U+FFFD",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus); CLI probes eu/eh/ti vs Node"
+    },
+    {
+      "name": "node_url_builtin_shim",
+      "value": "require('url') resolves to a builtin shim (legacy parse subset + Url constructor sentinel) in D0; parseurl pristine lib now runs with Node-identical probe output; all 9 corpus libs pinned-run",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus); CLI require-vendor parseurl probe vs Node"
+    },
+    {
+      "name": "loaded_module_static_calls",
+      "value": "Static Call/CallSpread in required modules resolve through the extra-fn table (tmpl_by_idx + direct exec) instead of host-module name lookup; call_dyn also searches extra fns by name",
+      "unit": "bool",
+      "source": "CLI require parseurl probe (fastparse static call path)"
     }
   ],
   "perf": {

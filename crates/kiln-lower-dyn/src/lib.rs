@@ -3935,6 +3935,142 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Dispatch a sentinel builtin call, with VM-aware cases
+    /// (url.parse needs the shape table; Batch FY).
+    fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        if code == 0xFFFF_FF50 {
+            let input = match argv.first() {
+                Some(Value::Str(s)) => s.clone(),
+                Some(other) => other.to_display(),
+                None => String::new(),
+            };
+            return Ok(self.url_parse(&input));
+        }
+        Ok(Self::builtin_call(code, argv)?)
+    }
+
+    /// Node `url` builtin module shim (Batch FY): { parse, Url }.
+    fn builtin_url(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF12) {
+            return v.clone();
+        }
+        let url_fn = Self::sentinel_fn(0xFFFF_FF51);
+        self.closure_cache0.insert(0xFFFF_FF51, url_fn.clone());
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "parse", Self::sentinel_fn(0xFFFF_FF50));
+        let _ = self.dyn_field_set(&m, "Url", url_fn);
+        self.closure_cache0.insert(0xFFFF_FF12, m.clone());
+        m
+    }
+
+    /// Legacy url.parse subset (Batch FY): scheme/slashes/auth/
+    /// host/port/hostname/hash/search/query/pathname/path/href.
+    fn url_parse(&mut self, input: &str) -> Value {
+        let mut rest = input.to_string();
+        let mut hash: Option<String> = None;
+        if let Some(i) = rest.find('#') {
+            hash = Some(rest[i..].to_string());
+            rest.truncate(i);
+        }
+        let mut protocol: Option<String> = None;
+        if let Some(i) = rest.find(':') {
+            let cand = &rest[..i];
+            let valid = !cand.is_empty()
+                && cand
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic())
+                    .unwrap_or(false)
+                && cand
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+            // A colon after a '/' is path, not scheme.
+            let slash = rest.find('/');
+            if valid && slash.map(|s| i < s).unwrap_or(true) {
+                protocol = Some(format!("{}:", cand.to_lowercase()));
+                rest = rest[i + 1..].to_string();
+            }
+        }
+        let mut slashes = false;
+        let mut auth: Option<String> = None;
+        let mut host: Option<String> = None;
+        let mut port: Option<String> = None;
+        let mut hostname: Option<String> = None;
+        if let Some(after) = rest.strip_prefix("//") {
+            slashes = true;
+            let end = after.find(['/', '?']).unwrap_or(after.len());
+            let authority = &after[..end];
+            let hostport = match authority.rfind('@') {
+                Some(at) => {
+                    auth = Some(authority[..at].to_string());
+                    &authority[at + 1..]
+                }
+                None => authority,
+            };
+            match hostport.rfind(':') {
+                Some(ci)
+                    if hostport[ci + 1..].chars().all(|c| c.is_ascii_digit())
+                        && !hostport[ci + 1..].is_empty() =>
+                {
+                    hostname = Some(hostport[..ci].to_string());
+                    port = Some(hostport[ci + 1..].to_string());
+                }
+                _ => hostname = Some(hostport.to_string()),
+            }
+            host = Some(hostport.to_string());
+            rest = after[end..].to_string();
+        }
+        let mut search: Option<String> = None;
+        let mut query: Option<String> = None;
+        let pathname_part = match rest.find('?') {
+            Some(q) => {
+                search = Some(rest[q..].to_string());
+                query = Some(rest[q + 1..].to_string());
+                rest[..q].to_string()
+            }
+            None => rest.clone(),
+        };
+        let pathname: Option<String> = if pathname_part.is_empty() {
+            if host.is_some() {
+                Some("/".to_string())
+            } else {
+                None
+            }
+        } else {
+            Some(pathname_part)
+        };
+        let path = match (&pathname, &search) {
+            (Some(p), Some(s)) => Some(format!("{p}{s}")),
+            (Some(p), None) => Some(p.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        };
+        let opt_str = |o: &Option<String>| -> Value {
+            match o {
+                Some(s) => Value::Str(s.clone()),
+                None => Value::Null,
+            }
+        };
+        let obj = self.empty_obj();
+        for (k, v) in [
+            ("protocol", opt_str(&protocol)),
+            ("slashes", Value::Bool(slashes)),
+            ("auth", opt_str(&auth)),
+            ("host", opt_str(&host)),
+            ("port", opt_str(&port)),
+            ("hostname", opt_str(&hostname)),
+            ("hash", opt_str(&hash)),
+            ("search", opt_str(&search)),
+            ("query", opt_str(&query)),
+            ("pathname", opt_str(&pathname)),
+            ("path", opt_str(&path)),
+            ("href", Value::Str(input.to_string())),
+        ] {
+            let _ = self.dyn_field_set(&obj, k, v);
+        }
+        obj
+    }
+
     /// Sentinel-func Fn value for builtin dispatch (Batch FR).
     fn sentinel_fn(code: u32) -> Value {
         Value::Fn(Rc::new(kiln_interp::ClosureVal {
@@ -4173,7 +4309,7 @@ impl<'m> DynVm<'m> {
             return Err("D0 callback is not a function".into());
         };
         if cl.func >= 0xFFFF_FF00 {
-            let r = Self::builtin_call(cl.func, argv)?;
+            let r = self.builtin_dispatch(cl.func, argv)?;
             return Ok(r);
         }
         let tmpl = self
@@ -4208,6 +4344,11 @@ impl<'m> DynVm<'m> {
     /// Known limit: static calls inside the loaded module
     /// resolve by name in the host module (name-based call_dyn).
     fn require_module(&mut self, spec: &str) -> Result<Value, DynFlow> {
+        // Node builtin modules (Batch FY): `url` shim only;
+        // other builtins resolve as files and Err explicitly.
+        if spec == "url" {
+            return Ok(self.builtin_url());
+        }
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
         let rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
         if rel {
@@ -4378,11 +4519,15 @@ impl<'m> DynVm<'m> {
         if self.depth > self.depth_limit {
             return Err("D0 call depth exceeded".into());
         }
-        let f = self
-            .module
-            .function(name)
-            .ok_or_else(|| format!("no function {name}"))?
-            .clone();
+        let f = match self.module.function(name) {
+            Some(f) => f.clone(),
+            None => self
+                .extra_fns
+                .iter()
+                .find(|f| f.name == name)
+                .cloned()
+                .ok_or_else(|| format!("no function {name}"))?,
+        };
         self.depth += 1;
         let r = self.exec(&f, args);
         self.depth -= 1;
@@ -5022,12 +5167,15 @@ impl<'m> DynVm<'m> {
                 ByteInst::CallSpread { func, counts } => {
                     let argv = expand_spread_counts(&mut stack, &counts)?;
                     let callee = self
-                        .module
-                        .functions
-                        .get(func as usize)
-                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?
-                        .clone();
-                    match self.call_dyn(&callee.name.clone(), &argv) {
+                        .tmpl_by_idx(func)
+                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?;
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let call_res = self.exec(&callee, &argv);
+                    self.depth -= 1;
+                    match call_res {
                         Ok(v) => stack.push(v),
                         Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
                         Err(e) => return Err(e),
@@ -5044,6 +5192,16 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 new on non-function value".into());
                     };
+                    // Batch FY: `new Url()` sentinel constructor.
+                    if cl.func == 0xFFFF_FF51 {
+                        let proto = self.ensure_proto(cl);
+                        let inst = self.empty_obj();
+                        if let Some(key) = Self::obj_key(&inst) {
+                            self.proto_links.insert(key, proto);
+                        }
+                        stack.push(inst);
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -5105,7 +5263,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = Self::builtin_call(cl.func, &argv)?;
+                        let r = self.builtin_dispatch(cl.func, &argv)?;
                         stack.push(r);
                         continue;
                     }
@@ -5148,7 +5306,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = Self::builtin_call(cl.func, &argv)?;
+                        let r = self.builtin_dispatch(cl.func, &argv)?;
                         stack.push(r);
                         continue;
                     }
@@ -5190,7 +5348,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = Self::builtin_call(cl.func, &argv)?;
+                        let r = self.builtin_dispatch(cl.func, &argv)?;
                         stack.push(r);
                         continue;
                     }
@@ -5230,7 +5388,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = Self::builtin_call(cl.func, &argv)?;
+                        let r = self.builtin_dispatch(cl.func, &argv)?;
                         stack.push(r);
                         continue;
                     }
@@ -5266,12 +5424,15 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let callee = self
-                        .module
-                        .functions
-                        .get(func as usize)
-                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?
-                        .clone();
-                    match self.call_dyn(&callee.name.clone(), &argv) {
+                        .tmpl_by_idx(func)
+                        .ok_or_else(|| format!("D0 call func index {func} out of range"))?;
+                    if self.depth > self.depth_limit {
+                        return Err("D0 call depth exceeded".into());
+                    }
+                    self.depth += 1;
+                    let call_res = self.exec(&callee, &argv);
+                    self.depth -= 1;
+                    match call_res {
                         Ok(v) => stack.push(v),
                         Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
                         Err(e) => return Err(e),

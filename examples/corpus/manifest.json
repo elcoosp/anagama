@@ -100,15 +100,17 @@
       "entry_bytes": 2809,
       "entry_sha256": "811223d4a19492ccc642384dc84f0af4ad935557dfe8f63750d7ffd673e40f17",
       "node_ext": "cjs",
-      "probe_suffix": "\nconsole.log(typeof module.exports);\n",
+      "probe_suffix": "\nconsole.log(module.exports({url: \"/foo?bar=1\"}).pathname);\nconsole.log(module.exports({url: \"/foo?bar=1\"}).query);\nconsole.log(module.exports({url: \"http://example.com:8080/a/b?x=1#h\"}).hostname);\nconsole.log(module.exports({url: \"http://example.com:8080/a/b?x=1#h\"}).port);\nconsole.log(module.exports({url: \"http://example.com:8080/a/b?x=1#h\"}).hash);\n",
       "expected_node_output": [
-        "function"
+        "/foo",
+        "bar=1",
+        "example.com",
+        "8080",
+        "#h"
       ],
-      "expected_kiln": "err",
-      "expected_err_substrings": [
-        "Cannot find module 'url'"
-      ],
-      "losses": "Node builtin modules (url) unsupported in require resolution \u2014 published loss."
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch FY (url builtin shim: legacy parse subset + Url ctor). Other node builtins still unresolved."
     },
     {
       "name": "encodeurl",
