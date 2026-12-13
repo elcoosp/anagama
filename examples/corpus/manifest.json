@@ -311,11 +311,9 @@
       "expected_node_output": [
         "\"5-qvTGHdzF6KLavt4PO0gs2a6pQ00\""
       ],
-      "expected_kiln": "err",
-      "expected_err_substrings": [
-        "Cannot find module 'crypto'"
-      ],
-      "losses": "crypto builtin (createHash) is Phase B per docs/node-builtins-stream-buffer.md; fs.Stats also required at load."
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch GJ (crypto createHash sha1 + fs.Stats shim + Number.toString radix)."
     }
   ]
 }

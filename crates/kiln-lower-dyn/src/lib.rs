@@ -2638,6 +2638,8 @@ pub struct DynVm<'m> {
     /// Exports cell index of the currently executing template's
     /// home module (Batch GE), saved/restored per call.
     active_exports: Option<usize>,
+    /// crypto Hash states (Batch GJ): instance key -> (algo, buffered bytes).
+    hash_states: std::collections::HashMap<usize, (String, Vec<u8>)>,
     /// Requiring-module directory stack (Batch GE): relative
     /// require() resolves against the innermost loaded module.
     dir_stack: Vec<std::path::PathBuf>,
@@ -2995,6 +2997,275 @@ fn buffer_from_arg(arg: Option<&Value>) -> Result<Vec<u8>, String> {
         },
         None => Err("TypeError: Buffer.from argument required".into()),
     }
+}
+
+/// MD5 (Batch GJ): standard construction; K from sin table.
+fn md5_hash(data: &[u8]) -> Vec<u8> {
+    const S: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
+    let mut k = [0u32; 64];
+    for (i, kv) in k.iter_mut().enumerate() {
+        *kv = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
+    }
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i / 16][i % 4]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = Vec::new();
+    for v in [a0, b0, c0, d0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// SHA-1 (Batch GJ).
+fn sha1_hash(data: &[u8]) -> Vec<u8> {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let mut wi = 16;
+        while wi < 80 {
+            w[wi] = (w[wi - 3] ^ w[wi - 8] ^ w[wi - 14] ^ w[wi - 16]).rotate_left(1);
+            wi += 1;
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        let mut i = 0usize;
+        while i < 80 {
+            let (f, k) = match i / 20 {
+                0 => ((b & c) | (!b & d), 0x5A827999u32),
+                1 => (b ^ c ^ d, 0x6ED9EBA1),
+                2 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+            i += 1;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = Vec::new();
+    for v in h {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+/// SHA-256 (Batch GJ).
+fn sha256_hash(data: &[u8]) -> Vec<u8> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = Vec::new();
+    for v in h {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn hash_bytes(algo: &str, data: &[u8]) -> Vec<u8> {
+    match algo {
+        "md5" => md5_hash(data),
+        "sha1" => sha1_hash(data),
+        "sha256" => sha256_hash(data),
+        _ => Vec::new(),
+    }
+}
+
+/// Number.prototype.toString(radix) subset (Batch GJ).
+fn num_to_string_radix(n: f64, radix: u32) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        };
+    }
+    if radix == 10 {
+        if n == n.trunc() && n.abs() < 1e21 {
+            return format!("{}", n as i64);
+        }
+        return format!("{n}");
+    }
+    if !(2..=36).contains(&radix) {
+        return "NaN".to_string();
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let neg = n < 0.0;
+    let v = n.abs();
+    let mut ip = v.trunc() as u64;
+    let mut frac = v - ip as f64;
+    let mut int_digits: Vec<u8> = Vec::new();
+    if ip == 0 {
+        int_digits.push(b'0');
+    }
+    while ip > 0 {
+        int_digits.push(digits[(ip % radix as u64) as usize]);
+        ip /= radix as u64;
+    }
+    int_digits.reverse();
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&int_digits).unwrap_or("0"));
+    if frac > 0.0 {
+        out.push('.');
+        for _ in 0..16 {
+            frac *= radix as f64;
+            let d = frac.trunc() as usize;
+            if d >= radix as usize {
+                break;
+            }
+            out.push(digits[d] as char);
+            frac -= d as f64;
+            if frac == 0.0 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn arg_display(argv: &[Value]) -> String {
@@ -3676,6 +3947,7 @@ impl<'m> DynVm<'m> {
             require_cache: std::collections::HashMap::new(),
             emitter_listeners: std::collections::HashMap::new(),
             dir_stack: Vec::new(),
+            hash_states: std::collections::HashMap::new(),
         };
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
@@ -4285,6 +4557,90 @@ impl<'m> DynVm<'m> {
                 };
                 return Ok(Value::Str(joined));
             }
+            0xFFFF_FFB0 => {
+                // crypto.createHash(algo)
+                let algo = match argv.first() {
+                    Some(Value::Str(s)) => s.to_lowercase(),
+                    _ => return Err("TypeError: algorithm must be a string".into()),
+                };
+                if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
+                    return Err(format!("Error: Unknown algorithm: {algo}").into());
+                }
+                let proto = self.hash_proto();
+                let inst = self.empty_obj();
+                if let Some(k) = Self::obj_key(&inst) {
+                    self.proto_links.insert(k, proto);
+                    self.hash_states.insert(k, (algo, Vec::new()));
+                }
+                return Ok(inst);
+            }
+            0xFFFF_FFB1 => {
+                // hash.update(data[, enc]) — recv-prefixed argv.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(key) = Self::obj_key(&recv) else {
+                    return Err("TypeError: update on non-hash".into());
+                };
+                let bytes = match argv.get(1) {
+                    Some(Value::Str(s)) => {
+                        let enc = argv
+                            .get(2)
+                            .map(|v| v.to_display())
+                            .unwrap_or_else(|| "utf8".to_string());
+                        encode_bytes(s, &enc)?
+                    }
+                    Some(Value::Arr(_)) => Self::buffer_bytes(argv.get(1).unwrap())
+                        .ok_or("TypeError: update data must be string or Buffer")?,
+                    _ => Vec::new(),
+                };
+                match self.hash_states.get_mut(&key) {
+                    Some((_, buf)) => buf.extend(bytes),
+                    None => return Err("TypeError: update on non-hash".into()),
+                }
+                return Ok(recv);
+            }
+            0xFFFF_FFB2 => {
+                // hash.digest([enc]) — buffered: repeatable.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(key) = Self::obj_key(&recv) else {
+                    return Err("TypeError: digest on non-hash".into());
+                };
+                let (algo, buf) = match self.hash_states.get(&key) {
+                    Some((a, b)) => (a.clone(), b.clone()),
+                    None => return Err("TypeError: digest on non-hash".into()),
+                };
+                let digest = hash_bytes(&algo, &buf);
+                return match argv.get(1) {
+                    None => Ok(self.make_buffer(&digest)),
+                    Some(Value::Str(enc)) => Ok(Value::Str(decode_bytes(&digest, enc)?)),
+                    Some(_) => Err("TypeError: digest encoding must be string".into()),
+                };
+            }
+            0xFFFF_FFC1 => {
+                // fs.readFileSync(path) — Buffer of host text.
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err("TypeError: path must be a string".into()),
+                };
+                let host = self
+                    .host
+                    .as_mut()
+                    .ok_or_else(|| DynFlow::Error("fs unavailable (no host bound)".into()))?;
+                let text = host.read_file(&path)?;
+                let bytes = text.into_bytes();
+                return Ok(self.make_buffer(&bytes));
+            }
+            0xFFFF_FFC2 => {
+                // fs.existsSync(path)
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Ok(Value::Bool(false)),
+                };
+                let ok = match self.host.as_mut() {
+                    Some(h) => h.read_file(&path).is_ok(),
+                    None => false,
+                };
+                return Ok(Value::Bool(ok));
+            }
             0xFFFF_FF80..=0xFFFF_FF82 => {
                 // Object.keys/values/entries (Batch GB).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
@@ -4547,6 +4903,24 @@ impl<'m> DynVm<'m> {
                     .unwrap_or_default();
                 let b = argv.get(1).and_then(Self::buffer_bytes).unwrap_or_default();
                 return Ok(Value::Bool(a == b));
+            }
+            0xFFFF_FFC5 => {
+                // Number/String/Boolean.prototype.toString (Batch GJ).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let radix = argv.get(1).map(to_number_js).unwrap_or(10.0) as u32;
+                let s = match &recv {
+                    Value::Str(s) => s.clone(),
+                    Value::Bool(b) => {
+                        if *b {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    }
+                    Value::Num(n) => num_to_string_radix(*n, radix),
+                    _ => return Err("TypeError: toString on unsupported receiver".into()),
+                };
+                return Ok(Value::Str(s));
             }
             0xFFFF_FF59 => {
                 // path.parse subset (Batch GA).
@@ -5074,6 +5448,45 @@ impl<'m> DynVm<'m> {
         obj
     }
 
+    /// Node `crypto` builtin subset (Batch GJ): createHash only.
+    fn builtin_crypto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF18) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "createHash", Self::sentinel_fn(0xFFFF_FFB0));
+        self.closure_cache0.insert(0xFFFF_FF18, m.clone());
+        m
+    }
+
+    /// Hash instance prototype (update/digest sentinels).
+    fn hash_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFB3) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "update", Self::sentinel_fn(0xFFFF_FFB1));
+        let _ = self.dyn_field_set(&m, "digest", Self::sentinel_fn(0xFFFF_FFB2));
+        self.closure_cache0.insert(0xFFFF_FFB3, m.clone());
+        m
+    }
+
+    /// Node `fs` builtin subset (Batch GJ): Stats ctor +
+    /// readFileSync/existsSync via host; rest explicit misses.
+    fn builtin_fs(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF19) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let stats = Self::sentinel_fn(0xFFFF_FFC0);
+        self.closure_cache0.insert(0xFFFF_FFC0, stats.clone());
+        let _ = self.dyn_field_set(&m, "Stats", stats);
+        let _ = self.dyn_field_set(&m, "readFileSync", Self::sentinel_fn(0xFFFF_FFC1));
+        let _ = self.dyn_field_set(&m, "existsSync", Self::sentinel_fn(0xFFFF_FFC2));
+        self.closure_cache0.insert(0xFFFF_FF19, m.clone());
+        m
+    }
+
     /// Node `url` builtin module shim (Batch FY): { parse, Url }.
     fn builtin_url(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF12) {
@@ -5352,6 +5765,25 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF56 => Value::Bool(path_arg(argv, 0)?.starts_with('/')),
             0xFFFF_FF58 => Value::Str(posix_normalize(&path_arg(argv, 0)?)),
+            0xFFFF_FFC3 => {
+                let tag = match argv.first() {
+                    Some(Value::Obj { .. }) => "[object Object]",
+                    Some(Value::Arr(a)) => {
+                        if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
+                            "[object Uint8Array]"
+                        } else {
+                            "[object Array]"
+                        }
+                    }
+                    Some(Value::Fn(_)) => "[object Function]",
+                    Some(Value::Str(_)) => "[object String]",
+                    Some(Value::Num(_)) => "[object Number]",
+                    Some(Value::Bool(_)) => "[object Boolean]",
+                    Some(Value::Null) => "[object Null]",
+                    _ => "[object Undefined]",
+                };
+                Value::Str(tag.to_string())
+            }
             0xFFFF_FF97 => {
                 // util.format subset (Batch GI): %s %d %j %% only.
                 let fmt_s = arg_display(argv);
@@ -5451,7 +5883,8 @@ impl<'m> DynVm<'m> {
         });
         let v = Value::Fn(cl.clone());
         // Route through ensure_proto so its .prototype is the anchor.
-        let _ = self.ensure_proto(&cl);
+        let anchor = self.ensure_proto(&cl);
+        let _ = self.dyn_field_set(&anchor, "toString", Self::sentinel_fn(0xFFFF_FFC3));
         self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
@@ -5621,6 +6054,8 @@ impl<'m> DynVm<'m> {
             "util" => return Ok(self.builtin_util()),
             "events" => return Ok(self.builtin_events()),
             "buffer" => return Ok(self.builtin_buffer_module()),
+            "crypto" => return Ok(self.builtin_crypto()),
+            "fs" => return Ok(self.builtin_fs()),
             _ => {}
         }
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -6597,6 +7032,15 @@ impl<'m> DynVm<'m> {
                         stack.push(b);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FFC0 {
+                        let proto = self.ensure_proto(cl);
+                        let inst = self.empty_obj();
+                        if let Some(k) = Self::obj_key(&inst) {
+                            self.proto_links.insert(k, proto);
+                        }
+                        stack.push(inst);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF61 {
                         let inst = self.new_emitter();
                         stack.push(inst);
@@ -6676,6 +7120,9 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                            || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFC3
+                            || cl.func == 0xFFFF_FFC5
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -6729,6 +7176,9 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                            || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFC3
+                            || cl.func == 0xFFFF_FFC5
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -7411,6 +7861,10 @@ impl<'m> DynVm<'m> {
                             )
                             .into());
                         }
+                        if name == "toString" {
+                            stack.push(Self::sentinel_fn(0xFFFF_FFC5));
+                            continue;
+                        }
                         let v = if let Value::Arr(a) = &obj {
                             match a.borrow().prop(&name) {
                                 Some(v) => v,
@@ -7420,6 +7874,10 @@ impl<'m> DynVm<'m> {
                             Value::Void
                         };
                         stack.push(v);
+                        continue;
+                    }
+                    if name == "toString" && matches!(obj, Value::Num(_) | Value::Bool(_)) {
+                        stack.push(Self::sentinel_fn(0xFFFF_FFC5));
                         continue;
                     }
                     if let Value::Fn(cl) = &obj {

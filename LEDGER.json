@@ -3381,6 +3381,12 @@
       "value": "Buffer subset in D0 (Phase A per stream/buffer note): Arr-backed tagged buffers; alloc/from(utf8/hex/base64/latin1)/concat/byteLength/isBuffer/isEncoding; instance toString/slice/equals via prototype sentinel methods; Array.isArray(buffer)=false; require('buffer') namespace + global Buffer ident",
       "unit": "bool",
       "source": "CLI buf1 probe vs Node (13/13 lines identical)"
+    },
+    {
+      "name": "crypto_createhash_and_fs_stats",
+      "value": "crypto.createHash md5/sha1/sha256 (buffered digests, hex/base64/Buffer output) + fs Stats/readFileSync/existsSync shims + Object.prototype.toString sentinel + Number/String/Boolean toString with radix; etag flips to pinned-run (18/18 corpus libs run)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus); CLI hash1/etag probes vs Node"
     }
   ],
   "perf": {
