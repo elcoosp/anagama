@@ -3279,6 +3279,18 @@
       "value": "ESM named exports (export function, export const, export {} list) materialize as module.exports assignments in the converter; importers via require/import bind them; require frame default exports is {}",
       "unit": "bool",
       "source": "test:d0_esm_named_exports (kiln-lower-dyn); CLI imp2 probe vs Node (42/5/7)"
+    },
+    {
+      "name": "corpus_expansion_ii_run",
+      "value": "Corpus expanded to 9 pristine libs; encodeurl, escape-html, toidentifier all run in kiln D0 with Node-identical probe output (parseurl remains the sole pinned Err: node builtin url)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_uri_builtins_and_replace_map",
+      "value": "encodeURIComponent/decodeURIComponent/encodeURI/decodeURI/String builtin globals; String.split/charCodeAt; replace(regex,string|callback) and Array.map(callback) via shared call_fn_value; surrogate regex escapes degrade to U+FFFD",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus); CLI probes eu/eh/ti vs Node"
     }
   ],
   "perf": {

@@ -109,6 +109,54 @@
         "Cannot find module 'url'"
       ],
       "losses": "Node builtin modules (url) unsupported in require resolution \u2014 published loss."
+    },
+    {
+      "name": "encodeurl",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-TPJXq8JqFaVYm2CWmPvnP2Iyo4ZSM7/QKcSmuMLDObfpH5fi7RUGmd/rTDf+rut/saiDiQEeVTNgAmJEdAOx0w==",
+      "entry": "vendor/encodeurl/index.js",
+      "entry_bytes": 1586,
+      "entry_sha256": "1d0a4e941c1504dcd9bc6cfbb77f7b44d93e56a29cba6f2ccebd78d501a51c16",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"/foo bar?a=1&b=<x>\"));\n",
+      "expected_node_output": [
+        "/foo%20bar?a=1&b=%3Cx%3E"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Surrogate \\\\uD800-\\\\uDFFF regex escapes degrade to U+FFFD (Rust regex scalars only)."
+    },
+    {
+      "name": "escape-html",
+      "version": "1.0.3",
+      "integrity_sha512": "sha512-NiSupZ4OeuGwr68lGIeym/ksIZMJodUGOSCZ/FSnTxcrekbvqrgdUxlJOMpijaKZVjAJrWrGs/6Jy8OMuyj9ow==",
+      "entry": "vendor/escape-html/index.js",
+      "entry_bytes": 1362,
+      "entry_sha256": "42a7f91883d0c5ce9292dda4e017e1f8664d34b09276d89fb6f3859c29d1ca9b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('<a href=\"x\">&'));\n",
+      "expected_node_output": [
+        "&lt;a href=&quot;x&quot;&gt;&amp;"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "charCodeAt indexes Rust chars (scalar index; BMP-identical)."
+    },
+    {
+      "name": "toidentifier",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-o5sSPKEkg/DIQNmH43V0/uerLrpzVedkUh8tGNvaeXpfpuwjKenlSox/2O/BTlZUtEe+JG7s5YhEz608PlAHRA==",
+      "entry": "vendor/toidentifier/index.js",
+      "entry_bytes": 504,
+      "entry_sha256": "f9f26b0e90e2569b61d02ef2a92718624b8854592b1ede7f2c8879a69cfdba05",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"my cool-name_2!\"));\n",
+      "expected_node_output": [
+        "MyCoolname_2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "String.split string-separator only (regex separator Errs)."
     }
   ]
 }

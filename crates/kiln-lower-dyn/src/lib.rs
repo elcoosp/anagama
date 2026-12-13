@@ -567,6 +567,11 @@ impl Lower {
                     || n == "isNaN"
                     || n == "parseFloat"
                     || n == "parseInt"
+                    || n == "encodeURIComponent"
+                    || n == "decodeURIComponent"
+                    || n == "encodeURI"
+                    || n == "decodeURI"
+                    || n == "String"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -579,6 +584,11 @@ impl Lower {
                             "isFinite" => 3,
                             "parseFloat" => 5,
                             "parseInt" => 6,
+                            "encodeURIComponent" => 7,
+                            "decodeURIComponent" => 8,
+                            "encodeURI" => 9,
+                            "decodeURI" => 10,
+                            "String" => 11,
                             _ => 4,
                         },
                     });
@@ -1037,7 +1047,7 @@ impl Lower {
                     }
                     if matches!(
                         m.as_str(),
-                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat"
+                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat" | "map"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -1071,6 +1081,8 @@ impl Lower {
                             | "substring"
                             | "replace"
                             | "match"
+                            | "split"
+                            | "charCodeAt"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -1285,7 +1297,17 @@ impl Lower {
                     // global variables holding functions.
                     if matches!(
                         name.as_str(),
-                        "Number" | "Array" | "isFinite" | "isNaN" | "parseFloat" | "parseInt"
+                        "Number"
+                            | "Array"
+                            | "isFinite"
+                            | "isNaN"
+                            | "parseFloat"
+                            | "parseInt"
+                            | "encodeURIComponent"
+                            | "decodeURIComponent"
+                            | "encodeURI"
+                            | "decodeURI"
+                            | "String"
                     ) || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
@@ -2729,6 +2751,73 @@ fn parse_int_js(v: &Value, radix_f: f64) -> f64 {
     if neg { -val } else { val }
 }
 
+fn arg_display(argv: &[Value]) -> String {
+    match argv.first() {
+        None | Some(Value::Void) => String::new(),
+        Some(v) => v.to_display(),
+    }
+}
+
+/// encodeURI/encodeURIComponent subset (Batch FX): percent-encode
+/// UTF-8 bytes outside the unescaped set (component: URI-component
+/// set; otherwise the encodeURI reserved set is also kept).
+fn encode_uri_js(s: &str, component: bool) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+            || (!component
+                && matches!(
+                    b,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+                ));
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// decodeURI/decodeURIComponent subset (Batch FX): decode %XX
+/// byte sequences as UTF-8; decodeURI preserves escapes for
+/// reserved characters. Malformed input is a URIError Err.
+fn decode_uri_js(s: &str, component: bool) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("URIError: URI malformed".into());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "URIError: URI malformed".to_string())?;
+            let byte =
+                u8::from_str_radix(hex, 16).map_err(|_| "URIError: URI malformed".to_string())?;
+            let reserved = byte.is_ascii()
+                && matches!(
+                    byte as char,
+                    ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#'
+                );
+            if !component && reserved {
+                out.extend_from_slice(&bytes[i..i + 3]);
+            } else {
+                out.push(byte);
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "URIError: URI malformed".to_string())
+}
+
 fn to_number_js(v: &Value) -> f64 {
     match v {
         Value::Num(n) => *n,
@@ -2994,6 +3083,43 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 std::mem::swap(&mut a, &mut b);
             }
             Value::Str(chars[a..b].iter().collect())
+        }
+        "split" => {
+            // Batch FX: string-separator split (regex separator
+            // is an explicit Err via the regex_of check below in
+            // replace/search style: here regex sep Errs).
+            let sep = match args.first() {
+                None => {
+                    return Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                        vec![Value::Str(s.to_string())],
+                    )))));
+                }
+                Some(Value::Str(x)) => x.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "D0 string split separator must be string, got {}",
+                        other.kind_name()
+                    ));
+                }
+            };
+            if sep.is_empty() {
+                let elems: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
+                return Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                    elems,
+                )))));
+            }
+            let parts: Vec<Value> = s.split(&sep).map(|p| Value::Str(p.to_string())).collect();
+            Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(parts))))
+        }
+        "charCodeAt" => {
+            let idx = match args.first() {
+                Some(v) => to_number_js(v) as usize,
+                None => 0,
+            };
+            match s.chars().nth(idx) {
+                Some(c) => Value::Num(c as u32 as f64),
+                None => Value::Num(f64::NAN),
+            }
         }
         "replace" => {
             arity(2..=2)?;
@@ -3707,6 +3833,36 @@ impl<'m> DynVm<'m> {
             pat.push_str("(?s)");
         }
         pat.push_str(pattern);
+        // JS \\uD800-\\uDFFF escapes (UTF-16 code units) have no
+        // Rust-regex scalar equivalent; degrade to U+FFFD
+        // (documented subset — lone surrogates are unrepresentable
+        // in our Rust-string values anyway).
+        {
+            let bytes: Vec<char> = pat.chars().collect();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if i + 5 < bytes.len()
+                    && bytes[i] == '\\'
+                    && bytes[i + 1] == 'u'
+                    && bytes[i + 2].is_ascii_hexdigit()
+                    && bytes[i + 3].is_ascii_hexdigit()
+                    && bytes[i + 4].is_ascii_hexdigit()
+                    && bytes[i + 5].is_ascii_hexdigit()
+                {
+                    let hex: String = bytes[i + 2..i + 6].iter().collect();
+                    let v = u32::from_str_radix(&hex, 16).unwrap_or(0);
+                    if (0xD800..=0xDFFF).contains(&v) {
+                        out.push_str("\\u{FFFD}");
+                        i += 6;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            pat = out;
+        }
         regex::Regex::new(&pat).map_err(|e| format!("SyntaxError: invalid regex: {e}"))
     }
 
@@ -3886,6 +4042,11 @@ impl<'m> DynVm<'m> {
                 0.0
             }),
             0xFFFF_FF30 => Value::Bool(matches!(argv.first(), Some(Value::Arr(_)))),
+            0xFFFF_FF44 => Value::Str(encode_uri_js(&arg_display(argv), true)),
+            0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
+            0xFFFF_FF46 => Value::Str(encode_uri_js(&arg_display(argv), false)),
+            0xFFFF_FF47 => Value::Str(decode_uri_js(&arg_display(argv), false)?),
+            0xFFFF_FF48 => Value::Str(arg_display(argv)),
             0xFFFF_FF42 => Value::Num(parse_float_js(
                 &argv.first().cloned().unwrap_or(Value::Void),
             )),
@@ -4003,6 +4164,41 @@ impl<'m> DynVm<'m> {
             cur = next;
         }
         Ok(false)
+    }
+
+    /// Call a function value (sentinel or closure) — shared by
+    /// callback intercepts (replace/map, Batch FX).
+    fn call_fn_value(&mut self, fv: &Value, argv: &[Value]) -> Result<Value, DynFlow> {
+        let Value::Fn(cl) = fv else {
+            return Err("D0 callback is not a function".into());
+        };
+        if cl.func >= 0xFFFF_FF00 {
+            let r = Self::builtin_call(cl.func, argv)?;
+            return Ok(r);
+        }
+        let tmpl = self
+            .tmpl_by_idx(cl.func)
+            .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?;
+        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
+            locals2[i] = a.clone();
+        }
+        for (k, c) in cl.captures.borrow().iter().enumerate() {
+            if tmpl.params.len() + k < locals2.len() {
+                locals2[tmpl.params.len() + k] = c.clone();
+            }
+        }
+        if self.depth > self.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&tmpl, locals2, argv);
+        self.depth -= 1;
+        match r {
+            Ok(v) => Ok(v),
+            Err(DynFlow::Throw(v)) => Err(DynFlow::Throw(v)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Load + execute a required module (Batch FR): resolves
@@ -4682,6 +4878,11 @@ impl<'m> DynVm<'m> {
                         4 => Self::sentinel_fn(0xFFFF_FF41),
                         5 => Self::sentinel_fn(0xFFFF_FF42),
                         6 => Self::sentinel_fn(0xFFFF_FF43),
+                        7 => Self::sentinel_fn(0xFFFF_FF44),
+                        8 => Self::sentinel_fn(0xFFFF_FF45),
+                        9 => Self::sentinel_fn(0xFFFF_FF46),
+                        10 => Self::sentinel_fn(0xFFFF_FF47),
+                        11 => Self::sentinel_fn(0xFFFF_FF48),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -5241,6 +5442,61 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch FX: replace(regex, string|callback).
+                    if method == "replace"
+                        && matches!(&recv, Value::Str(_))
+                        && argv
+                            .first()
+                            .map(|a| Self::regex_of(a).is_some())
+                            .unwrap_or(false)
+                    {
+                        let Value::Str(s) = &recv else { unreachable!() };
+                        let s = s.clone();
+                        let (pattern, flags) = Self::regex_of(&argv[0]).unwrap();
+                        let global = flags.contains('g');
+                        let repl = argv.get(1).cloned().unwrap_or(Value::Void);
+                        let re = Self::compile_js_regex(&pattern, &flags)?;
+                        let result = if matches!(repl, Value::Fn(_)) {
+                            let mut out = String::new();
+                            let mut last = 0usize;
+                            let caps_list: Vec<regex::Captures> = if global {
+                                re.captures_iter(&s).collect()
+                            } else {
+                                re.captures(&s).into_iter().collect()
+                            };
+                            for caps in &caps_list {
+                                let m = caps.get(0).unwrap();
+                                out.push_str(&s[last..m.start()]);
+                                let mut cargs: Vec<Value> = Vec::new();
+                                for i in 0..caps.len() {
+                                    match caps.get(i) {
+                                        Some(g) => cargs.push(Value::Str(g.as_str().to_string())),
+                                        None => cargs.push(Value::Void),
+                                    }
+                                }
+                                cargs.push(Value::Num(m.start() as f64));
+                                cargs.push(Value::Str(s.clone()));
+                                let rv = self.call_fn_value(&repl, &cargs)?;
+                                out.push_str(&rv.to_display());
+                                last = m.end();
+                            }
+                            out.push_str(&s[last..]);
+                            out
+                        } else if let Value::Str(tmpl) = &repl {
+                            let rust_tmpl = tmpl.replace("$&", "$0");
+                            if global {
+                                re.replace_all(&s, rust_tmpl.as_str()).to_string()
+                            } else {
+                                re.replace(&s, rust_tmpl.as_str()).to_string()
+                            }
+                        } else {
+                            return Err(
+                                "TypeError: replace replacement must be string or function".into(),
+                            );
+                        };
+                        stack.push(Value::Str(result));
+                        continue;
+                    }
                     match &recv {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
@@ -5263,6 +5519,61 @@ impl<'m> DynVm<'m> {
                 ByteInst::StrCallSpread { method, counts } => {
                     let argv = expand_spread_counts(&mut stack, &counts)?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch FX: replace(regex, string|callback).
+                    if method == "replace"
+                        && matches!(&recv, Value::Str(_))
+                        && argv
+                            .first()
+                            .map(|a| Self::regex_of(a).is_some())
+                            .unwrap_or(false)
+                    {
+                        let Value::Str(s) = &recv else { unreachable!() };
+                        let s = s.clone();
+                        let (pattern, flags) = Self::regex_of(&argv[0]).unwrap();
+                        let global = flags.contains('g');
+                        let repl = argv.get(1).cloned().unwrap_or(Value::Void);
+                        let re = Self::compile_js_regex(&pattern, &flags)?;
+                        let result = if matches!(repl, Value::Fn(_)) {
+                            let mut out = String::new();
+                            let mut last = 0usize;
+                            let caps_list: Vec<regex::Captures> = if global {
+                                re.captures_iter(&s).collect()
+                            } else {
+                                re.captures(&s).into_iter().collect()
+                            };
+                            for caps in &caps_list {
+                                let m = caps.get(0).unwrap();
+                                out.push_str(&s[last..m.start()]);
+                                let mut cargs: Vec<Value> = Vec::new();
+                                for i in 0..caps.len() {
+                                    match caps.get(i) {
+                                        Some(g) => cargs.push(Value::Str(g.as_str().to_string())),
+                                        None => cargs.push(Value::Void),
+                                    }
+                                }
+                                cargs.push(Value::Num(m.start() as f64));
+                                cargs.push(Value::Str(s.clone()));
+                                let rv = self.call_fn_value(&repl, &cargs)?;
+                                out.push_str(&rv.to_display());
+                                last = m.end();
+                            }
+                            out.push_str(&s[last..]);
+                            out
+                        } else if let Value::Str(tmpl) = &repl {
+                            let rust_tmpl = tmpl.replace("$&", "$0");
+                            if global {
+                                re.replace_all(&s, rust_tmpl.as_str()).to_string()
+                            } else {
+                                re.replace(&s, rust_tmpl.as_str()).to_string()
+                            }
+                        } else {
+                            return Err(
+                                "TypeError: replace replacement must be string or function".into(),
+                            );
+                        };
+                        stack.push(Value::Str(result));
+                        continue;
+                    }
                     match &recv {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
@@ -5283,6 +5594,32 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCall { method, argc } => {
+                    // Batch FX: Array.map(callback) via call_fn_value.
+                    if method == "map" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 map on non-array".into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        let mut mapped: Vec<Value> = Vec::new();
+                        for (i, el) in elems.iter().enumerate() {
+                            let r = self.call_fn_value(
+                                &cb,
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                            mapped.push(r);
+                        }
+                        stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                            mapped,
+                        )))));
+                        continue;
+                    }
                     let mut argv = Vec::new();
                     for _ in 0..argc {
                         argv.push(stack.pop().ok_or("D0 stack underflow")?);

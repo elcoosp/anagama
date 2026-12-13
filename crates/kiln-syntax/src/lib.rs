@@ -384,7 +384,12 @@ impl Ctx {
             || name == "isFinite"
             || name == "isNaN"
             || name == "parseFloat"
-            || name == "parseInt";
+            || name == "parseInt"
+            || name == "encodeURIComponent"
+            || name == "decodeURIComponent"
+            || name == "encodeURI"
+            || name == "decodeURI"
+            || name == "String";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
         } else if shadowed || collides_unique || forced {
