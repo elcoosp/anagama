@@ -35,37 +35,37 @@ _Evidence tags: **[V-code]** verified in a repository's code/internal docs at HE
 ```
 oxide route manifest + schema contracts ─── oxide-fw-compiler (closed-world roots + guards)
    │
-Oxc AST (TS and JS) ─ tsn-syntax ── interface hash from explicit export types (ADR-30)
-   └─ TypeOracle v2: tsrs in-process (dev) | tsgo 7.1 API (reference) ─ tsn-types (ADR-31)
-       └─ SEAL + LADDER: place each module/function on S/G/D; synthesize edge guards ─ tsn-seal (ADR-49)
-           └─ lower → TIR (typed CFG SSA; TS ops; effects; ownership/local modes) ─ tsn-lower
-           └─ lower → TIR-D (dynamic CFG SSA; tagged values; shape ops) ─ tsn-lower-dyn (ADR-50)
-               └─ QUERY GRAPH (Salsa red-green + durability; analysis units; early cutoff at interface hashes) ─ tsn-db
+Oxc AST (TS and JS) ─ kiln-syntax ── interface hash from explicit export types (ADR-30)
+   └─ TypeOracle v2: tsrs in-process (dev) | tsgo 7.1 API (reference) ─ kiln-types (ADR-31)
+       └─ SEAL + LADDER: place each module/function on S/G/D; synthesize edge guards ─ kiln-seal (ADR-49)
+           └─ lower → TIR (typed CFG SSA; TS ops; effects; ownership/local modes) ─ kiln-lower
+           └─ lower → TIR-D (dynamic CFG SSA; tagged values; shape ops) ─ kiln-lower-dyn (ADR-50)
+               └─ QUERY GRAPH (Salsa red-green + durability; analysis units; early cutoff at interface hashes) ─ kiln-db
                    └─ REPR stratum M (modular, every build) → stratum W (whole-program, build only)
-                      + dispatch/CHA + escape/reuse + effects + certificates ─ tsn-repr (ADR-29/40)
-                       └─ TIR-opt = AEGRAPH (ISLE rewrites, scoped elaboration) ─ tsn-opt
-                           └─ lower → LIR (flat CFG SSA, 32-byte insts, block params) ─ tsn-lir
-                               └─ LIR-opt = AEGRAPH + fastpath split + sibling tail calls + safety-check validation ─ tsn-opt
-                                   └─ TIERS: T0 interp / T0.5 copy-and-patch / T1 single-pass / T2 Cranelift|Forge-IR|LLVM ─ tsn-cg-*
-                                   └─ DYN TIERS: D0 bytecode interp / D1 boxed AOT (same LIR/backends) ─ tsn-cg-* (ADR-50)
-                                       ├─ DEV: live patch via indirection table + heap layout migration, no link ─ tsn-dev (ADR-32)
-                                       └─ BUILD: in-process object writer / libwild (ELF) / peregrine (Mach-O) ─ tsn-link
-                                           └─ zero-copy image heap + AOT cache + isolate pool ─ tsn-driver
+                      + dispatch/CHA + escape/reuse + effects + certificates ─ kiln-repr (ADR-29/40)
+                       └─ TIR-opt = AEGRAPH (ISLE rewrites, scoped elaboration) ─ kiln-opt
+                           └─ lower → LIR (flat CFG SSA, 32-byte insts, block params) ─ kiln-lir
+                               └─ LIR-opt = AEGRAPH + fastpath split + sibling tail calls + safety-check validation ─ kiln-opt
+                                   └─ TIERS: T0 interp / T0.5 copy-and-patch / T1 single-pass / T2 Cranelift|Forge-IR|LLVM ─ kiln-cg-*
+                                   └─ DYN TIERS: D0 bytecode interp / D1 boxed AOT (same LIR/backends) ─ kiln-cg-* (ADR-50)
+                                       ├─ DEV: live patch via indirection table + heap layout migration, no link ─ kiln-dev (ADR-32)
+                                       └─ BUILD: in-process object writer / libwild (ELF) / peregrine (Mach-O) ─ kiln-link
+                                           └─ zero-copy image heap + AOT cache + isolate pool ─ kiln-driver
  Runtime (UNIFIED): one heap + one object model; hardened cage + EPT (ADR-42); region-per-request (ADR-34);
-   sticky-Immix/Riptide GC + optional LXR RC; caged u32 refs; SoA arrays; interned strings ─ tsn-rt / tsn-gc / tsn-std
- Host: capability layer (time/random/net/fs) → thread-per-core io_uring + SIMD HTTP | deterministic simulator ─ tsn-host
- Dynamic fallback: QuickJS-ng behind DynamicRealm (conformance oracle + exotic tail) ─ tsn-dyn
- npm: resolver (exports/conditions/CJS↔ESM) + .d.ts discovery + D→S promotion ─ tsn-npm (ADR-51)
- Store: function-granular chained-id CAS + two-level keys + early cutoff + fleet profiles ─ tsn-store
- Explain/claims/lens: boundary+fallback ledger, doc-claim markers, measured-and-not-kept, LSP inlay hints ─ tsn-claims
+   sticky-Immix/Riptide GC + optional LXR RC; caged u32 refs; SoA arrays; interned strings ─ kiln-rt / kiln-gc / kiln-std
+ Host: capability layer (time/random/net/fs) → thread-per-core io_uring + SIMD HTTP | deterministic simulator ─ kiln-host
+ Dynamic fallback: QuickJS-ng behind DynamicRealm (conformance oracle + exotic tail) ─ kiln-dyn
+ npm: resolver (exports/conditions/CJS↔ESM) + .d.ts discovery + D→S promotion ─ kiln-npm (ADR-51)
+ Store: function-granular chained-id CAS + two-level keys + early cutoff + fleet profiles ─ kiln-store
+ Explain/claims/lens: boundary+fallback ledger, doc-claim markers, measured-and-not-kept, LSP inlay hints ─ kiln-claims
 ```
 
 ### 1.2 Three modes, one IR
 
 | Mode   | Command                                        | Analyses                   | Codegen                                                 | Linking                             | Latency target                                   |
 | ------ | ---------------------------------------------- | -------------------------- | ------------------------------------------------------- | ----------------------------------- | ------------------------------------------------ |
-| Dev    | `tsn dev` / `oxide dev` (resident)             | Stratum M; tsrs in-process | T0 cold, T0.5/T1 warm, Cranelift hot; D0/D1 for untyped | None: live patches                  | save → patched ≤100 ms p50                       |
-| Build  | `tsn build` / `oxide build`                    | Strata M+W; PGO if profile | T2 aegraph + backend; D1 for untyped                    | object writer / libwild / peregrine | no-op ≤30 ms; 1-fn edit ≤150 ms                  |
+| Dev    | `kiln dev` / `oxide dev` (resident)             | Stratum M; tsrs in-process | T0 cold, T0.5/T1 warm, Cranelift hot; D0/D1 for untyped | None: live patches                  | save → patched ≤100 ms p50                       |
+| Build  | `kiln build` / `oxide build`                    | Strata M+W; PGO if profile | T2 aegraph + backend; D1 for untyped                    | object writer / libwild / peregrine | no-op ≤30 ms; 1-fn edit ≤150 ms                  |
 | Deploy | `oxide deploy --target fly/lambda/fastly/bare` | as build + fleet profiles  | native AOT + image heap, or wasm32-wasi                 | release link                        | scale-to-zero init ≤5 ms native (excl. platform) |
 
 T0 is the semantic reference for **both** the typed and dynamic worlds; every tier and backend is differential-tested against it.
@@ -76,35 +76,35 @@ Every crate exposes a trait + versioned serialized schema (JSON for review, binc
 
 | #   | Crate                  | Contract                                                              | Category        |
 | --- | ---------------------- | --------------------------------------------------------------------- | --------------- |
-| 1   | tsn-syntax             | Oxc AST wrapper (TS+JS), stable node IDs, interface hashing           | compiler-core   |
-| 2   | tsn-types              | `TypeOracle` (tsrs in-process / tsgo 7.1 API)                         | compiler-core   |
-| 3   | tsn-seal               | ladder placement + guard synthesis + admission                        | compiler-core   |
-| 4   | tsn-tir                | TIR model, validator, text, serde                                     | compiler-core   |
-| 5   | tsn-lower              | `lower(TypedProgram) → tir::Module`                                   | compiler-core   |
-| 6   | tsn-interp             | T0 + D0 executors (semantic oracles)                                  | compiler-core   |
-| 7   | tsn-lir                | LIR model, validator, reference interp                                | compiler-core   |
-| 8   | tsn-db                 | Salsa query graph + analysis units                                    | compiler-core   |
-| 9   | tsn-repr               | strata M/W + escape/reuse + CHA/defun/witness + certificates          | compiler-core   |
-| 10  | tsn-opt                | aegraph engine (hi + lo)                                              | compiler-core   |
-| 11  | tsn-cg                 | `Backend` trait + safety-check validator                              | compiler-core   |
-| 12  | tsn-cg-clif            | Cranelift (default JIT/dev)                                           | codegen-adapter |
-| 13  | tsn-cg-patch           | copy-and-patch stencils + single-pass                                 | codegen-adapter |
-| 14  | tsn-cg-forge           | Forge-IR (feature, release candidate)                                 | codegen-adapter |
-| 15  | tsn-cg-llvm            | LLVM (feature, CI oracle)                                             | codegen-adapter |
-| 16  | tsn-link               | object writer + libwild (ELF) + peregrine (Mach-O)                    | compiler-core   |
-| 17  | tsn-dev                | live patching, indirection tables, layout migration                   | product         |
-| 18  | tsn-rt                 | unified object model, layouts, strings, regions, cage/EPT             | runtime-core    |
-| 19  | tsn-gc                 | sticky-Immix/Riptide + LXR option + CPU-target sizing                 | runtime-core    |
-| 20  | tsn-std                | builtins (hot Rust + self-hosted tail)                                | runtime-core    |
-| 21  | tsn-host               | capability layer, io_uring/HTTP/WinterTC, simulator                   | runtime-core    |
-| 22  | tsn-dyn                | `DynamicRealm` (QuickJS-ng oracle/exotic)                             | runtime-core    |
-| 23  | tsn-store              | chained-id CAS + fleet profiles                                       | compiler-core   |
-| 24  | tsn-driver             | build/run/cli (image heap, pool, tiers)                               | product         |
-| 25  | tsn-claims             | ledger / explain / doc-markers / LSP lens                             | tool            |
-| 26  | **tsn-lower-dyn** (v8) | `lower_dyn(JsProgram) → tir::DynModule` (tagged ABI, shape ops)       | compiler-core   |
-| 27  | **tsn-npm** (v8)       | resolver, exports/conditions, CJS↔ESM, .d.ts discovery, D→S promotion | compiler-core   |
+| 1   | kiln-syntax             | Oxc AST wrapper (TS+JS), stable node IDs, interface hashing           | compiler-core   |
+| 2   | kiln-types              | `TypeOracle` (tsrs in-process / tsgo 7.1 API)                         | compiler-core   |
+| 3   | kiln-seal               | ladder placement + guard synthesis + admission                        | compiler-core   |
+| 4   | kiln-tir                | TIR model, validator, text, serde                                     | compiler-core   |
+| 5   | kiln-lower              | `lower(TypedProgram) → tir::Module`                                   | compiler-core   |
+| 6   | kiln-interp             | T0 + D0 executors (semantic oracles)                                  | compiler-core   |
+| 7   | kiln-lir                | LIR model, validator, reference interp                                | compiler-core   |
+| 8   | kiln-db                 | Salsa query graph + analysis units                                    | compiler-core   |
+| 9   | kiln-repr               | strata M/W + escape/reuse + CHA/defun/witness + certificates          | compiler-core   |
+| 10  | kiln-opt                | aegraph engine (hi + lo)                                              | compiler-core   |
+| 11  | kiln-cg                 | `Backend` trait + safety-check validator                              | compiler-core   |
+| 12  | kiln-cg-clif            | Cranelift (default JIT/dev)                                           | codegen-adapter |
+| 13  | kiln-cg-patch           | copy-and-patch stencils + single-pass                                 | codegen-adapter |
+| 14  | kiln-cg-forge           | Forge-IR (feature, release candidate)                                 | codegen-adapter |
+| 15  | kiln-cg-llvm            | LLVM (feature, CI oracle)                                             | codegen-adapter |
+| 16  | kiln-link               | object writer + libwild (ELF) + peregrine (Mach-O)                    | compiler-core   |
+| 17  | kiln-dev                | live patching, indirection tables, layout migration                   | product         |
+| 18  | kiln-rt                 | unified object model, layouts, strings, regions, cage/EPT             | runtime-core    |
+| 19  | kiln-gc                 | sticky-Immix/Riptide + LXR option + CPU-target sizing                 | runtime-core    |
+| 20  | kiln-std                | builtins (hot Rust + self-hosted tail)                                | runtime-core    |
+| 21  | kiln-host               | capability layer, io_uring/HTTP/WinterTC, simulator                   | runtime-core    |
+| 22  | kiln-dyn                | `DynamicRealm` (QuickJS-ng oracle/exotic)                             | runtime-core    |
+| 23  | kiln-store              | chained-id CAS + fleet profiles                                       | compiler-core   |
+| 24  | kiln-driver             | build/run/cli (image heap, pool, tiers)                               | product         |
+| 25  | kiln-claims             | ledger / explain / doc-markers / LSP lens                             | tool            |
+| 26  | **kiln-lower-dyn** (v8) | `lower_dyn(JsProgram) → tir::DynModule` (tagged ABI, shape ops)       | compiler-core   |
+| 27  | **kiln-npm** (v8)       | resolver, exports/conditions, CJS↔ESM, .d.ts discovery, D→S promotion | compiler-core   |
 
-oxide-side: `oxide-fw-compiler` gains the tsn backend wiring; a thin `oxide-native` adapter owns the seam (no new engine crate).
+oxide-side: `oxide-fw-compiler` gains the kiln backend wiring; a thin `oxide-native` adapter owns the seam (no new engine crate).
 
 ---
 
@@ -123,7 +123,7 @@ The ladder replaces "sealed vs island." Each module and function is placed on a 
 
 **Unified runtime is the load-bearing decision.** S, G and D share one heap, one GC, one object model. A sealed object handed to dynamic code is the _same object_; dynamic access makes use of its layout descriptor with a shape guard, not a hidden-class probe, and not a copy. This is what makes broad compat cheap: the boundary is a box/unbox, not a marshalling layer across two engines. (The seam law's "never alias a moving GC heap across languages" applies to the _exotic_ QuickJS/FFI tail, which is a separate engine; there we use the four primitives.)
 
-**Promotion is a ratchet.** `tsn-npm` attempts to compile every D module as S when (a) types are available (`.d.ts`, `@types`, or sound inference), (b) constructs are sealable, (c) the boundary is guardable. On success it promotes; on failure it stays D with a coded reason in the coverage report. The **S-fraction of the dependency graph only moves up** as the compiler improves and as packages ship types. Compatibility is therefore not a fixed trade — it's a measurable, monotone climb.
+**Promotion is a ratchet.** `kiln-npm` attempts to compile every D module as S when (a) types are available (`.d.ts`, `@types`, or sound inference), (b) constructs are sealable, (c) the boundary is guardable. On success it promotes; on failure it stays D with a coded reason in the coverage report. The **S-fraction of the dependency graph only moves up** as the compiler improves and as packages ship types. Compatibility is therefore not a fixed trade — it's a measurable, monotone climb.
 
 **Nothing is rejected for being dynamic.** `eval`, `with`, `Proxy`, prototype mutation, `arguments`, getters/setters — all run in D. A diagnostic appears only for an unsupported host API or a missing capability grant (ADR-44), never for "this is too dynamic."
 
@@ -171,7 +171,7 @@ Object literals get a fixed layout at the literal site. Interface-typed values u
 
 ### ADR-7 — Single representation authority. **Active; amended by ADR-29/42.**
 
-`tsn-repr` assigns exactly one machine representation to each value-holding node (locals, temporaries, params, returns, fields, array elements); codegen reads it and may not override. Scalar lattice `I32 ⊑ F64 ⊑ Boxed`; I32 requires an interval proof **plus int demand** (a value becomes I32 only if integral, in range, and some consumer needs an int: array index, bitwise op, `Math.imul`, int typed-array store, switch on int constants) [V-code Perry]. **Ring rule**: `+`/`−` on I32 exact in double below 2^33, wrapping when all consumers are ToInt32; `*` only when `|a·b|<2^53`. **−0 observability rule**: an interval may admit −0 only when no use observes the sign of zero. **Structural-only rule**: representation is a field of the node's facts, no side tables. Representation-typed signatures; boxed adapters only for escaping functions. Niche-packed unions (`T|undefined` → nullable pointer; `number|undefined` → reserved NaN payload; small discriminated unions → tag+payload). **v4/v7 additions:** caged u32 heap refs (4 GB isolate reservation, branchless decompress), hardened into cage+EPT by ADR-42; SoA transform for sealed object arrays; interned u32 string keys; Perceus-style reuse for map/update/spread under uniqueness proof; user-facing `local` mode + `@zero_alloc` verified by escape analysis. **Acceptance: empty boundary census in sealed hot functions** (zero box/unbox calls, zero tag tests). The authority runs as two strata M/W (ADR-29). Exit: chess ≤1.0× Bun instructions (Perry 2.5–3.4× [V-code]).
+`kiln-repr` assigns exactly one machine representation to each value-holding node (locals, temporaries, params, returns, fields, array elements); codegen reads it and may not override. Scalar lattice `I32 ⊑ F64 ⊑ Boxed`; I32 requires an interval proof **plus int demand** (a value becomes I32 only if integral, in range, and some consumer needs an int: array index, bitwise op, `Math.imul`, int typed-array store, switch on int constants) [V-code Perry]. **Ring rule**: `+`/`−` on I32 exact in double below 2^33, wrapping when all consumers are ToInt32; `*` only when `|a·b|<2^53`. **−0 observability rule**: an interval may admit −0 only when no use observes the sign of zero. **Structural-only rule**: representation is a field of the node's facts, no side tables. Representation-typed signatures; boxed adapters only for escaping functions. Niche-packed unions (`T|undefined` → nullable pointer; `number|undefined` → reserved NaN payload; small discriminated unions → tag+payload). **v4/v7 additions:** caged u32 heap refs (4 GB isolate reservation, branchless decompress), hardened into cage+EPT by ADR-42; SoA transform for sealed object arrays; interned u32 string keys; Perceus-style reuse for map/update/spread under uniqueness proof; user-facing `local` mode + `@zero_alloc` verified by escape analysis. **Acceptance: empty boundary census in sealed hot functions** (zero box/unbox calls, zero tag tests). The authority runs as two strata M/W (ADR-29). Exit: chess ≤1.0× Bun instructions (Perry 2.5–3.4× [V-code]).
 
 ### ADR-8 — GC: Riptide-by-default, LXR-by-option. **Active; amended by ADR-34/38.**
 
@@ -191,15 +191,15 @@ Hot, layout-dominated builtins (string ops, array methods, Map/Set, JSON) in Rus
 
 ### ADR-12 — Query graph + function-granular store + compiler-integrated linker. **Active; amended by ADR-30/32.**
 
-Compiler is a **Salsa red-green query graph** with **durability** (stdlib HIGH / user LOW) over **Zig-style analysis units** (struct layout / decl type / const value / function body) keyed by per-declaration source hashes; function bodies are leaves (nothing depends on a body); backdating + early cutoff. Store = function-granular **chained-id CAS** (`id = hash(key‖content)`, so keys cover the whole dep graph and linked binaries/snapshots are storable) + **two-level keys + early cutoff** (hobereau). Key includes callee **signature** digests, not bodies, so a body edit invalidates only that function and its inline sites. Linker = **in-process, compiler-supplied section diff**, MappedFile node tree + exponential growth + reverse relocation index + O(1) flush. **This is peregrine's roadmap** (Mach-O incremental relink GA + clone-and-patch tile emit shipped [M]) **+ the falconry ELF sibling**; libwild is the interim full-link ELF fallback (Wild has _not_ shipped incremental linking as of 0.11 [V], so the reverse-reloc-index design is ours). The dev loop never links (ADR-32); linking is a `tsn build` optimization. Early cutoff keys on interface hashes (ADR-30). Fleet profiles live in the store. Exit: no-op ≤30 ms (Forge 34 ms [V-code]); 1-fn edit ≤150 ms; 2nd checkout ≤0.2 s (Forge 0.17 s [V-code]).
+Compiler is a **Salsa red-green query graph** with **durability** (stdlib HIGH / user LOW) over **Zig-style analysis units** (struct layout / decl type / const value / function body) keyed by per-declaration source hashes; function bodies are leaves (nothing depends on a body); backdating + early cutoff. Store = function-granular **chained-id CAS** (`id = hash(key‖content)`, so keys cover the whole dep graph and linked binaries/snapshots are storable) + **two-level keys + early cutoff** (hobereau). Key includes callee **signature** digests, not bodies, so a body edit invalidates only that function and its inline sites. Linker = **in-process, compiler-supplied section diff**, MappedFile node tree + exponential growth + reverse relocation index + O(1) flush. **This is peregrine's roadmap** (Mach-O incremental relink GA + clone-and-patch tile emit shipped [M]) **+ the falconry ELF sibling**; libwild is the interim full-link ELF fallback (Wild has _not_ shipped incremental linking as of 0.11 [V], so the reverse-reloc-index design is ours). The dev loop never links (ADR-32); linking is a `kiln build` optimization. Early cutoff keys on interface hashes (ADR-30). Fleet profiles live in the store. Exit: no-op ≤30 ms (Forge 34 ms [V-code]); 1-fn edit ≤150 ms; 2nd checkout ≤0.2 s (Forge 0.17 s [V-code]).
 
 ### ADR-13 — Zero-copy image heap + training-run cache + isolate pool. **Active.**
 
-Build-time module init runs in T0 → **rkyv-style zero-copy archive** in rodata (mmap, relative pointers, `check`-validated, **no relocation**). Startup = "map the snapshot, run main." `tsn run --profile` training run → **AOT code+heap cache** (Leyden model; Kafka 690→285 ms [V]). Edge = **pre-warmed isolate pool** (Wasmtime). Initializers touching I/O/time/randomness detected and deferred. Module-level S/G/D flags = Leyden's dynamism middle ground. The image heap is also the dev fallback: when live patching can't apply (impure initializer change), `tsn dev` restarts from it in milliseconds and replays the in-flight request. Exit: hello ≤1 ms; Fastify-class server ready ≤5 ms.
+Build-time module init runs in T0 → **rkyv-style zero-copy archive** in rodata (mmap, relative pointers, `check`-validated, **no relocation**). Startup = "map the snapshot, run main." `kiln run --profile` training run → **AOT code+heap cache** (Leyden model; Kafka 690→285 ms [V]). Edge = **pre-warmed isolate pool** (Wasmtime). Initializers touching I/O/time/randomness detected and deferred. Module-level S/G/D flags = Leyden's dynamism middle ground. The image heap is also the dev fallback: when live patching can't apply (impure initializer change), `kiln dev` restarts from it in milliseconds and replays the in-flight request. Exit: hello ≤1 ms; Fastify-class server ready ≤5 ms.
 
 ### ADR-14 — PGO + fleet profiles. **Active.**
 
-T0/T1 are profile producers; `tsn build --pgo` consumes a profile to drive inlining, block layout, cold outlining, fastpath splitting, guarded witness devirtualization. **Fleet-sourced PGO** (edge collects → AOT consumes) is a product feature; static rare-path heat (Forge) for T1. No deopt. Profile versioned in the store; stale-profile tolerance + static-heat fallback.
+T0/T1 are profile producers; `kiln build --pgo` consumes a profile to drive inlining, block layout, cold outlining, fastpath splitting, guarded witness devirtualization. **Fleet-sourced PGO** (edge collects → AOT consumes) is a product feature; static rare-path heat (Forge) for T1. No deopt. Profile versioned in the store; stale-profile tolerance + static-heat fallback.
 
 ### ADR-15 — Concurrency by isolates. **Active.**
 
@@ -207,7 +207,7 @@ One heap per isolate; isolates on real OS threads; messages copied via ADR-9/43 
 
 ### ADR-16 — Complexity budgets. **Active; expressed as trades per ADR-46.**
 
-Ratcheting LOC budgets per crate; increase needs an ADR. **Crate count ≤27** (§1.3); a 28th deletes one. Initial budgets: TIR+LIR ≤40k, tsn-repr ≤30k, optimizer ≤80k, GC ≤25k, runtime core ≤120k, tsn-dev ≤15k, tsn-lower-dyn ≤35k, tsn-npm ≤20k. The budget keeps the seal honest: if facts code grows toward Perry's ~296k lines / runtime >1M [V-code], the seal is leaking.
+Ratcheting LOC budgets per crate; increase needs an ADR. **Crate count ≤27** (§1.3); a 28th deletes one. Initial budgets: TIR+LIR ≤40k, kiln-repr ≤30k, optimizer ≤80k, GC ≤25k, runtime core ≤120k, kiln-dev ≤15k, kiln-lower-dyn ≤35k, kiln-npm ≤20k. The budget keeps the seal honest: if facts code grows toward Perry's ~296k lines / runtime >1M [V-code], the seal is leaking.
 
 ### ADR-17 — Dispatch. **Active.**
 
@@ -215,7 +215,7 @@ Sealed **defunctionalization** (closures → known targets → direct calls; MLt
 
 ### ADR-18 — Claims ledger, enforced. **Active.**
 
-Every doc number carries a marker naming its source (code constant / test / benchmark artifact); CI re-derives, fails on drift (Perry gc-fact/gc-symbol). Benchmark tables generated from artifacts **including losses**; a **measured-and-not-kept ledger** records rejected optimizations so no agent session retries them. `tsn explain` emits the native boundary/fallback ledger bound to the binary by `text_sha256`, cache-bypassed when enabled, with a **byte-identity gate** (explain-off ≡ normal). Feeds the editor lens (ADR-33) and a per-PR cost diff. This is the public trust artifact.
+Every doc number carries a marker naming its source (code constant / test / benchmark artifact); CI re-derives, fails on drift (Perry gc-fact/gc-symbol). Benchmark tables generated from artifacts **including losses**; a **measured-and-not-kept ledger** records rejected optimizations so no agent session retries them. `kiln explain` emits the native boundary/fallback ledger bound to the binary by `text_sha256`, cache-bypassed when enabled, with a **byte-identity gate** (explain-off ≡ normal). Feeds the editor lens (ADR-33) and a per-PR cost diff. This is the public trust artifact.
 
 ### ADR-19 — Self-hosting gate. **Active.**
 
@@ -235,7 +235,7 @@ T2 AOT: BOLT/Propeller Ext-TSP layout, hot/cold splitting, **text hugepages**, b
 
 ### ADR-23 — Correctness stack. **Active; amended by ADR-39/41.**
 
-T0 is the spec; every pass **translation-validated** (flambda2 validator / Alive2); ISLE rules verified (Arrival/Crocus); unsafe confined to `tsn-gc`/`tsn-rt`, **Kani/Verus-proven + genMC/loom-model-checked + Miri/ASan-clean**; grammar-aware fuzzing + auto-minimize; **zeal GC-stress modes**; precise-debug arm. Differential oracle T0↔T1↔T2↔Node (outputs + exit + error types). v6/v7 additions: stratum M-only vs M+W differential; live-patch differential (patched ≡ fresh on replayed request); region verifier with poisoned freed regions; simulation seeds in CI; the verified-core ledger (ADR-41) and backend check-validation (ADR-39).
+T0 is the spec; every pass **translation-validated** (flambda2 validator / Alive2); ISLE rules verified (Arrival/Crocus); unsafe confined to `kiln-gc`/`kiln-rt`, **Kani/Verus-proven + genMC/loom-model-checked + Miri/ASan-clean**; grammar-aware fuzzing + auto-minimize; **zeal GC-stress modes**; precise-debug arm. Differential oracle T0↔T1↔T2↔Node (outputs + exit + error types). v6/v7 additions: stratum M-only vs M+W differential; live-patch differential (patched ≡ fresh on replayed request); region verifier with poisoned freed regions; simulation seeds in CI; the verified-core ledger (ADR-41) and backend check-validation (ADR-39).
 
 ### ADR-24 — Runtime size tiers. **Active.**
 
@@ -243,11 +243,11 @@ Selectable runtime: **stub** (bump, never frees — short-lived isolates), **min
 
 ### ADR-25 — oxide integration seam. **Active.**
 
-The engine ships as oxide's native server runtime via the existing **`NativeCompiler` seam** (string-in/string-out) and **`NativeRegistry auto/native/node`**: add a `tsn` backend; `auto` selects tsn for sealed-eligible server modules, the Node worker or D-tier otherwise. **D40 CAS extension:** `native:{id}@{version}` → `tsn:{fn-digest}@{compiler-version}`, two-level rollup + early cutoff. **Route manifest = closed-world root set; schema layer = guards + ADR-9 decoders** — the framework constructs the seal. **Feature gating:** add `--features native-server` (tsn) and `--features island` (D-tier); both V8-free → the full server path links in the agent sandbox (~2 cores/4 GB/8 GB), removing the CI-paste bottleneck; `jshost` (V8) becomes optional dev-compat. SSR/UI: ligature View IR + `Host` trait is the client; tsn compiles server handlers; the `Host` boundary is the FFI contract. `oxide dev` hosts the resident `tsn dev` process + LSP lens; route/component files reach the checker through TypeScript 7.1 content mappers; request boundaries open/close ADR-34 regions.
+The engine ships as oxide's native server runtime via the existing **`NativeCompiler` seam** (string-in/string-out) and **`NativeRegistry auto/native/node`**: add a `kiln` backend; `auto` selects kiln for sealed-eligible server modules, the Node worker or D-tier otherwise. **D40 CAS extension:** `native:{id}@{version}` → `kiln:{fn-digest}@{compiler-version}`, two-level rollup + early cutoff. **Route manifest = closed-world root set; schema layer = guards + ADR-9 decoders** — the framework constructs the seal. **Feature gating:** add `--features native-server` (kiln) and `--features island` (D-tier); both V8-free → the full server path links in the agent sandbox (~2 cores/4 GB/8 GB), removing the CI-paste bottleneck; `jshost` (V8) becomes optional dev-compat. SSR/UI: ligature View IR + `Host` trait is the client; kiln compiles server handlers; the `Host` boundary is the FFI contract. `oxide dev` hosts the resident `kiln dev` process + LSP lens; route/component files reach the checker through TypeScript 7.1 content mappers; request boundaries open/close ADR-34 regions.
 
 ### ADR-26 — Admission ladder & strict profile. **Active; amended by ADR-30/35/49.**
 
-User-facing contract, now aligned with the compatibility ladder: **strict** (sealable: no eval/with/Proxy-on-typed/prototype-mutation in S; `any` only at annotated boundaries; `noUncheckedIndexedAccess`-style indexing; explicit export types) → **guarded** (types trusted after synthesized guards) → **dynamic** (untyped JS in D) → **exotic/diagnostic** (unsupported host API or missing grant). Framework-generated code is strict by default; user code gets a codemod (`oxide seal --fix`). `tsn explain`/`oxide coverage` shows per-route rung + refused proof + boundary census + the S/G/D fraction. Strict _semantics_ (ADR-35) is a separate orthogonal opt-in. Capability grants (ADR-44) are a rung modifier, not a rejection.
+User-facing contract, now aligned with the compatibility ladder: **strict** (sealable: no eval/with/Proxy-on-typed/prototype-mutation in S; `any` only at annotated boundaries; `noUncheckedIndexedAccess`-style indexing; explicit export types) → **guarded** (types trusted after synthesized guards) → **dynamic** (untyped JS in D) → **exotic/diagnostic** (unsupported host API or missing grant). Framework-generated code is strict by default; user code gets a codemod (`oxide seal --fix`). `kiln explain`/`oxide coverage` shows per-route rung + refused proof + boundary census + the S/G/D fraction. Strict _semantics_ (ADR-35) is a separate orthogonal opt-in. Capability grants (ADR-44) are a rung modifier, not a rejection.
 
 ### ADR-27 — Deployment targets & host contract. **Active; amended by ADR-37.**
 
@@ -259,7 +259,7 @@ Roadmap-scale milestones (a crate seam or vertical slice per session, not knob l
 
 ### ADR-29 — Modular-first representation (strata M/W). **Active; amends ADR-7.**
 
-The authority stays single but runs in two strata with a one-way rule. **Stratum M (modular, every build):** a function's ABI is a pure function of its declared, sealed signature — `number` is F64 unless branded, class types are pointers, `T|undefined` nullable, literal unions small integer tags (ADR-36), interfaces existential containers. Locals use intraprocedural intervals + int demand. Because the ABI depends only on the signature, it is part of the module's interface hash (ADR-30): **a body edit can never invalidate another module's compiled code.** **Stratum W (whole-program, build only):** cross-function int demand, CHA, defunctionalization, SoA conversion, field reordering. W may narrow internal representations and emit internal clones (e.g. `f$i32`) for closed-world call sites, but **never changes an ABI that M exposes**; exported entries keep the M signature and forward to clones. W runs incrementally on bottom-up call-graph SCC summaries with early cutoff on summary hashes. **Why this beats Perry:** Perry must solve representation globally because it doesn't trust annotations [V-code]; sealed types give most representation locally, so the global stratum is an optimization, not a correctness requirement. **Explicit numeric brands** (`import type { i32, u32, f32, i64 } from "tsn:types"`) declare branded numbers whose range/integrality are guarded at trust boundaries; arithmetic keeps JS semantics; the brand lets M pick an integer ABI without a whole-program proof. Gate: dev (M only) within 2× of release (M+W) on typed kernels; M-only vs M+W differential identical.
+The authority stays single but runs in two strata with a one-way rule. **Stratum M (modular, every build):** a function's ABI is a pure function of its declared, sealed signature — `number` is F64 unless branded, class types are pointers, `T|undefined` nullable, literal unions small integer tags (ADR-36), interfaces existential containers. Locals use intraprocedural intervals + int demand. Because the ABI depends only on the signature, it is part of the module's interface hash (ADR-30): **a body edit can never invalidate another module's compiled code.** **Stratum W (whole-program, build only):** cross-function int demand, CHA, defunctionalization, SoA conversion, field reordering. W may narrow internal representations and emit internal clones (e.g. `f$i32`) for closed-world call sites, but **never changes an ABI that M exposes**; exported entries keep the M signature and forward to clones. W runs incrementally on bottom-up call-graph SCC summaries with early cutoff on summary hashes. **Why this beats Perry:** Perry must solve representation globally because it doesn't trust annotations [V-code]; sealed types give most representation locally, so the global stratum is an optimization, not a correctness requirement. **Explicit numeric brands** (`import type { i32, u32, f32, i64 } from "kiln:types"`) declare branded numbers whose range/integrality are guarded at trust boundaries; arithmetic keeps JS semantics; the brand lets M pick an integer ABI without a whole-program proof. Gate: dev (M only) within 2× of release (M+W) on typed kernels; M-only vs M+W differential identical.
 
 ### ADR-30 — Explicit types at module edges. **Active.**
 
@@ -271,7 +271,7 @@ One `TypeOracle` trait, two adapters, one resolved-type schema that never leaks 
 
 ### ADR-32 — Live development: patch, never link. **Active; amends ADR-2/12.**
 
-`tsn dev` keeps the query graph, JIT tiers and running application in one resident process. **Indirection:** dev builds call every function through a per-function slot in an indirection table (one extra load per call; release calls directly) — Subsecond's jump-table model [V]. **Patch:** an edit recompiles only affected functions (T1, or Cranelift if hot), writes to executable memory, swaps slots at a global safepoint (between requests or loop back-edge polls); frames running old code finish on it; old code reclaimed by epoch once unreferenced. **Layout migration:** a class-shape change yields a migration plan matched by field name+type — compatible fields copy, removed fields drop, new fields take their initializer if side-effect-free else mark the object stale (dev-only diagnostic on access, then the framework re-runs the request). Objects that must grow move behind a forwarding stub read through a dev-only read barrier; conservatively pinned objects stay in place behind the same stub. (Subsecond can't hot-reload struct layouts [V]; we can because the GC owns every layout descriptor.) **Module state:** top-level state survives patches; a changed pure initializer re-runs for that module only; otherwise restart from the image heap (ADR-13) and replay the in-flight request from the recorder (ADR-37). Release linking only in `tsn build`.
+`kiln dev` keeps the query graph, JIT tiers and running application in one resident process. **Indirection:** dev builds call every function through a per-function slot in an indirection table (one extra load per call; release calls directly) — Subsecond's jump-table model [V]. **Patch:** an edit recompiles only affected functions (T1, or Cranelift if hot), writes to executable memory, swaps slots at a global safepoint (between requests or loop back-edge polls); frames running old code finish on it; old code reclaimed by epoch once unreferenced. **Layout migration:** a class-shape change yields a migration plan matched by field name+type — compatible fields copy, removed fields drop, new fields take their initializer if side-effect-free else mark the object stale (dev-only diagnostic on access, then the framework re-runs the request). Objects that must grow move behind a forwarding stub read through a dev-only read barrier; conservatively pinned objects stay in place behind the same stub. (Subsecond can't hot-reload struct layouts [V]; we can because the GC owns every layout descriptor.) **Module state:** top-level state survives patches; a changed pure initializer re-runs for that module only; otherwise restart from the image heap (ADR-13) and replay the in-flight request from the recorder (ADR-37). Release linking only in `kiln build`.
 
 ### ADR-33 — Performance lens. **Active.**
 
@@ -283,7 +283,7 @@ The framework marks request entry/exit; the runtime opens a bump region per requ
 
 ### ADR-35 — Opt-in semantic strengthening. **Active.**
 
-Following Hermes (range-checks typed indexing and throws [V]), a module can opt into `tsn.semantics: strict`: out-of-bounds reads throw `RangeError`, array holes rejected, deleting the `undefined` slow paths. Default stays exact JavaScript. The parity suite carries an explicit divergence list for strict modules; `tsn explain --what-if strict` reports which slow paths the switch removes.
+Following Hermes (range-checks typed indexing and throws [V]), a module can opt into `kiln.semantics: strict`: out-of-bounds reads throw `RangeError`, array holes rejected, deleting the `undefined` slow paths. Default stays exact JavaScript. The parity suite carries an explicit divergence list for strict modules; `kiln explain --what-if strict` reports which slow paths the switch removes.
 
 ### ADR-36 — Type-driven layouts. **Active.**
 
@@ -300,7 +300,7 @@ Use the information TS types carry that dynamic engines must rediscover:
 
 ### ADR-37 — Deterministic simulation testing. **Active.**
 
-The host exposes time, randomness, timers, network, fs only through a capability layer. Production binds it to io_uring; `tsn test --sim` binds it to a seeded single-threaded scheduler with fault injection (latency, drops, partial writes, clock skew), so any failing seed replays exactly. Production can record request inputs + nondeterministic results (behind a privacy gate) and replay them in `tsn dev`. Prior art: FoundationDB simulation, TigerBeetle VOPR [M].
+The host exposes time, randomness, timers, network, fs only through a capability layer. Production binds it to io_uring; `kiln test --sim` binds it to a seeded single-threaded scheduler with fault injection (latency, drops, partial writes, clock skew), so any failing seed replays exactly. Production can record request inputs + nondeterministic results (behind a privacy gate) and replay them in `kiln dev`. Prior art: FoundationDB simulation, TigerBeetle VOPR [M].
 
 ### ADR-38 — Heap sizing by GC CPU target. **Active; amends ADR-8.**
 
@@ -316,7 +316,7 @@ Cranelift/Wasmtime had a critical cross-architecture advisory and an ARM64-only 
 
 ### ADR-41 — Verified-core ledger. **Active.**
 
-Adopt Ibex's pattern: **the proofs compile the actual production `.rs` files**, not a model. Ibex's `value_proofs.rs` directly compiles `value_core.rs` (Value/SmallValue/HeapPtr32 tag disjointness + 29-bit Smi bijection); `ept_proofs.rs` compiles `ept_core.rs` (generation checks) — 285 Verus obligations, 0 errors, zero `sorry`/`assume`/`admit`/hollow axioms, static zero-cheat audit; plus Lean4 42 theorems, Z3 13 checks, CBMC 11 harnesses [V-code TCB/0028]. tsn's verified tier: **value-tag bijection, EPT generation checks, region-barrier escape rule (ADR-34), repr-lattice soundness (ADR-29), safety-check dominance (ADR-39)**. Ship `TCB.md` + `VERIFICATION.json` + offline `verify-proofs.sh`/`verify-cbmc.sh` in CI with `--check-ledger`. **AOT and every backend stay outside the verified boundary**, covered by differential parity + UBSan + `GC_STRESS`. Rule: no claim beyond the verified tier without first landing the proof and updating the ledger. Lean4+Aristotle optional for the semantic core; performance slightly outweighs verifiability — proofs stay off the hot path and _justify_ fast unsafe paths [V-code 0000].
+Adopt Ibex's pattern: **the proofs compile the actual production `.rs` files**, not a model. Ibex's `value_proofs.rs` directly compiles `value_core.rs` (Value/SmallValue/HeapPtr32 tag disjointness + 29-bit Smi bijection); `ept_proofs.rs` compiles `ept_core.rs` (generation checks) — 285 Verus obligations, 0 errors, zero `sorry`/`assume`/`admit`/hollow axioms, static zero-cheat audit; plus Lean4 42 theorems, Z3 13 checks, CBMC 11 harnesses [V-code TCB/0028]. kiln's verified tier: **value-tag bijection, EPT generation checks, region-barrier escape rule (ADR-34), repr-lattice soundness (ADR-29), safety-check dominance (ADR-39)**. Ship `TCB.md` + `VERIFICATION.json` + offline `verify-proofs.sh`/`verify-cbmc.sh` in CI with `--check-ledger`. **AOT and every backend stay outside the verified boundary**, covered by differential parity + UBSan + `GC_STRESS`. Rule: no claim beyond the verified tier without first landing the proof and updating the ledger. Lean4+Aristotle optional for the semantic core; performance slightly outweighs verifiability — proofs stay off the hot path and _justify_ fast unsafe paths [V-code 0000].
 
 ### ADR-42 — Hardened cage + External Pointer Table. **Active; amends ADR-7.**
 
@@ -352,11 +352,11 @@ T0/D0 adopt Ibex's _measured_ lessons [V-code 0030/0028]: NaN-ingress hardening 
 
 ### ADR-48 — Dual-emit parity + blind benchmark authoring. **Active.**
 
-One TypedIR → native **and plain JS**; bytecode target = plain-JS→compile, so two targets are **bit-identical by construction** (zero fourth backend) [V-code 0020]. For tsn: T0 is the spec; add a **plain-JS emit** so sealed modules run on Node/Bun for differential parity _and_ as a no-engine fallback deploy (browser/edge without the runtime). Benchmark arms **authored blind by frontier models in strict directory isolation (0 transcript leaks)**, cross-verified for bit-exact parity [V-code go-vs-ibx] — how you publish a ledger nobody can accuse of tuning.
+One TypedIR → native **and plain JS**; bytecode target = plain-JS→compile, so two targets are **bit-identical by construction** (zero fourth backend) [V-code 0020]. For kiln: T0 is the spec; add a **plain-JS emit** so sealed modules run on Node/Bun for differential parity _and_ as a no-engine fallback deploy (browser/edge without the runtime). Benchmark arms **authored blind by frontier models in strict directory isolation (0 transcript leaks)**, cross-verified for bit-exact parity [V-code go-vs-ibx] — how you publish a ledger nobody can accuse of tuning.
 
 ### ADR-49 — Unified runtime + compatibility ladder (v8). **Active; amends ADR-3/26.**
 
-**One heap, one object model, one GC, one set of backends for S, G and D code.** The ladder (§2) places every module/function on S/G/D/exotic; the rung determines representation/dispatch/allocation, not whether code runs. S↔D crossing is a **representation change** (box/unbox), not cross-engine marshalling: a sealed object passed to D is the same object, accessed through its layout descriptor with a shape guard. The exotic QuickJS/FFI tail is a separate engine and uses the seam primitives (ADR-43). **Promotion D→S is a monotone ratchet** driven by `tsn-npm` (ADR-51): types available + constructs sealable + boundary guardable → recompile as S; the S-fraction of the dep graph only climbs. **Perf isolation:** sealed-only builds link zero D code (ADR-24); the S-tier is never taxed by D's presence. This is the decision that lets performance and npm compat coexist: admitting untyped code costs the D-tier's speed, never the S-tier's, and never a boundary tax. Exit: top-1000 npm run with matching output; S-fraction ≥60% of sealable code by Q12, ≥80% by Q16; S-tier benchmarks unchanged whether or not D is linked.
+**One heap, one object model, one GC, one set of backends for S, G and D code.** The ladder (§2) places every module/function on S/G/D/exotic; the rung determines representation/dispatch/allocation, not whether code runs. S↔D crossing is a **representation change** (box/unbox), not cross-engine marshalling: a sealed object passed to D is the same object, accessed through its layout descriptor with a shape guard. The exotic QuickJS/FFI tail is a separate engine and uses the seam primitives (ADR-43). **Promotion D→S is a monotone ratchet** driven by `kiln-npm` (ADR-51): types available + constructs sealable + boundary guardable → recompile as S; the S-fraction of the dep graph only climbs. **Perf isolation:** sealed-only builds link zero D code (ADR-24); the S-tier is never taxed by D's presence. This is the decision that lets performance and npm compat coexist: admitting untyped code costs the D-tier's speed, never the S-tier's, and never a boundary tax. Exit: top-1000 npm run with matching output; S-fraction ≥60% of sealable code by Q12, ≥80% by Q16; S-tier benchmarks unchanged whether or not D is linked.
 
 ### ADR-50 — Dynamic tiers D0/D1 (v8). **Active; mechanism for ADR-3/49.**
 
@@ -364,7 +364,7 @@ The dynamic world has two tiers sharing the unified runtime: **D0** — a byteco
 
 ### ADR-51 — npm resolution, interop, and D→S promotion (v8). **Active.**
 
-`tsn-npm` is a first-class crate: full `package.json` `exports`/`imports`/conditional exports, `node_modules` resolution, symlinks/monorepos/workspaces, CJS↔ESM interop (default/named/`__esModule`/live-binding semantics), `.d.ts` discovery incl. `@types` and `typesVersions`. **Promotion pipeline:** for each D module, attempt S compilation using available types (`.d.ts`, `@types`, or sound inference for the `.js` fringe — Ductape-style, selectively, not as a foundation [V]); on success promote and record; on failure stay D with a coded reason. The coverage report shows the S/G/D/exotic fraction per package and per route, and the promotion delta per build. Native addons (N-API) are explicitly out of scope pre-1.0 (exotic/FFI via seam); pure-JS packages with `.d.ts` are the primary promotion target. Exit: top-1000 by dependents classified; ≥90% run (S/G/D) with matching output by Q12; resolver passes the Node ESM/CJS resolution test suite.
+`kiln-npm` is a first-class crate: full `package.json` `exports`/`imports`/conditional exports, `node_modules` resolution, symlinks/monorepos/workspaces, CJS↔ESM interop (default/named/`__esModule`/live-binding semantics), `.d.ts` discovery incl. `@types` and `typesVersions`. **Promotion pipeline:** for each D module, attempt S compilation using available types (`.d.ts`, `@types`, or sound inference for the `.js` fringe — Ductape-style, selectively, not as a foundation [V]); on success promote and record; on failure stay D with a coded reason. The coverage report shows the S/G/D/exotic fraction per package and per route, and the promotion delta per build. Native addons (N-API) are explicitly out of scope pre-1.0 (exotic/FFI via seam); pure-JS packages with `.d.ts` are the primary promotion target. Exit: top-1000 by dependents classified; ≥90% run (S/G/D) with matching output by Q12; resolver passes the Node ESM/CJS resolution test suite.
 
 ### ADR-52 — Node/WinterTC API surface as a first-class goal (v8). **Active; amends ADR-27.**
 
@@ -411,7 +411,7 @@ Measured on a 100k-line sealed reference app on 8 cores, from Q6. Bars: Zig incr
 | Save → live process patched                  | 100 ms p50 / 250 ms p95                                                                           | 32          |
 | Save with class-shape change → heap migrated | 250 ms p50 / 600 ms p95                                                                           | 32          |
 | Re-run affected simulation tests             | 200 ms p50                                                                                        | 37          |
-| `tsn dev` cold start (warm store / empty)    | 300 ms / 3 s                                                                                      | 12/13       |
+| `kiln dev` cold start (warm store / empty)    | 300 ms / 3 s                                                                                      | 12/13       |
 | No-op rebuild                                | ≤30 ms (Forge 34 ms [V-code])                                                                     | 12          |
 | One-function edit → runnable binary          | ≤150 ms                                                                                           | 12/30       |
 | Second checkout                              | ≤0.2 s (Forge 0.17 s [V-code])                                                                    | 12          |
@@ -419,7 +419,7 @@ Measured on a 100k-line sealed reference app on 8 cores, from Q6. Bars: Zig incr
 | Dev build vs release on typed kernels        | ≤2× slower                                                                                        | 29          |
 | npm install → first run (top-100 pkg)        | ≤5 s warm store                                                                                   | 12/51       |
 
-**DX surface:** live patch + layout migration (32); in-editor performance lens with quick fixes (33); `tsn explain`/`oxide coverage` showing rung + refused proof + boundary census + S/G/D fraction (18/26/49); deterministic replay of any failing seed or recorded request (37); agent-VM fuel/checkpoints/realm-reset (45); the RULES/panel/orchestrate process (46). The inner loop never links; the lens shows the cost of every line as it is written.
+**DX surface:** live patch + layout migration (32); in-editor performance lens with quick fixes (33); `kiln explain`/`oxide coverage` showing rung + refused proof + boundary census + S/G/D fraction (18/26/49); deterministic replay of any failing seed or recorded request (37); agent-VM fuel/checkpoints/realm-reset (45); the RULES/panel/orchestrate process (46). The inner loop never links; the lens shows the cost of every line as it is written.
 
 ## 7. Compatibility scoreboard (v8)
 
@@ -443,19 +443,19 @@ Honesty: the S-tier alone will not pass test262 (it exercises dynamism [V]); the
 
 **P0 — Foundations + the 90-day wedge (Q1–Q2).**
 Q1: Oxc + TypeOracle go/no-go (tsrs in-process vs tsgo 7.1 API); interface hashing; TIR v0; seal prototype; stratum-M spike; aegraph spike on `cranelift-egraph`; copy-and-patch stencil prototype; dispatch microbench; Forge-IR adaptability spike; peregrine section-diff API design; oxide seam spec; **RULES/NOT-DOING/LLP skeleton + panel/orchestrate skills + TCB/VERIFICATION skeleton**; **the public wedge = schema-directed JSON decode into a sealed layout with a discharged `no-alloc` certificate + a Verus-proved value-tag core + a blind-authored benchmark**.
-Q2: TIR + LIR interpreters beside each other; **D0 bytecode interpreter skeleton (dynamic oracle)**; Salsa query graph + analysis units, early cutoff at interface hashes; claims-marker CI; differential harness vs tsc+Node; test262 skeleton; **tsn-npm resolver v0 (exports/conditions/CJS↔ESM)**.
+Q2: TIR + LIR interpreters beside each other; **D0 bytecode interpreter skeleton (dynamic oracle)**; Salsa query graph + analysis units, early cutoff at interface hashes; claims-marker CI; differential harness vs tsc+Node; test262 skeleton; **kiln-npm resolver v0 (exports/conditions/CJS↔ESM)**.
 Exit: oracle covers 100% of nodes in a 500-file corpus; ≥98% match on a 2,000-program core corpus; one currency proven publicly; resolver passes Node resolution suite.
 
 **P1 — Backend & runtime + oxide v0 (Q3–Q6).**
 Q3: T0.5 copy-and-patch + T1 single-pass; rooting-safe emitter; dev indirection tables + first live function patch.
 Q4: GC — MMTk spike (StickyImmix vs LXR) + mimalloc-style isolate heaps + capped nursery; precise-debug arm; Kani/Verus on unsafe core; region-per-request prototype + poisoning verifier; heap sizing by GC CPU target; **hardened cage + EPT**.
-Q5: repr strata M/W (caged u32 + SoA + reuse + local/zero_alloc + type-driven layouts); first `tsn explain` + lens v0; strings/arrays/collections; **certificates emitted by codegen**; **D1 boxed AOT v0 (untyped numeric/control subset)**.
+Q5: repr strata M/W (caged u32 + SoA + reuse + local/zero_alloc + type-driven layouts); first `kiln explain` + lens v0; strings/arrays/collections; **certificates emitted by codegen**; **D1 boxed AOT v0 (untyped numeric/control subset)**.
 Q6: async/modules; zero-copy image heap + isolate pool; startup ≤2 ms gate; layout migration; **oxide integration v0: one sealed route type runs native in oxide dev, sandbox-buildable, with live patching**; **D0 full ES semantics + QuickJS conformance oracle wired**.
 Exit: 50 real single-file TS programs identical to Node; hello RSS <15 MB; oxide sealed route native end-to-end; §6 inner-loop targets met; D0 passes ≥90% test262.
 
 **P2 — Compatibility frontier + design partners (Q5–Q8, overlapping).**
 Q7: guards + ladder placement; marshalling; oxide coverage UX; schema-layer integration; capability host + deterministic simulator; **capsec grants**.
-Q8: **tsn-npm promotion pipeline (D→S) + .d.ts/@types discovery**; top-1000 classified; schema-directed JSON + rkyv messages; **D1 hot tier-up**; 5–10 design partners on a real oxide edge app.
+Q8: **kiln-npm promotion pipeline (D→S) + .d.ts/@types discovery**; top-1000 classified; schema-directed JSON + rkyv messages; **D1 hot tier-up**; 5–10 design partners on a real oxide edge app.
 Exit: guard overhead <5% on hot pathways; ≥90% of top-1000 run (S/G/D) with matching output; S-fraction ≥60% of sealable code; three currencies on a real app vs Bun.
 
 **P3 — Performance (Q7–Q12).**
@@ -468,8 +468,8 @@ Exit: five currencies on the corpus; public ledger v1 with losses.
 **P4 — Production hardening (Q11–Q16).**
 Q13: **Node/WinterTC subset ≥95% (ADR-52, co-equal goal)**; compat matrix published.
 Q14: fuzzing/security — structure-aware fuzz of TIR + TIR-D + guards, sanitizer matrices, external audit of unsafe; 0 open memory-safety issues; 30 days fuzz-clean; backend advisory process.
-Q15: tooling — DWARF/source maps debugger, profiler, coverage UX, docs; production recorder + replay into `tsn dev`.
-Q16: **v1.0 = oxide-native server/edge engine + standalone `tsn` CLI**; published compatibility matrix + support policy; **top-1000 ≥95% running, S-fraction ≥80% of sealable code, test262 combined ≥98%**.
+Q15: tooling — DWARF/source maps debugger, profiler, coverage UX, docs; production recorder + replay into `kiln dev`.
+Q16: **v1.0 = oxide-native server/edge engine + standalone `kiln` CLI**; published compatibility matrix + support policy; **top-1000 ≥95% running, S-fraction ≥80% of sealable code, test262 combined ≥98%**.
 
 ---
 
@@ -483,7 +483,7 @@ Q16: **v1.0 = oxide-native server/edge engine + standalone `tsn` CLI**; publishe
 | **Bun**              | the dynamic-speed bar to beat on HTTP/JSON                                                                                                                                       | Rust runtime layer since 1.4, still JSC [V]                                                                                                                            |
 | **Node/V8**          | the compat bar; the default                                                                                                                                                      | universal npm; slowest cold start/memory [A]                                                                                                                           |
 
-Ibex is the quality bar and a potential interop partner (oxide can route embedded/agent targets to Ibex, server/edge to tsn; the seam law is the contract). It is not a server/edge competitor before 1.0 by its own binding non-goals.
+Ibex is the quality bar and a potential interop partner (oxide can route embedded/agent targets to Ibex, server/edge to kiln; the seam law is the contract). It is not a server/edge competitor before 1.0 by its own binding non-goals.
 
 ---
 

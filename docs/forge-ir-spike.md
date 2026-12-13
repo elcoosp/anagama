@@ -1,6 +1,6 @@
 # Forge-IR adaptability spike (Q1 row 1) — NO-GO / deferred, with evidence
 
-Date: 2026-12-11. Question (ARCHITECTURE.MD §8 Q1, ADR-11): can LIR lower to
+Date: 2026-12-11. Question (ARCHITECTURE.md §8 Q1, ADR-11): can LIR lower to
 Forge-IR as the release-candidate backend, without growing a second IR?
 
 ## Finding: the artifact is not available in this environment

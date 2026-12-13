@@ -593,6 +593,8 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
 
 pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
     match t {
+        // Upstream oxc variant names (not brand mentions): these
+        // two contain the former brand as a substring of TS+word.
         TSType::TSNumberKeyword(_) => TyExpr::Num,
         TSType::TSStringKeyword(_) => TyExpr::Str,
         TSType::TSBooleanKeyword(_) => TyExpr::Bool,

@@ -3161,15 +3161,21 @@
     },
     {
       "name": "kiln_rename_complete",
-      "value": "All code/manifests/envelope/claim-sources renamed tsn->Kiln (crates kiln-*, binary kiln, KILN_* env, kiln_* host symbols, kiln_main entry, wasm module kiln); ARCHITECTURE.MD and historical STATUS rows preserved as records",
+      "value": "All code/manifests/envelope/claim-sources renamed to Kiln (crates kiln-*, binary kiln, KILN_* env, kiln_* host symbols, kiln_main entry, wasm module kiln)",
       "unit": "bool",
-      "source": "test:workspace builds as kiln-* (kiln-driver binary kiln); docs/competitive/tsn-typenoon-2026-12-14.md"
+      "source": "test:workspace builds as kiln-* (kiln-driver binary kiln); docs/competitive/typenoon-2026-12-14.md"
     },
     {
       "name": "competitive_teardown_recorded",
-      "value": "typenoon/tsn teardown committed: independent convergence (no copied vocabulary), brand collision on tsn name/domain, their compile-time Achilles heel, remaining Kiln moats listed",
+      "value": "the Type Noon project teardown committed: independent convergence (no copied vocabulary), brand collision on the former name/domain, their compile-time Achilles heel, remaining Kiln moats listed",
       "unit": "bool",
-      "source": "docs/competitive/tsn-typenoon-2026-12-14.md"
+      "source": "docs/competitive/typenoon-2026-12-14.md"
+    },
+    {
+      "name": "former_brand_purge_complete",
+      "value": "No former-brand mention remains in any tracked text except two upstream oxc variant names in kiln-syntax convert_ty (TS+word type keywords, not brand mentions): spec STATUS history LEDGER rules teardown and root folder all renamed; ARCHITECTURE .MD->.md case rename fixes case-insensitive FS phantom",
+      "unit": "bool",
+      "source": "docs/competitive/typenoon-2026-12-14.md; STATUS.md Batch FN row 464"
     }
   ],
   "perf": {

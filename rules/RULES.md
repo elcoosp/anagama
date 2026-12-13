@@ -5,7 +5,7 @@ means naming what matters less and removing it in the same change.
 
 ## Scope
 
-- `docs/ARCHITECTURE.MD` (v8) is the binding spec. Do not rewrite or "improve" it;
+- `docs/ARCHITECTURE.md` (v8) is the binding spec. Do not rewrite or "improve" it;
   changes are new dated ADRs only, with an implementer and a date.
 - `rules/NOT-DOING.md` binds. Moving an item to the doing-list requires a dated
   trade removing something else.

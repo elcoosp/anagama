@@ -1,6 +1,6 @@
 {
   "envelope_max": 27,
-  "spec": "docs/ARCHITECTURE.MD v8, section 1.3",
+  "spec": "docs/ARCHITECTURE.md v8, section 1.3",
   "crates": [
     {
       "name": "kiln-syntax",

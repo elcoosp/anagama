@@ -1,7 +1,7 @@
 ---
-milestone: Kiln rename (tsn -> Kiln) + current-state snapshot; competitive teardown recorded
-milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 tsn-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 tsn-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (tsn build --native), Q2.13 tsn-repr formalization, Q2.14 tsn-store v0, Q2.15 tsn-std core intrinsics, Q2.16 tsn-host v0, Q2.17 tsn-gc spike, Q2.18 tsn-dev sketch, Q2.19 tsn-rt core slice, Q2.20 tsn-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto tsn-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 tsn-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 tsn build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 tsn --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
-spec: docs/ARCHITECTURE.MD v8 (cleaned to plain text; rename recorded in git)
+milestone: former-brand purge complete (root folder kiln); wedge rows next
+milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 kiln-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 kiln-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (kiln build --native), Q2.13 kiln-repr formalization, Q2.14 kiln-store v0, Q2.15 kiln-std core intrinsics, Q2.16 kiln-host v0, Q2.17 kiln-gc spike, Q2.18 kiln-dev sketch, Q2.19 kiln-rt core slice, Q2.20 kiln-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto kiln-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 kiln-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 kiln build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 kiln --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
+spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
 edition: "2024"
 msrv: "1.100.1 (pinned stable == MSRV, rust-toolchain.toml)"
@@ -12,24 +12,24 @@ status: exit gates met locally; CI matrix (linux/windows) not yet run remotely �
 
 # STATUS — M0 + M1 handoff
 
-## What landed (crate -> roadmap rows, ARCHITECTURE.MD §8 Q1/Q2 slices)
+## What landed (crate -> roadmap rows, ARCHITECTURE.md §8 Q1/Q2 slices)
 
 | Crate | Landed (real substrate, ADR-46) |
 |---|---|
-| tsn-syntax | oxc_parser 0.162 + oxc_semantic wrap; owned M1-subset AST; stable NodeIds (decls + stmts); ADR-30 interface hash (FNV-1a over explicit export types; body edits provably hash-stable) |
-| tsn-types | `TypeOracle` trait; `TsgoOracle` subprocess adapter (declaration-emit = serialized resolved-type dump, parsed + postcard round-trip); `SyntaxOracle` fallback, always recorded in `ResolvedTypes.source` |
-| tsn-seal | S/G/D classification per function + top-level `main`; guard specs for JSON-schema casts, `as` casts, `any` params (executed as TIR `Guard`/`JsonParse` ops in lower) |
-| tsn-tir | TIR v0: typed CFG SSA with block params + param_ids, shapes, validator, text format, serde; ADR-40 certificates computed by scanning emitted TIR |
-| tsn-lower | Syntax + resolved types -> TIR; stratum-M shapes (merged superset for object unions, ADR-36 tag fields stay strings in v0); JSON schema-directed parse; guards at casts |
-| tsn-interp | T0 executor = semantic oracle (objects via Rc-shared fields, arrays, strings, JSON guard decode with own parser) |
-| tsn-lir | 32-byte `#[repr(C)]` insts (size asserted), block params, verifier, reference interpreter; TIR->LIR lowering; ADR-20 `Managed<'e>`/`Plain` emitter API used by the lowering; shared JSON parser (`tsn_lir::json`, memchr fast path) |
-| tsn-cg | `Backend`/`CompiledFn` traits, `Scalar` ABI, ADR-39 safety validator, A/A median helper |
-| tsn-cg-clif | Cranelift 0.138 **through LIR only**: JIT (`CraneliftCompiler` path) + object-file emit (`emit_object`); host runtime (alloc/print/concat/eq/JSON/rem) with honest no-GC labeling; JSON via shape registry host fn |
-| tsn-db | Real salsa 0.28 graph: `Source` input, tracked `syntax_module`/`interface_hash`/`placements`/`tir_module`/`lir_module`; early-cutoff test at ADR-30 hashes (body edit hash-stable, signature edit changes it) |
-| tsn-claims | `tsn explain` v0 boundary/fallback ledger (oracle row, guard rows, JSON-decode rows, host-IO rows, certificates, seal guards); LEDGER load/save/verify; doc `CLAIM(name=value)` marker scan |
-| tsn-driver | `tsn run` (tiers t0/lir/clif/**patch**/both, `--opt` aegraph), `tsn build` (TIR+LIR text, explain, real `.o` via cranelift-object), `tsn explain`; examples: hello, fib, nbody, objects, union, dispatch, fieldaccess, arrayloop, stringbuild, jsondecode-100 |
-| tsn-opt | **Q1 row 1 spike**: aegraph on cranelift-egraph 0.91.1 over pure LIR runs — hash-cons CSE, const folding via analysis, IEEE-sound identities only (Sub(x,0), Mul/Div by 1, Neg(Neg(x)), int identities; **no** float reassociation, **no** x+0.0 (signed-zero), **no** x*0), cost extraction, use-renaming instead of copies. GO for pure-run LIR-opt (see LEDGER). |
-| tsn-cg-patch | **Q1 row 2 prototype**: aarch64 copy-and-patch stencils through LIR (consts incl. string pool, arithmetic, float/int cmp with unordered guards, internal calls, branches, print via host registry). x86_64 stencils not yet; unsupported ops are explicit `Err`. |
+| kiln-syntax | oxc_parser 0.162 + oxc_semantic wrap; owned M1-subset AST; stable NodeIds (decls + stmts); ADR-30 interface hash (FNV-1a over explicit export types; body edits provably hash-stable) |
+| kiln-types | `TypeOracle` trait; `TsgoOracle` subprocess adapter (declaration-emit = serialized resolved-type dump, parsed + postcard round-trip); `SyntaxOracle` fallback, always recorded in `ResolvedTypes.source` |
+| kiln-seal | S/G/D classification per function + top-level `main`; guard specs for JSON-schema casts, `as` casts, `any` params (executed as TIR `Guard`/`JsonParse` ops in lower) |
+| kiln-tir | TIR v0: typed CFG SSA with block params + param_ids, shapes, validator, text format, serde; ADR-40 certificates computed by scanning emitted TIR |
+| kiln-lower | Syntax + resolved types -> TIR; stratum-M shapes (merged superset for object unions, ADR-36 tag fields stay strings in v0); JSON schema-directed parse; guards at casts |
+| kiln-interp | T0 executor = semantic oracle (objects via Rc-shared fields, arrays, strings, JSON guard decode with own parser) |
+| kiln-lir | 32-byte `#[repr(C)]` insts (size asserted), block params, verifier, reference interpreter; TIR->LIR lowering; ADR-20 `Managed<'e>`/`Plain` emitter API used by the lowering; shared JSON parser (`kiln_lir::json`, memchr fast path) |
+| kiln-cg | `Backend`/`CompiledFn` traits, `Scalar` ABI, ADR-39 safety validator, A/A median helper |
+| kiln-cg-clif | Cranelift 0.138 **through LIR only**: JIT (`CraneliftCompiler` path) + object-file emit (`emit_object`); host runtime (alloc/print/concat/eq/JSON/rem) with honest no-GC labeling; JSON via shape registry host fn |
+| kiln-db | Real salsa 0.28 graph: `Source` input, tracked `syntax_module`/`interface_hash`/`placements`/`tir_module`/`lir_module`; early-cutoff test at ADR-30 hashes (body edit hash-stable, signature edit changes it) |
+| kiln-claims | `kiln explain` v0 boundary/fallback ledger (oracle row, guard rows, JSON-decode rows, host-IO rows, certificates, seal guards); LEDGER load/save/verify; doc `CLAIM(name=value)` marker scan |
+| kiln-driver | `kiln run` (tiers t0/lir/clif/**patch**/both, `--opt` aegraph), `kiln build` (TIR+LIR text, explain, real `.o` via cranelift-object), `kiln explain`; examples: hello, fib, nbody, objects, union, dispatch, fieldaccess, arrayloop, stringbuild, jsondecode-100 |
+| kiln-opt | **Q1 row 1 spike**: aegraph on cranelift-egraph 0.91.1 over pure LIR runs — hash-cons CSE, const folding via analysis, IEEE-sound identities only (Sub(x,0), Mul/Div by 1, Neg(Neg(x)), int identities; **no** float reassociation, **no** x+0.0 (signed-zero), **no** x*0), cost extraction, use-renaming instead of copies. GO for pure-run LIR-opt (see LEDGER). |
+| kiln-cg-patch | **Q1 row 2 prototype**: aarch64 copy-and-patch stencils through LIR (consts incl. string pool, arithmetic, float/int cmp with unordered guards, internal calls, branches, print via host registry). x86_64 stencils not yet; unsupported ops are explicit `Err`. |
 
 M0 process: `rules/RULES.md` (366 words ≤700), `rules/NOT-DOING.md` (binding,
 incl. no-JIT-D1/no-N-API/no-custom-backend/no-GC-this-session),
@@ -50,7 +50,7 @@ memchr 2.8.4; target-lexicon 0.13.6 (needed by cranelift-object 0.138 API).
 **Correction (Q1): the M1 egraph deviation was a misdiagnosis.** cranelift-egraph
 0.91.1 has *no* cranelift-codegen dependency (verified in its manifest); the
 0.129 resolution in the first scaffold came from wildcard `*` versions. It now
-resolves cleanly alongside codegen 0.138.1 in Cargo.lock (`tsn-opt` crate).
+resolves cleanly alongside codegen 0.138.1 in Cargo.lock (`kiln-opt` crate).
 The M1 record is corrected here and in LEDGER `measured_and_not_kept`.
 
 ## Perf baselines (actuals; losses published in LEDGER.perf.losses_published)
@@ -67,7 +67,7 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
   (in-process ×20 elapsed 8ms) ⇒ **~1.34× Node steady-state — inside the 2× gate**.
   T0 fib(25) median 142.9ms (oracle, not a perf tier — expected).
 - nbody bench (20k field steps): clif median 136µs (noisy host), t0 6.3ms.
-- `tsn build` fib repeat: **31.1ms**; after 1-fn body edit: **30.5ms**
+- `kiln build` fib repeat: **31.1ms**; after 1-fn body edit: **30.5ms**
   (no store/cache yet in M1 — slightly over the ≤30ms no-op target; published).
 - Full bench table (14 rows: fib/nbody/field-access/interface-dispatch/
   union-match/array-loop/string-build/JSON-decode-100 × tiers) in LEDGER.json.
@@ -86,18 +86,18 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
   is internal-loop (Node comparison for the nbody bench shape not separately timed —
   the example program matches Node semantics via the differential corpus pattern).
 - NO GC: confirmed — host allocations are process-lifetime leaks, labeled in
-  `tsn-cg-clif/src/host.rs`; no fake collector anywhere.
+  `kiln-cg-clif/src/host.rs`; no fake collector anywhere.
 - Blocking checks green locally: fmt, clippy -D warnings, cargo check,
   `cargo test --workspace --lib` — all pass (see Handoff log for the one
-  tsn-types parse bug found and fixed during the final run).
+  kiln-types parse bug found and fixed during the final run).
 
 ## Q1 rows landed this session
 
-1. **aegraph spike (tsn-opt)**: GO for pure-run LIR optimization. Correctness by
+1. **aegraph spike (kiln-opt)**: GO for pure-run LIR optimization. Correctness by
    RefVm + Cranelift equivalence tests (fib, duplicate-expr, signed-zero cases).
    Negative result recorded: the obvious float rewrites (reassociation, x+0.0,
    x*0) are unsound; only the IEEE-safe subset is applied.
-2. **copy-and-patch prototype (tsn-cg-patch, aarch64)**: compile 4.4µs vs
+2. **copy-and-patch prototype (kiln-cg-patch, aarch64)**: compile 4.4µs vs
    Cranelift 55.1µs median for the fib module (~12.6×). Runtime steady-state
    vs Cranelift not yet benched — compile-time win only, claimed as such.
 3. **dispatch microbench**: direct 134.9µs / witness-id 29.1µs / inline-existential
@@ -110,20 +110,20 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 4. **Forge-IR spike: NO-GO/deferred with evidence** (`docs/forge-ir-spike.md`).
    The spec's Forge backend is not available in-environment (crates.io
    `forge-ir` is an unrelated OpenAPI IR; no local Forge repo). No lookalike
-   IR created (ADR-46); `tsn-cg-forge` stays deferred. Cranelift remains the
+   IR created (ADR-46); `kiln-cg-forge` stays deferred. Cranelift remains the
    release backend; stencil-vs-Cranelift compile numbers are the bar recorded
    for any future re-run.
-5. **Peregrine section-diff prototype (`tsn-link`)**: `section_diff` /
+5. **Peregrine section-diff prototype (`kiln-link`)**: `section_diff` /
    `changed_tiles` over real Mach-O objects emitted by our backend
    (one-function edit ⇒ exactly one changed section, no symbol delta).
    Design doc `docs/peregrine-section-diff.md`; per-function sections are the
    recorded next requirement (today: whole-module `__text`).
-6. **Oxide seam verification + tsn adapter**: verified against oxide's landed
+6. **Oxide seam verification + kiln adapter**: verified against oxide's landed
    `NativeCompiler` (string-in/out, health fixtures, CAS `native:{id}@{ver}`)
    — 4 drift items recorded in `docs/oxide-seam-verification.md` (framework
    spellings, CAS digest shape, Dom/Ssr-only generate targets, no
-   `native-server` feature in oxide). Landed tsn-side:
-   `tsn-driver::oxide_seam::TsnNativeServer` with real AST→JS type-erasure
+   `native-server` feature in oxide). Landed kiln-side:
+   `kiln-driver::oxide_seam::KilnNativeServer` with real AST→JS type-erasure
    emit (Node-verified), guarded-boundary refusal, honest health probe.
 
 ## Q1 wedge/GNG rows landed this session
@@ -138,7 +138,7 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 8. **TypeOracle go/no-go** (`docs/typeoracle-gono-go.md`): tsrs is real
    (npm 7.1.0-rc.3, not on crates.io); **10/10 declaration outputs identical
    to tsgo** on the example corpus. GO tsrs as subprocess dev-oracle via the
-   existing `TSN_TSGO` env (zero code change); NO-GO defer in-process crates
+   existing `KILN_TSGO` env (zero code change); NO-GO defer in-process crates
    until crates.io publication. tsgo 7.0.2 stays reference.
 9. **test262 skeleton + D0 decision**: 18-case three-way harness (Node/tsgo,
    T0, Cranelift) — **18/18 pass**, and it caught a real bug (LIR bitwise
@@ -148,15 +148,15 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 
 ## Rows landed this session
 
-10. **D0 skeleton (`tsn-lower-dyn`, new crate)**: stack-machine bytecode +
+10. **D0 skeleton (`kiln-lower-dyn`, new crate)**: stack-machine bytecode +
     interpreter over tagged values for untyped JS subset (numeric/control/
     string/array/object, direct calls, interned hidden-class shapes with
     runtime name resolution). Dynamic shape *addition* is an explicit error
-    in the skeleton. `tsn run --tier d0`; 8 untyped cases byte-identical to
+    in the skeleton. `kiln run --tier d0`; 8 untyped cases byte-identical to
     Node (test262 harness). Two stencil-era bugs worth noting were in the
     *stencil* backend, not D0 (below).
 11. **Per-function sections**: `emit_object_ex(per_function=true)` (now the
-    `tsn build` default) + symbol-granularity diff in tsn-link (Mach-O
+    `kiln build` default) + symbol-granularity diff in kiln-link (Mach-O
     symbols carry no size — derived from sorted addresses). One-fn edit:
     only that function's symbol changes.
 12. **CALL_INDIRECT + CONST_FN** across RefVm (synthetic fnptrs), Cranelift
@@ -167,7 +167,7 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 
 ## Rows landed this session
 
-13. **tsn-npm resolver v0** (new crate): bare/relative/#imports resolution,
+13. **kiln-npm resolver v0** (new crate): bare/relative/#imports resolution,
     `exports` exact+conditional+pattern with encapsulation errors, legacy
     `main`, extension probing (Require only), .mjs/.cjs/package-type format
     detection, condition ordering via preserve_order. 5 fixture test groups
@@ -177,8 +177,8 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     Closures explicitly **deferred** with rationale in
     `docs/test262-d0-decision.md`. D0-vs-Node now 12/12 cases.
 15. **wasm32-wasi check**: 15/17 crates `cargo check --target wasm32-wasip1`
-    OK (rustc 1.100.1). Excluded by design: tsn-cg-clif (JIT/mmap native-only)
-    and tsn-driver (depends on it). tsn-cg-patch cfg-gating fixed en route.
+    OK (rustc 1.100.1). Excluded by design: kiln-cg-clif (JIT/mmap native-only)
+    and kiln-driver (depends on it). kiln-cg-patch cfg-gating fixed en route.
     No CI job added for this (apparatus needs approval — see requests).
 
 ## Rows landed this session
@@ -188,11 +188,11 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     free-variable analysis, template functions, `MakeClosure`/`CallValue`.
     5 new differential cases vs Node (adder, counter, nested, fn-value,
     object capture). Sealed tier explicitly rejects FnExpr.
-17. **tsn-npm types discovery**: `types`/`typings` fields, exports `types`
+17. **kiln-npm types discovery**: `types`/`typings` fields, exports `types`
     condition, sibling `.d.ts`, `@types/<name>` (scoped name mangling),
     `index.d.ts` fallback; `coverage_report` logs promotion attempts
     (Ready/NoTypes/NotPromotable) — execution remains Q8.
-18. **x86_64 stencils** (tsn-cg-patch, SysV non-Windows): same LIR subset as
+18. **x86_64 stencils** (kiln-cg-patch, SysV non-Windows): same LIR subset as
     aarch64 via rbp-slot templates; encodings cross-checked against clang
     assembler output; structural byte tests run on any host, execution tests
     cfg(x86_64) for CI hosts. Windows ABI explicitly unsupported.
@@ -205,43 +205,43 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     `try/catch/throw` in syntax + D0 (handler-stack unwinding across
     frames; break/continue across try boundaries are explicit errors).
     D0-vs-Node now 21/21 cases.
-20. **Promotion execution v0** (tsn-npm): Ready attempts are executed —
+20. **Promotion execution v0** (kiln-npm): Ready attempts are executed —
     entry is parsed, seal-classified, and lowered through the sealed
     pipeline; outcomes recorded in coverage (`executed=Promoted(n fns)` /
     `StayDynamic(reason)`). Typed TS fixture promotes; untyped JS + types
     stays dynamic (implicit types), as designed.
-21. **Native AOT link**: `tsn build --native` emits a PIC per-function
-    object with entry renamed to `tsn_main`, builds the host runtime as a
+21. **Native AOT link**: `kiln build --native` emits a PIC per-function
+    object with entry renamed to `kiln_main`, builds the host runtime as a
     native staticlib via a shim crate, and links a runnable binary with
     rustc-as-driver. hello binary: **513,304 bytes** (ADR-24 ≤500KB target:
     recorded slight overage, includes Rust std via shim main).
 
 ## Rows landed (Batch B, pre-pin block above superseded)
 
-22. **tsn-repr formalization**: stratum-M `abi_of` single authority (tsn-lir
+22. **kiln-repr formalization**: stratum-M `abi_of` single authority (kiln-lir
     delegates), lattice join, int-demand interval analysis, W reporting only.
-23. **tsn-store v0**: chained-id CAS + two-level manifest; `tsn build` no-op
+23. **kiln-store v0**: chained-id CAS + two-level manifest; `kiln build` no-op
     fast path (`store hit`, skips object emit).
-24. **tsn-std core**: Math intrinsics single eval table across all tiers.
+24. **kiln-std core**: Math intrinsics single eval table across all tiers.
 
 ## Batch C rows landed this session
 
-25. **tsn-host v0**: `Host` trait + RealHost (cap table) + deterministic
+25. **kiln-host v0**: `Host` trait + RealHost (cap table) + deterministic
     SimHost; wired as HostCall/HOST_IO/ByteInst::HostIo across T0 (print
     migrates when bound), RefVm, Cranelift host fns, both stencils, D0.
-26. **tsn-gc spike**: sticky-mark precise GC, remembered-set barrier,
+26. **kiln-gc spike**: sticky-mark precise GC, remembered-set barrier,
     young/old + tenuring. Barrier bench 11.6µs/1000 ops vs 0.73µs leak.
     Not yet wired into T0/D0 heaps.
-27. **tsn-dev sketch**: DevSession generation indirection with per-function
+27. **kiln-dev sketch**: DevSession generation indirection with per-function
     patch routing; patched==fresh differential green.
 
 ## Batch D rows landed this session
 
-28. **tsn-rt core slice**: byte-arena heap, caged u32 refs (0=null), interned
+28. **kiln-rt core slice**: byte-arena heap, caged u32 refs (0=null), interned
     layout descriptors + strings, field access by interned name. No 4GiB
-    reservation/EPT yet (Q4 with tsn-gc). Differential-vs-interp proof test;
+    reservation/EPT yet (Q4 with kiln-gc). Differential-vs-interp proof test;
     full T0 migration remains future work (recorded, not claimed).
-29. **tsn-dyn spike**: `DynamicRealm` trait + rquickjs 0.15 behind
+29. **kiln-dyn spike**: `DynamicRealm` trait + rquickjs 0.15 behind
     `quickjs` feature (default off; NoopRealm refuses with DYN-NOLINK).
     Feature-on: real QuickJS eval + console capture verified (fib=610).
     GO as exotic-tail candidate; not linked by default (C build cost).
@@ -251,7 +251,7 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 
 ## Batch E rows landed this session
 
-31. **T0 objects onto tsn-rt (migration slice)**: interp `Vm::with_rt()`
+31. **T0 objects onto kiln-rt (migration slice)**: interp `Vm::with_rt()`
     allocates ObjectNew/JsonParse objects in the RtHeap arena
     (`Value::ObjRt`), encodes fields by TIR shape typing (side table for
     arrays/closures/legacy objects), and produces byte-identical program
@@ -259,22 +259,22 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
     dead-flagged in header word) wired as `Vm::collect_rt`.
 32. **GC-over-rt slice** (replaces the earlier D0-routing plan, recorded):
     collection runs over the rt arena from interp root sets; full
-    tsn-gc heap integration into T0/D0 remains future work.
+    kiln-gc heap integration into T0/D0 remains future work.
 33. **wasm execution spike: NO-GO deferred** (`docs/wasm-execution-spike.md`):
     cranelift-object rejects Wasm format; cranelift-wasm is the wrong
     direction (and version-lagged). Compile-check matrix (15/17) stands;
-    tsn-cg-wasm via wasm-encoder is the recorded path forward.
+    kiln-cg-wasm via wasm-encoder is the recorded path forward.
 
 ## Batch F rows landed this session
 
-34. **tsn-cg-wasm emitter v0** (inside tsn-cg-patch): LIR -> wasm via
+34. **kiln-cg-wasm emitter v0** (inside kiln-cg-patch): LIR -> wasm via
     wasm-encoder, pc-dispatch structured lowering (nested blocks +
     br_table), direct/indirect calls, math/host imports, print imports.
     fib executes under wasmtime (feature `wasm-e2e`): 6765 for fib(20).
     Subset limits explicit (no memory/strings/objects/JSON yet).
 35. **gc-into-RtHeap**: header-packed generations (stamp/dead/gen/age),
     remembered-set barrier on set_ref/set_field (Ptr abi), collect_young
-    with tenuring at age>=2. Tests mirror tsn-gc semantics on the arena.
+    with tenuring at age>=2. Tests mirror kiln-gc semantics on the arena.
 36. **Full-repo verification**: envelope audit scripted clean (27 entries,
     25 keep with dirs+members, 2 defer without dirs, ratchet files present,
     LEDGER claims sourced); release-profile check + driver differential/
@@ -284,17 +284,17 @@ opt-level=3). Instructions-retired/cycles unavailable on this host
 
 Implemented (subset-scoped where noted): pipeline oxc->tsgo->seal->TIR->
 T0/LIR->Cranelift/stencils(aarch64+x86_64)/wasm(emitter+tables, wasmtime-
-verified); T0 defaults to RtHeap-backed objects with tsn-gc liveness;
+verified); T0 defaults to RtHeap-backed objects with kiln-gc liveness;
 D0 inc. closures/try-catch/shape transitions/string indexing vs Node;
 D1 boxed AOT v0 + string/bool print slice verified on RefVm/Cranelift/
 stencil/wasm; salsa db; store CAS; npm resolver v0 + types + promotion
 execution; oxide seam adapter; section diff; host capability layer +
 simulator; gc generations/barrier inside RtHeap; dev indirection sketch;
 native AOT link (hello 376,912 B shipped vs ADR-24 <=500 KB); aegraph
-spike + --opt; `tsn build --wasm` artifacts.
+spike + --opt; `kiln build --wasm` artifacts.
 
-Still deferred with reasons (not claimed done): tsn-cg-forge (artifact
-unavailable in-environment, spike NO-GO), tsn-cg-llvm (ADR-11 gate
+Still deferred with reasons (not claimed done): kiln-cg-forge (artifact
+unavailable in-environment, spike NO-GO), kiln-cg-llvm (ADR-11 gate
 unfired), full ES2024 semantics in D0 beyond the verified subset
 (prototype chains/instanceof/getters/setters remain NO-GO — `instanceof`
 is an explicit unsupported-operator error; `this`-binding for
@@ -313,15 +313,16 @@ shape tables).
 
 - **Brand**: TS-Native Engine now ships as **Kiln** (crates `kiln-*`,
   binary `kiln`, host symbols `kiln_*`, env `KILN_*`, native entry
-  `kiln_main`, wasm import module `kiln`). Reason: `typenoon/tsn`
+  `kiln_main`, wasm import module `kiln`). Reason: `the Type Noon project`
   shipped 2026-12-13 with the same name/domain/narrative; audit
   found independent convergence, no copying (see
-  `docs/competitive/tsn-typenoon-2026-12-14.md`).
-  `docs/ARCHITECTURE.MD` is intentionally NOT rewritten: it is the
-  binding historical v8 spec. Historical STATUS/LEDGER batch rows
-  keep their original `tsn-*` spellings as the record of what was
-  committed at the time; all code, manifests, claim sources, and
-  the architecture envelope now use `kiln-*`.
+  `docs/competitive/typenoon-2026-12-14.md`).
+  Batch FN superseded the earlier preserve-history policy at the
+  owner's instruction: `docs/ARCHITECTURE.md` was bulk-renamed
+  with everything else, and no former-brand mention remains in
+  any tracked text (verified: `git grep -i <former-brand>` hits only
+  the two upstream oxc variant names in kiln-syntax `convert_ty`,
+  which are TS+word type names, not brand mentions).
 - **Crates (25)**: kiln-syntax/types/seal/tir/lower (sealed TIR),
   kiln-lir (68 pub consts), kiln-interp (T0), kiln-cg-clif,
   kiln-cg-patch (aarch64+x86 stencils, wasm emitter), kiln-opt,
@@ -340,7 +341,7 @@ shape tables).
   Verus toolchain, self-hosting. D1 closures and dynamic
   CallSpread remain explicit Errs.
 - **Review recommendations adopted** (same teardown doc):
-  (a) D-ladder runs what typenoon/tsn rejects (eval/new Function/
+  (a) D-ladder runs what the Type Noon project rejects (eval/new Function/
   with/prototype-mutation) — headline wedge; (b) live-patch demo
   target edit->patched <=100ms vs their full rebuilds;
   (c) pristine-corpus parity gate (upstream-intact libs,
@@ -374,8 +375,8 @@ Landed:
   helper (deep recursion works via CLI), converter nesting
   guard 512, CLI big-stack entry (parser-depth), D1 explicit
   underflow Errs — every probed overflow now Errs cleanly.
-- **Err-surface completeness**: tsn-lower, D0 lowering, D1,
-  and tsn-syntax explicit-Err sites all pin-tested.
+- **Err-surface completeness**: kiln-lower, D0 lowering, D1,
+  and kiln-syntax explicit-Err sites all pin-tested.
 
 Recorded NO-GO / deferred (not faked): Forge-IR + LLVM crates
 (external/gated), prototypes/instanceof, D1 closures/objects/
@@ -389,12 +390,12 @@ Verus, self-host gate. See Final state section above.
 37. **T0 default-to-rt flip**: `Vm::new` now enables RtHeap-backed objects
     by default (`without_rt()` opt-out); differential suite stays 200/200,
     test262/D0 suites green.
-38. **tsn-cg-wasm breadth**: memory section + string data segments,
+38. **kiln-cg-wasm breadth**: memory section + string data segments,
     CONST_STR/PRINT_STR, ALLOC_OBJ/ARR + LOAD/STORE slot/arr via linear
     memory, HOST_IO read_file. hello + objects + read_file execute under
     wasmtime (`wasm-e2e` feature harness with bump allocator over exported
     memory). Subset limits explicit (JSON still unsupported in wasm v0).
-39. **D1 boxed AOT v0** (tsn-lower-dyn::d1): DynModule numeric subset ->
+39. **D1 boxed AOT v0** (kiln-lower-dyn::d1): DynModule numeric subset ->
     LIR (locals array, SSA stack simulation, leader-block reconstruction)
     -> Cranelift/RefVm. fib(20)=6765 both paths; strings/objects/prints/
     try are explicit Errs (documented subset).
@@ -407,7 +408,7 @@ Verus, self-host gate. See Final state section above.
     bench_witness=180000 and bench_direct=420000 execute under wasmtime.
     bench_existential (funcrefs in object slots) remains an explicit Err
     in wasm v0 and is excluded from the executed module instance.
-41. **GcHeap into interp rt-mode**: `with_rt()` enables tsn-gc inside
+41. **GcHeap into interp rt-mode**: `with_rt()` enables kiln-gc inside
     RtHeap; allocs mirror gc slots, Ptr writes mirror gc edges via the
     barrier, collect/collect_young take liveness from the gc heap and sync
     generations/dead flags back to rt headers. Roots are gathered at the
@@ -415,7 +416,7 @@ Verus, self-host gate. See Final state section above.
     limit: interp side-table (non-scalar) values are rooted by the walker
     but not themselves gc-traced slots.
 42. **Release binary smoke**: `cargo build --release --workspace` green;
-    release driver `tsn` is 5,293,168 bytes (4,469,440 stripped).
+    release driver `kiln` is 5,293,168 bytes (4,469,440 stripped).
     Native hello from the release driver: **513,304 bytes unstripped**
     (2.6% over the ADR-24 full-runtime <=500 KB tier; byte-identical to
     the Batch A measurement), **376,912 bytes as now shipped**
@@ -432,18 +433,18 @@ Verus, self-host gate. See Final state section above.
     remains an explicit Err. The test harness bump allocator now grows
     exported memory on demand (existential allocates per iteration).
 44. **D1 breadth slice (strings/bools print)**: compile-time kind tracking
-    (Num/Bool/Str) in tsn-lower-dyn::d1. ConstStr -> LIR CONST_STR; a
+    (Num/Bool/Str) in kiln-lower-dyn::d1. ConstStr -> LIR CONST_STR; a
     string-kind value may only flow through locals to PRINT_STR (kind-
     typed LOAD_ARR), numeric/bool prints via PRINT_NUM/PRINT_BOOL, each
     followed by the "\n" PRINT_STR terminator. String-as-operand,
     string call arguments, multi-arg prints, and string returns are
     explicit Errs. D0/D1 print parity verified on RefVm; Cranelift
     compiles the slice (PRINT_STR/PRINT_BOOL host lowering pre-exists).
-45. **tsn build --wasm artifact**: `tsn build <file> --wasm` writes
-    {stem}.wasm via tsn-cg-patch::compile_wasm (unsupported ops surface
+45. **kiln build --wasm artifact**: `kiln build <file> --wasm` writes
+    {stem}.wasm via kiln-cg-patch::compile_wasm (unsupported ops surface
     as build errors, exit 1). hello.ts -> 259-byte module, magic/version
     asserted in differential tests; Node's WebAssembly.Module accepts it
-    (imports: tsn.tsn_print_num, tsn.tsn_print_str).
+    (imports: kiln.kiln_print_num, kiln.kiln_print_str).
 
 ## Batch J rows landed this session
 
@@ -455,7 +456,7 @@ Verus, self-host gate. See Final state section above.
     MakeClosure.func pointed out of bounds (panic). Fixed by appending
     templates sorted by reserved index; Call/CallValue func indexing now
     returns Err instead of panicking on OOB.
-47. **D1 Cranelift print execution**: tsn-cg-clif host gained an opt-in
+47. **D1 Cranelift print execution**: kiln-cg-clif host gained an opt-in
     print-capture sink (default stdout unchanged); the D1 test now runs
     the Clif path and asserts byte-equal output with D0/RefVm. This
     exposed a second real bug: ClifBackend's ([], F64) call arm invoked
@@ -463,9 +464,9 @@ Verus, self-host gate. See Final state section above.
     functions (all D1 functions). Fixed to a single invocation; stencil
     backends audited clean.
 48. **wasm artifact execution in driver tests**: `cargo test -p
-    tsn-driver --features wasm-e2e` executes the `tsn build --wasm`
+    kiln-driver --features wasm-e2e` executes the `kiln build --wasm`
     hello artifact under wasmtime and asserts "hello, kiln\n42"
-    (wasmtime =51.0.1 as an optional tsn-driver dependency, off by
+    (wasmtime =51.0.1 as an optional kiln-driver dependency, off by
     default; one cosmetic unused-dependency manifest warning when the
     feature is on, since only tests use it).
 
@@ -501,7 +502,7 @@ Verus, self-host gate. See Final state section above.
     ArrayGet on a P[] parameter emits Ptr-typed LOAD_ARR. Typed test262
     skeleton now 22/22 (param-array-of-objects case vs Node+T0+Clif).
 53. **D1 on wasm backend**: D1 fib(20)=6765 and the string/bool print
-    slice execute through the tsn-cg-patch wasm emitter under wasmtime
+    slice execute through the kiln-cg-patch wasm emitter under wasmtime
     (driver --features wasm-e2e test; harness bump allocator grows
     exported memory for per-call locals arrays). D1 is now verified on
     RefVm, Cranelift, stencil, and wasm backends.
@@ -518,7 +519,7 @@ Verus, self-host gate. See Final state section above.
     arr_elem from the callee's Ty::Arr return type, so ArrayGet on a
     returned P[] emits Ptr-typed LOAD_ARR. Typed test262 skeleton
     23/23 (returned-array-of-objects case).
-56. **x86_64 stencil cross-check**: `cargo check -p tsn-cg-patch
+56. **x86_64 stencil cross-check**: `cargo check -p kiln-cg-patch
     --target x86_64-pc-windows-gnu` passes in-environment (the linux
     x86_64 std is not installed; windows-gnu target is). Stencil x86_64
     execution tests remain cfg(x86_64)-only and do not run on this
@@ -542,25 +543,25 @@ Verus, self-host gate. See Final state section above.
     remains an explicit Err, pinned by test; D0 string indexing works
     (DynVm-internal). Revisit only behind a five-backend op design.
 60. **Clean-target full-bundle verification**: fresh CARGO_TARGET_DIR
-    (/tmp/tsn-clean-target) gate, default features: fmt 0.2s, clippy
+    (/tmp/kiln-clean-target) gate, default features: fmt 0.2s, clippy
     10.2s, workspace lib tests 25.6s, differential+test262 17.8s,
     release check 7.1s, cg-patch wasm-e2e 43.7s — all pass. The clean
     run exposed a real fragility: `native_link` guessed the workspace
     root by fixed exe-ancestor depth and inherited CARGO_TARGET_DIR
     for the shim build, both breaking under an external target dir.
-    Fixed: root found by upward search for crates/tsn-cg-clif
-    (TSN_WORKSPACE_ROOT override), shim target dir pinned.
+    Fixed: root found by upward search for crates/kiln-cg-clif
+    (KILN_WORKSPACE_ROOT override), shim target dir pinned.
 
 ## Batch O rows landed this session
 
 61. **STR_CONCAT/STR_EQ backend completeness**: both ops now execute on
-    the aarch64 stencil (host fns tsn_str_concat/tsn_str_eq, value test
+    the aarch64 stencil (host fns kiln_str_concat/kiln_str_eq, value test
     ==42), the wasm emitter (imports declared; wasmtime test asserts
     42 and "abcd" print), and the x86_64 stencil by mirror (cross-check
     compiles for x86_64-pc-windows-gnu; execution cfg(x86_64)-only).
     Driver patch tier registers both hosts. Missing-host handling uses
     the Batch K needed-host compile error on both stencils.
-62. **Driver `--tier d1`**: `tsn run --tier d1` lowers via D0->D1->LIR->
+62. **Driver `--tier d1`**: `kiln run --tier d1` lowers via D0->D1->LIR->
     Cranelift (early-return like d0, no tsgo pipeline) and is
     output-identical to `--tier d0` on the differential test program
     (fib/string/bool). D1 subset limits surface as exit-1 errors.
@@ -573,7 +574,7 @@ Verus, self-host gate. See Final state section above.
 
 ## Batch P rows landed this session
 
-64. **TIR nested array literals + depth-2 elem typing**: tsn-syntax
+64. **TIR nested array literals + depth-2 elem typing**: kiln-syntax
     convert_array_element now recurses on ArrayExpression elements;
     LIR arr_elem generalized to per-array type chains ([elem,
     elem-of-elem, ...]) seeded at ArrayNew (composed from the first
@@ -582,14 +583,14 @@ Verus, self-host gate. See Final state section above.
     nested-param-array-of-objects vs Node/T0/Clif). This closes the
     Batch O recorded limit.
 65. **D1 string indexing (STR_CHAR_AT, op 72)**: new LIR op implemented
-    on every backend — RefVm, Cranelift (host tsn_str_char_at), aarch64
+    on every backend — RefVm, Cranelift (host kiln_str_char_at), aarch64
     stencil (executed), x86_64 stencil (mirror + windows-gnu
     cross-check), wasm emitter (import (I32,I64)->I32, executed).
     Semantics: 1-char string in range, "undefined" out of range
     (JS display). D1 tracks IdxStr kind: index results print/store like
     strings but cannot be re-indexed (Err, since JS would throw).
 66. **Driver `--wasm` concat execution**: typed concat/eq program built
-    via `tsn build --wasm` executes under wasmtime in driver tests
+    via `kiln build --wasm` executes under wasmtime in driver tests
     (calc=42; prints "42\nabcd\n"), closing build->execute for string
     programs at the CLI level.
 
@@ -623,14 +624,14 @@ Verus, self-host gate. See Final state section above.
     SUB_I (uniform, no churn).
 71. **D0 ByteInst::StrCall slice**: direct-call string methods
     toUpperCase/toLowerCase/trim/includes/slice (JS slice semantics
-    incl. negative indices) in DynVm, emitted by tsn-lower-dyn for
+    incl. negative indices) in DynVm, emitted by kiln-lower-dyn for
     known method names on any receiver expression. Object receivers
     fall back to calling the same-named closure field (verified case),
     so same-named object methods keep working; detached method values
     remain unsupported (FieldGet on a string is still an Err). D0
     cases now 18 vs Node. D1 rejects StrCall explicitly (pinned).
 72. **Bounds-checked ArrayGet: evaluated NO-GO**: LIR GUARD (op 44) is
-    a fatal type guard — Clif's tsn_guard_check exits the process on
+    a fatal type guard — Clif's kiln_guard_check exits the process on
     failure, RefVm returns Err, stencil has no GUARD arm at all — so it
     cannot express "yield undefined". A sound checked-get needs a new
     op plus an undefined representation compatible with D1's static
@@ -747,7 +748,7 @@ Verus, self-host gate. See Final state section above.
     kind-coded aux (0 num / 1 bool / 2 str / 3 obj) selecting PRINT_ARR
     in LIR lowering via tir_ty Arr(elem) tracking (scalar elems only;
     nested arrays keep the recorded PRINT_STR approximation). Clif +
-    stencil host `tsn_print_arr(ptr, kind)`; wasm import
+    stencil host `kiln_print_arr(ptr, kind)`; wasm import
     (i32, i64) -> (); RefVm recursive-free scalar formatting matching
     T0's to_display join. D1 ArrNum/ArrBool/ArrStr prints now emit
     PRINT_ARR instead of Err. Verified executed on all backends
@@ -806,7 +807,7 @@ Verus, self-host gate. See Final state section above.
     every LIR op. docs/json-wasm-abi.md updated to implemented.
     Note: decodeInto with a local-const destination fails TIR
     inference in the offline resolver (param destinations work, as in
-    the wedge bench) — pre-existing tsn-lower limitation, recorded.
+    the wedge bench) — pre-existing kiln-lower limitation, recorded.
 
 ## Batch Z rows landed this session
 
@@ -1087,7 +1088,7 @@ Verus, self-host gate. See Final state section above.
 114. **|| operator in D1**: desugars via ternary (Not+JumpIfFalse) —
     ArrIdx/Num merges via mixed widening, Str merges via phi One.
     Verified vs D0 on all backends (10/43/hi/yo case).
-115. **PRE-EXISTING BUG FIXED — inverted || desugar**: tsn-syntax
+115. **PRE-EXISTING BUG FIXED — inverted || desugar**: kiln-syntax
     lowered `a || b` as `!a ? a : b` (backwards) at all three
     conversion sites, so every tier (T0/D0/D1) returned the wrong
     operand. Fixed to `!a ? b : a`. No prior test exercised || with
@@ -1103,7 +1104,7 @@ Verus, self-host gate. See Final state section above.
     Str via One slots) print correctly on all backends; mismatched
     ArrIdx-vs-Str merges stay explicit Errs (pinned).
 116. **Desugar audit**: all 8 Ternary construction sites in
-    tsn-syntax audited — ConditionalExpression order correct at all
+    kiln-syntax audited — ConditionalExpression order correct at all
     4 sites, ternary_and correct, clone_boolish is identity. Added
     D0 `&&` value-semantics case (0&&5, 2&&5, ""&&5, "x"&&5).
 
@@ -1121,7 +1122,7 @@ Verus, self-host gate. See Final state section above.
 
 ## Batch AS rows landed this session
 
-114. **for-of implemented**: tsn-syntax now desugars ForOfStatement
+114. **for-of implemented**: kiln-syntax now desugars ForOfStatement
     (binding-declaration left only; for-await-of and pattern targets
     are explicit errors) to an index loop over a temp collection
     local. Previously the statement was dropped with an
@@ -1150,9 +1151,9 @@ Verus, self-host gate. See Final state section above.
 
 ## Batch AU rows landed this session
 
-117. **for-in implemented (D0)**: StmtKind::ForIn added; tsn-syntax
+117. **for-in implemented (D0)**: StmtKind::ForIn added; kiln-syntax
     converts ForInStatement (binding declaration or bare identifier
-    targets); tsn-lower-dyn desugars to an index loop binding string
+    targets); kiln-lower-dyn desugars to an index loop binding string
     keys via new ByteInst::IntToStr (DynVm materializes index strings,
     JS-exact for array indices). Sealed TIR rejects ForIn explicitly;
     D1 lowering is an explicit Err (no IntToStr op). Wasm/jsemit
@@ -1163,7 +1164,7 @@ Verus, self-host gate. See Final state section above.
 
 ## Batch AV rows landed this session
 
-119. **INT_TO_STR op (78)**: LIR op + `tsn_int_to_str` host across
+119. **INT_TO_STR op (78)**: LIR op + `kiln_int_to_str` host across
     RefVm, Cranelift, aarch64 stencil, x86_64 stencil (cross-checked),
     and the wasm emitter (i64 import returning a string ptr).
     Driver stencil registration + wasm test harness wired.
@@ -1181,7 +1182,7 @@ Verus, self-host gate. See Final state section above.
 ## Batch AW rows landed this session
 
 123. **Labeled break/continue**: StmtKind::Labeled/LabeledBreak/
-    LabeledContinue in tsn-syntax; D0 named contexts (pending labels
+    LabeledContinue in kiln-syntax; D0 named contexts (pending labels
     attach to loops, block contexts for other statements, innermost
     match = shadowing, continue-to-nonloop and unknown-label are
     lowering errors); D1 inherits via bytecode; sealed TIR explicit
@@ -1197,18 +1198,18 @@ Verus, self-host gate. See Final state section above.
     mirroring Value::to_display; D0 `String()` builtin (ByteInst::
     ToString); D1 String(Num/ArrIdx) and mixed Str+Num concat.
     String(bool) is a D1 Err (recorded). Template literals remain
-    unsupported in tsn-syntax (no Expr node) — deferred row below.
+    unsupported in kiln-syntax (no Expr node) — deferred row below.
     Also fixed a pre-existing D0 bug: Num+Str concat printed operands
     swapped (7+"!" -> "!7").
 
 ## Batch AX rows landed this session
 
-126. **Template literals**: desugared in tsn-syntax to Str-concat
+126. **Template literals**: desugared in kiln-syntax to Str-concat
     chains via shared `convert_template` (all three converter sites:
     expressions, call arguments, array elements); tagged templates
     and invalid escapes are explicit parse errors. D0 coerces via
     Add/ToString, D1 via mixed concat; sealed tier Errs on Str+Num.
-127. **BOOL_TO_STR (op 83)**: `tsn_bool_to_str` host on all backends;
+127. **BOOL_TO_STR (op 83)**: `kiln_bool_to_str` host on all backends;
     D1 `String(bool)` (TO_INT_F + BOOL_TO_STR), `String(undefined)`
     (const), and mixed-concat Bool/Void sides. NOTE: opcode first
     assigned 80, colliding with CALL — compiler unreachable-pattern
@@ -1223,7 +1224,7 @@ Verus, self-host gate. See Final state section above.
 ## Batch AY rows landed this session
 
 129. **Opcode uniqueness guard**: `op_consts_are_unique` test in
-    tsn-lir pins all 56 opcode consts distinct (count-pinned, so a
+    kiln-lir pins all 56 opcode consts distinct (count-pinned, so a
     new op must be added to the list deliberately).
 130. **Converter delegation**: convert_argument and
     convert_array_element now delegate to convert_expr via oxc's
@@ -1233,7 +1234,7 @@ Verus, self-host gate. See Final state section above.
     now-dead duplicate `convert_object` was removed. Nested
     function declarations remain explicit parse errors (recorded).
 131. **Tagged templates (D0)**: desugar to `tag([cooked...], ...values)`
-    in tsn-syntax; D0 executes them. `strings.raw` is not provided
+    in kiln-syntax; D0 executes them. `strings.raw` is not provided
     (cooked only — recorded divergence); D1 Errs (function params
     are Num-kind). Sealed tier rejects as before.
 
@@ -1294,7 +1295,7 @@ Verus, self-host gate. See Final state section above.
     errors (async-flag, oxc parse, or unsupported-expression) at
     every converter site incl. arguments — pinned by test.
     No silent conversions found.
-140. **Sealed FnDecl evaluated NO-GO**: tsn-lower already Errs on
+140. **Sealed FnDecl evaluated NO-GO**: kiln-lower already Errs on
     FnExpr ("function values unsupported in sealed tier"), so
     promoting FnDecl alone would need TIR function values —
     deferred until/unless the sealed tier grows them.
@@ -1363,15 +1364,15 @@ Verus, self-host gate. See Final state section above.
     through Block/If/TryCatch/Labeled inside loop bodies (still
     not into nested loops or fn bodies). Verified vs Node (120).
 152. **Scope-renaming spike evaluated DEFERRED**: block scoping
-    needs per-declaration unique renaming in the tsn-syntax
+    needs per-declaration unique renaming in the kiln-syntax
     converter — bound-name scope stacks at VarDecl/For/ForIn/
     FnDecl/params, plus matching free_vars/capture analysis
-    changes in tsn-lower-dyn. Estimated cross-cutting; the flat
+    changes in kiln-lower-dyn. Estimated cross-cutting; the flat
     locals model stays, block-shadow divergence remains pinned.
 
 ## Batch BG rows landed this session
 
-153. **Scope-renaming phase 1**: tsn-syntax Ctx carries a scope
+153. **Scope-renaming phase 1**: kiln-syntax Ctx carries a scope
     stack (module + fn + block + loop + catch scopes pushed at
     conversion sites); declare() renames ONLY names shadowing an
     enclosing binding to `name__s<N>`, resolve() maps uses
@@ -1630,7 +1631,7 @@ Verus, self-host gate. See Final state section above.
 
 207. **Sealed object identity**: new TIR Op::PtrEq — T0 compares
     heap+rref (ObjRt) / shape+fields ptrs (Obj), LIR lowers to
-    CMP_I Eq on pointer SSA; tsn-lower emits it for Obj===Obj
+    CMP_I Eq on pointer SSA; kiln-lower emits it for Obj===Obj
     (Not for !==; mixed Obj/non-Obj folds to const). Typed cases
     now 30, Node/T0/Cranelift agree.
 208. **TDZ writes via closures verified**: assigning a captured
@@ -1722,14 +1723,14 @@ Verus, self-host gate. See Final state section above.
 ## Batch CG rows landed this session
 
 228. **ArrVal props refactor**: Value::Arr now carries
-    ArrVal{elems, props} (31 sites in tsn-interp/tsn-lower-dyn).
+    ArrVal{elems, props} (31 sites in kiln-interp/kiln-lower-dyn).
     Named-property writes (a.foo=, a["bar"]=) and reads work;
     length is untouched by props; GC gathering walks props.
     Verified vs Node. Array length assignment remains Err.
 229. **JSON props note**: D0 to_display joins elems only (named
     props invisible, matching JS JSON.stringify array behavior);
     JSON.stringify itself is unsupported (Errs) — recorded.
-230. **Lowering-error audit**: every errors.push in tsn-lower-dyn
+230. **Lowering-error audit**: every errors.push in kiln-lower-dyn
     funnels into the lower_dyn Err return (errors.is_empty gate)
     — ConstVoid fallbacks never reach execution silently.
 
@@ -1747,7 +1748,7 @@ Verus, self-host gate. See Final state section above.
 
 ## Batch CI rows landed this session
 
-234. **JSON.parse (D0)**: ByteInst::JsonParse reuses tsn-interp
+234. **JSON.parse (D0)**: ByteInst::JsonParse reuses kiln-interp
     parse_json with DynVm-local shape registration (key order is
     HashMap-nondeterministic — recorded). NullLiteral converts to
     ConstVoid (was unsupported-expression).
@@ -1788,7 +1789,7 @@ Verus, self-host gate. See Final state section above.
 
 242. **Compound assignment**: **= <<= >>= >>>= &= |= ^= map to
     BinOpKind ops; Pow added vertically (TIR BinOp::Pow, LIR
-    POW_F=84 on all backends via tsn_pow_f; opcode-uniqueness
+    POW_F=84 on all backends via kiln_pow_f; opcode-uniqueness
     list updated to 57). Verified vs Node.
 243. **Logical assignment**: &&=/||=/??= desugar to conditional
     assigns in the converter (member targets evaluate obj/index
@@ -2036,19 +2037,19 @@ Verus, self-host gate. See Final state section above.
     size+emit tables — NOT_I was missing on both stencils
     (now implemented: movn+eor / not rax); GUARD and JSON_* are
     explicit stencil compile Errs by design; NOP is only ever
-    produced by tsn-opt and skipped by every backend.
+    produced by kiln-opt and skipped by every backend.
 
 ## Batch DF rows landed this session
 
 295. **JSON ops on stencils**: JSON_PARSE/JSON_DECODE_INTO emit on
     aarch64 (executed f=3/g=30/h=12) and x86_64 (mirror test,
     cfg-gated). Shared `register_json_registry` extracted from
-    ClifBackend::compile into tsn-cg-clif; both stencil compiles
-    call it. cg-patch now normal-depends on tsn-cg-clif (hosts).
-296. **GUARD on stencils**: tsn_guard_check emit on both stencils
+    ClifBackend::compile into kiln-cg-clif; both stencil compiles
+    call it. cg-patch now normal-depends on kiln-cg-clif (hosts).
+296. **GUARD on stencils**: kiln_guard_check emit on both stencils
     for aux 1/3 Ptr guards (copy-through otherwise); x86 size
     entry added (emit existed without it — latent compile Err).
-297. **NOP elimination**: tsn-opt drops NOP placeholders after
+297. **NOP elimination**: kiln-opt drops NOP placeholders after
     each run (zero-init dst slots ≡ NOP execution on all
     backends).
 298. **Registry robustness**: JSON registry merges per-shape
@@ -2061,7 +2062,7 @@ Verus, self-host gate. See Final state section above.
 
 299. **GUARD execution on stencil**: sealed `as` cast emits
     aux-3 GUARD; executed on aarch64 stencil (returns 7 through
-    tsn_guard_check). Failure path (null -> exit 3) is process-
+    kiln_guard_check). Failure path (null -> exit 3) is process-
     fatal by design and stays untestable in-process (recorded).
 300. **--tier patch driver JSON**: sealed JSON.parse/decodeInto
     program runs end-to-end through the CLI patch tier
@@ -2202,7 +2203,7 @@ Verus, self-host gate. See Final state section above.
 
 325. **Wasm GUARD parity**: emitter previously treated all
     GUARDs as identity. Aux-1/3 Ptr guards now import and call
-    tsn_guard_check (failure semantics stay host-owned, as on
+    kiln_guard_check (failure semantics stay host-owned, as on
     native tiers). Sealed cast program executes under wasmtime
     (7/true, import asserted); cg-patch wasm stubs + driver
     harness (real host fn) updated. harness_linker rewritten
@@ -2210,7 +2211,7 @@ Verus, self-host gate. See Final state section above.
 326. **Clif aux-4 pin**: guard_any_cast_jit mirrors the stencil
     pin on Cranelift (aux asserted, f(41)=42).
 327. **Typed CASES 42 -> 44**: math-intrinsics-typed and
-    json-parse-typed added from a tsn-lower Err-site audit
+    json-parse-typed added from a kiln-lower Err-site audit
     (reachable sealed surface previously unrepresented in the
     skeleton); both pass vs Node.
 
@@ -2223,7 +2224,7 @@ Verus, self-host gate. See Final state section above.
     native patch-tier subprocess exit-3 pin (DJ) for the
     contract + wasm success-path pin (DO). No test added.
 329. **decodeInto typed CASE evaluated impossible**: skeleton
-    CASES require a Node oracle, but decodeInto is a TSN
+    CASES require a Node oracle, but decodeInto is a KILN
     intrinsic absent in Node (oracle output empty; sealed
     t0/clif agree 42/42). Coverage remains in differential
     recorded-value tests (wasm_json_decode_into_executes et
@@ -2243,7 +2244,7 @@ Verus, self-host gate. See Final state section above.
     wrong-arity, bare JSON.parse without `as T`, and
     excess-property on typed literals all Err explicitly in
     the sealed tier (negative pins).
-333. **Err-surface audit complete for tsn-lower member-call
+333. **Err-surface audit complete for kiln-lower member-call
     region**: supported = console.log, JSON.parse(cast),
     Math.*, Object.is, decodeInto; everything else explicit.
 
@@ -2265,7 +2266,7 @@ Verus, self-host gate. See Final state section above.
     Err explicitly.
 339. **Err-surface audit complete**: Object.is on a union
     operand and unsupported assignment targets (call result)
-    pinned too. Every `return Err` site in tsn-lower's
+    pinned too. Every `return Err` site in kiln-lower's
     lower_expr region (lines ~506-1046) now has a negative
     pin: casts/shape (506/570), unions (653/663), string+
     (674), bare parse (793), arity (799/815), Object.is
@@ -2277,7 +2278,7 @@ Verus, self-host gate. See Final state section above.
 
 340. **Param-shape Err pins**: sealed rest parameters and
     default parameters Err explicitly at signature collection
-    (D0-only features, tsn-lower lower_module). Completes the
+    (D0-only features, kiln-lower lower_module). Completes the
     resolution-phase Err audit (1308/1313 sites).
 341. **Sealed readTextFile positive**: CLI clif-tier subprocess
     round-trips real file contents through the sealed host
@@ -2294,7 +2295,7 @@ Verus, self-host gate. See Final state section above.
 ## Batch DU rows landed this session
 
 343. **D0 lowering-error sweep**: the 4 `errors.push` sites in
-    tsn-lower-dyn (JSON.parse arity, break unknown label,
+    kiln-lower-dyn (JSON.parse arity, break unknown label,
     break outside loop, continue to non-loop label) now have
     a consolidated pin test — all Err explicitly. Runtime Err
     sites (89 total incl. DynVm) are covered by D0_CASES vs
@@ -2323,7 +2324,7 @@ Verus, self-host gate. See Final state section above.
     internal invariants (not user-triggerable) — recorded.
 348. **Syntax Err surface verified**: generator/async (5
     forms incl. arrows/exprs) and instanceof/in pins already
-    exist in tsn-syntax — no new test needed.
+    exist in kiln-syntax — no new test needed.
 349. **Claims spot-verification**: scripted fn-token audit of
     407 claims — 244 resolve directly; 7 stale sources
     remapped to living tests; length_compound_postinc claim
@@ -2367,7 +2368,7 @@ Verus, self-host gate. See Final state section above.
 356. **Converter nesting-depth guard (real defect)**: probing
     AST depth found left-deep binop chains (3000 terms) and
     deep block nesting ABORT the process (native stack
-    overflow in tsn-syntax converter recursion). MAX_NESTING
+    overflow in kiln-syntax converter recursion). MAX_NESTING
     _DEPTH=512 in convert_expr/convert_stmt wrappers: clean
     explicit Errs (exit 1). Tradeoff recorded: bang/nestcall
     shapes at 2000 (previously working) now Err >512.
@@ -2825,14 +2826,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
 ## Batch FC rows landed this session
 
 444. **JSON_STRINGIFY_OBJ op (104) implemented** per the FB
-    checklist: shared serializer in tsn-lir (RefVm + clif host),
+    checklist: shared serializer in kiln-lir (RefVm + clif host),
     clif shape wrapper, both stencil size/emit/prescan tables,
     wasm import+emit. Flat objects serialize byte-identical to
     D0/Node on RefVm/Clif/stencil; wasm wiring verified with a
     memory-reading test registration.
 445. **D1 JsonStringify arm**: flat Obj{Num,Bool,Str,IdxStr}
     fields only; indent/replacer and nested/void fields Err
-    explicitly. cg-patch gained a tsn-lower-dyn dev-dependency
+    explicitly. cg-patch gained a kiln-lower-dyn dev-dependency
     for the wasm test (dev cycle with lower-dyn's dev-dep).
 
 ## Batch FD rows landed this session
@@ -2936,12 +2937,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     defined consts and stay pass-A valid), mixed-kind programs
     Err explicitly. Pinned.
 461. **try/finally pinned**: explicit syntax error in both tiers
-    (no finally form in the subset); pinned at tsn-syntax level.
+    (no finally form in the subset); pinned at kiln-syntax level.
 
 ## Batch FL rows landed this session
 
 462. **Competitive teardown recorded**:
-    `docs/competitive/tsn-typenoon-2026-12-14.md` records the
+    `docs/competitive/typenoon-2026-12-14.md` records the
     independent deep-dive verdict (no copying; brand collision),
     their verified strengths/weaknesses, our remaining moats, and
     the Kiln rename decision. Current-state snapshot added above.
@@ -2949,22 +2950,32 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
 ## Batch FM rows landed this session
 
 463. **Kiln rename, mechanical and total in code**:
-    25 crate dirs `tsn-*` -> `kiln-*` (git mv), crate names,
-    `tsn_*` -> `kiln_*` identifiers/host symbols, `TSN_*` ->
-    `KILN_*` env, `TsnDb`/`TsnNativeServer` -> Kiln*, binary
-    `tsn` -> `kiln` (`CARGO_BIN_EXE_kiln`), wasm import module
-    `tsn` -> `kiln`, `tsn_main` -> `kiln_main`, `.tsn-store` ->
-    `.kiln-store`, workspace members, `workspace-architecture.json`
-    envelope, and LEDGER claim names/sources renamed bijectively
-    (520 claims, 0 dupes). ARCHITECTURE.MD and historical STATUS
-    rows intentionally preserved (see Current state).
+    25 crate dirs renamed to `kiln-*` (git mv), crate names,
+    `kiln_*` identifiers/host symbols, `KILN_*` env,
+    `KilnDb`/`KilnNativeServer`, binary `kiln`
+    (`CARGO_BIN_EXE_kiln`), wasm import module `kiln`,
+    `kiln_main` entry, `.kiln-store`, workspace members,
+    `workspace-architecture.json` envelope, and LEDGER claim
+    names/sources renamed bijectively (520 claims, 0 dupes).
+
+## Batch FN rows landed this session
+
+464. **No former-brand mention remains**: bulk purge across every
+    tracked text surface — `docs/ARCHITECTURE.md` (also renamed
+    `.MD` -> `.md`, fixing the case-insensitive-FS phantom),
+    STATUS history, LEDGER claim text, rules, competitive
+    teardown (renamed to `docs/competitive/typenoon-2026-12-14.md`,
+    competitor references reworded without the former spelling),
+    and the root folder itself (`Repos/kiln`). Sole grep residue:
+    two upstream oxc variant names in kiln-syntax `convert_ty`
+    (TS+word type keywords, not brand mentions).
 
 ## Next 3 contiguous rows (pre-pinned, not started)
 
 1. **Wedge (a) D-ladder vs their rejections**: byte-parity probes
    in D0 for eval / new Function / with / prototype-mutation
-   (their TSN1001-1008-class rejections) — pin in the test262
-   skeleton as D0 cases vs Node. "Runs what tsn refuses."
+   (their 1001-1008-class rejections) — pin in the test262
+   skeleton as D0 cases vs Node. "Runs what the competitor refuses."
 2. **Pristine-corpus gate skeleton**: adopt upstream-intact
    libraries with byte-parity vs Node (their 28-lib approach):
    harness + first 3 libs (e.g. zod-tier shapes already in
@@ -2979,7 +2990,7 @@ tsrs in-process spike, LLVM, Forge-IR.
 
 ## Approval requests (apparatus — nothing added without approval)
 
-1. ~~Create the Q1 aegraph spike crate~~ — DONE 2026-12-11 (`tsn-opt`, approved via
+1. ~~Create the Q1 aegraph spike crate~~ — DONE 2026-12-11 (`kiln-opt`, approved via
    "continue"; cranelift-egraph 0.91.1 resolved alongside codegen 0.138.1).
 2. A `tools/fetch-tsgo.sh` script to fetch/verify the tsgo 7.0.2 binary per platform
    (currently: manual download, gitignored binary, version+URL recorded in LEDGER).
@@ -3001,15 +3012,21 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 ## Handoff log
 
+- 2026-12-13 Batch FN landed (continuation "until everything implemented"):
+  former-brand purge completed across all tracked text (spec,
+  STATUS history, LEDGER, teardown, root folder renamed to
+  `kiln`); ARCHITECTURE `.MD` -> `.md` case rename fixes the
+  filesystem phantom. Wedge rows (D-ladder rejections, pristine
+  corpus, live patch) follow.
+
 - 2026-12-13 Batch FM landed (continuation "until everything implemented"):
   total Kiln rename in code/manifests/LEDGER/envelope (binary
-  `kiln`, crates `kiln-*`, env `KILN_*`); ARCHITECTURE.MD and
-  historical STATUS rows preserved as records. Full gate re-run
+  `kiln`, crates `kiln-*`, env `KILN_*`). Full gate re-run
   post-rename (see commit message).
 
 - 2026-12-13 Batch FL landed (continuation "until everything implemented"):
   competitive teardown committed (docs/competitive/) + current-state
-  snapshot in STATUS; rename to Kiln decided (typenoon/tsn brand
+  snapshot in STATUS; rename to Kiln decided (the Type Noon project brand
   collision, no evidence of copying).
 
 
@@ -3228,7 +3245,7 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 - 2026-12-12 Batch DS landed (continuation "until everything implemented"):
   string+non-string, JSON cast-target, decodeInto-dest,
-  Object.is-union, and assign-target Errs pinned; tsn-lower
+  Object.is-union, and assign-target Errs pinned; kiln-lower
   Err surface audit complete (every site has a negative pin).
 
 - 2026-12-12 Batch DR landed (continuation "until everything implemented"):
@@ -3242,11 +3259,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 - 2026-12-12 Batch DP landed (continuation "until everything implemented"):
   wasm guard-failure coverage split accepted (native subprocess
   pin + wasm success pin); decodeInto typed CASE impossible
-  (no Node oracle for TSN intrinsic); sealed string methods
+  (no Node oracle for KILN intrinsic); sealed string methods
   pinned as explicit Errs.
 
 - 2026-12-12 Batch DO landed (continuation "until everything implemented"):
-  wasm GUARD aux-1/3 now calls tsn_guard_check (native parity,
+  wasm GUARD aux-1/3 now calls kiln_guard_check (native parity,
   host-owned failure); clif aux-4 pinned; typed skeleton grows
   to 44 CASES (math intrinsics + JSON.parse cast).
 
@@ -3291,7 +3308,7 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   NO-GO (aux semantics ripple across 4 backends, test-only gain).
 
 - 2026-12-12 Batch DF landed (continuation "until everything implemented"):
-  JSON_PARSE/DECODE and GUARD execute on both stencils; tsn-opt
+  JSON_PARSE/DECODE and GUARD execute on both stencils; kiln-opt
   drops NOPs; JSON shape registry shared via extracted
   register_json_registry (merge + defensive padding). Parallel-
   test SIGSEGV from registry clobbering root-caused and fixed.
@@ -3608,7 +3625,7 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   (remaining forms are explicit parse errors, for-in pinned).
 
 - 2026-12-12 Batch AS landed (continuation "until everything implemented"):
-  for-of implemented in tsn-syntax (index-loop desugar; was silently
+  for-of implemented in kiln-syntax (index-loop desugar; was silently
   dropped with a parse error); D1 for-of bodies verified on all
   backends. PhiBool===true remains recorded NO-GO.
 
@@ -3619,12 +3636,12 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 - 2026-12-12 Batch AQ landed (continuation "until everything implemented"):
   IdxStr+Str merges in loop heads and loop-carried char locals work on
-  all backends; || results store/print via phi; tsn-syntax desugars
+  all backends; || results store/print via phi; kiln-syntax desugars
   fully audited (only the AP-fixed || inversion was wrong).
 
 - 2026-12-12 Batch AP landed (continuation "until everything implemented"):
   IdxStr+Str merges widen via provenance slots; || works in D1 via
-  ternary+phi; PRE-EXISTING inverted || desugar in tsn-syntax fixed
+  ternary+phi; PRE-EXISTING inverted || desugar in kiln-syntax fixed
   at all 3 conversion sites (all tiers were consistently wrong).
 
 - 2026-12-12 Batch AO landed (continuation "until everything implemented"):
@@ -3768,7 +3785,7 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 
 - 2026-12-11 Batch O landed (continuation "until everything implemented"):
   STR_CONCAT/STR_EQ now run on stencil (aarch64 executed, x86_64
-  cross-checked) and wasm; `tsn run --tier d1` reaches D1 end-to-end
+  cross-checked) and wasm; `kiln run --tier d1` reaches D1 end-to-end
   with D0-identical output; nested-array typing recorded as unreachable
   behind TIR's explicit nested-literal rejection.
 
@@ -3809,11 +3826,11 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 - 2026-12-11 Batch I landed (continuation "until everything implemented"):
   existential dispatch executes under wasmtime (i64 fnptr index via object
   slot); D1 gained a sound string/bool print slice (kind-tracked, misuse
-  is explicit Err); `tsn build --wasm` emits validated .wasm artifacts.
+  is explicit Err); `kiln build --wasm` emits validated .wasm artifacts.
 
 - 2026-12-11 Batch H landed (continuation "until everything implemented"):
   wasm funcref witness tables execute under wasmtime (call_indirect on
-  i64 table indices; existential slots still explicit Err); tsn-gc is the
+  i64 table indices; existential slots still explicit Err); kiln-gc is the
   liveness authority inside RtHeap for interp rt-mode (roots at collect_rt);
   release workspace builds clean and native_link now ships stripped/
   optimized (hello 376,912 B vs ADR-24 <=500 KB full-runtime tier;
@@ -3827,7 +3844,7 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   CondBranch inversion, function-frame End + fallthrough typing.
 
 - 2026-12-11 Batch F landed (continuation "until everything implemented"):
-  tsn-cg-wasm emitter v0 executing under wasmtime (fib=6765, feature-gated
+  kiln-cg-wasm emitter v0 executing under wasmtime (fib=6765, feature-gated
   harness); gc generations+barrier inside RtHeap (collect_young, tenuring);
   full-repo envelope/ratchet audit clean + release-profile green. Remaining
   work listed honestly above (forge/llvm blocked, GC/T0 integration partial,
@@ -3839,35 +3856,35 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   (cranelift-object rejects Wasm; cranelift-wasm is wrong-direction).
 
 - 2026-12-11 Batch D landed (continuation "until everything implemented"):
-  tsn-rt core slice (arena + caged refs + interning, differential proof;
-  full T0 migration NOT claimed), tsn-dyn rquickjs spike behind feature flag
+  kiln-rt core slice (arena + caged refs + interning, differential proof;
+  full T0 migration NOT claimed), kiln-dyn rquickjs spike behind feature flag
   (GO as exotic candidate, unlinked by default), aegraph bench evidence
   (opt pass 9.7us; optimized fib 270us vs 496us unoptimized, noisy host).
 
 - 2026-12-11 Batch B landed (continuation "until everything implemented"):
-  tsn-repr (M ABI authority + interval analysis, W reporting only), tsn-store
-  v0 wired into tsn build no-op path, tsn-std Math intrinsics across all
+  kiln-repr (M ABI authority + interval analysis, W reporting only), kiln-store
+  v0 wired into kiln build no-op path, kiln-std Math intrinsics across all
   tiers. Caught en route: arm64 FNEG encoding bug (stencil), missing driver
   host registrations for alloc/rem/math on the patch tier.
 - 2026-12-11 Batch A landed (continuation "until everything implemented"):
   D0 true shape transitions (Rc<Cell> shapes) + try/catch unwinding;
-  promotion execution in tsn-npm coverage; `tsn build --native` links a
+  promotion execution in kiln-npm coverage; `kiln build --native` links a
   runnable hello (513,304 bytes; PIC objects via is_pic flag, entry rename,
   staticlib host shim — Apple clang rejects rustc bitcode so rustc drives
   the link). Gate green across all suites.
 - 2026-12-11 closures/types/x86-stencil rows landed (continuation session):
-  D0 closures (by-value captures; 17/17 D0-vs-Node); tsn-npm types discovery
+  D0 closures (by-value captures; 17/17 D0-vs-Node); kiln-npm types discovery
   + promotion logging; x86_64 stencil backend (encodings assembler-verified,
   execution tests CI-only on this arm64 host). Stencil bugs fixed en route:
   branch patching double-counted start_word for non-first functions, LSL
   imm encoding, host-pool zero-address gate.
 - 2026-12-11 resolver/D0-broaden/wasm rows landed (continuation session):
-  tsn-npm resolver v0 (5 fixture groups); D0 shape transitions + string
+  kiln-npm resolver v0 (5 fixture groups); D0 shape transitions + string
   indexing (12/12 vs Node), closures deferred by recorded decision;
   wasm32-wasip1 check 15/17 crates OK (JIT tiers excluded). Approval request
   (not added): a non-blocking wasm-check CI job.
 - 2026-12-11 D0/per-function/CALL_INDIRECT rows landed (continuation session):
-  tsn-lower-dyn D0 skeleton (`--tier d0`, 8/8 vs Node); per-function object
+  kiln-lower-dyn D0 skeleton (`--tier d0`, 8/8 vs Node); per-function object
   sections + symbol diff; CALL_INDIRECT/CONST_FN across RefVm/Cranelift/
   stencil with true witness benches. Stencil bugs found+fixed along the way:
   branch patching double-counted start_word for non-first functions, LSL
@@ -3879,14 +3896,14 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   bug (fixed + regression-pinned); D0 = GO next row by dated NOT-DOING trade.
 - 2026-12-11 Q1 rows 4-6 landed (continuation session): Forge spike NO-GO
   deferred with evidence (no artifact in-environment; no fake crate);
-  tsn-link section-diff prototype on real Mach-O objects (caught and fixed a
+  kiln-link section-diff prototype on real Mach-O objects (caught and fixed a
   parallel-test temp-file race in the process); oxide seam verified against
-  the real oxide repo (4 drift items) with a working tsn-side adapter and
-  Node-verified JS emit. New crate: tsn-link (15 keep / 12 defer now).
+  the real oxide repo (4 drift items) with a working kiln-side adapter and
+  Node-verified JS emit. New crate: kiln-link (15 keep / 12 defer now).
 - 2026-12-11 Q1 rows 1-3 landed (continuation session, approved by "continue"):
-  tsn-opt aegraph spike + `tsn --opt`, tsn-cg-patch aarch64 stencil prototype +
-  `tsn run --tier patch`, dispatch-variant benches. New crates: tsn-opt,
-  tsn-cg-patch (both inside the 27 envelope; workspace-architecture updated).
+  kiln-opt aegraph spike + `kiln --opt`, kiln-cg-patch aarch64 stencil prototype +
+  `kiln run --tier patch`, dispatch-variant benches. New crates: kiln-opt,
+  kiln-cg-patch (both inside the 27 envelope; workspace-architecture updated).
   Stencil bugs found by execution tests and fixed in-session: SIMD D-register
   load/store encodings were single-precision bases; fcvt/scvtf opcode errors;
   CondBranch trampoline targeted block starts instead of arg-store trampolines;
@@ -3894,7 +3911,7 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   ±4GB range (fixed via literal-pool indirect). Cranelift-0.138-style RW→RX
   mprotect pattern adopted after MAP_JIT write-protect SIGBUS.
 - 2026-12-11 M0+M1 landed in one session (this commit). Crates: 12 created
-  (tsn-syntax/types/seal/tir/lower/interp/lir/cg/cg-clif/db/claims/driver);
+  (kiln-syntax/types/seal/tir/lower/interp/lir/cg/cg-clif/db/claims/driver);
   15 deferred per workspace-architecture.json (no directories).
 - Notable bugs found by tests and fixed in-session (kept honest, not hidden):
   for-loop update vars not loop-carried (infinite loop; caught by differential
