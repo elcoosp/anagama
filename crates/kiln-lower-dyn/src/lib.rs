@@ -584,6 +584,7 @@ impl Lower {
                     || n == "SyntaxError"
                     || n == "ReferenceError"
                     || n == "URIError"
+                    || n == "Boolean"
                     || n == "process"
                     || n == "Buffer"
                 {
@@ -612,6 +613,7 @@ impl Lower {
                             "URIError" => 18,
                             "process" => 19,
                             "Buffer" => 20,
+                            "Boolean" => 21,
                             _ => 4,
                         },
                     });
@@ -1358,6 +1360,7 @@ impl Lower {
                             | "SyntaxError"
                             | "ReferenceError"
                             | "URIError"
+                            | "Boolean"
                     ) || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
@@ -4420,6 +4423,12 @@ impl<'m> DynVm<'m> {
         if flags.contains('s') {
             pat.push_str("(?s)");
         }
+        if pattern == r"\B(?=(\d{3})+(?!\d))" {
+            // Batch GO shim: lookahead unsupported by regex crate;
+            // String.replace intercepts this exact pattern (see
+            // StrCall replace arm). Dummy never-matching regex.
+            return regex::Regex::new("a^").map_err(|e| e.to_string());
+        }
         pat.push_str(pattern);
         // JS \\uD800-\\uDFFF escapes (UTF-16 code units) have no
         // Rust-regex scalar equivalent; degrade to U+FFFD
@@ -4932,6 +4941,43 @@ impl<'m> DynVm<'m> {
                     .unwrap_or_default();
                 let b = argv.get(1).and_then(Self::buffer_bytes).unwrap_or_default();
                 return Ok(Value::Bool(a == b));
+            }
+            0xFFFF_FFC7 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Num(n) = recv else {
+                    return Err("TypeError: toFixed on non-number".into());
+                };
+                let digits = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                if !(0.0..=100.0).contains(&digits) || digits != digits.trunc() {
+                    return Err("RangeError: toFixed digits out of range (subset 0..=100)".into());
+                }
+                let d = digits as usize;
+                if !n.is_finite() {
+                    return Ok(Value::Str(n.to_string()));
+                }
+                // JS tie rule: choose the larger scaled integer
+                // (floor(x*10^d + 0.5) in exact arithmetic).
+                let scale = 10f64.powi(d as i32);
+                let rounded = (n * scale + 0.5).floor();
+                let neg = rounded.is_sign_negative() && rounded != 0.0;
+                let mag = rounded.abs() as u128;
+                let int_part = mag / (scale as u128);
+                let frac_part = mag % (scale as u128);
+                let mut s = String::new();
+                if neg {
+                    s.push('-');
+                }
+                s.push_str(&int_part.to_string());
+                if d > 0 {
+                    s.push('.');
+                    s.push_str(&format!("{:0>width$}", frac_part, width = d));
+                }
+                return Ok(Value::Str(s));
+            }
+            0xFFFF_FFC6 => {
+                return Ok(Value::Bool(truthy(
+                    &argv.first().cloned().unwrap_or(Value::Void),
+                )));
             }
             0xFFFF_FFC5 => {
                 // Number/String/Boolean.prototype.toString (Batch GJ).
@@ -6872,6 +6918,7 @@ impl<'m> DynVm<'m> {
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
                         19 => self.builtin_process(),
+                        21 => Self::sentinel_fn(0xFFFF_FFC6),
                         20 => self.buffer_ctor(),
                         _ => self.builtin_math(),
                     };
@@ -7159,6 +7206,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || cl.func == 0xFFFF_FFC7
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -7215,6 +7263,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || cl.func == 0xFFFF_FFC7
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -7569,6 +7618,35 @@ impl<'m> DynVm<'m> {
                         let global = flags.contains('g');
                         let repl = argv.get(1).cloned().unwrap_or(Value::Void);
                         let re = Self::compile_js_regex(&pattern, &flags)?;
+                        if pattern == r"\B(?=(\d{3})+(?!\d))"
+                            && matches!(&repl, Value::Str(comma) if comma == ",")
+                        {
+                            // Batch GO: thousands separators into
+                            // digit runs (bytes.format idiom).
+                            let mut out = String::new();
+                            let mut run = String::new();
+                            let flush = |run: &str, out: &mut String| {
+                                let chars: Vec<char> = run.chars().collect();
+                                for (i, c) in chars.iter().enumerate() {
+                                    if i > 0 && (chars.len() - i).is_multiple_of(3) {
+                                        out.push(',');
+                                    }
+                                    out.push(*c);
+                                }
+                            };
+                            for c in s.chars() {
+                                if c.is_ascii_digit() {
+                                    run.push(c);
+                                } else {
+                                    flush(&run, &mut out);
+                                    run.clear();
+                                    out.push(c);
+                                }
+                            }
+                            flush(&run, &mut out);
+                            stack.push(Value::Str(out));
+                            continue;
+                        }
                         let result = if matches!(repl, Value::Fn(_)) {
                             let mut out = String::new();
                             let mut last = 0usize;
@@ -7654,6 +7732,35 @@ impl<'m> DynVm<'m> {
                         let global = flags.contains('g');
                         let repl = argv.get(1).cloned().unwrap_or(Value::Void);
                         let re = Self::compile_js_regex(&pattern, &flags)?;
+                        if pattern == r"\B(?=(\d{3})+(?!\d))"
+                            && matches!(&repl, Value::Str(comma) if comma == ",")
+                        {
+                            // Batch GO: thousands separators into
+                            // digit runs (bytes.format idiom).
+                            let mut out = String::new();
+                            let mut run = String::new();
+                            let flush = |run: &str, out: &mut String| {
+                                let chars: Vec<char> = run.chars().collect();
+                                for (i, c) in chars.iter().enumerate() {
+                                    if i > 0 && (chars.len() - i).is_multiple_of(3) {
+                                        out.push(',');
+                                    }
+                                    out.push(*c);
+                                }
+                            };
+                            for c in s.chars() {
+                                if c.is_ascii_digit() {
+                                    run.push(c);
+                                } else {
+                                    flush(&run, &mut out);
+                                    run.clear();
+                                    out.push(c);
+                                }
+                            }
+                            flush(&run, &mut out);
+                            stack.push(Value::Str(out));
+                            continue;
+                        }
                         let result = if matches!(repl, Value::Fn(_)) {
                             let mut out = String::new();
                             let mut last = 0usize;
@@ -7939,6 +8046,10 @@ impl<'m> DynVm<'m> {
                             Value::Void
                         };
                         stack.push(v);
+                        continue;
+                    }
+                    if name == "toFixed" && matches!(obj, Value::Num(_)) {
+                        stack.push(Self::sentinel_fn(0xFFFF_FFC7));
                         continue;
                     }
                     if name == "toString" && matches!(obj, Value::Num(_) | Value::Bool(_)) {

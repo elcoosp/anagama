@@ -3417,6 +3417,18 @@
       "value": "Close-out at Batch GN: 563 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 21/21 pristine corpus libs pinned-run in D0, cold-target check green (10.0s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GN row; cold-target spot check 2026-12-13"
+    },
+    {
+      "name": "corpus_expansion_vii",
+      "value": "Corpus expanded to 24 pristine libs; bytes and range-parser run in kiln D0 with Node-identical probe output; destroy pinned Err (stream builtin, scheduler-gated per docs/stream-scheduling.md)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_number_tostring_tfixed",
+      "value": "Number.prototype.toFixed (JS tie rule, radix digits 0..=100) + String/Boolean toString in D0; Boolean global; thousands-lookahead regex shimmed only for the exact bytes.format pattern in String.replace",
+      "unit": "bool",
+      "source": "CLI bytes/fixed probes vs Node"
     }
   ],
   "perf": {

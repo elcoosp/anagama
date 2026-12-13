@@ -408,6 +408,7 @@ impl Ctx {
             || name == "SyntaxError"
             || name == "ReferenceError"
             || name == "URIError"
+            || name == "Boolean"
             || name == "process"
             || name == "Buffer"
             || name == "exports";

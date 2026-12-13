@@ -366,6 +366,62 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Low-level read/write API with explicit mLen/nBytes (no readFloat wrappers in this version)."
+    },
+    {
+      "name": "bytes",
+      "version": "3.1.2",
+      "integrity_sha512": "sha512-/Nf7TyzTx6S3yRJObOAV7956r8cr2+Oj8AC5dt8wSP3BQAoeX58NoHyCU8P8zGkNXStjTSi6fzO6F0pBdcYbEg==",
+      "entry": "vendor/bytes/index.js",
+      "entry_bytes": 3613,
+      "entry_sha256": "893fcbbbe962dc00e40dc2e4b20e76e92d874dd257345003c6575d940e91a37f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.format(1024));\nconsole.log(module.exports.format(1536));\nconsole.log(module.exports.parse(\"1.5kb\"));\n",
+      "expected_node_output": [
+        "1KB",
+        "1.5KB",
+        "1536"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Thousands-separator lookahead regex shimmed by exact-pattern replace (Batch GO); other lookaheads Err."
+    },
+    {
+      "name": "range-parser",
+      "version": "1.2.1",
+      "integrity_sha512": "sha512-Hrgsx+orqoygnmhFbKaHE6c296J+HTAQXoxEF6gNupROmmGJRoyzfG3ccAveqCBrwr/2yxQ5BVd/GTl5agOwSg==",
+      "entry": "vendor/range-parser/index.js",
+      "entry_bytes": 2900,
+      "entry_sha256": "38786526d000475300728db07455aa21d1e37b0f24e48fbc4cb30136ae30b07b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst r = module.exports(100, \"bytes=0-99\");\nconsole.log(r.length);\nconsole.log(r[0].start);\nconsole.log(r[0].end);\nconst r2 = module.exports(100, \"bytes=50-\");\nconsole.log(r2[0].start);\nconsole.log(r2[0].end);\n",
+      "expected_node_output": [
+        "1",
+        "0",
+        "99",
+        "50",
+        "99"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Suffix ranges and multi-range via regex exec (lastIndex honored)."
+    },
+    {
+      "name": "destroy",
+      "version": "1.2.0",
+      "integrity_sha512": "sha512-2sJGJTaXIIaR1w4iJSNoN0hnMY7Gpc/n8D4qSCJw8QqFWXf7cuAgnEHxBpweaVcPevC2l3KpjYCx3NypQQgaJg==",
+      "entry": "vendor/destroy/index.js",
+      "entry_bytes": 4258,
+      "entry_sha256": "b54f50db059987726ce2bdadca5d66a1e3ceef183aa5f43ce61aa53f05c36cb7",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(typeof module.exports);\n",
+      "expected_node_output": [
+        "function"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "Cannot find module 'stream'"
+      ],
+      "losses": "stream builtin unsupported until scheduler lands (docs/stream-scheduling.md); fs.ReadStream/zlib also absent."
     }
   ]
 }
