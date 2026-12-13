@@ -2601,12 +2601,13 @@ mod tests {
 
     #[test]
     fn generator_async_are_explicit_errors() {
-        // Generator/async flags must never be silently ignored.
+        // Generator/async-arrow flags must never be silently
+        // ignored. Async function declarations now convert
+        // (Batch GS straight-line desugar); generators and async
+        // arrows remain explicit errors.
         for src in [
             "export function f(): number { function* g() { yield 1; } return 0; }\n",
-            "export function f(): number { async function g() { return 1; } return 0; }\n",
             "export function f(): number { const g = async () => 1; return 0; }\n",
-            "export async function f(): number { return 1; }\n",
             "export function* f(): number { yield 1; }\n",
         ] {
             let out = parse_source(src);
