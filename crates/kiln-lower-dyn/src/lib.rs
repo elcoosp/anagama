@@ -585,6 +585,7 @@ impl Lower {
                     || n == "ReferenceError"
                     || n == "URIError"
                     || n == "process"
+                    || n == "Buffer"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -610,6 +611,7 @@ impl Lower {
                             "ReferenceError" => 17,
                             "URIError" => 18,
                             "process" => 19,
+                            "Buffer" => 20,
                             _ => 4,
                         },
                     });
@@ -2857,6 +2859,144 @@ fn path_arg(argv: &[Value], i: usize) -> Result<String, String> {
     }
 }
 
+/// Encode a string to bytes per Buffer encoding (Batch GI).
+fn encode_bytes(s: &str, enc: &str) -> Result<Vec<u8>, String> {
+    match enc {
+        "utf8" | "utf-8" => Ok(s.as_bytes().to_vec()),
+        "latin1" | "binary" => Ok(s.chars().map(|c| c as u32 as u8).collect()),
+        "ascii" => Ok(s.bytes().map(|b| b & 0x7F).collect()),
+        "hex" => {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i + 1 < b.len() {
+                let h = std::str::from_utf8(&b[i..i + 2])
+                    .map_err(|_| "TypeError: invalid hex".to_string())?;
+                out.push(
+                    u8::from_str_radix(h, 16).map_err(|_| "TypeError: invalid hex".to_string())?,
+                );
+                i += 2;
+            }
+            if i < b.len() {
+                return Err("TypeError: invalid hex".into());
+            }
+            Ok(out)
+        }
+        "base64" => base64_decode(s),
+        "utf16le" => {
+            let mut out = Vec::new();
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(format!("TypeError: Unknown encoding: {other}")),
+    }
+}
+
+/// Decode bytes to a string per Buffer encoding (Batch GI).
+fn decode_bytes(bytes: &[u8], enc: &str) -> Result<String, String> {
+    match enc {
+        "utf8" | "utf-8" => Ok(String::from_utf8_lossy(bytes).to_string()),
+        "latin1" | "binary" => Ok(bytes.iter().map(|b| *b as char).collect()),
+        "ascii" => Ok(bytes.iter().map(|b| (b & 0x7F) as char).collect()),
+        "hex" => Ok(bytes.iter().map(|b| format!("{b:02x}")).collect()),
+        "base64" => Ok(base64_encode(bytes)),
+        "utf16le" => {
+            let mut units: Vec<u16> = Vec::new();
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                units.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+                i += 2;
+            }
+            Ok(String::from_utf16_lossy(&units))
+        }
+        other => Err(format!("TypeError: Unknown encoding: {other}")),
+    }
+}
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(B64_ALPHABET[(b[0] >> 2) as usize] as char);
+        out.push(B64_ALPHABET[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(b[2] & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::new();
+    for c in s.chars() {
+        if c == '=' {
+            break;
+        }
+        if c.is_whitespace() {
+            continue;
+        }
+        let v = match c {
+            'A'..='Z' => c as u8 - b'A',
+            'a'..='z' => c as u8 - b'a' + 26,
+            '0'..='9' => c as u8 - b'0' + 52,
+            '+' => 62,
+            '/' => 63,
+            '-' => 62,
+            '_' => 63,
+            _ => return Err("TypeError: invalid base64".into()),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let mut buf = [0u8; 4];
+        for (i, v) in chunk.iter().enumerate() {
+            buf[i] = *v;
+        }
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+        if chunk.len() > 2 {
+            out.push(((buf[1] & 15) << 4) | (buf[2] >> 2));
+        }
+        if chunk.len() > 3 {
+            out.push(((buf[2] & 3) << 6) | buf[3]);
+        }
+    }
+    Ok(out)
+}
+
+/// Buffer.from argument conversion (Batch GI).
+fn buffer_from_arg(arg: Option<&Value>) -> Result<Vec<u8>, String> {
+    match arg {
+        Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
+        Some(Value::Arr(a)) => Ok(a
+            .borrow()
+            .elems
+            .iter()
+            .map(|e| to_number_js(e) as u8)
+            .collect()),
+        Some(other) => match DynVm::buffer_bytes(other) {
+            Some(b) => Ok(b),
+            None => Err("TypeError: Buffer.from argument must be string/array/Buffer".into()),
+        },
+        None => Err("TypeError: Buffer.from argument required".into()),
+    }
+}
+
 fn arg_display(argv: &[Value]) -> String {
     match argv.first() {
         None | Some(Value::Void) => String::new(),
@@ -4294,6 +4434,120 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF90..=0xFFFF_FF95 => {
                 return Ok(self.make_error(code, argv));
             }
+            0xFFFF_FFAF => {
+                return Ok(self.buffer_alloc_dispatch(argv));
+            }
+            0xFFFF_FF98 => {
+                return Ok(self.buffer_alloc_dispatch(argv));
+            }
+            0xFFFF_FF99 => {
+                let bytes = match argv.first() {
+                    Some(Value::Str(s)) => {
+                        let enc = argv
+                            .get(1)
+                            .map(|v| v.to_display())
+                            .unwrap_or_else(|| "utf8".to_string());
+                        encode_bytes(s, &enc)?
+                    }
+                    other => buffer_from_arg(other)?,
+                };
+                return Ok(self.make_buffer(&bytes));
+            }
+            0xFFFF_FF9A => {
+                let Some(Value::Arr(list)) = argv.first() else {
+                    return Err("TypeError: list must be an array".into());
+                };
+                let mut bytes: Vec<u8> = Vec::new();
+                for el in list.borrow().elems.iter() {
+                    match Self::buffer_bytes(el) {
+                        Some(b) => bytes.extend(b),
+                        None => return Err("TypeError: concat entries must be Buffers".into()),
+                    }
+                }
+                if let Some(total) = argv.get(1) {
+                    bytes.truncate(to_number_js(total).max(0.0) as usize);
+                }
+                return Ok(self.make_buffer(&bytes));
+            }
+            0xFFFF_FF9B => {
+                let n = match argv.first() {
+                    Some(Value::Str(s)) => {
+                        let enc = argv
+                            .get(1)
+                            .map(|v| v.to_display())
+                            .unwrap_or_else(|| "utf8".to_string());
+                        encode_bytes(s, &enc)?.len()
+                    }
+                    Some(v) => Self::buffer_bytes(v).map(|b| b.len()).unwrap_or(0),
+                    None => 0,
+                };
+                return Ok(Value::Num(n as f64));
+            }
+            0xFFFF_FF9C => {
+                return Ok(Value::Bool(
+                    argv.first()
+                        .map(|v| Self::buffer_bytes(v).is_some())
+                        .unwrap_or(false),
+                ));
+            }
+            0xFFFF_FF9D => {
+                let e = argv.first().map(|v| v.to_display()).unwrap_or_default();
+                return Ok(Value::Bool(matches!(
+                    e.as_str(),
+                    "utf8" | "utf-8" | "hex" | "base64" | "latin1" | "ascii" | "utf16le"
+                )));
+            }
+            0xFFFF_FFA0 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::buffer_bytes(&recv) else {
+                    return Err("TypeError: toString on non-Buffer".into());
+                };
+                let enc = argv
+                    .get(1)
+                    .map(|v| v.to_display())
+                    .unwrap_or_else(|| "utf8".to_string());
+                let start = argv.get(2).map(to_number_js).unwrap_or(0.0).max(0.0) as usize;
+                let end = argv
+                    .get(3)
+                    .map(to_number_js)
+                    .map(|n| n.max(0.0) as usize)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                let slice = if start <= end && start < bytes.len() {
+                    &bytes[start..end.min(bytes.len())]
+                } else {
+                    &[]
+                };
+                return Ok(Value::Str(decode_bytes(slice, &enc)?));
+            }
+            0xFFFF_FFA1 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::buffer_bytes(&recv) else {
+                    return Err("TypeError: slice on non-Buffer".into());
+                };
+                let len = bytes.len() as i64;
+                let norm = |v: Option<f64>, dflt: i64| -> usize {
+                    let n = v.map(|x| x as i64).unwrap_or(dflt);
+                    let n = if n < 0 { (len + n).max(0) } else { n.min(len) };
+                    n as usize
+                };
+                let s = norm(argv.get(1).map(to_number_js), 0);
+                let e = norm(argv.get(2).map(to_number_js), len);
+                let part = if s <= e {
+                    bytes[s..e].to_vec()
+                } else {
+                    Vec::new()
+                };
+                return Ok(self.make_buffer(&part));
+            }
+            0xFFFF_FFA2 => {
+                let a = argv
+                    .first()
+                    .and_then(Self::buffer_bytes)
+                    .unwrap_or_default();
+                let b = argv.get(1).and_then(Self::buffer_bytes).unwrap_or_default();
+                return Ok(Value::Bool(a == b));
+            }
             0xFFFF_FF59 => {
                 // path.parse subset (Batch GA).
                 let pth = match argv.first() {
@@ -4435,6 +4689,111 @@ impl<'m> DynVm<'m> {
             return Ok(self.url_parse(&input));
         }
         Ok(Self::builtin_call(code, argv)?)
+    }
+
+    /// Buffer constructor sentinel (memoized, Batch GI Phase A):
+    /// callable as Buffer(n) and `new Buffer(n)` (alloc forms).
+    fn buffer_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFAF) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFAF);
+        for (name, code) in [
+            ("alloc", 0xFFFF_FF98u32),
+            ("from", 0xFFFF_FF99),
+            ("concat", 0xFFFF_FF9A),
+            ("byteLength", 0xFFFF_FF9B),
+            ("isBuffer", 0xFFFF_FF9C),
+            ("isEncoding", 0xFFFF_FF9D),
+        ] {
+            let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FFAF, v.clone());
+        v
+    }
+
+    /// Buffer instance prototype (methods as sentinel fields).
+    fn buffer_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFAE) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("toString", 0xFFFF_FFA0u32),
+            ("slice", 0xFFFF_FFA1),
+            ("equals", 0xFFFF_FFA2),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FFAE, m.clone());
+        m
+    }
+
+    /// Box bytes as a Buffer (Arr tagged __kiln_buffer, Batch GI).
+    fn make_buffer(&mut self, bytes: &[u8]) -> Value {
+        let mut av =
+            kiln_interp::ArrVal::new(bytes.iter().map(|b| Value::Num(*b as f64)).collect());
+        av.set_prop("__kiln_buffer", Value::Bool(true));
+        let v = Value::Arr(Rc::new(RefCell::new(av)));
+        let proto = self.buffer_proto();
+        if let Some(k) = Self::obj_key(&v) {
+            self.proto_links.insert(k, proto);
+        }
+        v
+    }
+
+    /// Extract bytes from a Buffer value (tagged Arr).
+    fn buffer_bytes(v: &Value) -> Option<Vec<u8>> {
+        let Value::Arr(a) = v else { return None };
+        let b = a.borrow();
+        if !matches!(b.prop("__kiln_buffer"), Some(Value::Bool(true))) {
+            return None;
+        }
+        Some(b.elems.iter().map(|e| to_number_js(e) as u8).collect())
+    }
+
+    /// `buffer` module object (Batch GI): namespace forwarding
+    /// to the Buffer constructor sentinel fields.
+    fn builtin_buffer_module(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF17) {
+            return v.clone();
+        }
+        let ctor = self.buffer_ctor();
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("alloc", 0xFFFF_FF98u32),
+            ("from", 0xFFFF_FF99),
+            ("concat", 0xFFFF_FF9A),
+            ("byteLength", 0xFFFF_FF9B),
+            ("isBuffer", 0xFFFF_FF9C),
+            ("isEncoding", 0xFFFF_FF9D),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        let _ = self.dyn_field_set(&m, "Buffer", ctor.clone());
+        let _ = self.dyn_field_set(&m, "default", ctor);
+        self.closure_cache0.insert(0xFFFF_FF17, m.clone());
+        m
+    }
+
+    /// Buffer alloc-from-size (shared by Buffer()/new Buffer()).
+    fn buffer_alloc_dispatch(&mut self, argv: &[Value]) -> Value {
+        let n = argv.first().map(to_number_js).unwrap_or(0.0).max(0.0) as usize;
+        let fill = argv
+            .get(1)
+            .map(|v| match v {
+                Value::Str(s) => s.bytes().next().unwrap_or(0),
+                other => to_number_js(other) as u8,
+            })
+            .unwrap_or(0);
+        let p = self.buffer_proto();
+        let mut av = kiln_interp::ArrVal::new(vec![Value::Num(fill as f64); n]);
+        av.set_prop("__kiln_buffer", Value::Bool(true));
+        let v = Value::Arr(Rc::new(RefCell::new(av)));
+        if let Some(k) = Self::obj_key(&v) {
+            self.proto_links.insert(k, p);
+        }
+        v
     }
 
     /// `process` global subset (Batch GI): argv/env/version/
@@ -5048,7 +5407,12 @@ impl<'m> DynVm<'m> {
                 }
                 Value::Str(out)
             }
-            0xFFFF_FF30 => Value::Bool(matches!(argv.first(), Some(Value::Arr(_)))),
+            0xFFFF_FF30 => Value::Bool(match argv.first() {
+                Some(Value::Arr(a)) => {
+                    !matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true)))
+                }
+                _ => false,
+            }),
             0xFFFF_FF44 => Value::Str(encode_uri_js(&arg_display(argv), true)),
             0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
             0xFFFF_FF46 => Value::Str(encode_uri_js(&arg_display(argv), false)),
@@ -5095,6 +5459,7 @@ impl<'m> DynVm<'m> {
     fn obj_key(v: &Value) -> Option<usize> {
         match v {
             Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
+            Value::Arr(a) => Some(Rc::as_ptr(a) as usize),
             _ => None,
         }
     }
@@ -5255,6 +5620,7 @@ impl<'m> DynVm<'m> {
             "path" => return Ok(self.builtin_path()),
             "util" => return Ok(self.builtin_util()),
             "events" => return Ok(self.builtin_events()),
+            "buffer" => return Ok(self.builtin_buffer_module()),
             _ => {}
         }
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -6035,6 +6401,7 @@ impl<'m> DynVm<'m> {
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
                         19 => self.builtin_process(),
+                        20 => self.buffer_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -6225,6 +6592,11 @@ impl<'m> DynVm<'m> {
                         stack.push(e);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FFAF {
+                        let b = self.buffer_alloc_dispatch(&argv);
+                        stack.push(b);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF61 {
                         let inst = self.new_emitter();
                         stack.push(inst);
@@ -6303,6 +6675,7 @@ impl<'m> DynVm<'m> {
                         let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
+                            || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -6355,6 +6728,7 @@ impl<'m> DynVm<'m> {
                         let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
+                            || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -6721,6 +7095,14 @@ impl<'m> DynVm<'m> {
                         stack.push(Value::Str(result));
                         continue;
                     }
+                    // Batch GI: Buffer.prototype.slice via StrCall list.
+                    if method == "slice" && Self::buffer_bytes(&recv).is_some() {
+                        let mut a2 = vec![recv.clone()];
+                        a2.extend(argv.iter().cloned());
+                        let r = self.builtin_dispatch(0xFFFF_FFA1, &a2)?;
+                        stack.push(r);
+                        continue;
+                    }
                     match &recv {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
@@ -6796,6 +7178,14 @@ impl<'m> DynVm<'m> {
                             );
                         };
                         stack.push(Value::Str(result));
+                        continue;
+                    }
+                    // Batch GI: Buffer.prototype.slice via StrCall list.
+                    if method == "slice" && Self::buffer_bytes(&recv).is_some() {
+                        let mut a2 = vec![recv.clone()];
+                        a2.extend(argv.iter().cloned());
+                        let r = self.builtin_dispatch(0xFFFF_FFA1, &a2)?;
+                        stack.push(r);
                         continue;
                     }
                     match &recv {
@@ -6914,6 +7304,15 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch GI: Buffer.concat([...]) arrives via
+                    // the ArrCall list (method-name collision).
+                    if method == "concat"
+                        && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF)
+                    {
+                        let r = self.builtin_dispatch(0xFFFF_FF9A, &argv)?;
+                        stack.push(r);
+                        continue;
+                    }
                     match &recv {
                         Value::Arr(a) => {
                             stack.push(arr_method_value(a, &method, &argv)?);
@@ -7013,7 +7412,10 @@ impl<'m> DynVm<'m> {
                             .into());
                         }
                         let v = if let Value::Arr(a) = &obj {
-                            a.borrow().prop(&name).unwrap_or(Value::Void)
+                            match a.borrow().prop(&name) {
+                                Some(v) => v,
+                                None => self.proto_lookup(&obj, &name, 0),
+                            }
                         } else {
                             Value::Void
                         };

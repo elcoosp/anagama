@@ -3375,6 +3375,12 @@
       "value": "`in` operator in D0 (own+inherited presence), process global subset (argv/env snapshot/version/platform/cwd), path.relative, util.format subset, regex lastIndex honored in exec/test; Error-family ctors from Batch GE complete the surface depd/etag load paths need",
       "unit": "bool",
       "source": "CLI probes ct/depd/etag vs Node; corpus content-type/depd runs"
+    },
+    {
+      "name": "buffer_subset_phase_a",
+      "value": "Buffer subset in D0 (Phase A per stream/buffer note): Arr-backed tagged buffers; alloc/from(utf8/hex/base64/latin1)/concat/byteLength/isBuffer/isEncoding; instance toString/slice/equals via prototype sentinel methods; Array.isArray(buffer)=false; require('buffer') namespace + global Buffer ident",
+      "unit": "bool",
+      "source": "CLI buf1 probe vs Node (13/13 lines identical)"
     }
   ],
   "perf": {

@@ -399,6 +399,7 @@ impl Ctx {
             || name == "ReferenceError"
             || name == "URIError"
             || name == "process"
+            || name == "Buffer"
             || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
