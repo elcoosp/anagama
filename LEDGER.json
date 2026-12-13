@@ -2990,6 +2990,24 @@
       "value": "Arr{leaf:Obj} param inferred from unanimous call sites; xs[0].x chain works (7)",
       "unit": "bool",
       "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_jsonparse_schema_revisit_nogo",
+      "value": "NO-GO re-evaluated with Obj slice: ByteInst::JsonParse carries no shape (D0 dynamic parse is shape-free), so schema'd D1 JSON needs a bytecode/converter change for `as T` casts plus field-kind tracking; sealed TIR path already does it. Recorded, not implemented",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; docs/d1-obj-kind.md step 4; STATUS Batch EZ row 436"
+    },
+    {
+      "name": "d1_jsonstringify_obj_nogo",
+      "value": "NO-GO: serializing static-shape slots to a string needs a new LIR host op (5 backends: clif host, both stencils, wasm import, harnesses) - the same cost class as PRINT_OBJ but returning Str. D0 covers it; evaluated and deferred with cost",
+      "unit": "bool",
+      "source": "analysis 2026-12-12; STATUS Batch EZ row 437"
+    },
+    {
+      "name": "d1_closure_capture_err",
+      "value": "Obj-capturing closure Errs at LoadCell in D1 (explicit, named)",
+      "unit": "bool",
+      "source": "test:d1_err_surface_pins (tsn-lower-dyn)"
     }
   ],
   "perf": {

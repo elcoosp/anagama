@@ -6923,6 +6923,10 @@ mod tests {
         // arguments object.
         let e = err_of("function f() { return arguments.length; }\n");
         assert!(!e.is_empty(), "arguments must Err in D1");
+        // Captured locals in closures: cell loads are unsupported
+        // (Err names LoadCell, never later garbage).
+        let e = err_of("function f() { const o = {x: 1}; const g = () => o.x; return g(); }\n");
+        assert!(e.contains("LoadCell"), "got: {e}");
         // delete (also pinned by d1_delete_err_and_shift_mask).
         let e = err_of("function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n");
         assert!(e.contains("Delete") || e.contains("delete"), "got: {e}");
