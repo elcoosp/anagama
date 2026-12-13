@@ -647,6 +647,11 @@ impl Lower {
                     self.emit(ByteInst::LoadLocal(i));
                 }
             }
+            Expr::Await(_) => {
+                self.errors
+                    .push("D0: await outside straight-line async desugar unsupported".into());
+                self.emit(ByteInst::ConstVoid);
+            }
             Expr::Sequence(exprs) => {
                 // Batch FT: evaluate all but the last for effect.
                 let n = exprs.len();

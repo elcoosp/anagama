@@ -282,6 +282,7 @@ impl<'a> FnLower<'a> {
         match e {
             Expr::Sequence(es) => es.last().map(|e| self.infer(env, e)).unwrap_or(Ty::Void),
             Expr::RegExp { .. } => Ty::Any,
+            Expr::Await(_) => Ty::Any,
             Expr::Num(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
@@ -395,6 +396,9 @@ impl<'a> FnLower<'a> {
         expected: Option<&Ty>,
     ) -> Result<u32, String> {
         match e {
+            Expr::Await(_) => {
+                Err("await unsupported in sealed tier (async desugars to Promise chains, D0 only, Batch GS)".into())
+            }
             Expr::RegExp { .. } => {
                 Err("regex literals unsupported in sealed tier (D0 only, Batch FT)".into())
             }

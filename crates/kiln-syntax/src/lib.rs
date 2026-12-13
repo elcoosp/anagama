@@ -128,6 +128,9 @@ pub enum Expr {
     Delete(Box<Expr>),
     /// Assignment as an expression: target = value (value result).
     AssignVal(Box<Expr>, Box<Expr>),
+    /// `await expr` (Batch GS): only inside async functions,
+    /// desugared at conversion; dyn lowering Errs leftovers.
+    Await(Box<Expr>),
     /// RegExp literal (Batch FT): pattern + flags source text.
     RegExp {
         pattern: String,
@@ -759,10 +762,239 @@ fn iface_ty_fields(ctx: &mut Ctx, iface: &TSInterfaceDeclaration<'_>) -> Vec<(St
     fields
 }
 
+/// Replace `await e` with Ident(temp), recording e (Batch GS).
+/// FnExpr bodies are opaque (nested async handled separately).
+fn replace_awaits_expr(e: &Expr, temp: &str, found: &mut Vec<Expr>) -> Expr {
+    match e {
+        Expr::Await(inner) => {
+            found.push((**inner).clone());
+            Expr::Ident(temp.to_string())
+        }
+        Expr::FnExpr { .. } => e.clone(),
+        Expr::BinOp(op, a, b) => Expr::BinOp(
+            *op,
+            Box::new(replace_awaits_expr(a, temp, found)),
+            Box::new(replace_awaits_expr(b, temp, found)),
+        ),
+        Expr::UnaryNeg(x) => Expr::UnaryNeg(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::UnaryPlus(x) => Expr::UnaryPlus(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::UnaryNot(x) => Expr::UnaryNot(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::IncDecMember {
+            obj,
+            key,
+            delta,
+            prefix,
+        } => Expr::IncDecMember {
+            obj: Box::new(replace_awaits_expr(obj, temp, found)),
+            key: match key {
+                MemberKey::Index(i) => {
+                    MemberKey::Index(Box::new(replace_awaits_expr(i, temp, found)))
+                }
+                other => other.clone(),
+            },
+            delta: *delta,
+            prefix: *prefix,
+        },
+        Expr::Call(c, args) => Expr::Call(
+            Box::new(replace_awaits_expr(c, temp, found)),
+            args.iter()
+                .map(|a| replace_awaits_expr(a, temp, found))
+                .collect(),
+        ),
+        Expr::Spread(x) => Expr::Spread(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::New(c, args) => Expr::New(
+            Box::new(replace_awaits_expr(c, temp, found)),
+            args.iter()
+                .map(|a| replace_awaits_expr(a, temp, found))
+                .collect(),
+        ),
+        Expr::Delete(x) => Expr::Delete(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::AssignVal(t, v) => Expr::AssignVal(
+            Box::new(replace_awaits_expr(t, temp, found)),
+            Box::new(replace_awaits_expr(v, temp, found)),
+        ),
+        Expr::Sequence(es) => Expr::Sequence(
+            es.iter()
+                .map(|e| replace_awaits_expr(e, temp, found))
+                .collect(),
+        ),
+        Expr::LogicalAssign { target, op, value } => Expr::LogicalAssign {
+            target: Box::new(replace_awaits_expr(target, temp, found)),
+            op: *op,
+            value: Box::new(replace_awaits_expr(value, temp, found)),
+        },
+        Expr::Typeof(x) => Expr::Typeof(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::Member(o, f) => {
+            Expr::Member(Box::new(replace_awaits_expr(o, temp, found)), f.clone())
+        }
+        Expr::Index(o, i) => Expr::Index(
+            Box::new(replace_awaits_expr(o, temp, found)),
+            Box::new(replace_awaits_expr(i, temp, found)),
+        ),
+        Expr::ObjectLit(fs) => Expr::ObjectLit(
+            fs.iter()
+                .map(|(k, v)| (k.clone(), replace_awaits_expr(v, temp, found)))
+                .collect(),
+        ),
+        Expr::ArrayLit(es) => Expr::ArrayLit(
+            es.iter()
+                .map(|e| replace_awaits_expr(e, temp, found))
+                .collect(),
+        ),
+        Expr::TypeCast(x, ty) => {
+            Expr::TypeCast(Box::new(replace_awaits_expr(x, temp, found)), ty.clone())
+        }
+        Expr::Ternary(a, b, c) => Expr::Ternary(
+            Box::new(replace_awaits_expr(a, temp, found)),
+            Box::new(replace_awaits_expr(b, temp, found)),
+            Box::new(replace_awaits_expr(c, temp, found)),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Does this expr contain await outside nested FnExpr bodies?
+fn expr_contains_await(e: &Expr) -> bool {
+    let mut found: Vec<Expr> = Vec::new();
+    let _ = replace_awaits_expr(e, "__probe__", &mut found);
+    !found.is_empty()
+}
+
+/// Does this statement contain await anywhere (excl. FnExpr bodies)?
+fn stmt_contains_await(s: &Stmt) -> bool {
+    fn in_stmts(ss: &[Stmt]) -> bool {
+        ss.iter().any(stmt_contains_await)
+    }
+    match &s.kind {
+        StmtKind::VarDecl { init, .. } => expr_contains_await(init),
+        StmtKind::Assign { target, value } => {
+            expr_contains_await(target) || expr_contains_await(value)
+        }
+        StmtKind::ExprStmt(e) => expr_contains_await(e),
+        StmtKind::Return(Some(e)) => expr_contains_await(e),
+        StmtKind::Return(None) => false,
+        StmtKind::If { cond, then, els } => {
+            expr_contains_await(cond) || in_stmts(then) || in_stmts(els)
+        }
+        StmtKind::While { cond, body } => expr_contains_await(cond) || in_stmts(body),
+        StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            stmt_contains_await(init)
+                || expr_contains_await(cond)
+                || stmt_contains_await(update)
+                || in_stmts(body)
+        }
+        StmtKind::ForIn { coll, body, .. } => expr_contains_await(coll) || in_stmts(body),
+        StmtKind::Block(ss) => in_stmts(ss),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => in_stmts(body) || in_stmts(catch_body),
+        StmtKind::Throw(e) => expr_contains_await(e),
+        StmtKind::FnDecl { .. } => false,
+        _ => false,
+    }
+}
+
+/// Async desugar (Batch GS): straight-line segments chained via
+/// Promise.resolve().then(fn) segments. Await in control flow or
+/// multiple awaits per statement are explicit Errs.
+fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>> {
+    let mut segments: Vec<Vec<Stmt>> = vec![Vec::new()];
+    let mut temps: Vec<String> = Vec::new();
+    for stmt in body {
+        let temp = format!("__await_{}", ctx.id());
+        let mut found: Vec<Expr> = Vec::new();
+        let new_stmt = match &stmt.kind {
+            StmtKind::VarDecl { name: n, ty, init } => Stmt {
+                id: stmt.id,
+                kind: StmtKind::VarDecl {
+                    name: n.clone(),
+                    ty: ty.clone(),
+                    init: replace_awaits_expr(init, &temp, &mut found),
+                },
+            },
+            StmtKind::Assign { target, value } => Stmt {
+                id: stmt.id,
+                kind: StmtKind::Assign {
+                    target: replace_awaits_expr(target, &temp, &mut found),
+                    value: replace_awaits_expr(value, &temp, &mut found),
+                },
+            },
+            StmtKind::ExprStmt(e) => Stmt {
+                id: stmt.id,
+                kind: StmtKind::ExprStmt(replace_awaits_expr(e, &temp, &mut found)),
+            },
+            StmtKind::Return(Some(e)) => Stmt {
+                id: stmt.id,
+                kind: StmtKind::Return(Some(replace_awaits_expr(e, &temp, &mut found))),
+            },
+            _ => {
+                if stmt_contains_await(&stmt) {
+                    ctx.err(format!(
+                        "await in control flow unsupported in subset (straight-line async only) in {name}"
+                    ));
+                    return None;
+                }
+                stmt.clone()
+            }
+        };
+        if found.len() > 1 {
+            ctx.err(format!(
+                "multiple awaits in one statement unsupported in subset in {name}"
+            ));
+            return None;
+        }
+        if found.is_empty() {
+            segments.last_mut().unwrap().push(new_stmt);
+        } else {
+            segments.last_mut().unwrap().push(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::Return(Some(found[0].clone())),
+            });
+            temps.push(temp);
+            segments.push(vec![new_stmt]);
+        }
+    }
+    let mut acc = Expr::Call(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("Promise".to_string())),
+            "resolve".to_string(),
+        )),
+        vec![],
+    );
+    for (i, seg) in segments.into_iter().enumerate() {
+        let params: Vec<String> = if i == 0 {
+            Vec::new()
+        } else {
+            vec![temps[i - 1].clone()]
+        };
+        let defaults = vec![None; params.len()];
+        let arrow = Expr::FnExpr {
+            params,
+            body: seg,
+            rest: None,
+            defaults,
+            arrow: true,
+        };
+        acc = Expr::Call(
+            Box::new(Expr::Member(Box::new(acc), "then".to_string())),
+            vec![arrow],
+        );
+    }
+    Some(vec![Stmt {
+        id: ctx.id(),
+        kind: StmtKind::Return(Some(acc)),
+    }])
+}
+
 fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let name = f.id.as_ref().map(|i| i.name.to_string())?;
-    if f.generator || f.r#async {
-        ctx.err("generator/async functions unsupported in subset");
+    if f.generator {
+        ctx.err("generator functions unsupported in subset");
         return None;
     }
     let node_id = ctx.id();
@@ -813,7 +1045,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         .return_type
         .as_ref()
         .map(|a| convert_ty(ctx, &a.type_annotation));
-    let body = match &f.body {
+    let mut body = match &f.body {
         Some(b) => b
             .statements
             .iter()
@@ -821,6 +1053,9 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
             .collect(),
         None => Vec::new(),
     };
+    if f.r#async {
+        body = async_desugar(ctx, &name, body)?;
+    }
     if ret.is_none() {
         ctx.err(format!(
             "function {name} lacks explicit return type (ADR-30)"
@@ -1814,6 +2049,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     None
                 }
             }
+        }
+        Expression::AwaitExpression(a) => {
+            Some(Expr::Await(Box::new(convert_expr(ctx, &a.argument)?)))
         }
         Expression::UnaryExpression(u) => match u.operator {
             UnaryOperator::Delete => Some(Expr::Delete(Box::new(convert_expr(ctx, &u.argument)?))),

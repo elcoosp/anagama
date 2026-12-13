@@ -3447,6 +3447,12 @@
       "value": "Stream subset on the scheduler: Readable.from/Writable/PassThrough/Transform/Duplex ctors, pipe with queued pump delivery, write/end/read, data/end events via listener table; zlib/fx.ReadStream shims; destroy flips to pinned-run (24/24 corpus libs run)",
       "unit": "bool",
       "source": "CLI stream2/stream3 probes vs Node; corpus destroy run"
+    },
+    {
+      "name": "async_straightline_desugar",
+      "value": "Async function declarations desugar in the converter to Promise.resolve().then(...) segment chains (straight-line awaits only); await in control flow and multiple awaits per statement are explicit converter Errs; async arrows remain explicit Errs; sealed tier rejects Await",
+      "unit": "bool",
+      "source": "D0_CASES d0-async-straightline (kiln-driver test262); CLI async1/async2 probes vs Node"
     }
   ],
   "perf": {

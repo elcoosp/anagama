@@ -1151,6 +1151,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]).then((vals) => { console.log(vals.join(\",\")); });\nPromise.race([Promise.resolve(\"fast\"), Promise.resolve(\"slow\")]).then((v) => { console.log(v); });\nPromise.reject(new Error(\"boom\")).catch((e) => { console.log(e.message); });\nconsole.log(\"sync\");\n",
     ),
     (
+        "d0-async-straightline",
+        "async function get42() { return 42; }\nasync function main2() { const v = await get42(); console.log(v); const w = await Promise.resolve(1); console.log(w); }\nmain2();\nconsole.log(\"sync\");\n",
+    ),
+    (
         "d0-instanceof",
         "function F() {}\nconst o = new F();\nconsole.log(o instanceof F);\nconsole.log(o instanceof Object);\nconsole.log({} instanceof F);\nconsole.log(5 instanceof F);\n",
     ),
