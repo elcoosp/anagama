@@ -3110,6 +3110,18 @@
       "value": "NO-GO: nested Obj fields in schema'd JSON.parse casts need a shape-link encoding in LShape (currently (name,LTy) only) plus recursive host/RefVm allocators; scalar fields only today",
       "unit": "bool",
       "source": "analysis 2026-12-13; STATUS Batch FH row 452"
+    },
+    {
+      "name": "d1_globals_ops",
+      "value": "D1 module globals via LOAD_GLOBAL/STORE_GLOBAL (106/107): packed (module_id<<16|idx) host-backed store (RefVm static + clif host statics, typed f64/i64 accessors; stencils and wasm emit call the same hosts). Kinds inferred from unanimous store sites; mixed-kind stores Err. Verified RefVm/Clif/stencil/wasm (42/yo)",
+      "unit": "bool",
+      "source": "test:d1_globals_num_str_obj (tsn-lower-dyn); wasm case in d1_executes_on_wasm"
+    },
+    {
+      "name": "globals_tdz_divergence",
+      "value": "Recorded divergence: D1 globals are zero-initialized (loads before initializer store read 0/null) where D0 throws TDZ ReferenceError - same class as D1 local TDZ NO-GO",
+      "unit": "bool",
+      "source": "analysis 2026-12-13; STATUS Batch FI row 454"
     }
   ],
   "perf": {

@@ -254,6 +254,16 @@ impl<'m> Emitter<'m> {
                         op::PRINT_ARR => needed.push("tsn_print_arr".into()),
                         op::JSON_PARSE => needed.push("tsn_json_parse".into()),
                         op::JSON_STRINGIFY_OBJ => needed.push("tsn_json_stringify_shape".into()),
+                        op::LOAD_GLOBAL => needed.push(if inst.ty() == LTy::F64 {
+                            "tsn_load_global_f64".into()
+                        } else {
+                            "tsn_load_global".into()
+                        }),
+                        op::STORE_GLOBAL => needed.push(if inst.ty() == LTy::F64 {
+                            "tsn_store_global_f64".into()
+                        } else {
+                            "tsn_store_global".into()
+                        }),
                         op::JSON_DECODE_INTO => needed.push("tsn_json_decode_into".into()),
                         op::HOST_CALL => {
                             let kind = tsn_std::IntrinsicKind::from_code(inst.aux as u8)
@@ -305,6 +315,10 @@ impl<'m> Emitter<'m> {
                 "tsn_print_bool" => (vec![ValType::I32], vec![]),
                 "tsn_print_obj" => (vec![ValType::I32], vec![]),
                 "tsn_print_arr" => (vec![ValType::I32, ValType::I64], vec![]),
+                "tsn_load_global" => (vec![ValType::I64], vec![ValType::I64]),
+                "tsn_store_global" => (vec![ValType::I64, ValType::I64], vec![]),
+                "tsn_load_global_f64" => (vec![ValType::I64], vec![ValType::F64]),
+                "tsn_store_global_f64" => (vec![ValType::I64, ValType::F64], vec![]),
                 "tsn_json_stringify_shape" => (
                     vec![ValType::I64, ValType::I64, ValType::I64],
                     vec![ValType::I64],
@@ -1225,6 +1239,30 @@ impl<'m> Emitter<'m> {
                     Some(ValType::F64) => insts.extend([Instruction::F64Store(memarg)]),
                     _ => insts.extend([Instruction::I64Store(memarg)]),
                 }
+            }
+            op::LOAD_GLOBAL => {
+                let name = if inst.ty() == LTy::F64 {
+                    "tsn_load_global_f64"
+                } else {
+                    "tsn_load_global"
+                };
+                insts.extend([
+                    Instruction::I64Const(inst.aux as i64),
+                    Instruction::Call(self.import_map[name]),
+                ]);
+                set_dst!();
+            }
+            op::STORE_GLOBAL => {
+                let name = if inst.ty() == LTy::F64 {
+                    "tsn_store_global_f64"
+                } else {
+                    "tsn_store_global"
+                };
+                insts.extend([
+                    Instruction::I64Const(inst.aux as i64),
+                    get!(inst.a),
+                    Instruction::Call(self.import_map[name]),
+                ]);
             }
             op::JSON_STRINGIFY_OBJ => {
                 let n = self.module.shapes[inst.aux as usize].fields.len() as i64;

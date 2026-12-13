@@ -187,6 +187,8 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::NOP => 0,
         op::JSON_PARSE => 8,
         op::JSON_STRINGIFY_OBJ => 8,
+        op::LOAD_GLOBAL => 7,
+        op::STORE_GLOBAL => 7,
         op::JSON_DECODE_INTO => 9,
         op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
@@ -320,6 +322,10 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_guard_check",
         "tsn_json_parse_shape",
         "tsn_json_stringify_shape",
+        "tsn_load_global",
+        "tsn_store_global",
+        "tsn_load_global_f64",
+        "tsn_store_global_f64",
         "tsn_json_decode_into_shape",
         "tsn_print_bool",
         "tsn_print_obj",
@@ -381,6 +387,20 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::JSON_STRINGIFY_OBJ => {
                 needed.insert("tsn_json_stringify_shape");
+            }
+            op::LOAD_GLOBAL => {
+                needed.insert(if inst.ty() == LTy::F64 {
+                    "tsn_load_global_f64"
+                } else {
+                    "tsn_load_global"
+                });
+            }
+            op::STORE_GLOBAL => {
+                needed.insert(if inst.ty() == LTy::F64 {
+                    "tsn_store_global_f64"
+                } else {
+                    "tsn_store_global"
+                });
             }
             op::JSON_DECODE_INTO => {
                 needed.insert("tsn_json_decode_into_shape");
@@ -828,6 +848,46 @@ fn emit_inst(
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
             push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::LOAD_GLOBAL => {
+            push(words, cur, movz_x(0, inst.aux & 0xFFFF, 0));
+            push(words, cur, movk_x(0, (inst.aux >> 16) & 0xFFFF, 1));
+            let host = if inst.ty() == LTy::F64 {
+                "tsn_load_global_f64"
+            } else {
+                "tsn_load_global"
+            };
+            let addr = base + host_pool_off + host_offsets[host];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            if inst.ty() == LTy::F64 {
+                push(words, cur, str_d(0, X19, slot(dst)));
+            } else {
+                push(words, cur, str_x(0, X19, slot(dst)));
+            }
+        }
+        op::STORE_GLOBAL => {
+            push(words, cur, movz_x(0, inst.aux & 0xFFFF, 0));
+            push(words, cur, movk_x(0, (inst.aux >> 16) & 0xFFFF, 1));
+            if inst.ty() == LTy::F64 {
+                load_val(words, cur, LTy::F64, 0, inst.a);
+            } else {
+                load_val(words, cur, LTy::I64, 1, inst.a);
+            }
+            let host = if inst.ty() == LTy::F64 {
+                "tsn_store_global_f64"
+            } else {
+                "tsn_store_global"
+            };
+            let addr = base + host_pool_off + host_offsets[host];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
         }
         op::JSON_PARSE => {
             load_val(words, cur, LTy::I64, 0, inst.a);

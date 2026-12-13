@@ -372,6 +372,26 @@ fn d1_executes_on_wasm() {
                 .unwrap();
         }
         linker
+            .func_wrap("tsn", "tsn_load_global", |packed: i64| -> i64 {
+                tsn_cg_clif::host::tsn_load_global(packed)
+            })
+            .unwrap();
+        linker
+            .func_wrap("tsn", "tsn_store_global", |packed: i64, bits: i64| {
+                tsn_cg_clif::host::tsn_store_global(packed, bits);
+            })
+            .unwrap();
+        linker
+            .func_wrap("tsn", "tsn_load_global_f64", |packed: i64| -> f64 {
+                tsn_cg_clif::host::tsn_load_global_f64(packed)
+            })
+            .unwrap();
+        linker
+            .func_wrap("tsn", "tsn_store_global_f64", |packed: i64, v: f64| {
+                tsn_cg_clif::host::tsn_store_global_f64(packed, v);
+            })
+            .unwrap();
+        linker
             .func_wrap(
                 "tsn",
                 "tsn_json_escape_str",
@@ -908,6 +928,19 @@ f(41);
     let (bytes, printed) =
         d1_wasm("function f() { const o = {x: 1}; o.x += 41; console.log(o.x); }\n");
     let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\n");
+
+    // Module globals on wasm (LOAD/STORE_GLOBAL typed accessors).
+    let (bytes, printed) = d1_wasm(
+        "let g = 41;\nfunction bump() { g = g + 1; }\nfunction f() { bump(); console.log(g); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let main = instance
+        .get_typed_func::<(), f64>(&mut store, "main")
+        .unwrap();
+    main.call(&mut store, ()).unwrap();
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\n");

@@ -149,6 +149,7 @@ type LowerFullOut = (
     CallSites,
     Vec<(usize, Kind)>,
     bool,
+    std::collections::HashMap<u32, Kind>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +240,10 @@ struct FnLower {
     /// This fn contains a call instruction (try blocks then Err:
     /// cross-frame unwind is unsupported, recorded NO-GO).
     has_call: bool,
+    globals_id: u32,
+    global_kinds: Vec<Kind>,
+    /// Global index -> store kinds recorded in this fn (inference).
+    global_store_kinds: std::collections::HashMap<u32, Kind>,
 }
 
 impl FnLower {
@@ -635,6 +640,12 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
 }
 
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
+    // Unique packed-global module id per lowered module (Batch FI):
+    // host stores key by (id, index) so parallel tests cannot collide.
+    static NEXT_GLOBALS_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let globals_id = NEXT_GLOBALS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut merged_global_kinds: std::collections::HashMap<u32, Kind> =
+        std::collections::HashMap::new();
     // Pass A: lower all fns with Num params, merging object
     // shape kinds and collecting named-call arg kinds.
     let empty = ObjKindMap::new();
@@ -645,7 +656,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
-        let (func, _temps, kinds, sites, ret_kinds, probe_used) = lower_fn_full(
+        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk) = lower_fn_full(
             m,
             f,
             LowerSeeds {
@@ -655,8 +666,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 call_ret_kinds: &std::collections::HashMap::new(),
                 own_ret_kind: Kind::Num,
                 callee_param_kinds: &std::collections::HashMap::new(),
+                globals_id,
+                global_kinds: Vec::new(),
             },
         )?;
+        for (gi, gk) in gsk {
+            match merged_global_kinds.get(&gi) {
+                Some(prev) if *prev != gk => {
+                    return Err(format!(
+                        "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    merged_global_kinds.insert(gi, gk);
+                }
+            }
+        }
         // Return-kind inference (Batch EH): unanimous Obj{shape}
         // across CFG-reachable Return sites. Probe-used fns are
         // skipped: their pass-A return kinds may come from FieldGet
@@ -744,7 +770,15 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 }
             }
         }
-        if !any_obj_param && ret_assign.is_empty() {
+        let global_seed: Vec<Kind> = (0..m.globals.len())
+            .map(|i| {
+                merged_global_kinds
+                    .get(&(i as u32))
+                    .copied()
+                    .unwrap_or(Kind::Num)
+            })
+            .collect();
+        if !any_obj_param && ret_assign.is_empty() && merged_global_kinds.is_empty() {
             if let Some(name) = probe_used_fns.first() {
                 return Err(format!(
                     "D1 v0: field access on kind Num unsupported in {name}"
@@ -769,7 +803,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // unanimous Obj return even in probe mode).
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (_func, _t, _kinds, _s, ret_kinds, _p) = lower_fn_full(
+            let (_func, _t, _kinds, _s, ret_kinds, _p, _g) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -779,6 +813,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     call_ret_kinds: &ret_assign,
                     own_ret_kind: own_ret,
                     callee_param_kinds: &callee_params,
+                    globals_id,
+                    global_kinds: global_seed.clone(),
                 },
             )?;
             if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
@@ -789,7 +825,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         let mut new_rets: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (func, _t, kinds, _s, ret_kinds, _p) = lower_fn_full(
+            let (func, _t, kinds, _s, ret_kinds, _p, _g) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -799,6 +835,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     call_ret_kinds: &ret_assign,
                     own_ret_kind: own_ret,
                     callee_param_kinds: &callee_params,
+                    globals_id,
+                    global_kinds: global_seed.clone(),
                 },
             )?;
             for (sid, ks) in &kinds {
@@ -894,7 +932,7 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
-    let (func, temps, _kinds, _sites, _rets, _probe) = lower_fn_full(
+    let (func, temps, _kinds, _sites, _rets, _probe, _g) = lower_fn_full(
         module,
         f,
         LowerSeeds {
@@ -904,6 +942,8 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             call_ret_kinds: &std::collections::HashMap::new(),
             own_ret_kind: Kind::Num,
             callee_param_kinds: &std::collections::HashMap::new(),
+            globals_id: 0,
+            global_kinds: Vec::new(),
         },
     )?;
     Ok((func, temps))
@@ -918,6 +958,10 @@ struct LowerSeeds<'a> {
     call_ret_kinds: &'a std::collections::HashMap<u32, Kind>,
     own_ret_kind: Kind,
     callee_param_kinds: &'a std::collections::HashMap<u32, Vec<Kind>>,
+    /// Module instance id for packed global indices (Batch FI).
+    globals_id: u32,
+    /// Global kinds by index (empty in probe pass A).
+    global_kinds: Vec<Kind>,
 }
 
 fn lower_fn_full(
@@ -973,6 +1017,9 @@ fn lower_fn_full(
         return_kinds: Vec::new(),
         call_ret_kinds: seeds.call_ret_kinds.clone(),
         own_ret_kind: seeds.own_ret_kind,
+        globals_id: seeds.globals_id,
+        global_kinds: seeds.global_kinds.clone(),
+        global_store_kinds: std::collections::HashMap::new(),
         callee_param_kinds: seeds.callee_param_kinds.clone(),
         handlers: Vec::new(),
         catch_handlers: std::collections::HashMap::new(),
@@ -3457,6 +3504,77 @@ fn lower_fn_full(
                     });
                     lo.cur_block = nb;
                 }
+                ByteInst::LoadGlobal(i) => {
+                    // Module globals (Batch FI): kinds inferred from
+                    // unanimous store sites; probe pass pushes Num.
+                    if *i > 0xFFFF {
+                        return Err(format!("D1 v0: global index {i} too large in {}", f.name));
+                    }
+                    if lo.probe_obj && lo.global_kinds.is_empty() {
+                        lo.probe_used = true;
+                        let v = lo.alloc();
+                        lo.push_k(v, Kind::Num);
+                        continue;
+                    }
+                    let k = lo
+                        .global_kinds
+                        .get(*i as usize)
+                        .copied()
+                        .unwrap_or(Kind::Num);
+                    let ty = match k {
+                        Kind::Num | Kind::Bool => LTy::F64,
+                        _ => LTy::Ptr,
+                    };
+                    let packed = (lo.globals_id << 16) | *i;
+                    let v = lo.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed);
+                    lo.push_k(v, k);
+                }
+                ByteInst::StoreGlobal(i) => {
+                    let (v, k) = lo.pop_k()?;
+                    if *i > 0xFFFF {
+                        return Err(format!("D1 v0: global index {i} too large in {}", f.name));
+                    }
+                    match lo.global_store_kinds.get(i) {
+                        Some(prev) if *prev != k => {
+                            return Err(format!(
+                                "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
+                                f.name
+                            ));
+                        }
+                        _ => {}
+                    }
+                    lo.global_store_kinds.insert(*i, k);
+                    if lo.probe_obj && lo.global_kinds.is_empty() {
+                        lo.probe_used = true;
+                        continue;
+                    }
+                    let seed_k = lo
+                        .global_kinds
+                        .get(*i as usize)
+                        .copied()
+                        .unwrap_or(Kind::Num);
+                    if seed_k != k {
+                        return Err(format!(
+                            "D1 v0: global {i} store kind mismatch (seed {seed_k:?} vs {k:?}) in {}",
+                            f.name
+                        ));
+                    }
+                    let ty = match k {
+                        Kind::Num | Kind::Bool => LTy::F64,
+                        _ => LTy::Ptr,
+                    };
+                    let packed = (lo.globals_id << 16) | *i;
+                    lo.emit(LInst::new(
+                        op::STORE_GLOBAL,
+                        ty,
+                        u32::MAX,
+                        v,
+                        0,
+                        0,
+                        0,
+                        packed,
+                    ));
+                }
                 ByteInst::Return => {
                     let popped = lo.pop_k();
                     if let Ok((_, rk)) = &popped {
@@ -3524,6 +3642,7 @@ fn lower_fn_full(
     let call_sites = std::mem::take(&mut lo.call_sites);
     let probe_used = lo.probe_used;
     let return_kinds = std::mem::take(&mut lo.return_kinds);
+    let global_store_kinds = std::mem::take(&mut lo.global_store_kinds);
     Ok((
         LirFunction {
             name: f.name.clone(),
@@ -3551,6 +3670,7 @@ fn lower_fn_full(
         call_sites,
         return_kinds,
         probe_used,
+        global_store_kinds,
     ))
 }
 
@@ -4192,6 +4312,27 @@ mod tests {
             (
                 "tsn_json_stringify_shape",
                 tsn_cg_clif::tsn_json_stringify_shape as *const () as usize,
+            ),
+            ("tsn_load_global", h::tsn_load_global as *const () as usize),
+            (
+                "tsn_store_global",
+                h::tsn_store_global as *const () as usize,
+            ),
+            (
+                "tsn_load_global_f64",
+                h::tsn_load_global_f64 as *const () as usize,
+            ),
+            (
+                "tsn_store_global_f64",
+                h::tsn_store_global_f64 as *const () as usize,
+            ),
+            (
+                "tsn_load_global",
+                tsn_cg_clif::host::tsn_load_global as *const () as usize,
+            ),
+            (
+                "tsn_store_global",
+                tsn_cg_clif::host::tsn_store_global as *const () as usize,
             ),
             (
                 "tsn_json_decode_into_shape",
@@ -6874,6 +7015,45 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "true\nfalse\ntrue\ntrue\nfalse\nfalse\n"
         );
+    }
+
+    #[test]
+    fn d1_globals_num_str_obj() {
+        use tsn_cg::Backend as _;
+        // Module globals (Batch FI): Num/Str inferred from stores,
+        // cross-fn read/write through the packed host store.
+        let src = "let g = 41;\nlet s = \"hi\";\nfunction bump() { g = g + 1; s = \"yo\"; }\nfunction f() { bump(); console.log(g); console.log(s); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["42", "yo"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\nyo\n");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "42\nyo\n");
+        // Mixed-kind stores to one global: explicit Err.
+        let out = tsn_syntax::parse_source("let g = 1;\nfunction f() { g = \"s\"; return g; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

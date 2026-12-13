@@ -39,6 +39,10 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("tsn_str_eq", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     ("tsn_str_char_at", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     ("tsn_json_escape_str", &[LTy::Ptr], LTy::Ptr),
+    ("tsn_load_global", &[LTy::I64], LTy::I64),
+    ("tsn_store_global", &[LTy::I64, LTy::I64], LTy::Void),
+    ("tsn_load_global_f64", &[LTy::I64], LTy::F64),
+    ("tsn_store_global_f64", &[LTy::I64, LTy::F64], LTy::Void),
     ("tsn_str_upper", &[LTy::Ptr], LTy::Ptr),
     ("tsn_str_lower", &[LTy::Ptr], LTy::Ptr),
     ("tsn_str_trim", &[LTy::Ptr], LTy::Ptr),
@@ -103,6 +107,10 @@ fn host_ptr(name: &str) -> usize {
         "tsn_str_char_at" => host::tsn_str_char_at as *const () as usize,
         "tsn_str_upper" => host::tsn_str_upper as *const () as usize,
         "tsn_json_escape_str" => host::tsn_json_escape_str as *const () as usize,
+        "tsn_load_global" => host::tsn_load_global as *const () as usize,
+        "tsn_store_global" => host::tsn_store_global as *const () as usize,
+        "tsn_load_global_f64" => host::tsn_load_global_f64 as *const () as usize,
+        "tsn_store_global_f64" => host::tsn_store_global_f64 as *const () as usize,
         "tsn_str_lower" => host::tsn_str_lower as *const () as usize,
         "tsn_str_trim" => host::tsn_str_trim as *const () as usize,
         "tsn_str_includes" => host::tsn_str_includes as *const () as usize,
@@ -579,6 +587,26 @@ fn emit_inst<M: ClifModule>(
             let r = host_call!("tsn_str_char_at", &[va.unwrap(), vb.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
+        }
+        op::LOAD_GLOBAL => {
+            let packed = builder.ins().iconst(i64t, inst.aux as i64);
+            if inst.ty() == LTy::F64 {
+                let r = host_call!("tsn_load_global_f64", &[packed]);
+                let v = builder.inst_results(r)[0];
+                def!(v, cty(inst.ty()));
+            } else {
+                let r = host_call!("tsn_load_global", &[packed]);
+                let v = builder.inst_results(r)[0];
+                def!(v, cty(inst.ty()));
+            }
+        }
+        op::STORE_GLOBAL => {
+            let packed = builder.ins().iconst(i64t, inst.aux as i64);
+            if inst.ty() == LTy::F64 {
+                let _ = host_call!("tsn_store_global_f64", &[packed, va.unwrap()]);
+            } else {
+                let _ = host_call!("tsn_store_global", &[packed, va.unwrap()]);
+            }
         }
         op::JSON_ESCAPE_STR => {
             let r = host_call!("tsn_json_escape_str", &[va.unwrap()]);

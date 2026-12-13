@@ -165,6 +165,14 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::PRINT_PHIBOOL => 7 + 8 + 10 + 3 + 2,
         op::JSON_PARSE => 7 + 5 + 5 + 10 + 3 + 2 + 7,
         op::JSON_STRINGIFY_OBJ => 7 + 5 + 5 + 10 + 3 + 2 + 7,
+        op::LOAD_GLOBAL => match inst.ty() {
+            LTy::F64 => 5 + 10 + 3 + 2 + 8,
+            _ => 5 + 10 + 3 + 2 + 7,
+        },
+        op::STORE_GLOBAL => match inst.ty() {
+            LTy::F64 => 5 + 8 + 10 + 3 + 2,
+            _ => 5 + 7 + 10 + 3 + 2,
+        },
         op::JSON_DECODE_INTO => 7 + 7 + 5 + 5 + 10 + 3 + 2 + 7,
         op::HOST_IO => match inst.aux as u8 {
             tsn_host::HOST_READ_FILE => 7 + 10 + 3 + 2 + 7,
@@ -283,6 +291,10 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_guard_check",
         "tsn_json_parse_shape",
         "tsn_json_stringify_shape",
+        "tsn_load_global",
+        "tsn_store_global",
+        "tsn_load_global_f64",
+        "tsn_store_global_f64",
         "tsn_json_decode_into_shape",
         "tsn_print_bool",
         "tsn_print_obj",
@@ -345,6 +357,20 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::JSON_STRINGIFY_OBJ => {
                 needed.insert("tsn_json_stringify_shape");
+            }
+            op::LOAD_GLOBAL => {
+                needed.insert(if inst.ty() == LTy::F64 {
+                    "tsn_load_global_f64"
+                } else {
+                    "tsn_load_global"
+                });
+            }
+            op::STORE_GLOBAL => {
+                needed.insert(if inst.ty() == LTy::F64 {
+                    "tsn_store_global_f64"
+                } else {
+                    "tsn_store_global"
+                });
             }
             op::JSON_DECODE_INTO => {
                 needed.insert("tsn_json_decode_into_shape");
@@ -906,6 +932,30 @@ fn emit_inst(
             *cur += 4;
             host_call!("tsn_json_stringify_shape");
             put!(&store_reg(0, dst));
+        }
+        op::LOAD_GLOBAL => {
+            put!(&[0xBF]); // mov edi, packed (module_id<<16 | idx)
+            out[*cur..*cur + 4].copy_from_slice(&inst.aux.to_le_bytes());
+            *cur += 4;
+            if inst.ty() == LTy::F64 {
+                host_call!("tsn_load_global_f64");
+                put!(&store_xmm(0, dst));
+            } else {
+                host_call!("tsn_load_global");
+                put!(&store_reg(0, dst));
+            }
+        }
+        op::STORE_GLOBAL => {
+            put!(&[0xBF]); // mov edi, packed
+            out[*cur..*cur + 4].copy_from_slice(&inst.aux.to_le_bytes());
+            *cur += 4;
+            if inst.ty() == LTy::F64 {
+                put!(&load_xmm(0, inst.a));
+                host_call!("tsn_store_global_f64");
+            } else {
+                put!(&load_reg(6, inst.a)); // rsi = value
+                host_call!("tsn_store_global");
+            }
         }
         op::JSON_PARSE => {
             put!(&load_reg(7, inst.a)); // rdi = src

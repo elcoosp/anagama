@@ -106,11 +106,23 @@ pub mod op {
     pub const JSON_STRINGIFY_OBJ: u8 = 104;
     /// JSON-escape a string value (returns the quoted string).
     pub const JSON_ESCAPE_STR: u8 = 105;
+    /// Load a module global by packed (module_id<<16 | index) aux;
+    /// ty is the global's kind. Zero-initialized (Batch FI).
+    pub const LOAD_GLOBAL: u8 = 106;
+    /// Store a module global by packed aux; a = value SSA.
+    pub const STORE_GLOBAL: u8 = 107;
     pub const JSON_DECODE_INTO: u8 = 101;
     pub const HOST_CALL: u8 = 102;
     pub const HOST_IO: u8 = 103;
     pub const NOP: u8 = 110;
 }
+
+/// RefVm global store (Batch FI): (module_id, index) -> bits.
+/// Process-global like the clif host store; module ids are unique
+/// per lower_dyn_to_lir call so parallel tests cannot collide.
+pub static GLOBAL_STORE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u32, u32), i64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Synthetic function-pointer values in the reference interpreter:
 /// fnptr(idx) = FNPTR_BASE + idx. Real backends use native addresses.
@@ -1261,6 +1273,8 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     op::CONST_FN => vec![],
                     op::JSON_STRINGIFY_OBJ => vec![inst.a],
                     op::JSON_ESCAPE_STR => vec![inst.a],
+                    op::LOAD_GLOBAL => vec![],
+                    op::STORE_GLOBAL => vec![inst.a],
                     op::CALL_INDIRECT => {
                         let start = inst.imm as usize;
                         let cnt = inst.c as usize;
@@ -1924,6 +1938,21 @@ impl<'m> RefVm<'m> {
                 }
                 set(vals, inst, id);
             }
+            op::LOAD_GLOBAL => {
+                let v = GLOBAL_STORE
+                    .lock()
+                    .unwrap()
+                    .get(&(inst.aux >> 16, inst.aux & 0xFFFF))
+                    .copied()
+                    .unwrap_or(0);
+                set(vals, inst, v);
+            }
+            op::STORE_GLOBAL => {
+                GLOBAL_STORE
+                    .lock()
+                    .unwrap()
+                    .insert((inst.aux >> 16, inst.aux & 0xFFFF), get(vals, inst.a));
+            }
             op::JSON_ESCAPE_STR => {
                 let s = self.str_of(get(vals, inst.a));
                 let id = self.alloc(HeapObj::Str(json_escape(&s)));
@@ -2118,12 +2147,14 @@ mod tests {
             ("JSON_PARSE", op::JSON_PARSE),
             ("JSON_STRINGIFY_OBJ", op::JSON_STRINGIFY_OBJ),
             ("JSON_ESCAPE_STR", op::JSON_ESCAPE_STR),
+            ("LOAD_GLOBAL", op::LOAD_GLOBAL),
+            ("STORE_GLOBAL", op::STORE_GLOBAL),
             ("JSON_DECODE_INTO", op::JSON_DECODE_INTO),
             ("HOST_CALL", op::HOST_CALL),
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 61, "op const added/removed: update this list");
+        assert_eq!(all.len(), 63, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

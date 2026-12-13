@@ -105,6 +105,40 @@ pub extern "C" fn tsn_json_escape_str(ptr: i64) -> i64 {
     make_string(&tsn_lir::json_escape(&s))
 }
 
+/// Module-global store (Batch FI): process-global keyed by
+/// (module_id, index); zero-initialized. Mirrors the RefVm store.
+pub static GLOBALS_STORE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u32, u32), i64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_load_global(packed: i64) -> i64 {
+    GLOBALS_STORE
+        .lock()
+        .unwrap()
+        .get(&((packed >> 16) as u32, (packed & 0xFFFF) as u32))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_load_global_f64(packed: i64) -> f64 {
+    f64::from_bits(tsn_load_global(packed) as u64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_store_global_f64(packed: i64, v: f64) {
+    tsn_store_global(packed, v.to_bits() as i64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsn_store_global(packed: i64, bits: i64) {
+    GLOBALS_STORE
+        .lock()
+        .unwrap()
+        .insert(((packed >> 16) as u32, (packed & 0xFFFF) as u32), bits);
+}
+
 pub extern "C" fn tsn_str_upper(ptr: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
