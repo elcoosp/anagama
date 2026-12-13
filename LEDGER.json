@@ -3405,6 +3405,12 @@
       "value": "Infinity/NaN/undefined global constants in D0 (user decls renamed away in converter); string-index on functions (props), for-in over functions, array index-set auto-extends (JS semantics; D1 OOB-skip divergence retained and pinned)",
       "unit": "bool",
       "source": "test:d1_array_set_family (kiln-lower-dyn, updated pin); CLI ieee754 probe vs Node"
+    },
+    {
+      "name": "stream_scheduling_design",
+      "value": "Stream scheduling design note: microtask/nextTick queues draining from DynVm::call, Promise subset via side-table state, stream subset (Readable.from/PassThrough/pipe) on queued delivery; NO-GO until a consumer triggers (Promise/async demand)",
+      "unit": "bool",
+      "source": "docs/stream-scheduling.md"
     }
   ],
   "perf": {
