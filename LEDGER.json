@@ -31,7 +31,8 @@
     "cranelift-egraph": "0.91.1",
     "cranelift-entity": "0.91.1",
     "object": "0.40.0",
-    "rquickjs": "0.15.0 (feature-gated, not in default graph)"
+    "rquickjs": "0.15.0 (feature-gated, not in default graph)",
+    "regex": "=1.13.2"
   },
   "tsgo": {
     "version": "7.0.2",
@@ -3254,6 +3255,18 @@
       "value": "Converter: multi-declarator var/for-init (missing init = undefined), for-init expressions, sequence expressions, export-default desugar to module.exports; loose ==/!= in D0 (subset coercion), sealed/D1 explicit Errs; Array.isArray builtin",
       "unit": "bool",
       "source": "test:var_without_initializer_multi_declarator + for_init_without_initializer_is_undefined (kiln-syntax); corpus clsx run"
+    },
+    {
+      "name": "corpus_expansion_run",
+      "value": "Corpus expanded to 6 pristine libs; ms and is-obj run in kiln D0 with Node-identical probe output; parseurl pinned Err (node builtin url unsupported, published loss)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "switch_fallthrough_and_regex_d0",
+      "value": "Switch fallthrough desugars via suffix chains in converter; regex literals + exec/test/String.match run in D0 via regex crate (pinned =1.13.2); parseFloat/parseInt/isFinite/isNaN builtin globals; global-variable function calls resolve in D0 Call lowering",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (ms run); CLI regex probes vs Node"
     }
   ],
   "perf": {

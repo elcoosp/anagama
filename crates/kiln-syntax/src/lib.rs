@@ -127,6 +127,11 @@ pub enum Expr {
     Delete(Box<Expr>),
     /// Assignment as an expression: target = value (value result).
     AssignVal(Box<Expr>, Box<Expr>),
+    /// RegExp literal (Batch FT): pattern + flags source text.
+    RegExp {
+        pattern: String,
+        flags: String,
+    },
     /// Comma/sequence expression (Batch FT): evaluates each,
     /// yields the last.
     Sequence(Vec<Expr>),
@@ -372,7 +377,14 @@ impl Ctx {
         // Batch FR: user-declared `module`/`Number`/`Math`
         // always rename away, reserving the plain names for the
         // CJS pseudo-global and builtin globals in dyn lowering.
-        let forced = name == "module" || name == "Number" || name == "Math" || name == "Array";
+        let forced = name == "module"
+            || name == "Number"
+            || name == "Math"
+            || name == "Array"
+            || name == "isFinite"
+            || name == "isNaN"
+            || name == "parseFloat"
+            || name == "parseInt";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
         } else if shadowed || collides_unique || forced {
@@ -1243,54 +1255,83 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             StmtKind::Block(out)
         }
         Statement::SwitchStatement(sw) => {
-            // Desugar to a temp discriminant + if/else === chain.
-            // Restricted slice: every case must end in break/return/throw
-            // at top level (no fallthrough); at most one default.
+            // Desugar to a temp discriminant + if/else === chain
+            // with fallthrough suffixes (Batch FT): suffix[i] is
+            // case i's body (truncated at top-level break/return/
+            // throw) ++ suffix[i+1] when it falls through. Chain
+            // order: tests in source order, default last as else.
             let disc_name = format!("__switch_disc_{}", ctx.id());
             let disc_expr = convert_expr(ctx, &sw.discriminant)?;
-            let mut els: Vec<Stmt> = Vec::new();
-            let mut seen_default = false;
-            for case in sw.cases.iter().rev() {
-                let mut body: Vec<Stmt> = case
+            // Convert bodies + tests in source order.
+            let mut bodies: Vec<Vec<Stmt>> = Vec::new();
+            let mut tests: Vec<Option<Expr>> = Vec::new();
+            for case in sw.cases.iter() {
+                let body: Vec<Stmt> = case
                     .consequent
                     .iter()
                     .filter_map(|s| convert_stmt(ctx, s))
                     .collect();
-                match body.last().map(|s| &s.kind) {
-                    Some(StmtKind::Break) => {
-                        body.pop();
-                    }
-                    Some(StmtKind::Return(_)) | Some(StmtKind::Throw(_)) => {}
-                    _ => {
-                        ctx.err("switch fallthrough unsupported in subset (cases must end with break/return/throw)");
-                        return None;
+                bodies.push(body);
+                tests.push(match &case.test {
+                    Some(te) => Some(convert_expr(ctx, te)?),
+                    None => None,
+                });
+            }
+            if tests.iter().filter(|t| t.is_none()).count() > 1 {
+                ctx.err("switch with multiple defaults unsupported");
+                return None;
+            }
+            // Compute suffixes in reverse.
+            let n = bodies.len();
+            let mut suffixes: Vec<Vec<Stmt>> = vec![Vec::new(); n];
+            let mut next_suffix: Vec<Stmt> = Vec::new();
+            let mut next_falls = false;
+            for i in (0..n).rev() {
+                let mut suf: Vec<Stmt> = Vec::new();
+                let mut falls = true;
+                for s in &bodies[i] {
+                    match &s.kind {
+                        StmtKind::Break => {
+                            falls = false;
+                            break;
+                        }
+                        StmtKind::Return(_) | StmtKind::Throw(_) => {
+                            suf.push(s.clone());
+                            falls = false;
+                            break;
+                        }
+                        _ => suf.push(s.clone()),
                     }
                 }
-                match &case.test {
-                    None => {
-                        if seen_default {
-                            ctx.err("switch with multiple defaults unsupported");
-                            return None;
-                        }
-                        seen_default = true;
-                        els = body;
-                    }
-                    Some(test) => {
-                        let test_expr = convert_expr(ctx, test)?;
-                        let cond = Expr::BinOp(
-                            BinOpKind::Eq,
-                            Box::new(Expr::Ident(disc_name.clone())),
-                            Box::new(test_expr),
-                        );
-                        els = vec![Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::If {
-                                cond,
-                                then: body,
-                                els,
-                            },
-                        }];
-                    }
+                if falls && next_falls {
+                    suf.extend(next_suffix.iter().cloned());
+                }
+                next_falls = falls;
+                next_suffix = suf.clone();
+                suffixes[i] = suf;
+            }
+            // Chain: default suffix as final else, then tests reversed.
+            let mut els: Vec<Stmt> = Vec::new();
+            for i in 0..n {
+                if tests[i].is_none() {
+                    els = suffixes[i].clone();
+                }
+            }
+            for i in (0..n).rev() {
+                if let Some(test_expr) = &tests[i] {
+                    let cond = Expr::BinOp(
+                        BinOpKind::Eq,
+                        Box::new(Expr::Ident(disc_name.clone())),
+                        Box::new(test_expr.clone()),
+                    );
+                    els = vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond,
+                            then: suffixes[i].clone(),
+                            els,
+                        },
+                    }];
                 }
             }
             StmtKind::Block(vec![
@@ -1470,6 +1511,38 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 exprs.push(convert_expr(ctx, e)?);
             }
             Some(Expr::Sequence(exprs))
+        }
+        Expression::RegExpLiteral(l) => {
+            let f = l.regex.flags;
+            let mut flags = String::new();
+            if f.contains(oxc_ast::ast::RegExpFlags::G) {
+                flags.push('g');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::I) {
+                flags.push('i');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::M) {
+                flags.push('m');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::S) {
+                flags.push('s');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::U) {
+                flags.push('u');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::Y) {
+                flags.push('y');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::D) {
+                flags.push('d');
+            }
+            if f.contains(oxc_ast::ast::RegExpFlags::V) {
+                flags.push('v');
+            }
+            Some(Expr::RegExp {
+                pattern: l.regex.pattern.text.to_string(),
+                flags,
+            })
         }
         Expression::BinaryExpression(b) => {
             let op = match binop_kind(b.operator) {

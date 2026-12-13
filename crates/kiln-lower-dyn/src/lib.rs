@@ -217,6 +217,19 @@ pub enum ByteInst {
     LoadExports,
     /// Pop value into current `module.exports` top (Batch FR).
     StoreExports,
+    /// RegExp literal (Batch FT): validated + boxed as an Arr
+    /// tagged __kiln_regex with [pattern, flags] elems.
+    MakeRegExp {
+        pattern: String,
+        flags: String,
+    },
+    /// Method dispatch for exec/test on regex receivers (Batch
+    /// FT); Obj receivers fall back to field-method calls.
+    /// Stack: [recv, args...].
+    BuiltinMethod {
+        method: String,
+        argc: u32,
+    },
     /// Push a builtin global singleton (Batch FR): kind 0 =
     /// Number (sentinel fn), 1 = Math ( sentinel-fn fields obj).
     LoadBuiltin {
@@ -541,9 +554,20 @@ impl Lower {
                 self.emit(ByteInst::ConstBool(*b));
             }
             Expr::Ident(n) => {
-                if let Some(gi) = self.global_slot(n) {
+                // `null` cannot be declared in JS: never a local
+                // (Batch FT arrow-frame fix).
+                if n == "null" {
+                    self.emit(ByteInst::ConstNull);
+                } else if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
-                } else if n == "Number" || n == "Math" || n == "Array" {
+                } else if n == "Number"
+                    || n == "Math"
+                    || n == "Array"
+                    || n == "isFinite"
+                    || n == "isNaN"
+                    || n == "parseFloat"
+                    || n == "parseInt"
+                {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
                     // converter).
@@ -551,14 +575,16 @@ impl Lower {
                         kind: match n.as_str() {
                             "Number" => 0,
                             "Math" => 1,
-                            _ => 2,
+                            "Array" => 2,
+                            "isFinite" => 3,
+                            "parseFloat" => 5,
+                            "parseInt" => 6,
+                            _ => 4,
                         },
                     });
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
-                } else if n == "null" {
-                    self.emit(ByteInst::ConstNull);
                 } else if n == "undefined" {
                     // JS global `undefined` binding: reads as undefined
                     // (ConstVoid) unless shadowed by a declared local.
@@ -584,6 +610,12 @@ impl Lower {
                 if n == 0 {
                     self.emit(ByteInst::ConstVoid);
                 }
+            }
+            Expr::RegExp { pattern, flags } => {
+                self.emit(ByteInst::MakeRegExp {
+                    pattern: pattern.clone(),
+                    flags: flags.clone(),
+                });
             }
             Expr::BinOp(op, a, b) => {
                 // Batch FP: `x instanceof Object` with no user
@@ -1038,6 +1070,7 @@ impl Lower {
                             | "charAt"
                             | "substring"
                             | "replace"
+                            | "match"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -1247,6 +1280,33 @@ impl Lower {
                         self.emit(ByteInst::Require);
                         return;
                     }
+                    // Batch FV: builtin global calls (Number,
+                    // isFinite, parseFloat, ...) and calls through
+                    // global variables holding functions.
+                    if matches!(
+                        name.as_str(),
+                        "Number" | "Array" | "isFinite" | "isNaN" | "parseFloat" | "parseInt"
+                    ) || self.global_slot(name).is_some()
+                    {
+                        self.expr(callee);
+                        match &spread_counts {
+                            Some(counts) => {
+                                self.emit_spread_args(args);
+                                self.emit(ByteInst::CallValueSpread {
+                                    counts: counts.clone(),
+                                });
+                            }
+                            None => {
+                                for a in args {
+                                    self.expr(a);
+                                }
+                                self.emit(ByteInst::CallValue {
+                                    argc: args.len() as u32,
+                                });
+                            }
+                        }
+                        return;
+                    }
                     self.errors
                         .push(format!("D0 skeleton: call to unknown function {name}"));
                     self.emit(ByteInst::ConstVoid);
@@ -1260,6 +1320,26 @@ impl Lower {
                     _ => None,
                 };
                 if let Some((obj, field)) = member_field {
+                    // Batch FT: `re.exec(s)` / `re.test(s)` (and
+                    // user objects with exec/test methods, via
+                    // the BuiltinMethod Obj fallback).
+                    if field == "exec" || field == "test" {
+                        if spread_counts.is_some() {
+                            self.errors
+                                .push("D0: spread in exec/test calls unsupported".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(obj);
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::BuiltinMethod {
+                            method: field.clone(),
+                            argc: args.len() as u32,
+                        });
+                        return;
+                    }
                     // Batch FR: `module.exports(...)` calls the
                     // exports value (no `this` fidelity — recorded).
                     if field == "exports"
@@ -2551,6 +2631,104 @@ fn json_quote(s: &str) -> String {
 /// JS ToNumber subset (Batch FR): strings are trimmed, empty
 /// parses to 0, hex/Infinity literals handled, garbage is NaN
 /// (never Err — matches JS coercion for the scalar cases).
+/// JS parseFloat subset (Batch FV): longest valid decimal
+/// prefix after leading whitespace/sign; NaN when none.
+fn parse_float_js(v: &Value) -> f64 {
+    let s = match v {
+        Value::Str(s) => s.clone(),
+        other => other.to_display(),
+    };
+    let t = s.trim_start();
+    let mut end = 0usize;
+    let b = t.as_bytes();
+    if end < b.len() && (b[end] == b'+' || b[end] == b'-') {
+        end += 1;
+    }
+    if t[end..].starts_with("Infinity") {
+        return if t.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let mut seen_digit = false;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+        seen_digit = true;
+    }
+    if end < b.len() && b[end] == b'.' {
+        let mut j = end + 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+            seen_digit = true;
+        }
+        if seen_digit {
+            end = j;
+        }
+    }
+    if !seen_digit {
+        return f64::NAN;
+    }
+    if end < b.len() && (b[end] == b'e' || b[end] == b'E') {
+        let mut j = end + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let mut exp_digits = false;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+            exp_digits = true;
+        }
+        if exp_digits {
+            end = j;
+        }
+    }
+    t[..end].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// JS parseInt subset (Batch FV): radix 2..36 (0 = auto/hex).
+fn parse_int_js(v: &Value, radix_f: f64) -> f64 {
+    let s = match v {
+        Value::Str(s) => s.clone(),
+        other => other.to_display(),
+    };
+    let mut t = s.trim_start();
+    let mut neg = false;
+    if let Some(r) = t.strip_prefix('-') {
+        neg = true;
+        t = r;
+    } else if let Some(r) = t.strip_prefix('+') {
+        t = r;
+    }
+    let mut radix = radix_f.trunc() as i64;
+    if radix == 0 {
+        if t.starts_with("0x") || t.starts_with("0X") {
+            radix = 16;
+            t = &t[2..];
+        } else {
+            radix = 10;
+        }
+    } else if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    } else if radix == 16 && (t.starts_with("0x") || t.starts_with("0X")) {
+        t = &t[2..];
+    }
+    let mut val: f64 = 0.0;
+    let mut any = false;
+    for ch in t.chars() {
+        let d = match ch.to_digit(radix as u32) {
+            Some(d) => d as f64,
+            None => break,
+        };
+        val = val * radix as f64 + d;
+        any = true;
+    }
+    if !any {
+        return f64::NAN;
+    }
+    if neg { -val } else { val }
+}
+
 fn to_number_js(v: &Value) -> f64 {
     match v {
         Value::Num(n) => *n,
@@ -2703,6 +2881,24 @@ fn arr_method_value(
 }
 
 fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, String> {
+    // Batch FT: String.match(regex) + explicit Err for regex
+    // replace/search patterns (no silent display coercion).
+    if method == "match" {
+        let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
+            return Err("TypeError: String.match arg must be a RegExp (subset)".into());
+        };
+        return DynVm::regex_exec_value(&pattern, &flags, s, flags.contains('g'));
+    }
+    if matches!(method, "replace" | "search")
+        && args
+            .first()
+            .map(|a| DynVm::regex_of(a).is_some())
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "D0 string method {method} with RegExp pattern unsupported (subset)"
+        ));
+    }
     let arity = |want: std::ops::RangeInclusive<usize>| -> Result<(), String> {
         if want.contains(&args.len()) {
             Ok(())
@@ -3498,6 +3694,91 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    /// Compile a JS regex (subset) via the regex crate (Batch FT).
+    fn compile_js_regex(pattern: &str, flags: &str) -> Result<regex::Regex, String> {
+        let mut pat = String::new();
+        if flags.contains('i') {
+            pat.push_str("(?i)");
+        }
+        if flags.contains('m') {
+            pat.push_str("(?m)");
+        }
+        if flags.contains('s') {
+            pat.push_str("(?s)");
+        }
+        pat.push_str(pattern);
+        regex::Regex::new(&pat).map_err(|e| format!("SyntaxError: invalid regex: {e}"))
+    }
+
+    /// Box a regex as an Arr tagged __kiln_regex (Batch FT).
+    fn make_regex_value(pattern: &str, flags: &str) -> Value {
+        let mut av = kiln_interp::ArrVal::new(vec![
+            Value::Str(pattern.to_string()),
+            Value::Str(flags.to_string()),
+        ]);
+        av.set_prop("__kiln_regex", Value::Bool(true));
+        Value::Arr(Rc::new(RefCell::new(av)))
+    }
+
+    /// Extract (pattern, flags) if `v` is a boxed regex.
+    fn regex_of(v: &Value) -> Option<(String, String)> {
+        let Value::Arr(a) = v else { return None };
+        let b = a.borrow();
+        if !matches!(b.prop("__kiln_regex"), Some(Value::Bool(true))) {
+            return None;
+        }
+        let pat = match b.elems.first() {
+            Some(Value::Str(s)) => s.clone(),
+            _ => return None,
+        };
+        let flags = match b.elems.get(1) {
+            Some(Value::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        Some((pat, flags))
+    }
+
+    /// exec/test/match core (Batch FT): subject coerced via
+    /// display for scalars; global exec/match returns all full
+    /// matches for String.match, first-match captures for exec.
+    fn regex_exec_value(
+        pattern: &str,
+        flags: &str,
+        subject: &str,
+        global: bool,
+    ) -> Result<Value, String> {
+        let re = Self::compile_js_regex(pattern, flags)?;
+        if global {
+            let all: Vec<Value> = re
+                .find_iter(subject)
+                .map(|m| Value::Str(m.as_str().to_string()))
+                .collect();
+            if all.is_empty() {
+                return Ok(Value::Null);
+            }
+            return Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                all,
+            )))));
+        }
+        match re.captures(subject) {
+            None => Ok(Value::Null),
+            Some(caps) => {
+                let mut elems: Vec<Value> = Vec::new();
+                for i in 0..caps.len() {
+                    match caps.get(i) {
+                        Some(m) => elems.push(Value::Str(m.as_str().to_string())),
+                        None => elems.push(Value::Void),
+                    }
+                }
+                let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                let mut av = kiln_interp::ArrVal::new(elems);
+                av.set_prop("index", Value::Num(start as f64));
+                av.set_prop("input", Value::Str(subject.to_string()));
+                Ok(Value::Arr(Rc::new(RefCell::new(av))))
+            }
+        }
+    }
+
     /// Sentinel-func Fn value for builtin dispatch (Batch FR).
     fn sentinel_fn(code: u32) -> Value {
         Value::Fn(Rc::new(kiln_interp::ClosureVal {
@@ -3605,6 +3886,21 @@ impl<'m> DynVm<'m> {
                 0.0
             }),
             0xFFFF_FF30 => Value::Bool(matches!(argv.first(), Some(Value::Arr(_)))),
+            0xFFFF_FF42 => Value::Num(parse_float_js(
+                &argv.first().cloned().unwrap_or(Value::Void),
+            )),
+            0xFFFF_FF43 => Value::Num(parse_int_js(
+                &argv.first().cloned().unwrap_or(Value::Void),
+                argv.get(1).map(to_number_js).unwrap_or(0.0),
+            )),
+            // Global isFinite/isNaN coerce via ToNumber (unlike
+            // Number.isFinite) — Batch FV.
+            0xFFFF_FF40 => {
+                Value::Bool(to_number_js(&argv.first().cloned().unwrap_or(Value::Void)).is_finite())
+            }
+            0xFFFF_FF41 => {
+                Value::Bool(to_number_js(&argv.first().cloned().unwrap_or(Value::Void)).is_nan())
+            }
             _ => return Err(format!("D0: unknown builtin sentinel {code:#x}")),
         })
     }
@@ -4329,10 +4625,55 @@ impl<'m> DynVm<'m> {
                     let v = self.require_module(&spec)?;
                     stack.push(v);
                 }
+                ByteInst::MakeRegExp { pattern, flags } => {
+                    // Validate now (JS SyntaxError at literal eval).
+                    Self::compile_js_regex(&pattern, &flags)?;
+                    stack.push(Self::make_regex_value(&pattern, &flags));
+                }
+                ByteInst::BuiltinMethod { method, argc } => {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Some((pattern, flags)) = Self::regex_of(&recv) {
+                        let arg0 = argv.first().cloned().unwrap_or(Value::Void);
+                        let subject = match &arg0 {
+                            Value::Str(s) => s.clone(),
+                            other => other.to_display(),
+                        };
+                        let r = match method.as_str() {
+                            "test" => {
+                                let re = Self::compile_js_regex(&pattern, &flags)?;
+                                Value::Bool(re.is_match(&subject))
+                            }
+                            _ => Self::regex_exec_value(
+                                &pattern,
+                                &flags,
+                                &subject,
+                                flags.contains('g'),
+                            )?,
+                        };
+                        stack.push(r);
+                    } else if let Value::Obj { shape, fields } = &recv {
+                        invoke_obj_method!(
+                            self, stack, method, argv, recv, shape, fields, handlers, pc
+                        );
+                    } else {
+                        return Err(
+                            format!("TypeError: {method} called on incompatible receiver").into(),
+                        );
+                    }
+                }
                 ByteInst::LoadBuiltin { kind } => {
                     let v = match kind {
                         0 => self.builtin_number(),
                         2 => self.builtin_array(),
+                        3 => Self::sentinel_fn(0xFFFF_FF40),
+                        4 => Self::sentinel_fn(0xFFFF_FF41),
+                        5 => Self::sentinel_fn(0xFFFF_FF42),
+                        6 => Self::sentinel_fn(0xFFFF_FF43),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);

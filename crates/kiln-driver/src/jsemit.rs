@@ -45,6 +45,7 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Bool(b) => b.to_string(),
         Expr::Ident(n) => n.clone(),
         Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
+        Expr::RegExp { pattern, flags } => format!("/{pattern}/{flags}"),
         Expr::Sequence(es) => format!(
             "({})",
             es.iter().map(emit_expr).collect::<Vec<_>>().join(", ")

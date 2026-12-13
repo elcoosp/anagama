@@ -281,6 +281,7 @@ impl<'a> FnLower<'a> {
     fn infer(&mut self, env: &Env, e: &Expr) -> Ty {
         match e {
             Expr::Sequence(es) => es.last().map(|e| self.infer(env, e)).unwrap_or(Ty::Void),
+            Expr::RegExp { .. } => Ty::Any,
             Expr::Num(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
@@ -393,6 +394,9 @@ impl<'a> FnLower<'a> {
         expected: Option<&Ty>,
     ) -> Result<u32, String> {
         match e {
+            Expr::RegExp { .. } => {
+                Err("regex literals unsupported in sealed tier (D0 only, Batch FT)".into())
+            }
             Expr::Sequence(_) => {
                 Err("sequence expressions unsupported in sealed tier (D0 only, Batch FT)".into())
             }

@@ -48,15 +48,16 @@ fn node_bin() -> Option<String> {
 #[test]
 fn pristine_corpus_outcomes_pinned() {
     let libs = parse_manifest();
-    assert_eq!(libs.len(), 3, "skeleton pins exactly 3 libs");
+    assert_eq!(libs.len(), 6, "skeleton pins exactly 6 libs");
     let node = node_bin();
     let dir = std::env::temp_dir().join(format!("kiln-corpus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
     // is-odd's dependency is vendored as a resolvable node_modules entry.
     #[cfg(unix)]
-    {
-        let link = dir.join("node_modules/is-number");
-        let target = corpus_root().join("vendor/is-number");
+    for lib in &libs {
+        let name = lib["name"].as_str().unwrap();
+        let link = dir.join("node_modules").join(name);
+        let target = corpus_root().join("vendor").join(name);
         let _ = std::os::unix::fs::symlink(&target, &link);
     }
     for lib in &libs {
