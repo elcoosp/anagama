@@ -804,7 +804,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         {
             if let Some(name) = probe_used_fns.first() {
                 return Err(format!(
-                    "D1 v0: field access on kind Num unsupported in {name}"
+                    "D1 v0: unresolved probe placeholder (field access on kind Num) unsupported in {name}"
                 ));
             }
             functions = pass_a;
@@ -1106,6 +1106,9 @@ fn lower_fn_full(
         // probe pass where call dispatches are skipped): seed the
         // thrown slot so StoreLocalDecl pops a defined SSA (Batch FJ).
         if lo.stack.is_empty() && lo.catch_handlers.contains_key(&(bi + 1)) {
+            // Note: catch-entry dummy does NOT mark probe_used: it is a
+            // defined const, so pass-A output stays valid when no other
+            // placeholder was used (Batch FK refinement).
             let ek = lo.exc_kind.unwrap_or(Kind::Num);
             let d = match ek {
                 Kind::Str | Kind::IdxStr => lo.const_str(""),
@@ -3602,6 +3605,7 @@ fn lower_fn_full(
                         lo.const_f(0.0)
                     };
                     if lo.probe_obj {
+                        lo.probe_used = true;
                         // Probe: keep sim heights consistent for the
                         // catch phi (dummy of the thrown kind), record
                         // the handler snapshot, branch like strict.
@@ -7357,6 +7361,18 @@ mod tests {
         let mut vm = tsn_lir::RefVm::new(&lir);
         vm.call("f", &[]).unwrap();
         assert_eq!(vm.output, vec!["9"]);
+    }
+
+    #[test]
+    fn d1_mixed_throw_kinds_err() {
+        // Mixed thrown kinds (Num + Obj) in one module: no unanimous
+        // exc kind, so inferred dispatch would misload — explicit
+        // Err instead of garbage prints (Batch FK).
+        let out = tsn_syntax::parse_source(
+            "function b1() { throw 9; }\nfunction b2() { throw {code: 7}; }\nfunction f() { try { b2(); } catch (e) { console.log(e); } }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_err());
     }
 
     #[test]

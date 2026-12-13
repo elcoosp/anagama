@@ -1882,6 +1882,16 @@ mod tests {
     }
 
     #[test]
+    fn try_finally_is_explicit_error() {
+        let out = parse_source("function f() { try { return 1; } finally { } }\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("try/finally")),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
     fn generator_async_are_explicit_errors() {
         // Generator/async flags must never be silently ignored.
         for src in [

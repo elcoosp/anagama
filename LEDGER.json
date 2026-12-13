@@ -3146,6 +3146,18 @@
       "value": "Two helpers mutating/reading one Obj global through the host store alias correctly (3)",
       "unit": "bool",
       "source": "test:d1_cross_frame_string_and_nested_rethrow (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_mixed_throw_kinds_err",
+      "value": "Module throwing multiple kinds (Num+Obj): cross-frame dispatch has no unanimous exc kind, so lowering Errs explicitly (probe residue) instead of printing reinterpreted bits (silent garbage found by probe, fixed in FK)",
+      "unit": "bool",
+      "source": "test:d1_mixed_throw_kinds_err (tsn-lower-dyn)"
+    },
+    {
+      "name": "try_finally_explicit_err",
+      "value": "try/finally is an explicit syntax-level error in both tiers (converter ctx.err); pinned at tsn-syntax level",
+      "unit": "bool",
+      "source": "test:try_finally_is_explicit_error (tsn-syntax)"
     }
   ],
   "perf": {
