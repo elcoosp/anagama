@@ -2978,6 +2978,18 @@
       "value": "Compound field store (o.x += 41) executes on wasm through the driver harness (42)",
       "unit": "bool",
       "source": "test:d1_executes_on_wasm (tsn-driver differential)"
+    },
+    {
+      "name": "d1_obj_delete_json_errs",
+      "value": "delete on static-shape object and JSON.stringify of object Err explicitly in D1 (D0 executes both)",
+      "unit": "bool",
+      "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_arr_obj_param",
+      "value": "Arr{leaf:Obj} param inferred from unanimous call sites; xs[0].x chain works (7)",
+      "unit": "bool",
+      "source": "test:d1_obj_delete_json_errs_and_arr_obj_param (tsn-lower-dyn)"
     }
   ],
   "perf": {

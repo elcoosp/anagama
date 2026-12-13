@@ -3478,6 +3478,30 @@ mod tests {
     }
 
     #[test]
+    fn d1_obj_delete_json_errs_and_arr_obj_param() {
+        let err_of = |src: &str| -> String {
+            let out = tsn_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        // delete on a static-shape object: explicit Err (D0
+        // transitions the shape).
+        let e = err_of("function f() { const o = {x: 1, y: 2}; delete o.x; return o.y; }\n");
+        assert!(e.contains("DeleteField"), "got: {e}");
+        // JSON.stringify of a static-shape object: explicit Err.
+        let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o); }\n");
+        assert!(e.contains("JsonStringify"), "got: {e}");
+        // Arr{leaf:Obj} param: reads xs[0].x through the chain.
+        let src = "function first(xs) { return xs[0].x; }\nfunction f() { const a = [{x: 7}]; console.log(first(a)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["7"]);
+    }
+
+    #[test]
     fn d1_nested_shape_param_and_arridx_return_err() {
         // Nested-shape Obj param: read(o) with o.inner.v.
         let src = "function read(o) { return o.inner.v; }\nfunction f() { const o = {inner: {v: 5}}; console.log(read(o)); }\n";
