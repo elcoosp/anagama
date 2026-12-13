@@ -2626,6 +2626,20 @@ fn lower_fn_full(
                         .get(&shape)
                         .cloned()
                         .ok_or("D1 internal: stringify without recorded kinds")?;
+                    if kinds.iter().any(|k| matches!(k, Kind::Obj { .. })) {
+                        if kinds
+                            .iter()
+                            .any(|k| matches!(k, Kind::Arr { .. } | Kind::ArrIdx | Kind::PhiBool))
+                        {
+                            return Err(format!(
+                                "D1 v0: JSON.stringify nested/void fields unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let s = emit_stringify(&mut lo, obj, shape, 0, &f.name)?;
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
                     if kinds.iter().any(|k| {
                         matches!(
                             k,
@@ -3454,6 +3468,76 @@ fn lower_fn_full(
     ))
 }
 
+/// Recursive stringify composition (Batch FE): builds the JSON
+/// text with STR_CONCAT pieces; nested Obj fields recurse with a
+/// depth cap. Arr fields stay explicit Errs.
+fn emit_stringify(
+    lo: &mut FnLower,
+    obj: u32,
+    shape: u32,
+    depth: usize,
+    fname: &str,
+) -> Result<u32, String> {
+    if depth > 8 {
+        return Err(format!("D1 v0: JSON.stringify nested too deep in {fname}"));
+    }
+    let names = lo
+        .dyn_shapes
+        .get(shape as usize)
+        .cloned()
+        .ok_or("D1 internal: stringify bad shape")?;
+    let kinds = lo
+        .obj_kinds
+        .get(&shape)
+        .cloned()
+        .ok_or("D1 internal: stringify without recorded kinds")?;
+    let mut acc = lo.const_str("{");
+    let mut first = true;
+    for (i, (name, kind)) in names.iter().zip(kinds.iter()).enumerate() {
+        if *kind == Kind::Void {
+            continue;
+        }
+        let piece = format!(
+            "{}{}:",
+            if first { "" } else { "," },
+            tsn_lir::json_escape(name)
+        );
+        let piece_id = lo.const_str(&piece);
+        acc = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, piece_id, 0, 0, 0);
+        let v = lo.fresh(
+            op::LOAD_SLOT,
+            match kind {
+                Kind::Num | Kind::Bool => LTy::F64,
+                _ => LTy::Ptr,
+            },
+            obj,
+            0,
+            0,
+            0,
+            i as u32,
+        );
+        let vs = match kind {
+            Kind::Num => lo.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0),
+            Kind::Bool => {
+                let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+            }
+            Kind::Str | Kind::IdxStr => lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, v, 0, 0, 0, 0),
+            Kind::Null => lo.const_str("null"),
+            Kind::Obj { shape: s2 } => emit_stringify(lo, v, *s2, depth + 1, fname)?,
+            _ => {
+                return Err(format!(
+                    "D1 v0: JSON.stringify nested field kind {kind:?} unsupported in {fname}"
+                ));
+            }
+        };
+        acc = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, vs, 0, 0, 0);
+        first = false;
+    }
+    let close = lo.const_str("}");
+    Ok(lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, close, 0, 0, 0))
+}
+
 fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, String> {
     use BinOpKind as B;
     Ok(match op {
@@ -3888,6 +3972,10 @@ mod tests {
             ("tsn_str_concat", h::tsn_str_concat as *const () as usize),
             ("tsn_str_eq", h::tsn_str_eq as *const () as usize),
             ("tsn_str_upper", h::tsn_str_upper as *const () as usize),
+            (
+                "tsn_json_escape_str",
+                h::tsn_json_escape_str as *const () as usize,
+            ),
             ("tsn_str_lower", h::tsn_str_lower as *const () as usize),
             ("tsn_str_trim", h::tsn_str_trim as *const () as usize),
             (
@@ -6615,6 +6703,46 @@ mod tests {
     }
 
     #[test]
+    fn d1_json_stringify_nested() {
+        use tsn_cg::Backend as _;
+        // Nested Obj fields compose via STR_CONCAT + JSON_ESCAPE_STR
+        // (Batch FE); output byte-identical to D0 (and Node).
+        let src = "function f() { const o = {i: {v: 1}, x: 2, s: \"a\\\"b\", b: true}; console.log(JSON.stringify(o)); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(
+            d0.output,
+            vec!["{\"i\":{\"v\":1},\"x\":2,\"s\":\"a\\\"b\",\"b\":true}"]
+        );
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut cc = tsn_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "{\"i\":{\"v\":1},\"x\":2,\"s\":\"a\\\"b\",\"b\":true}\n"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = tsn_cg_clif::host::capture_prints();
+        let mut c = tsn_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        tsn_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "{\"i\":{\"v\":1},\"x\":2,\"s\":\"a\\\"b\",\"b\":true}\n"
+        );
+    }
+
+    #[test]
     fn d1_json_stringify_flat() {
         use tsn_cg::Backend as _;
         // Flat static-shape JSON.stringify (Batch FC): identical
@@ -6657,7 +6785,8 @@ mod tests {
         };
         let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o, null, 2); }\n");
         assert!(e.contains("indent/replacer"), "got: {e}");
-        let e = err_of("function f() { const o = {i: {v: 1}}; return JSON.stringify(o); }\n");
+        // Arr fields stay explicit Errs (nested Obj composes, Batch FE).
+        let e = err_of("function f() { const o = {a: [1]}; return JSON.stringify(o); }\n");
         assert!(e.contains("nested/void"), "got: {e}");
     }
 

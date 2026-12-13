@@ -100,6 +100,11 @@ pub extern "C" fn tsn_str_char_at(ptr: i64, idx: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tsn_json_escape_str(ptr: i64) -> i64 {
+    let s = String::from_utf8_lossy(&unsafe { str_bytes(ptr) }).into_owned();
+    make_string(&tsn_lir::json_escape(&s))
+}
+
 pub extern "C" fn tsn_str_upper(ptr: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);

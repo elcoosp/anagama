@@ -104,6 +104,8 @@ pub mod op {
     /// module shape table; Void fields are omitted, nested values
     /// are flattened by the caller-side lowering rules.
     pub const JSON_STRINGIFY_OBJ: u8 = 104;
+    /// JSON-escape a string value (returns the quoted string).
+    pub const JSON_ESCAPE_STR: u8 = 105;
     pub const JSON_DECODE_INTO: u8 = 101;
     pub const HOST_CALL: u8 = 102;
     pub const HOST_IO: u8 = 103;
@@ -1258,6 +1260,7 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     | op::NOP => vec![],
                     op::CONST_FN => vec![],
                     op::JSON_STRINGIFY_OBJ => vec![inst.a],
+                    op::JSON_ESCAPE_STR => vec![inst.a],
                     op::CALL_INDIRECT => {
                         let start = inst.imm as usize;
                         let cnt = inst.c as usize;
@@ -1921,6 +1924,11 @@ impl<'m> RefVm<'m> {
                 }
                 set(vals, inst, id);
             }
+            op::JSON_ESCAPE_STR => {
+                let s = self.str_of(get(vals, inst.a));
+                let id = self.alloc(HeapObj::Str(json_escape(&s)));
+                set(vals, inst, id);
+            }
             op::JSON_STRINGIFY_OBJ => {
                 let obj_ptr = get(vals, inst.a);
                 let shape = self.module.shapes[inst.aux as usize].clone();
@@ -2109,12 +2117,13 @@ mod tests {
             ("PRINT_ARR", op::PRINT_ARR),
             ("JSON_PARSE", op::JSON_PARSE),
             ("JSON_STRINGIFY_OBJ", op::JSON_STRINGIFY_OBJ),
+            ("JSON_ESCAPE_STR", op::JSON_ESCAPE_STR),
             ("JSON_DECODE_INTO", op::JSON_DECODE_INTO),
             ("HOST_CALL", op::HOST_CALL),
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 60, "op const added/removed: update this list");
+        assert_eq!(all.len(), 61, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

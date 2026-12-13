@@ -249,6 +249,10 @@ fn real_main() -> ExitCode {
                             tsn_cg_clif::host::tsn_str_char_at as *const () as usize,
                         );
                         tsn_cg_patch::register_host(
+                            "tsn_json_escape_str",
+                            tsn_cg_clif::host::tsn_json_escape_str as *const () as usize,
+                        );
+                        tsn_cg_patch::register_host(
                             "tsn_str_upper",
                             tsn_cg_clif::host::tsn_str_upper as *const () as usize,
                         );

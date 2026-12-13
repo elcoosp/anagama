@@ -191,6 +191,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
+        op::JSON_ESCAPE_STR => 6,
         op::STR_INCLUDES => 7,
         op::INT_TO_STR => 6,
         op::NUM_TO_STR => 6,
@@ -333,6 +334,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_str_eq",
         "tsn_str_char_at",
         "tsn_str_upper",
+        "tsn_json_escape_str",
         "tsn_str_lower",
         "tsn_str_trim",
         "tsn_str_includes",
@@ -418,6 +420,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_CHAR_AT => {
                 needed.insert("tsn_str_char_at");
+            }
+            op::JSON_ESCAPE_STR => {
+                needed.insert("tsn_json_escape_str");
             }
             op::STR_UPPER => {
                 needed.insert("tsn_str_upper");
@@ -885,6 +890,16 @@ fn emit_inst(
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
+        }
+        op::JSON_ESCAPE_STR => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            let addr = base + host_pool_off + host_offsets["tsn_json_escape_str"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
             let host = match inst.op {

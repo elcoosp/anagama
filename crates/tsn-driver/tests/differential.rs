@@ -374,6 +374,36 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "tsn",
+                "tsn_json_escape_str",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32| -> i32 {
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let data = mem.data(&caller);
+                    let len = i64::from_le_bytes(
+                        data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                    ) as usize;
+                    let s =
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned();
+                    let text = tsn_lir::json_escape(&s);
+                    let out_ptr = caller.data().bump;
+                    caller.data_mut().bump += 8 + text.len() as u32;
+                    let mem = caller
+                        .get_export("memory")
+                        .and_then(|e| e.into_memory())
+                        .expect("exported memory");
+                    let mut buf = (text.len() as i64).to_le_bytes().to_vec();
+                    buf.extend_from_slice(text.as_bytes());
+                    mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
+                    out_ptr as i32
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "tsn",
                 "tsn_str_concat",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, a: i32, b: i32| -> i32 {
                     let read = |caller: &mut wasmtime::Caller<'_, WasmHarness>, ptr: i32| {
@@ -881,6 +911,20 @@ f(41);
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\n");
+
+    // Nested JSON.stringify composition on wasm (escape + concat).
+    let (bytes, printed) = d1_wasm(
+        "function f() { const o = {i: {v: 1}, x: 2}; console.log(JSON.stringify(o)); }
+",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(
+        printed.lock().unwrap().as_str(),
+        "{\"i\":{\"v\":1},\"x\":2}
+"
+    );
 
     // Checked array store on wasm (bounds split + STORE_ARR).
     let (bytes, printed) = d1_wasm(

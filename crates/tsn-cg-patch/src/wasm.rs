@@ -266,6 +266,7 @@ impl<'m> Emitter<'m> {
                         op::STR_CONCAT => needed.push("tsn_str_concat".into()),
                         op::STR_EQ => needed.push("tsn_str_eq".into()),
                         op::STR_CHAR_AT => needed.push("tsn_str_char_at".into()),
+                        op::JSON_ESCAPE_STR => needed.push("tsn_json_escape_str".into()),
                         op::STR_UPPER => needed.push("tsn_str_upper".into()),
                         op::STR_LOWER => needed.push("tsn_str_lower".into()),
                         op::STR_TRIM => needed.push("tsn_str_trim".into()),
@@ -334,7 +335,7 @@ impl<'m> Emitter<'m> {
                     (vec![ValType::I32, ValType::I32], vec![ValType::I32])
                 }
                 "tsn_str_char_at" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
-                "tsn_str_upper" | "tsn_str_lower" | "tsn_str_trim" => {
+                "tsn_str_upper" | "tsn_str_lower" | "tsn_str_trim" | "tsn_json_escape_str" => {
                     (vec![ValType::I32], vec![ValType::I32])
                 }
                 "tsn_str_includes" => (vec![ValType::I32, ValType::I32], vec![ValType::I32]),
@@ -947,10 +948,11 @@ impl<'m> Emitter<'m> {
                     Instruction::Call(self.import_map["tsn_print_bool"]),
                 ]);
             }
-            op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+            op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::JSON_ESCAPE_STR => {
                 let name = match inst.op {
                     op::STR_UPPER => "tsn_str_upper",
                     op::STR_LOWER => "tsn_str_lower",
+                    op::JSON_ESCAPE_STR => "tsn_json_escape_str",
                     _ => "tsn_str_trim",
                 };
                 insts.extend([

@@ -183,6 +183,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::PRINT_ARR => 7 + 5 + 10 + 3 + 2,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 7 + 10 + 3 + 2 + 7,
+        op::JSON_ESCAPE_STR => 7 + 10 + 3 + 2 + 7,
         op::STR_INCLUDES => 7 + 7 + 10 + 3 + 2 + 7,
         op::INT_TO_STR => 7 + 10 + 3 + 2 + 7,
         op::NUM_TO_STR => 8 + 10 + 3 + 2 + 7,
@@ -295,6 +296,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "tsn_str_concat",
         "tsn_str_eq",
         "tsn_str_char_at",
+        "tsn_json_escape_str",
         "tsn_str_upper",
         "tsn_str_lower",
         "tsn_str_trim",
@@ -382,6 +384,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_CHAR_AT => {
                 needed.insert("tsn_str_char_at");
+            }
+            op::JSON_ESCAPE_STR => {
+                needed.insert("tsn_json_escape_str");
             }
             op::STR_UPPER => {
                 needed.insert("tsn_str_upper");
@@ -691,6 +696,11 @@ fn emit_inst(
             put!(&[0x66, 0x0F, 0x57, 0xC9]); // xorpd xmm1,xmm1
             put!(&[0x66, 0x0F, 0x57, 0xC1]); // xorpd xmm0,xmm1
             put!(&store_xmm(0, dst));
+        }
+        op::JSON_ESCAPE_STR => {
+            put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
+            host_call!("tsn_json_escape_str");
+            put!(&store_reg(0, dst));
         }
         op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
             put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)

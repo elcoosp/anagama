@@ -38,6 +38,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("tsn_str_concat", &[LTy::Ptr, LTy::Ptr], LTy::Ptr),
     ("tsn_str_eq", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     ("tsn_str_char_at", &[LTy::Ptr, LTy::I64], LTy::Ptr),
+    ("tsn_json_escape_str", &[LTy::Ptr], LTy::Ptr),
     ("tsn_str_upper", &[LTy::Ptr], LTy::Ptr),
     ("tsn_str_lower", &[LTy::Ptr], LTy::Ptr),
     ("tsn_str_trim", &[LTy::Ptr], LTy::Ptr),
@@ -101,6 +102,7 @@ fn host_ptr(name: &str) -> usize {
         "tsn_str_eq" => host::tsn_str_eq as *const () as usize,
         "tsn_str_char_at" => host::tsn_str_char_at as *const () as usize,
         "tsn_str_upper" => host::tsn_str_upper as *const () as usize,
+        "tsn_json_escape_str" => host::tsn_json_escape_str as *const () as usize,
         "tsn_str_lower" => host::tsn_str_lower as *const () as usize,
         "tsn_str_trim" => host::tsn_str_trim as *const () as usize,
         "tsn_str_includes" => host::tsn_str_includes as *const () as usize,
@@ -575,6 +577,11 @@ fn emit_inst<M: ClifModule>(
         }
         op::STR_CHAR_AT => {
             let r = host_call!("tsn_str_char_at", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::JSON_ESCAPE_STR => {
+            let r = host_call!("tsn_json_escape_str", &[va.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }

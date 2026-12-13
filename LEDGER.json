@@ -3068,6 +3068,18 @@
       "value": "Corpus census: 65/115 D0 cases blocked in D1 specifically by globals bytecode (58 StoreGlobal, 5 LoadGlobal, 2 LoadGlobalCapture); only 6 pass outright - globals are the largest single D1 blocker",
       "unit": "bool",
       "source": "scripted probe 2026-12-13 (release --tier d1 over D0_CASES); docs/d1-globals.md"
+    },
+    {
+      "name": "json_escape_str_op",
+      "value": "LIR JSON_ESCAPE_STR=105 across RefVm/Clif/both stencils/wasm (host tsn_json_escape_str via shared tsn_lir::json_escape)",
+      "unit": "bool",
+      "source": "tests:d1_json_stringify_nested, d1_executes_on_wasm"
+    },
+    {
+      "name": "d1_nested_stringify",
+      "value": "Nested Obj fields in D1 JSON.stringify via lowering-side composition (STR_CONCAT + escape + recursion, depth cap 8): byte-identical to D0/Node on RefVm/Clif/stencil/wasm; Arr fields still explicit Errs",
+      "unit": "bool",
+      "source": "test:d1_json_stringify_nested (tsn-lower-dyn); wasm case in d1_executes_on_wasm"
     }
   ],
   "perf": {
