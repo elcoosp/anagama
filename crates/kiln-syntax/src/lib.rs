@@ -389,7 +389,8 @@ impl Ctx {
             || name == "decodeURIComponent"
             || name == "encodeURI"
             || name == "decodeURI"
-            || name == "String";
+            || name == "String"
+            || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
         } else if shadowed || collides_unique || forced {

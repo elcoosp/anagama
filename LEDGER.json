@@ -3315,6 +3315,18 @@
       "value": "require('path'|'util'|'events') resolve to builtin shims in D0: posix path subset (join/dirname/basename/extname/isAbsolute/normalize/resolve/parse/format + sep/delimiter), util.inherits via proto-link, EventEmitter (on/once/emit/removeListener/removeAllListeners/listenerCount/listeners) via listener table; object destructuring declarations convert",
       "unit": "bool",
       "source": "CLI probes path1/util1/ev1 vs Node (all outputs identical)"
+    },
+    {
+      "name": "corpus_expansion_iii_run",
+      "value": "Corpus expanded to 12 pristine libs; inherits/media-typer/ee-first run in kiln D0 with Node-identical probe output; all 12 pinned-run",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_object_keys_sort_apply",
+      "value": "Object.keys/values/entries/assign/create builtin sentinels, Array.sort (default + comparator), String.lastIndexOf/substr, Function.prototype.apply/call; dyn truthy(Null)=false bugfix; this_offset arg-shift bugfix in static/call_fn_value paths",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (media-typer/ee-first runs); D0_CASES d0-null-falsy (kiln-driver test262)"
     }
   ],
   "perf": {

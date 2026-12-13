@@ -592,6 +592,10 @@ impl Lower {
                             _ => 4,
                         },
                     });
+                } else if n == "exports" {
+                    // CJS `exports` alias for module.exports
+                    // (Batch GB; user decls renamed in converter).
+                    self.emit(ByteInst::LoadExports);
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
@@ -1047,7 +1051,7 @@ impl Lower {
                     }
                     if matches!(
                         m.as_str(),
-                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat" | "map"
+                        "push" | "pop" | "join" | "indexOf" | "concat" | "flat" | "map" | "sort"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -1083,6 +1087,8 @@ impl Lower {
                             | "match"
                             | "split"
                             | "charCodeAt"
+                            | "lastIndexOf"
+                            | "substr"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -2603,7 +2609,7 @@ fn truthy(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::Num(n) => *n != 0.0 && !n.is_nan(),
         Value::Str(s) => !s.is_empty(),
-        Value::Void => false,
+        Value::Void | Value::Null => false,
         _ => true,
     }
 }
@@ -3175,6 +3181,31 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 Some(c) => Value::Num(c as u32 as f64),
                 None => Value::Num(f64::NAN),
             }
+        }
+        "lastIndexOf" => {
+            let needle = match args.first() {
+                Some(Value::Str(s)) => s.clone(),
+                _ => return Err("D0 string lastIndexOf arg must be string".into()),
+            };
+            match s.rfind(&needle) {
+                Some(byte) => Value::Num(s[..byte].chars().count() as f64),
+                None => Value::Num(-1.0),
+            }
+        }
+        "substr" => {
+            // Legacy substr(start, length): start may be negative.
+            let start_f = args.first().map(to_number_js).unwrap_or(0.0);
+            let len_chars = s.chars().count() as i64;
+            let mut start = start_f as i64;
+            if start < 0 {
+                start = (len_chars + start).max(0);
+            }
+            let take = match args.get(1) {
+                Some(v) => (to_number_js(v) as i64).max(0),
+                None => len_chars,
+            };
+            let out: String = s.chars().skip(start as usize).take(take as usize).collect();
+            Value::Str(out)
         }
         "replace" => {
             arity(2..=2)?;
@@ -3995,6 +4026,152 @@ impl<'m> DynVm<'m> {
     /// (url.parse needs the shape table; Batch FY).
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FF80..=0xFFFF_FF82 => {
+                // Object.keys/values/entries (Batch GB).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let mut keys: Vec<Value> = Vec::new();
+                let mut vals: Vec<Value> = Vec::new();
+                match &target {
+                    Value::Obj { shape, fields } => {
+                        let names = self.shape_names(shape.get());
+                        for (i, n) in names.iter().enumerate() {
+                            keys.push(Value::Str(n.clone()));
+                            vals.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void));
+                        }
+                    }
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        for (i, v) in b.elems.iter().enumerate() {
+                            keys.push(Value::Str(i.to_string()));
+                            vals.push(v.clone());
+                        }
+                        for (n, v) in &b.props {
+                            keys.push(Value::Str(n.clone()));
+                            vals.push(v.clone());
+                        }
+                    }
+                    Value::Str(s) => {
+                        for (i, _) in s.chars().enumerate() {
+                            keys.push(Value::Str(i.to_string()));
+                            vals.push(Value::Str(s.chars().nth(i).unwrap().to_string()));
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "TypeError: Object.keys/values/entries called on non-object".into()
+                        );
+                    }
+                }
+                let out = match code {
+                    0xFFFF_FF80 => keys,
+                    0xFFFF_FF81 => vals,
+                    _ => keys
+                        .iter()
+                        .cloned()
+                        .zip(vals.iter().cloned())
+                        .map(|(k, v)| {
+                            Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(vec![k, v]))))
+                        })
+                        .collect(),
+                };
+                return Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                    out,
+                )))));
+            }
+            0xFFFF_FF83 => {
+                // Object.assign(target, ...srcs)
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(target, Value::Null | Value::Void) {
+                    return Err("TypeError: Object.assign target is null/undefined".into());
+                }
+                for src in argv.iter().skip(1) {
+                    match src {
+                        Value::Obj { shape, fields } => {
+                            let names = self.shape_names(shape.get());
+                            let snapshot: Vec<(String, Value)> = names
+                                .iter()
+                                .enumerate()
+                                .map(|(i, n)| {
+                                    (
+                                        n.clone(),
+                                        fields.borrow().get(i).cloned().unwrap_or(Value::Void),
+                                    )
+                                })
+                                .collect();
+                            for (k, v) in snapshot {
+                                self.dyn_field_set(&target, &k, v)?;
+                            }
+                        }
+                        Value::Arr(a) => {
+                            let snapshot: Vec<Value> = a.borrow().elems.clone();
+                            for (i, v) in snapshot.iter().enumerate() {
+                                self.dyn_field_set(&target, &i.to_string(), v.clone())?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(target);
+            }
+            0xFFFF_FF84 => {
+                // Object.create(proto[, props]) subset: value fields.
+                let proto = argv.first().cloned().unwrap_or(Value::Null);
+                let obj = self.empty_obj();
+                if !matches!(proto, Value::Null)
+                    && let Some(k) = Self::obj_key(&obj)
+                {
+                    self.proto_links.insert(k, proto);
+                }
+                if let Some(Value::Obj { shape, fields }) = argv.get(1) {
+                    let names = self.shape_names(shape.get());
+                    let snapshot: Vec<(String, Value)> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            (
+                                n.clone(),
+                                fields.borrow().get(i).cloned().unwrap_or(Value::Void),
+                            )
+                        })
+                        .collect();
+                    for (k, desc) in snapshot {
+                        let v = match &desc {
+                            Value::Obj {
+                                shape: ds,
+                                fields: df,
+                            } => {
+                                let dn = self.shape_names(ds.get());
+                                match dn.iter().position(|n| n == "value") {
+                                    Some(i) => df.borrow().get(i).cloned().unwrap_or(Value::Void),
+                                    None => Value::Void,
+                                }
+                            }
+                            other => other.clone(),
+                        };
+                        let _ = self.dyn_field_set(&obj, &k, v);
+                    }
+                }
+                return Ok(obj);
+            }
+            0xFFFF_FF70 => {
+                // Function.prototype.apply(thisArg, argsArray):
+                // argv[0]=fn (this-prefixed by dispatch sites),
+                // argv[1]=thisArg (ignored — recorded limit),
+                // argv[2]=args array.
+                let fv = argv.first().cloned().unwrap_or(Value::Void);
+                let arr = match argv.get(2) {
+                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                    Some(Value::Void) | None => Vec::new(),
+                    _ => return Err("TypeError: apply args must be array-like".into()),
+                };
+                return self.call_fn_value(&fv, &arr);
+            }
+            0xFFFF_FF71 => {
+                // Function.prototype.call(thisArg, ...args)
+                let fv = argv.first().cloned().unwrap_or(Value::Void);
+                let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
+                return self.call_fn_value(&fv, &rest);
+            }
             0xFFFF_FF59 => {
                 // path.parse subset (Batch GA).
                 let pth = match argv.first() {
@@ -4752,8 +4929,12 @@ impl<'m> DynVm<'m> {
             .tmpl_by_idx(cl.func)
             .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?;
         let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
-        for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
-            locals2[i] = a.clone();
+        for (i, a) in argv
+            .iter()
+            .take(tmpl.params.len().saturating_sub(tmpl.this_offset))
+            .enumerate()
+        {
+            locals2[tmpl.this_offset + i] = a.clone();
         }
         for (k, c) in cl.captures.borrow().iter().enumerate() {
             if tmpl.params.len() + k < locals2.len() {
@@ -4977,11 +5158,13 @@ impl<'m> DynVm<'m> {
 
     fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
         let mut locals: Vec<Value> = vec![Value::Tdz; f.locals.len()];
+        // Args land after the implicit `this` slot when the
+        // template has one (Batch GB fix: nested-`this` templates
+        // otherwise shift every argument by one).
         for (i, a) in args.iter().enumerate() {
-            // Extra arguments beyond the declared locals are ignored
-            // (JS-like); never index past the locals vec.
-            if i < locals.len() {
-                locals[i] = a.clone();
+            let idx = i + f.this_offset;
+            if idx < locals.len() {
+                locals[idx] = a.clone();
             }
         }
         self.exec_prepared(f, locals, args)
@@ -5635,6 +5818,26 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch GB: `new Array(n)` on the Array builtin.
+                    if let Some(arr_obj) = self.closure_cache0.get(&0xFFFF_FF11).cloned()
+                        && dyn_eq(&fv, &arr_obj)
+                    {
+                        let n = if argv.is_empty() {
+                            0
+                        } else {
+                            to_number_js(&argv[0]) as usize
+                        };
+                        let validated = argv.iter().all(|a| matches!(a, Value::Num(_)));
+                        let elems: Vec<Value> = if argv.len() == 1 && validated {
+                            vec![Value::Void; n]
+                        } else {
+                            argv.clone()
+                        };
+                        stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                            elems,
+                        )))));
+                        continue;
+                    }
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 new on non-function value".into());
                     };
@@ -5714,7 +5917,10 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) {
+                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF70
+                            || cl.func == 0xFFFF_FF71
+                        {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
                             self.builtin_dispatch(cl.func, &a2)?
@@ -5763,7 +5969,10 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) {
+                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF70
+                            || cl.func == 0xFFFF_FF71
+                        {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
                             self.builtin_dispatch(cl.func, &a2)?
@@ -5820,8 +6029,12 @@ impl<'m> DynVm<'m> {
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
-                    for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
-                        locals2[i] = a.clone();
+                    for (i, a) in argv
+                        .iter()
+                        .take(tmpl.params.len().saturating_sub(tmpl.this_offset))
+                        .enumerate()
+                    {
+                        locals2[tmpl.this_offset + i] = a.clone();
                     }
                     for (k, c) in cl.captures.borrow().iter().enumerate() {
                         if tmpl.params.len() + k < locals2.len() {
@@ -5860,8 +6073,12 @@ impl<'m> DynVm<'m> {
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
-                    for (i, a) in argv.iter().take(tmpl.params.len()).enumerate() {
-                        locals2[i] = a.clone();
+                    for (i, a) in argv
+                        .iter()
+                        .take(tmpl.params.len().saturating_sub(tmpl.this_offset))
+                        .enumerate()
+                    {
+                        locals2[tmpl.this_offset + i] = a.clone();
                     }
                     for (k, c) in cl.captures.borrow().iter().enumerate() {
                         if tmpl.params.len() + k < locals2.len() {
@@ -6218,6 +6435,48 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCall { method, argc } => {
+                    // Batch GB: Array.sort([comparator]) — default
+                    // is string conversion compare (JS default).
+                    if method == "sort" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 sort on non-array".into());
+                        };
+                        let mut elems = a.borrow().elems.clone();
+                        match argv0.first() {
+                            Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
+                                let cmp_fn = argv0[0].clone();
+                                // Insertion sort (small arrays; stable).
+                                for i in 1..elems.len() {
+                                    let mut j = i;
+                                    while j > 0 {
+                                        let r = self.call_fn_value(
+                                            &cmp_fn,
+                                            &[elems[j].clone(), elems[j - 1].clone()],
+                                        )?;
+                                        let ord = to_number_js(&r);
+                                        if ord < 0.0 {
+                                            elems.swap(j - 1, j);
+                                            j -= 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                elems.sort_by_cached_key(|x| x.to_display());
+                            }
+                        }
+                        a.borrow_mut().elems = elems;
+                        stack.push(recv);
+                        continue;
+                    }
                     // Batch FX: Array.map(callback) via call_fn_value.
                     if method == "map" {
                         let mut argv0 = Vec::new();
@@ -6373,6 +6632,28 @@ impl<'m> DynVm<'m> {
                             && let Some(t) = self.tmpl_by_idx(cl.func)
                         {
                             stack.push(Value::Str(t.name.clone()));
+                            continue;
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "keys" | "values" | "entries" | "assign" | "create"
+                        ) {
+                            let code = match name.as_str() {
+                                "keys" => 0xFFFF_FF80u32,
+                                "values" => 0xFFFF_FF81,
+                                "entries" => 0xFFFF_FF82,
+                                "assign" => 0xFFFF_FF83,
+                                _ => 0xFFFF_FF84,
+                            };
+                            stack.push(Self::sentinel_fn(code));
+                            continue;
+                        }
+                        if name == "apply" {
+                            stack.push(Self::sentinel_fn(0xFFFF_FF70));
+                            continue;
+                        }
+                        if name == "call" {
+                            stack.push(Self::sentinel_fn(0xFFFF_FF71));
                             continue;
                         }
                         let v = cl

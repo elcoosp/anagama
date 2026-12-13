@@ -1139,6 +1139,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function F() { this.x = 5; }\nF.prototype.y = 9;\nconst o = new F();\nconsole.log(o.x);\nconsole.log(o.y);\no.y = 1;\nconsole.log(o.y);\nconsole.log(new F().y);\nF.extra = 3;\nconsole.log(F.extra);\n",
     ),
     (
+        "d0-null-falsy",
+        "if (null) { console.log(1); } else { console.log(0); }\nconsole.log(null ? 1 : 2);\n",
+    ),
+    (
         "d0-instanceof",
         "function F() {}\nconst o = new F();\nconsole.log(o instanceof F);\nconsole.log(o instanceof Object);\nconsole.log({} instanceof F);\nconsole.log(5 instanceof F);\n",
     ),

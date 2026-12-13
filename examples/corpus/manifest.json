@@ -159,6 +159,59 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "String.split string-separator only (regex separator Errs)."
+    },
+    {
+      "name": "inherits",
+      "version": "2.0.4",
+      "integrity_sha512": "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==",
+      "entry": "vendor/inherits/inherits.js",
+      "entry_bytes": 250,
+      "entry_sha256": "bb380f32bef5feb18678f0f45f88073fed5d7a0069a309132cb2080cd553d5c7",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction Animal() {}\nAnimal.prototype.speak = function() { return \"generic\"; };\nfunction Dog() {}\nmodule.exports(Dog, Animal);\nconst d = new Dog();\nconsole.log(d.speak());\nconsole.log(Dog.super_ === Animal);\n",
+      "expected_node_output": [
+        "generic",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "inherits_browser fallback unused (util shim present)."
+    },
+    {
+      "name": "media-typer",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-aisnrDP4GNe06UcKFnV5bfMNPBUw4jsLGaWwWfnH3v02GnBuXX2MCVn5RbrWo0j3pczUilYblq7fQ7Nw2t5XKw==",
+      "entry": "vendor/media-typer/index.js",
+      "entry_bytes": 3090,
+      "entry_sha256": "75736c67b64aa8cd53d39f528ab1a46e29a869861393f7420d529f90f2af4770",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst parsed = module.exports.parse(\"text/html\");\nconsole.log(parsed.type);\nconsole.log(parsed.subtype);\nconsole.log(parsed.suffix);\nconsole.log(module.exports.format({type: \"text\", subtype: \"html\", suffix: null, parameters: {charset: \"utf-8\"}}));\nconsole.log(module.exports.test(\"application/json\"));\n",
+      "expected_node_output": [
+        "text",
+        "html",
+        "undefined",
+        "text/html",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "exports.* alias via LoadExports; Object.keys/sort/lastIndexOf/substr surface added."
+    },
+    {
+      "name": "ee-first",
+      "version": "1.1.1",
+      "integrity_sha512": "sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow==",
+      "entry": "vendor/ee-first/index.js",
+      "entry_bytes": 1684,
+      "entry_sha256": "29d3cccddc7148f48715bfc94eb6f7b9f9132a5ecb704b9d4b713de87e7603dd",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst { EventEmitter } = require(\"events\");\nconst ee = new EventEmitter();\nmodule.exports([[ee, \"data\"]], function(err, emitter, event, args) { console.log(args[0]); });\nee.emit(\"data\", 42);\n",
+      "expected_node_output": [
+        "42"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Function.prototype.apply thisArg not honored (documented); emitter callbacks get no `this` binding."
     }
   ]
 }
