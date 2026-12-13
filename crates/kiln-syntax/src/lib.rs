@@ -493,6 +493,60 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                 }
                 _ => ctx.err("unsupported export declaration in M1 subset"),
             },
+            Statement::ImportDeclaration(d) => {
+                // Batch FU: ESM import desugars onto the D0
+                // require substrate: tmp = require(src), then
+                // per-specifier bindings (default/namespace bind
+                // the whole exports value; named import reads a
+                // member). Side-effect imports keep the call.
+                let src = d.source.value.as_str().unwrap_or("").to_string();
+                let tmp = format!("__import_{}", ctx.id());
+                module.toplevel.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        name: tmp.clone(),
+                        ty: None,
+                        init: Expr::Call(
+                            Box::new(Expr::Ident("require".to_string())),
+                            vec![Expr::Str(src)],
+                        ),
+                    },
+                });
+                if let Some(specs) = &d.specifiers {
+                    for spec in specs.iter() {
+                        let (local_raw, init) = match spec {
+                            ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                let imported = match &s.imported {
+                                    ModuleExportName::IdentifierName(n) => n.name.to_string(),
+                                    ModuleExportName::IdentifierReference(r) => r.name.to_string(),
+                                    ModuleExportName::StringLiteral(l) => {
+                                        l.value.as_str().unwrap_or("").to_string()
+                                    }
+                                };
+                                (
+                                    s.local.name.to_string(),
+                                    Expr::Member(Box::new(Expr::Ident(tmp.clone())), imported),
+                                )
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                                (s.local.name.to_string(), Expr::Ident(tmp.clone()))
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                                (s.local.name.to_string(), Expr::Ident(tmp.clone()))
+                            }
+                        };
+                        let local = ctx.declare(&local_raw);
+                        module.toplevel.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: local,
+                                ty: None,
+                                init,
+                            },
+                        });
+                    }
+                }
+            }
             Statement::ExportNamedDeclaration(_) => {
                 ctx.err("export {} list unsupported in M1 subset");
             }

@@ -4092,6 +4092,12 @@ impl<'m> DynVm<'m> {
         let gbase = self.globals.len() as u32;
         self.globals
             .resize(self.globals.len() + loaded.globals.len(), Value::Tdz);
+        // Append loaded shapes (Batch FU): ObjectNew indices in
+        // loaded code remap by this offset.
+        let sbase = self.shapes.borrow().len() as u32;
+        self.shapes
+            .borrow_mut()
+            .extend(loaded.shapes.iter().cloned());
         let mut main_tmpl: Option<DynFn> = None;
         for f in &loaded.functions {
             let mut nf = f.clone();
@@ -4104,6 +4110,7 @@ impl<'m> DynVm<'m> {
                     ByteInst::LoadGlobal(gi)
                     | ByteInst::StoreGlobal(gi)
                     | ByteInst::LoadGlobalCapture(gi) => *gi += gbase,
+                    ByteInst::ObjectNew { shape } => *shape += sbase,
                     _ => {}
                 }
             }
@@ -5346,9 +5353,12 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ObjectNew { shape } => {
+                    // Runtime shape table (Batch FU): required
+                    // modules append their shapes with remapped
+                    // indices; host module shapes are the prefix.
                     let n = self
-                        .module
                         .shapes
+                        .borrow()
                         .get(shape as usize)
                         .map(|s| s.len())
                         .ok_or("D0 bad shape")?;
@@ -5533,6 +5543,30 @@ mod tests {
         let mut vm = DynVm::new(&m).with_host(Box::new(host));
         let e = vm.call("main", &[]).unwrap_err();
         assert!(e.contains("Cannot find module"), "{e}");
+    }
+
+    #[test]
+    fn d0_import_declarations() {
+        // Batch FU: named/default/namespace imports desugar onto
+        // the require substrate in the converter.
+        let out = kiln_syntax::parse_source(
+            "import { dbl } from \"./dep.js\";\nimport triple from \"./triple.js\";\nimport * as ns from \"./dep.js\";\nconsole.log(dbl(21));\nconsole.log(triple(14));\nconsole.log(ns.dbl(10));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = kiln_host::SimHost::new(0)
+            .with_file(
+                "/modtest/dep.js",
+                "module.exports = { dbl: function(x) { return x * 2; } };\n",
+            )
+            .with_file(
+                "/modtest/triple.js",
+                "module.exports = function(x) { return x * 3; };\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["42", "42", "20"]);
     }
 
     #[test]

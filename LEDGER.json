@@ -3267,6 +3267,12 @@
       "value": "Switch fallthrough desugars via suffix chains in converter; regex literals + exec/test/String.match run in D0 via regex crate (pinned =1.13.2); parseFloat/parseInt/isFinite/isNaN builtin globals; global-variable function calls resolve in D0 Call lowering",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (ms run); CLI regex probes vs Node"
+    },
+    {
+      "name": "d0_import_declarations",
+      "value": "ESM import declarations (named/default/namespace/side-effect) run in D0 via converter desugar onto require(); loaded-module shapes appended+remapped in runtime shape table",
+      "unit": "bool",
+      "source": "test:d0_import_declarations (kiln-lower-dyn); CLI imp1 probe vs Node (42/42/20)"
     }
   ],
   "perf": {
