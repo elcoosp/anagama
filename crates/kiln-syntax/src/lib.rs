@@ -2316,13 +2316,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Box::new(convert_expr(ctx, &c.alternate)?),
         )),
         Expression::FunctionExpression(f) => {
-            if f.generator || f.r#async {
-                ctx.err("generator/async function expressions unsupported in subset");
+            if f.generator {
+                ctx.err("generator function expressions unsupported in subset");
                 return None;
             }
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
-            let body = match &f.body {
+            let mut body = match &f.body {
                 Some(b) => b
                     .statements
                     .iter()
@@ -2330,6 +2330,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     .collect(),
                 None => Vec::new(),
             };
+            if f.r#async {
+                body = async_desugar(ctx, "<fn-expr>", body)?;
+            }
             ctx.pop_scope();
             Some(Expr::FnExpr {
                 params,
@@ -2340,13 +2343,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             })
         }
         Expression::ArrowFunctionExpression(a) => {
-            if a.r#async {
-                ctx.err("async arrow functions unsupported in subset");
-                return None;
-            }
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &a.params);
-            let body = match &a.body {
+            let mut body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => b
                     .statements
                     .iter()
@@ -2360,6 +2359,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     None => Vec::new(),
                 },
             };
+            if a.r#async {
+                body = async_desugar(ctx, "<arrow>", body)?;
+            }
             ctx.pop_scope();
             Some(Expr::FnExpr {
                 params,
@@ -2601,13 +2603,11 @@ mod tests {
 
     #[test]
     fn generator_async_are_explicit_errors() {
-        // Generator/async-arrow flags must never be silently
-        // ignored. Async function declarations now convert
-        // (Batch GS straight-line desugar); generators and async
-        // arrows remain explicit errors.
+        // Generator flags must never be silently ignored.
+        // Async declarations/arrows/expressions now convert
+        // (Batch GS/GW straight-line desugar).
         for src in [
             "export function f(): number { function* g() { yield 1; } return 0; }\n",
-            "export function f(): number { const g = async () => 1; return 0; }\n",
             "export function* f(): number { yield 1; }\n",
         ] {
             let out = parse_source(src);
@@ -2738,11 +2738,10 @@ mod tests {
 
     #[test]
     fn await_yield_are_explicit_errors() {
-        // Await/yield expressions must surface as errors (parse,
-        // semantic, or unsupported-expression), never silently
-        // convert — at every converter site incl. arguments.
+        // Yield and bare await (outside async) must surface as
+        // errors, never silently convert. Async-context await
+        // converts since Batch GS/GW.
         for src in [
-            "export function f(): number { const g = async (): Promise<number> => { await 1; return 2; }; return 0; }\n",
             "export function f(): number { yield 1; }\n",
             "export function f(): number { return g(await 1); }\n",
         ] {

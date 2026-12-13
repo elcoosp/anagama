@@ -3477,6 +3477,12 @@
       "value": "indexOf fromIndex on strings/arrays, Object.keys/values/entries on function props, Array.filter(callback), package.json main resolution in require()",
       "unit": "bool",
       "source": "CLI neg/once/wrappy probes vs Node"
+    },
+    {
+      "name": "async_arrows_desugar",
+      "value": "Async arrow and function expressions desugar onto Promise chains (straight-line awaits, incl. concise bodies); generators remain explicit Errs",
+      "unit": "bool",
+      "source": "CLI async3/async4 probes vs Node"
     }
   ],
   "perf": {
