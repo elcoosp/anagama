@@ -233,6 +233,9 @@ struct FnLower {
     /// Active try handlers (catch block, sim-stack height);
     /// within-fn slice only (Batch FF).
     handlers: Vec<(usize, usize)>,
+    /// Catch block -> handler stack restored on entry (Batch FH:
+    /// throws inside a catch body propagate to the outer handler).
+    catch_handlers: std::collections::HashMap<usize, Vec<(usize, usize)>>,
     /// This fn contains a call instruction (try blocks then Err:
     /// cross-frame unwind is unsupported, recorded NO-GO).
     has_call: bool,
@@ -972,6 +975,7 @@ fn lower_fn_full(
         own_ret_kind: seeds.own_ret_kind,
         callee_param_kinds: seeds.callee_param_kinds.clone(),
         handlers: Vec::new(),
+        catch_handlers: std::collections::HashMap::new(),
         has_call: f.code.iter().any(|i| {
             matches!(
                 i,
@@ -1030,6 +1034,9 @@ fn lower_fn_full(
         lo.stack.clear();
         lo.kinds.clear();
         lo.init_phi(bi + 1)?;
+        if let Some(saved) = lo.catch_handlers.get(&(bi + 1)).cloned() {
+            lo.handlers = saved;
+        }
         let mut pc = *leader_pc;
         let mut terminated = false;
         while pc < *end_pc {
@@ -3405,6 +3412,7 @@ fn lower_fn_full(
                         .ok_or("D1 bad catch target")?
                         + 1;
                     let height = lo.stack.len();
+                    lo.catch_handlers.insert(catch_block, lo.handlers.clone());
                     lo.handlers.push((catch_block, height));
                 }
                 ByteInst::EndTry => {
@@ -3414,9 +3422,8 @@ fn lower_fn_full(
                     // fallthrough EndTry with nothing to pop. Own
                     // lowering emits well-nested tries, so this is a
                     // simulation artifact, not a validity check.
-                    // Limitation: throws inside a catch body Err
-                    // ("throw outside try") instead of propagating
-                    // to the outer handler.
+                    // Throws inside a catch body propagate to the
+                    // restored outer handler (Batch FH).
                     let _ = lo.handlers.pop();
                 }
                 ByteInst::Throw => {
@@ -6930,6 +6937,30 @@ mod tests {
             captured.lock().unwrap().as_str(),
             "{\"i\":{\"v\":1},\"x\":2,\"s\":\"a\\\"b\",\"b\":true}\n"
         );
+    }
+
+    #[test]
+    fn d1_rethrow_in_catch() {
+        // Throw inside a catch body propagates to the outer handler
+        // (handler stack restored at catch entry, Batch FH).
+        let src = "function f() { try { try { throw {code: 7}; } catch (e) { throw e; } } catch (e2) { console.log(e2.code); } console.log(1); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["7", "1"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = tsn_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        // Nested-shape field store through a param.
+        let src = "function set(o) { o.inner.x = 9; }\nfunction f() { const o = {inner: {x: 1}}; set(o); console.log(o.inner.x); }\n";
+        let out = tsn_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = tsn_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, vec!["9"]);
     }
 
     #[test]

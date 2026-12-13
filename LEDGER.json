@@ -3092,6 +3092,24 @@
       "value": "Within-fn try/catch slice: SetupTry/EndTry/Throw lower to handler branches (stack truncate + snapshot); fns containing calls Err at SetupTry (cross-frame throw unsupported); throws inside catch bodies Err (handler consumed, recorded limitation); bare throws Err",
       "unit": "bool",
       "source": "test:d1_within_fn_try_catch (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_rethrow_in_catch",
+      "value": "Handler stack restored at catch entry (saved at SetupTry): throw inside catch propagates to outer handler (7/1 matches D0); block-split-at-Throw interaction verified",
+      "unit": "bool",
+      "source": "test:d1_rethrow_in_catch (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_nested_field_store_param",
+      "value": "o.inner.x = 9 through an Obj param works in D1 (9) on RefVm",
+      "unit": "bool",
+      "source": "test:d1_rethrow_in_catch (tsn-lower-dyn)"
+    },
+    {
+      "name": "d1_parse_nested_fields_nogo",
+      "value": "NO-GO: nested Obj fields in schema'd JSON.parse casts need a shape-link encoding in LShape (currently (name,LTy) only) plus recursive host/RefVm allocators; scalar fields only today",
+      "unit": "bool",
+      "source": "analysis 2026-12-13; STATUS Batch FH row 452"
     }
   ],
   "perf": {
