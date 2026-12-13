@@ -2588,6 +2588,9 @@ pub struct DynVm<'m> {
     base_dir: std::path::PathBuf,
     /// module.exports stack (Batch FR; require pushes a frame).
     exports_stack: Vec<Value>,
+    /// EventEmitter listener table (Batch GA): instance key ->
+    /// (type, original fn, callback fn, once) entries.
+    emitter_listeners: std::collections::HashMap<usize, Vec<(String, Value, Value, bool)>>,
     /// Resolved path -> exports memo (Batch FR).
     require_cache: std::collections::HashMap<String, Value>,
     /// Shared Object.prototype anchor (Batch FP): every
@@ -2749,6 +2752,58 @@ fn parse_int_js(v: &Value, radix_f: f64) -> f64 {
         return f64::NAN;
     }
     if neg { -val } else { val }
+}
+
+/// POSIX path normalize subset (Batch GA): lexical ./.. resolution.
+fn posix_normalize(p: &str) -> String {
+    if p.is_empty() {
+        return ".".to_string();
+    }
+    let is_abs = p.starts_with('/');
+    let trailing = p.len() > 1 && p.ends_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(segs.last(), Some(&"..")) || segs.is_empty() {
+                    if !is_abs {
+                        segs.push("..");
+                    }
+                } else {
+                    segs.pop();
+                }
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = if is_abs {
+        format!("/{}", segs.join("/"))
+    } else {
+        segs.join("/")
+    };
+    if out.is_empty() {
+        out = if is_abs {
+            "/".to_string()
+        } else {
+            ".".to_string()
+        };
+    }
+    if trailing && out != "/" && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn path_arg(argv: &[Value], i: usize) -> Result<String, String> {
+    match argv.get(i) {
+        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(other) => Err(format!(
+            "TypeError: Path must be a string. Received {}",
+            other.kind_name()
+        )),
+        None => Err("TypeError: Path must be a string. Received undefined".into()),
+    }
 }
 
 fn arg_display(argv: &[Value]) -> String {
@@ -3399,6 +3454,7 @@ impl<'m> DynVm<'m> {
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             require_cache: std::collections::HashMap::new(),
+            emitter_listeners: std::collections::HashMap::new(),
         };
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
@@ -3938,6 +3994,139 @@ impl<'m> DynVm<'m> {
     /// Dispatch a sentinel builtin call, with VM-aware cases
     /// (url.parse needs the shape table; Batch FY).
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        match code {
+            0xFFFF_FF59 => {
+                // path.parse subset (Batch GA).
+                let pth = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err("TypeError: Path must be a string".into()),
+                };
+                let root = if pth.starts_with('/') { "/" } else { "" };
+                let dir = match pth.rfind('/') {
+                    Some(0) => "/".to_string(),
+                    Some(i) => pth[..i].to_string(),
+                    None => String::new(),
+                };
+                let base = pth.rsplit('/').next().unwrap_or("").to_string();
+                let ext = match base.rfind('.') {
+                    Some(0) | None => String::new(),
+                    Some(i) => base[i..].to_string(),
+                };
+                let name = base[..base.len() - ext.len()].to_string();
+                let obj = self.empty_obj();
+                for (k, v) in [
+                    ("root", Value::Str(root.to_string())),
+                    ("dir", Value::Str(dir)),
+                    ("base", Value::Str(base)),
+                    ("ext", Value::Str(ext)),
+                    ("name", Value::Str(name)),
+                ] {
+                    let _ = self.dyn_field_set(&obj, k, v);
+                }
+                return Ok(obj);
+            }
+            0xFFFF_FF5A => {
+                // path.format subset (Batch GA).
+                let get = |k: &str| -> String {
+                    match argv.first() {
+                        Some(Value::Obj { shape, fields }) => {
+                            let names = self.shape_names(shape.get());
+                            match names.iter().position(|n| n == k) {
+                                Some(i) => fields
+                                    .borrow()
+                                    .get(i)
+                                    .map(|v| v.to_display())
+                                    .unwrap_or_default(),
+                                None => String::new(),
+                            }
+                        }
+                        _ => String::new(),
+                    }
+                };
+                let dir = get("dir");
+                let root = get("root");
+                let base = get("base");
+                let out = if !base.is_empty() {
+                    if !dir.is_empty() {
+                        format!("{dir}/{base}")
+                    } else if !root.is_empty() {
+                        format!("{root}{base}")
+                    } else {
+                        base.clone()
+                    }
+                } else {
+                    let stem = format!("{}{}", get("name"), get("ext"));
+                    if !dir.is_empty() {
+                        format!("{dir}/{stem}")
+                    } else if !root.is_empty() {
+                        format!("{root}{stem}")
+                    } else {
+                        stem
+                    }
+                };
+                return Ok(Value::Str(out));
+            }
+            0xFFFF_FF57 => {
+                // path.resolve(...parts) against base_dir.
+                let mut parts: Vec<String> = Vec::new();
+                for a in argv {
+                    let Value::Str(s) = a else {
+                        return Err("TypeError: Path must be a string".into());
+                    };
+                    parts.push(s.clone());
+                }
+                let mut acc = String::new();
+                for part in parts.iter().rev() {
+                    if part.starts_with('/') {
+                        acc = part.clone();
+                        break;
+                    }
+                    if acc.is_empty() {
+                        acc = part.clone();
+                    } else {
+                        acc = format!("{part}/{acc}");
+                    }
+                }
+                if !acc.starts_with('/') {
+                    let base = self.base_dir.to_string_lossy().to_string();
+                    let base = if base.is_empty() {
+                        ".".to_string()
+                    } else {
+                        base
+                    };
+                    acc = if acc.is_empty() {
+                        base.clone()
+                    } else {
+                        format!("{base}/{acc}")
+                    };
+                }
+                return Ok(Value::Str(posix_normalize(&acc)));
+            }
+            0xFFFF_FF60 => {
+                // util.inherits(ctor, superCtor)
+                let (ctor, sup) = match (argv.first(), argv.get(1)) {
+                    (Some(Value::Fn(c)), Some(Value::Fn(s))) => (c.clone(), s.clone()),
+                    _ => return Err("TypeError: inherits args must be functions".into()),
+                };
+                let sup_proto = self.ensure_proto(&sup);
+                let ctor_proto = self.ensure_proto(&ctor);
+                if let Some(k) = Self::obj_key(&ctor_proto) {
+                    self.proto_links.insert(k, sup_proto);
+                }
+                let _ = self.dyn_field_set(&ctor_proto, "constructor", Value::Fn(ctor.clone()));
+                let _ = self.dyn_field_set(&Value::Fn(ctor.clone()), "super_", Value::Fn(sup));
+                return Ok(Value::Void);
+            }
+            0xFFFF_FF61 => {
+                // EventEmitter() called as plain function: new instance.
+                let inst = self.new_emitter();
+                return Ok(inst);
+            }
+            0xFFFF_FF62..=0xFFFF_FF68 => {
+                return self.emitter_method(code, argv);
+            }
+            _ => {}
+        }
         if code == 0xFFFF_FF50 {
             let input = match argv.first() {
                 Some(Value::Str(s)) => s.clone(),
@@ -3947,6 +4136,203 @@ impl<'m> DynVm<'m> {
             return Ok(self.url_parse(&input));
         }
         Ok(Self::builtin_call(code, argv)?)
+    }
+
+    /// Node `path` builtin (posix subset, Batch GA).
+    fn builtin_path(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF13) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("join", 0xFFFF_FF52u32),
+            ("dirname", 0xFFFF_FF53),
+            ("basename", 0xFFFF_FF54),
+            ("extname", 0xFFFF_FF55),
+            ("isAbsolute", 0xFFFF_FF56),
+            ("resolve", 0xFFFF_FF57),
+            ("normalize", 0xFFFF_FF58),
+            ("parse", 0xFFFF_FF59),
+            ("format", 0xFFFF_FF5A),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        let _ = self.dyn_field_set(&m, "sep", Value::Str("/".to_string()));
+        let _ = self.dyn_field_set(&m, "delimiter", Value::Str(":".to_string()));
+        let _ = self.dyn_field_set(&m, "posix", m.clone());
+        self.closure_cache0.insert(0xFFFF_FF13, m.clone());
+        m
+    }
+
+    /// Node `util` builtin shim (Batch GA): inherits only.
+    fn builtin_util(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF14) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "inherits", Self::sentinel_fn(0xFFFF_FF60));
+        self.closure_cache0.insert(0xFFFF_FF14, m.clone());
+        m
+    }
+
+    /// Fresh EventEmitter instance linked to the EE prototype.
+    fn new_emitter(&mut self) -> Value {
+        let ctor = match self.closure_cache0.get(&0xFFFF_FF61) {
+            Some(v) => match v {
+                Value::Fn(cl) => cl.clone(),
+                _ => unreachable!(),
+            },
+            None => {
+                let cl = Rc::new(kiln_interp::ClosureVal {
+                    func: 0xFFFF_FF61,
+                    captures: Rc::new(RefCell::new(Vec::new())),
+                    proto: Rc::new(RefCell::new(None)),
+                    props: Rc::new(RefCell::new(Vec::new())),
+                });
+                self.closure_cache0
+                    .insert(0xFFFF_FF61, Value::Fn(cl.clone()));
+                cl
+            }
+        };
+        let proto = self.ensure_proto(&ctor);
+        let inst = self.empty_obj();
+        if let Some(k) = Self::obj_key(&inst) {
+            self.proto_links.insert(k, proto);
+        }
+        inst
+    }
+
+    /// Node `events` builtin shim (Batch GA): EventEmitter ctor
+    /// (also the module.exports default, with .EventEmitter).
+    fn builtin_events(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF15) {
+            return v.clone();
+        }
+        let _ = self.new_emitter();
+        let ctor = match self.closure_cache0.get(&0xFFFF_FF61).unwrap() {
+            Value::Fn(cl) => cl.clone(),
+            _ => unreachable!(),
+        };
+        let proto = self.ensure_proto(&ctor);
+        for (name, code) in [
+            ("on", 0xFFFF_FF62u32),
+            ("addListener", 0xFFFF_FF62),
+            ("once", 0xFFFF_FF63),
+            ("emit", 0xFFFF_FF64),
+            ("removeListener", 0xFFFF_FF65),
+            ("off", 0xFFFF_FF65),
+            ("removeAllListeners", 0xFFFF_FF66),
+            ("listenerCount", 0xFFFF_FF67),
+            ("listeners", 0xFFFF_FF68),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        let ctor_val = self.closure_cache0.get(&0xFFFF_FF61).unwrap().clone();
+        let _ = self.dyn_field_set(&ctor_val, "EventEmitter", ctor_val.clone());
+        let _ = self.dyn_field_set(&ctor_val, "default", ctor_val.clone());
+        self.closure_cache0.insert(0xFFFF_FF15, ctor_val.clone());
+        ctor_val
+    }
+
+    /// EventEmitter methods (Batch GA) via the listener table.
+    /// argv[0] is the receiver (supplied explicitly by the
+    /// CallValueThis-style dispatch below).
+    fn emitter_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let Some(key) = Self::obj_key(&recv) else {
+            return Err("TypeError: emitter method on non-object".into());
+        };
+        let ty_of = |i: usize| -> String {
+            match argv.get(i) {
+                Some(Value::Str(s)) => s.clone(),
+                _ => String::new(),
+            }
+        };
+        match code {
+            0xFFFF_FF62 | 0xFFFF_FF63 => {
+                let ty = ty_of(1);
+                let cb = argv.get(2).cloned().unwrap_or(Value::Void);
+                let once = code == 0xFFFF_FF63;
+                self.emitter_listeners
+                    .entry(key)
+                    .or_default()
+                    .push((ty, cb.clone(), cb, once));
+                Ok(recv)
+            }
+            0xFFFF_FF64 => {
+                let ty = ty_of(1);
+                let entries = self
+                    .emitter_listeners
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default();
+                let matching: Vec<(Value, Value, bool)> = entries
+                    .iter()
+                    .filter(|(t, _, _, _)| *t == ty)
+                    .map(|(_, orig, cb, once)| (orig.clone(), cb.clone(), *once))
+                    .collect();
+                if matching.is_empty() {
+                    return Ok(Value::Bool(false));
+                }
+                if matching.iter().any(|(_, _, once)| *once)
+                    && let Some(list) = self.emitter_listeners.get_mut(&key)
+                {
+                    list.retain(|(t, _, _, once)| !(*t == ty && *once));
+                }
+                for (_, cb, _) in &matching {
+                    self.call_fn_value(cb, &argv[2..])?;
+                }
+                Ok(Value::Bool(true))
+            }
+            0xFFFF_FF65 => {
+                let ty = ty_of(1);
+                let target = argv.get(2).cloned().unwrap_or(Value::Void);
+                if let Some(list) = self.emitter_listeners.get_mut(&key)
+                    && let Some(pos) = list
+                        .iter()
+                        .position(|(t, orig, _, _)| *t == ty && dyn_eq(orig, &target))
+                {
+                    list.remove(pos);
+                }
+                Ok(recv)
+            }
+            0xFFFF_FF66 => {
+                let ty = argv.get(1).cloned();
+                if let Some(list) = self.emitter_listeners.get_mut(&key) {
+                    match &ty {
+                        Some(Value::Str(t)) => list.retain(|(x, _, _, _)| x != t),
+                        _ => list.clear(),
+                    }
+                }
+                Ok(recv)
+            }
+            0xFFFF_FF67 => {
+                let ty = ty_of(1);
+                let n = self
+                    .emitter_listeners
+                    .get(&key)
+                    .map(|l| l.iter().filter(|(t, _, _, _)| *t == ty).count())
+                    .unwrap_or(0);
+                Ok(Value::Num(n as f64))
+            }
+            0xFFFF_FF68 => {
+                let ty = ty_of(1);
+                let fns: Vec<Value> = self
+                    .emitter_listeners
+                    .get(&key)
+                    .map(|l| {
+                        l.iter()
+                            .filter(|(t, _, _, _)| *t == ty)
+                            .map(|(_, orig, _, _)| orig.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                    fns,
+                )))))
+            }
+            _ => Err(format!("D0: unknown emitter method code {code:#x}").into()),
+        }
     }
 
     /// Node `url` builtin module shim (Batch FY): { parse, Url }.
@@ -4177,6 +4563,56 @@ impl<'m> DynVm<'m> {
             } else {
                 0.0
             }),
+            0xFFFF_FF52 => {
+                // path.join (posix subset)
+                let mut parts: Vec<String> = Vec::new();
+                for i in 0..argv.len() {
+                    let s = path_arg(argv, i)?;
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                }
+                if parts.is_empty() {
+                    Value::Str(".".to_string())
+                } else {
+                    Value::Str(posix_normalize(&parts.join("/")))
+                }
+            }
+            0xFFFF_FF53 => {
+                let pth = path_arg(argv, 0)?;
+                let trimmed = pth.trim_end_matches('/');
+                let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+                match trimmed.rfind('/') {
+                    None => Value::Str(".".to_string()),
+                    Some(0) => Value::Str("/".to_string()),
+                    Some(i) => Value::Str(trimmed[..i].to_string()),
+                }
+            }
+            0xFFFF_FF54 => {
+                let pth = path_arg(argv, 0)?;
+                let trimmed = pth.trim_end_matches('/');
+                let mut base = match trimmed.rfind('/') {
+                    Some(i) => &trimmed[i + 1..],
+                    None => trimmed,
+                };
+                if let Some(Value::Str(ext)) = argv.get(1)
+                    && base.ends_with(ext.as_str())
+                    && base.len() > ext.len()
+                {
+                    base = &base[..base.len() - ext.len()];
+                }
+                Value::Str(base.to_string())
+            }
+            0xFFFF_FF55 => {
+                let pth = path_arg(argv, 0)?;
+                let base = pth.rsplit('/').next().unwrap_or("");
+                match base.rfind('.') {
+                    Some(0) | None => Value::Str(String::new()),
+                    Some(i) => Value::Str(base[i..].to_string()),
+                }
+            }
+            0xFFFF_FF56 => Value::Bool(path_arg(argv, 0)?.starts_with('/')),
+            0xFFFF_FF58 => Value::Str(posix_normalize(&path_arg(argv, 0)?)),
             0xFFFF_FF30 => Value::Bool(matches!(argv.first(), Some(Value::Arr(_)))),
             0xFFFF_FF44 => Value::Str(encode_uri_js(&arg_display(argv), true)),
             0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
@@ -4344,10 +4780,15 @@ impl<'m> DynVm<'m> {
     /// Known limit: static calls inside the loaded module
     /// resolve by name in the host module (name-based call_dyn).
     fn require_module(&mut self, spec: &str) -> Result<Value, DynFlow> {
-        // Node builtin modules (Batch FY): `url` shim only;
-        // other builtins resolve as files and Err explicitly.
-        if spec == "url" {
-            return Ok(self.builtin_url());
+        // Node builtin modules (Batch FY/GA): url/path/util/
+        // events shims; other builtins resolve as files and
+        // Err explicitly.
+        match spec.strip_prefix("node:").unwrap_or(spec) {
+            "url" => return Ok(self.builtin_url()),
+            "path" => return Ok(self.builtin_path()),
+            "util" => return Ok(self.builtin_util()),
+            "events" => return Ok(self.builtin_events()),
+            _ => {}
         }
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
         let rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
@@ -4603,6 +5044,11 @@ impl<'m> DynVm<'m> {
                 let Value::Fn(cl) = &fv else {
                     return Err("D0 method field is not a function".into());
                 };
+                if cl.func >= 0xFFFF_FF00 {
+                    let r = $slf.builtin_dispatch(cl.func, &$argv)?;
+                    $stack.push(r);
+                    continue;
+                }
                 let tmpl = $slf
                     .tmpl_by_idx(cl.func)
                     .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -5193,6 +5639,11 @@ impl<'m> DynVm<'m> {
                         return Err("D0 new on non-function value".into());
                     };
                     // Batch FY: `new Url()` sentinel constructor.
+                    if cl.func == 0xFFFF_FF61 {
+                        let inst = self.new_emitter();
+                        stack.push(inst);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF51 {
                         let proto = self.ensure_proto(cl);
                         let inst = self.empty_obj();
@@ -5263,7 +5714,13 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = self.builtin_dispatch(cl.func, &argv)?;
+                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) {
+                            let mut a2 = vec![recv.clone()];
+                            a2.extend(argv.iter().cloned());
+                            self.builtin_dispatch(cl.func, &a2)?
+                        } else {
+                            self.builtin_dispatch(cl.func, &argv)?
+                        };
                         stack.push(r);
                         continue;
                     }
@@ -5306,7 +5763,13 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = self.builtin_dispatch(cl.func, &argv)?;
+                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) {
+                            let mut a2 = vec![recv.clone()];
+                            a2.extend(argv.iter().cloned());
+                            self.builtin_dispatch(cl.func, &a2)?
+                        } else {
+                            self.builtin_dispatch(cl.func, &argv)?
+                        };
                         stack.push(r);
                         continue;
                     }

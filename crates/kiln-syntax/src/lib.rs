@@ -1075,6 +1075,67 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             StmtKind::ExprStmt(convert_expr(ctx, &e.expression)?)
         }
         Statement::VariableDeclaration(v) => {
+            // Batch GA: object destructuring declaration
+            // `const {a, b: c} = expr;` desugars via a temp +
+            // member reads (single declarator only).
+            if v.declarations.len() == 1
+                && let BindingPattern::ObjectPattern(op) = &v.declarations[0].id
+            {
+                {
+                    let d = &v.declarations[0];
+                    let init_expr = match &d.init {
+                        Some(e) => convert_expr(ctx, e)?,
+                        None => Expr::Ident("undefined".to_string()),
+                    };
+                    let tmp = format!("__destr_{}", ctx.id());
+                    let mut out_stmts: Vec<Stmt> = vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            name: tmp.clone(),
+                            ty: None,
+                            init: init_expr,
+                        },
+                    }];
+                    let mut ok = true;
+                    for prop in op.properties.iter() {
+                        let key_name = match &prop.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StringLiteral(l) => {
+                                l.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => {
+                                ctx.err("unsupported destructuring key");
+                                ok = false;
+                                break;
+                            }
+                        };
+                        let local_raw = match &prop.value {
+                            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+                            _ => {
+                                ctx.err("unsupported destructuring binding pattern");
+                                ok = false;
+                                break;
+                            }
+                        };
+                        let local = ctx.declare(&local_raw);
+                        out_stmts.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: local,
+                                ty: None,
+                                init: Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name),
+                            },
+                        });
+                    }
+                    if !ok {
+                        return None;
+                    }
+                    return Some(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(out_stmts),
+                    });
+                }
+            }
             // Multiple declarators desugar to a block of VarDecls;
             // a missing initializer is `undefined` (Batch FT).
             let mut stmts: Vec<Stmt> = Vec::new();

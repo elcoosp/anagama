@@ -3309,6 +3309,12 @@
       "value": "Close-out at Batch FZ: 544 claims (0 dupes), 25 crates kiln-*, 122 D0 skeleton cases + 47 typed cases vs Node, 9/9 pristine corpus libs pinned-run in D0, cold-target check green (8.2s dev check of kiln-driver tree in fresh CARGO_TARGET_DIR)",
       "unit": "bool",
       "source": "STATUS.md current-state + Batch FZ row; cold-target spot check 2026-12-13"
+    },
+    {
+      "name": "node_builtins_path_util_events",
+      "value": "require('path'|'util'|'events') resolve to builtin shims in D0: posix path subset (join/dirname/basename/extname/isAbsolute/normalize/resolve/parse/format + sep/delimiter), util.inherits via proto-link, EventEmitter (on/once/emit/removeListener/removeAllListeners/listenerCount/listeners) via listener table; object destructuring declarations convert",
+      "unit": "bool",
+      "source": "CLI probes path1/util1/ev1 vs Node (all outputs identical)"
     }
   ],
   "perf": {
