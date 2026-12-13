@@ -206,6 +206,10 @@ pub enum ByteInst {
     /// with same-named caller locals/globals (reads; writes to
     /// seeded copies do not write back — documented subset).
     Eval,
+    /// Push the builtin `Object` constructor singleton (Batch
+    /// FP, instanceof RHS only): a sentinel-func Fn whose
+    /// prototype is the shared Object.prototype anchor.
+    BuiltinObject,
     /// `Function(params..., body)` / `new Function(...)` (Batch
     /// FO): runtime-compiles a function from string parts.
     FunctionCtor {
@@ -542,8 +546,19 @@ impl Lower {
                 }
             }
             Expr::BinOp(op, a, b) => {
+                // Batch FP: `x instanceof Object` with no user
+                // Object binding uses the builtin singleton.
+                let object_rhs = *op == kiln_syntax::BinOpKind::Instanceof
+                    && matches!(&**b, Expr::Ident(n) if n == "Object")
+                    && self.global_slot("Object").is_none()
+                    && !self.locals.iter().any(|x| x == "Object")
+                    && !self.fn_index.contains_key("Object");
                 self.expr(a);
-                self.expr(b);
+                if object_rhs {
+                    self.emit(ByteInst::BuiltinObject);
+                } else {
+                    self.expr(b);
+                }
                 self.emit(ByteInst::BinOp(*op));
             }
             Expr::UnaryNeg(x) => {
@@ -2348,6 +2363,9 @@ pub struct DynVm<'m> {
     /// divergence: zero-capture factory-produced closures share
     /// identity across outer calls.
     closure_cache0: std::collections::HashMap<u32, Value>,
+    /// Shared Object.prototype anchor (Batch FP): every
+    /// constructor prototype created via ensure_proto chains here.
+    object_proto: Option<Value>,
 }
 
 fn truthy(v: &Value) -> bool {
@@ -2714,6 +2732,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Div => Value::Num(as_num(&x)? / as_num(&y)?),
         B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
         B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
+        B::Instanceof => return Err("instanceof is handled by the VM (proto links)".into()),
         B::BitOr => {
             Value::Num((kiln_interp::to_int32_js(&x) | kiln_interp::to_int32_js(&y)) as f64)
         }
@@ -2866,6 +2885,7 @@ impl<'m> DynVm<'m> {
             extra_fns: Vec::new(),
             proto_links: std::collections::HashMap::new(),
             closure_cache0: std::collections::HashMap::new(),
+            object_proto: None,
         }
     }
 
@@ -3265,6 +3285,34 @@ impl<'m> DynVm<'m> {
         }
         let v = self.empty_obj();
         *cl.proto.borrow_mut() = Some(v.clone());
+        // Chain to the shared Object.prototype anchor (Batch FP).
+        if self.object_proto.is_none() {
+            let q = self.empty_obj();
+            self.object_proto = Some(q);
+        }
+        let anchor = self.object_proto.clone().unwrap();
+        if let Some(key) = Self::obj_key(&v) {
+            self.proto_links.insert(key, anchor);
+        }
+        v
+    }
+
+    /// The builtin Object constructor singleton (func sentinel
+    /// u32::MAX; calling it is an explicit Err downstream).
+    fn builtin_object(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&u32::MAX) {
+            return v.clone();
+        }
+        let cl = Rc::new(kiln_interp::ClosureVal {
+            func: u32::MAX,
+            captures: Rc::new(RefCell::new(Vec::new())),
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+        });
+        let v = Value::Fn(cl.clone());
+        // Route through ensure_proto so its .prototype is the anchor.
+        let _ = self.ensure_proto(&cl);
+        self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
 
@@ -3310,6 +3358,43 @@ impl<'m> DynVm<'m> {
             }
             _ => Value::Void,
         }
+    }
+
+    /// `lhs instanceof rhs` (Batch FP): rhs must be a function;
+    /// walks lhs's prototype-link chain for rhs's prototype
+    /// object. Non-object lhs reads false (JS semantics).
+    fn instance_of(&mut self, lhs: &Value, rhs: &Value) -> Result<bool, DynFlow> {
+        let Value::Fn(cl) = rhs else {
+            return Err("TypeError: RHS of instanceof is not callable".into());
+        };
+        if cl.func == u32::MAX {
+            // Builtin Object: any object is an instance.
+            return Ok(matches!(
+                lhs,
+                Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+            ));
+        }
+        let target = self.ensure_proto(cl);
+        if !matches!(
+            target,
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_)
+        ) {
+            return Err("TypeError: rhs.prototype is not an object".into());
+        }
+        let mut cur = lhs.clone();
+        for _ in 0..16 {
+            let Some(key) = Self::obj_key(&cur) else {
+                return Ok(false);
+            };
+            let Some(next) = self.proto_links.get(&key).cloned() else {
+                return Ok(false);
+            };
+            if dyn_eq(&next, &target) {
+                return Ok(true);
+            }
+            cur = next;
+        }
+        Ok(false)
     }
 
     /// Runtime-compile a named function from source text (eval /
@@ -3663,7 +3748,12 @@ impl<'m> DynVm<'m> {
                 ByteInst::BinOp(op) => {
                     let y = stack.pop().ok_or("D0 stack underflow")?;
                     let x = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(binop(op, x, y)?);
+                    if op == kiln_syntax::BinOpKind::Instanceof {
+                        let r = self.instance_of(&x, &y)?;
+                        stack.push(Value::Bool(r));
+                    } else {
+                        stack.push(binop(op, x, y)?);
+                    }
                 }
                 ByteInst::Neg => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -3778,6 +3868,10 @@ impl<'m> DynVm<'m> {
                 ByteInst::Throw => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     unwind(&mut handlers, &mut stack, &mut pc, v)?;
+                }
+                ByteInst::BuiltinObject => {
+                    let v = self.builtin_object();
+                    stack.push(v);
                 }
                 ByteInst::Eval => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -4580,6 +4674,15 @@ mod tests {
         let m = lower_dyn(&out2.module).unwrap();
         let mut vm = DynVm::new(&m);
         assert!(vm.call("main", &[]).is_err());
+    }
+
+    #[test]
+    fn d0_instanceof_rhs_must_be_callable() {
+        let out = kiln_syntax::parse_source("console.log(5 instanceof 6);\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("RHS of instanceof is not callable"), "{e}");
     }
 
     #[test]

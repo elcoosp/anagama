@@ -641,6 +641,12 @@ impl<'a> FnLower<'a> {
     ) -> Result<u32, String> {
         let ta = self.infer(env, a);
         let tb = self.infer(env, b);
+        if op == BinOpKind::Instanceof {
+            return Err(
+                "instanceof unsupported in sealed tier (prototype machinery is D0-only, Batch FP)"
+                    .into(),
+            );
+        }
         let cmp = match op {
             BinOpKind::Eq => Some(CmpOp::Eq),
             BinOpKind::Ne => Some(CmpOp::Ne),

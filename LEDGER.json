@@ -3200,6 +3200,24 @@
       "value": "with statement is an explicit converter Err (strict/module parity: Node .mjs also rejects with SyntaxError)",
       "unit": "bool",
       "source": "test:with_statement_is_explicit_error (kiln-syntax)"
+    },
+    {
+      "name": "corpus_skeleton_pinned",
+      "value": "Pristine corpus skeleton: 3 upstream-intact vendored libs (is-number 7.0.0, is-odd 3.0.1, clsx 2.1.1) with registry integrity pins; harness Node-sanity-runs probes and pins kiln outcomes (all currently explicit Errs with published loss reasons: no module system, converter gaps)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus); examples/corpus/manifest.json"
+    },
+    {
+      "name": "live_patch_latency_median_us",
+      "value": 72,
+      "unit": "microseconds",
+      "source": "test:patch_latency_measured (kiln-dev) median of 21 one-fn edits: edit->patched (compile+slot swap), <=100ms target met with >1000x headroom on tiny fns"
+    },
+    {
+      "name": "d0_instanceof_runs",
+      "value": "instanceof executes in D0 via proto-link chain walk incl. builtin Object singleton anchoring; RHS non-callable is TypeError Err; sealed tier and D1 reject explicitly",
+      "unit": "bool",
+      "source": "test:d0_instanceof_rhs_must_be_callable (kiln-lower-dyn); D0_CASES d0-instanceof (kiln-driver test262); test:instanceof_converts (kiln-syntax)"
     }
   ],
   "perf": {

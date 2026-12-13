@@ -66,6 +66,41 @@ mod tests {
     }
 
     #[test]
+    fn patch_latency_measured() {
+        // Batch FP wedge (b) measurement: edit -> patched latency
+        // of DevSession::patch (compile new generation + slot
+        // swap) over repeated one-function edits. Asserts the
+        // <=100ms target with orders of magnitude of headroom on
+        // this host class (tiny functions compile in tens of
+        // microseconds); prints the median for the record.
+        let v1 = "export function fa(n: number): number { return n + 1; }\nexport function fb(n: number): number { return n * 2; }\n";
+        let mut s = DevSession::new(&lir_of(v1)).unwrap();
+        let mut samples = Vec::new();
+        for i in 0..21 {
+            let v2 = format!(
+                "export function fa(n: number): number {{ return n + 1; }}\nexport function fb(n: number): number {{ return n * {} + {i}; }}\n",
+                i + 2
+            );
+            let lir = lir_of(&v2);
+            let t0 = std::time::Instant::now();
+            s.patch(&lir, &["fb"]).unwrap();
+            samples.push(t0.elapsed().as_micros() as u64);
+            assert_eq!(
+                s.call("fb", &[Scalar::F64(10.0)]).unwrap(),
+                Scalar::F64(10.0 * (i as f64 + 2.0) + i as f64),
+                "patched output at edit {i}"
+            );
+        }
+        samples.sort_unstable();
+        let median = samples[samples.len() / 2];
+        eprintln!("live-patch median latency: {median}us (samples={samples:?})");
+        assert!(
+            median < 100_000,
+            "edit->patched median {median}us exceeds 100ms target"
+        );
+    }
+
+    #[test]
     fn patch_matches_fresh_compile() {
         let v1 = "export function fa(n: number): number { return n + 1; }\nexport function fb(n: number): number { return n * 2; }\n";
         let v2 = "export function fa(n: number): number { return n + 1; }\nexport function fb(n: number): number { return n * 3; }\n";

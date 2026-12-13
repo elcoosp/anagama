@@ -76,6 +76,7 @@ pub enum BinOpKind {
     Gt,
     Ge,
     Pow,
+    Instanceof,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1289,6 +1290,7 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
         BinaryOperator::GreaterThan => BinOpKind::Gt,
         BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
         BinaryOperator::Exponential => BinOpKind::Pow,
+        BinaryOperator::Instanceof => BinOpKind::Instanceof,
         _ => return None,
     })
 }
@@ -1373,7 +1375,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 Some(o) => o,
                 None => {
                     ctx.err(format!(
-                        "unsupported binary operator {:?} (instanceof/in are not in the subset)",
+                        "unsupported binary operator {:?} (in is not in the subset)",
                         b.operator
                     ));
                     return None;
@@ -1775,7 +1777,7 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
                 Some(o) => o,
                 None => {
                     ctx.err(format!(
-                        "unsupported binary operator {:?} (instanceof/in are not in the subset)",
+                        "unsupported binary operator {:?} (in is not in the subset)",
                         b.operator
                     ));
                     return None;
@@ -1994,14 +1996,15 @@ mod tests {
     }
 
     #[test]
-    fn instanceof_unsupported() {
-        // No prototype machinery (Batch CC NO-GO): instanceof is an
-        // explicit unsupported-expression parse error.
+    fn instanceof_converts() {
+        // Batch FP: instanceof converts at the syntax layer; the
+        // sealed tier rejects it explicitly and D0 executes it
+        // (pinned in kiln-lower-dyn / test262 D0_CASES).
         let out = parse_source(
-            "export function f(): number { const o = {}; return o instanceof Object ? 1 : 0; }\n",
+            "export function f(): boolean { const o = {}; return o instanceof Object; }\n",
         );
         assert!(
-            out.errors.iter().any(|e| e.contains("unsupported")),
+            !out.errors.iter().any(|e| e.contains("unsupported")),
             "{:?}",
             out.errors
         );

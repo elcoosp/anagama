@@ -32,6 +32,7 @@ fn op_str(op: BinOpKind) -> &'static str {
         BinOpKind::Le => "<=",
         BinOpKind::Gt => ">",
         BinOpKind::Ge => ">=",
+        BinOpKind::Instanceof => "instanceof",
     }
 }
 
