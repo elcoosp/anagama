@@ -1093,6 +1093,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(typeof (5 && true));\nconsole.log(typeof (0 && true));\nconsole.log(typeof (\"\" && 1));\n",
     ),
     (
+        "d0-nested-store",
+        "const m = [[1, 2], [3, 4]];\nm[1][0] = 9;\nconsole.log(m[1][0]);\nconsole.log(m[0][1]);\n",
+    ),
+    (
+        "d0-obj-param-mutate",
+        "function bump(o) { o.x = o.x + 1; }\nconst o = {x: 41};\nbump(o);\nconsole.log(o.x);\n",
+    ),
+    (
         "d0-union-local-void",
         "function f() { let x = undefined; x = 5; return x; }\nconsole.log(f());\n",
     ),

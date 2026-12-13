@@ -3026,6 +3026,18 @@
       "value": "Warm gate timings (FA): fmt 0.5s, clippy 0.7s, lib 1.5s (cached), diff+262 21.6s, cg-patch wasm-e2e 3.2s, release 1.3s; claims 495",
       "unit": "bool",
       "source": "measurement 2026-12-13 (warm incremental caches)"
+    },
+    {
+      "name": "json_stringify_op_checklist",
+      "value": "docs/d1-json-stringify-checklist.md: 11-step implementation checklist for a value-returning JSON_STRINGIFY LIR op (all backends + shared serializer + D1 arm + tests)",
+      "unit": "bool",
+      "source": "docs/d1-json-stringify-checklist.md (Batch FB)"
+    },
+    {
+      "name": "d0_nested_store_oracles",
+      "value": "D0_CASES gains nested-store and obj-param-mutation oracle cases (Node differential): D0 skeleton now 115 cases",
+      "unit": "bool",
+      "source": "test:d0_subset_vs_node (test262)"
     }
   ],
   "perf": {
