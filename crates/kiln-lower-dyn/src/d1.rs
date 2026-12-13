@@ -7694,16 +7694,18 @@ mod tests {
     fn d1_array_set_family() {
         use kiln_cg::Backend as _;
         // Checked stores (Batch EC): in-range STORE_ARR visible to
-        // later checked gets; OOB store skips (recorded B3-class
-        // divergence — D0 Errs there); postfix/prefix member
-        // inc-dec exercise Dup2 + ArraySetKeep/ArraySetDup.
+        // later checked gets; OOB store skips in D1 (recorded
+        // B3-class divergence — D0 auto-extends there, Batch GL);
+        // postfix/prefix member inc-dec exercise Dup2 +
+        // ArraySetKeep/ArraySetDup.
         let src = "function f() { const a = [10, 20]; a[1] = 99; console.log(a[1]); a[9] = 5; console.log(a[9]); console.log(a[0]); const b = a[0]++; console.log(b); console.log(a[0]); const c = ++a[1]; console.log(c); console.log(a[1]); }\n";
         let out = kiln_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
-        let r = d0.call("f", &[]);
-        assert!(r.is_err(), "D0 OOB store must Err");
-        assert_eq!(d0.output, vec!["99"]);
+        // Batch GL: D0 index-set auto-extends (JS semantics);
+        // D1 keeps its recorded OOB-store-skip divergence.
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["99", "5", "10", "10", "11", "100", "100"]);
         let src = "function f() { const a = [10, 20]; a[1] = 99; console.log(a[1]); const b = a[0]++; console.log(b); console.log(a[0]); const c = ++a[1]; console.log(c); console.log(a[1]); }\n";
         let out = kiln_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();

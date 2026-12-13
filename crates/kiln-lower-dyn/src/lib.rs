@@ -619,13 +619,19 @@ impl Lower {
                     // CJS `exports` alias for module.exports
                     // (Batch GB; user decls renamed in converter).
                     self.emit(ByteInst::LoadExports);
+                } else if n == "Infinity" {
+                    self.emit(ByteInst::ConstNum(f64::INFINITY));
+                } else if n == "NaN" {
+                    self.emit(ByteInst::ConstNum(f64::NAN));
+                } else if n == "undefined" {
+                    // Global undefined binding (user decls were
+                    // renamed to undefined__user in the converter;
+                    // plain `undefined` also arises from no-init
+                    // declarator desugars, Batch GL).
+                    self.emit(ByteInst::ConstVoid);
                 } else if self.locals.iter().any(|x| x == n) {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
-                } else if n == "undefined" {
-                    // JS global `undefined` binding: reads as undefined
-                    // (ConstVoid) unless shadowed by a declared local.
-                    self.emit(ByteInst::ConstVoid);
                 } else if let Some(idx) = self.fn_index.get(n).copied() {
                     // Top-level function referenced as a value:
                     // memoized singleton (identity + prototype).
@@ -4237,6 +4243,24 @@ impl<'m> DynVm<'m> {
         }
     }
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        // Batch GL: string-index assignment on functions sets
+        // props (copyProps idiom in safe-buffer).
+        if let Value::Fn(cl) = arr {
+            if let Value::Str(name) = idx {
+                let name = name.clone();
+                if name == "prototype" {
+                    *cl.proto.borrow_mut() = Some(val);
+                } else {
+                    let mut props = cl.props.borrow_mut();
+                    match props.iter_mut().find(|(n, _)| n == &name) {
+                        Some(slot) => slot.1 = val,
+                        None => props.push((name, val)),
+                    }
+                }
+                return Ok(());
+            }
+            return Err("D0 index-set on function with non-string key".into());
+        }
         // Batch GB: string-index assignment on objects is a
         // field set (mime-types map building).
         if let Value::Obj { .. } = arr {
@@ -4263,8 +4287,13 @@ impl<'m> DynVm<'m> {
         }
         let i = as_num(idx)? as usize;
         let mut b = a.borrow_mut();
-        if i >= b.elems.len() {
+        // Batch GL: JS arrays auto-extend on index assignment
+        // (lookup-table building idiom); huge indices Err.
+        if i > 1_000_000 {
             return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
+        }
+        if i >= b.elems.len() {
+            b.elems.resize(i + 1, Value::Void);
         }
         b.elems[i] = val;
         Ok(())
@@ -5074,6 +5103,8 @@ impl<'m> DynVm<'m> {
         let v = Self::sentinel_fn(0xFFFF_FFAF);
         for (name, code) in [
             ("alloc", 0xFFFF_FF98u32),
+            ("allocUnsafe", 0xFFFF_FF98),
+            ("allocUnsafeSlow", 0xFFFF_FF98),
             ("from", 0xFFFF_FF99),
             ("concat", 0xFFFF_FF9A),
             ("byteLength", 0xFFFF_FF9B),
@@ -5669,9 +5700,13 @@ impl<'m> DynVm<'m> {
             ("pow", 0xFFFF_FF26),
             ("sqrt", 0xFFFF_FF27),
             ("sign", 0xFFFF_FF28),
+            ("log", 0xFFFF_FF29),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
+        let _ = self.dyn_field_set(&m, "LN2", Value::Num(std::f64::consts::LN_2));
+        let _ = self.dyn_field_set(&m, "PI", Value::Num(std::f64::consts::PI));
+        let _ = self.dyn_field_set(&m, "E", Value::Num(std::f64::consts::E));
         self.closure_cache0.insert(0xFFFF_FF10, m.clone());
         m
     }
@@ -5708,6 +5743,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF25 => Value::Num(argv.iter().map(to_number_js).fold(f64::INFINITY, f64::min)),
             0xFFFF_FF26 => Value::Num(n0.powf(argv.get(1).map(to_number_js).unwrap_or(0.0))),
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
+            0xFFFF_FF29 => Value::Num(n0.ln()),
             0xFFFF_FF28 => Value::Num(if n0 > 0.0 {
                 1.0
             } else if n0 < 0.0 {
@@ -7392,6 +7428,26 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    // Batch GL: string-index read on functions
+                    // (copyProps idiom: `from[key]` on a ctor Fn).
+                    if let Value::Fn(cl) = &arr {
+                        let Value::Str(name) = &idx else {
+                            return Err("D0 function index with non-string key".into());
+                        };
+                        let v = if name == "prototype" {
+                            self.ensure_proto(cl)
+                        } else {
+                            cl.props
+                                .borrow()
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n == name)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or(Value::Void)
+                        };
+                        stack.push(v);
+                        continue;
+                    }
                     let Value::Arr(a) = &arr else {
                         return Err("D0 index on non-array".into());
                     };
@@ -7462,6 +7518,8 @@ impl<'m> DynVm<'m> {
                         Value::Str(s) => s.chars().count() as f64,
                         Value::Obj { shape, .. } => self.shape_names(shape.get()).len() as f64,
                         Value::ObjRt { shape, .. } => self.shape_names(shape.get()).len() as f64,
+                        // Batch GL: for-in over functions enumerates own props.
+                        Value::Fn(cl) => cl.props.borrow().len() as f64,
                         _ => return Err("D0 for-in length on non-collection".into()),
                     };
                     stack.push(Value::Num(n));
@@ -7476,6 +7534,13 @@ impl<'m> DynVm<'m> {
                             let names = self.shape_names(shape.get());
                             match names.get(idx as usize) {
                                 Some(n) => n.clone(),
+                                None => return Err("D0 for-in key index out of range".into()),
+                            }
+                        }
+                        Value::Fn(cl) => {
+                            let props = cl.props.borrow();
+                            match props.get(idx as usize) {
+                                Some((n, _)) => n.clone(),
                                 None => return Err("D0 for-in key index out of range".into()),
                             }
                         }
@@ -7861,7 +7926,7 @@ impl<'m> DynVm<'m> {
                             )
                             .into());
                         }
-                        if name == "toString" {
+                        if name == "toString" && matches!(obj, Value::Str(_)) {
                             stack.push(Self::sentinel_fn(0xFFFF_FFC5));
                             continue;
                         }

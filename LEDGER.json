@@ -3393,6 +3393,18 @@
       "value": "Close-out at Batch GK: 559 claims (0 dupes), 25 crates kiln-*, 123 D0 + 47 typed skeleton cases vs Node, 18/18 pristine corpus libs pinned-run in D0, cold-target check green (9.6s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GK row; cold-target spot check 2026-12-13"
+    },
+    {
+      "name": "corpus_expansion_vi_run",
+      "value": "Corpus expanded to 21 pristine libs; safe-buffer/base64-js/ieee754 run in kiln D0 with Node-identical probe output (21/21 pinned-run)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_globals_and_array_extend",
+      "value": "Infinity/NaN/undefined global constants in D0 (user decls renamed away in converter); string-index on functions (props), for-in over functions, array index-set auto-extends (JS semantics; D1 OOB-skip divergence retained and pinned)",
+      "unit": "bool",
+      "source": "test:d1_array_set_family (kiln-lower-dyn, updated pin); CLI ieee754 probe vs Node"
     }
   ],
   "perf": {

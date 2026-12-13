@@ -349,6 +349,13 @@ impl Ctx {
     fn pop_scope(&mut self) {
         self.scopes.pop();
     }
+    /// Is `name` declared in any live scope? (Batch GL:
+    /// distinguishes declared TDZ bindings from undeclared
+    /// references for the typeof guard desugar.)
+    fn is_declared(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.iter().any(|(o, _)| o == name))
+    }
+
     fn resolve(&self, name: &str) -> String {
         for scope in self.scopes.iter().rev() {
             if let Some((_, unique)) = scope.iter().find(|(o, _)| o == name) {
@@ -378,7 +385,10 @@ impl Ctx {
         // Batch FR: user-declared `module`/`Number`/`Math`
         // always rename away, reserving the plain names for the
         // CJS pseudo-global and builtin globals in dyn lowering.
-        let forced = name == "module"
+        let forced = name == "undefined"
+            || name == "Infinity"
+            || name == "NaN"
+            || name == "module"
             || name == "Number"
             || name == "Math"
             || name == "Array"
@@ -1804,7 +1814,47 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::UnaryExpression(u) => match u.operator {
             UnaryOperator::Delete => Some(Expr::Delete(Box::new(convert_expr(ctx, &u.argument)?))),
-            UnaryOperator::Typeof => Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?))),
+            UnaryOperator::Typeof => {
+                // Batch GL: `typeof undeclared` is "undefined"
+                // without throwing (feature-detect idiom in
+                // universal libs). Declared-but-TDZ bindings go
+                // through the normal load and Err. Known gap:
+                // a later-declared function referenced only via
+                // typeof in an earlier function reads "undefined".
+                if let Expression::Identifier(id) = &u.argument {
+                    let raw = id.name.as_str();
+                    let builtins = [
+                        "Number",
+                        "Math",
+                        "Array",
+                        "isFinite",
+                        "isNaN",
+                        "parseFloat",
+                        "parseInt",
+                        "encodeURIComponent",
+                        "decodeURIComponent",
+                        "encodeURI",
+                        "decodeURI",
+                        "String",
+                        "Object",
+                        "Error",
+                        "TypeError",
+                        "RangeError",
+                        "SyntaxError",
+                        "ReferenceError",
+                        "URIError",
+                        "process",
+                        "Buffer",
+                        "module",
+                        "exports",
+                        "require",
+                    ];
+                    if !ctx.is_declared(raw) && !builtins.contains(&raw) {
+                        return Some(Expr::Str("undefined".to_string()));
+                    }
+                }
+                Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
             UnaryOperator::UnaryNegation => {
                 Some(Expr::UnaryNeg(Box::new(convert_expr(ctx, &u.argument)?)))
             }
