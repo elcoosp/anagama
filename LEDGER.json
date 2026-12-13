@@ -3441,6 +3441,12 @@
       "value": "Microtask + nextTick queues drain from DynVm::call (fuel-capped); Promise subset (ctor/resolve/reject/then/catch/finally/all/race, executor throw rejects, thenable adoption for own promises) with Node-identical ordering on probes; queueMicrotask + process.nextTick",
       "unit": "bool",
       "source": "D0_CASES d0-promise-ordering/d0-promise-all-race (kiln-driver test262); CLI prom1/prom2/prom3 probes vs Node"
+    },
+    {
+      "name": "stream_subset_d0",
+      "value": "Stream subset on the scheduler: Readable.from/Writable/PassThrough/Transform/Duplex ctors, pipe with queued pump delivery, write/end/read, data/end events via listener table; zlib/fx.ReadStream shims; destroy flips to pinned-run (24/24 corpus libs run)",
+      "unit": "bool",
+      "source": "CLI stream2/stream3 probes vs Node; corpus destroy run"
     }
   ],
   "perf": {

@@ -417,11 +417,9 @@
       "expected_node_output": [
         "function"
       ],
-      "expected_kiln": "err",
-      "expected_err_substrings": [
-        "Cannot find module 'stream'"
-      ],
-      "losses": "stream builtin unsupported until scheduler lands (docs/stream-scheduling.md); fs.ReadStream/zlib also absent."
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch GR (stream/zlib shims loaded; destroy() call paths beyond load untested by probe)."
     }
   ]
 }

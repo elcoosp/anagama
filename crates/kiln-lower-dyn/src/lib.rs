@@ -2662,6 +2662,8 @@ pub struct DynVm<'m> {
     next_promise_id: usize,
     /// Promise.all accumulators: derived key -> (remaining, results).
     promise_all: std::collections::HashMap<usize, (usize, Vec<Value>)>,
+    /// Stream states by instance key (Batch GR).
+    stream_states: std::collections::HashMap<usize, StreamState>,
     /// crypto Hash states (Batch GJ): instance key -> (algo, buffered bytes).
     hash_states: std::collections::HashMap<usize, (String, Vec<u8>)>,
     /// Requiring-module directory stack (Batch GE): relative
@@ -3906,6 +3908,19 @@ enum Job {
         value: Value,
         fulfilled: bool,
     },
+    StreamPump {
+        key: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct StreamState {
+    obj: Value,
+    chunks: std::collections::VecDeque<Value>,
+    flowing: bool,
+    ended: bool,
+    ended_emitted: bool,
+    dest: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -4009,6 +4024,7 @@ impl<'m> DynVm<'m> {
             emitter_listeners: std::collections::HashMap::new(),
             dir_stack: Vec::new(),
             hash_states: std::collections::HashMap::new(),
+            stream_states: std::collections::HashMap::new(),
             microtasks: std::collections::VecDeque::new(),
             next_ticks: std::collections::VecDeque::new(),
             promises: std::collections::HashMap::new(),
@@ -4635,6 +4651,80 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FFE6 => {
+                // Readable.from(iterable subset: arrays)
+                let elems: Vec<Value> = match argv.first() {
+                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                    _ => return Err("TypeError: Readable.from expects an array (subset)".into()),
+                };
+                let inst = self.new_stream(0xFFFF_FFE0);
+                if let Some(k) = Self::obj_key(&inst)
+                    && let Some(st) = self.stream_states.get_mut(&k)
+                {
+                    st.chunks = elems.into_iter().collect();
+                    // Finite array source: ended once drained.
+                    st.ended = true;
+                }
+                return Ok(inst);
+            }
+            0xFFFF_FFE7 => {
+                // Readable.prototype.read([size]) subset: next chunk or null.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(k) = Self::obj_key(&recv) else {
+                    return Err("TypeError: read on non-stream".into());
+                };
+                let chunk = self
+                    .stream_states
+                    .get_mut(&k)
+                    .and_then(|st| st.chunks.pop_front());
+                return Ok(chunk.unwrap_or(Value::Null));
+            }
+            0xFFFF_FFE8 => {
+                // pipe(dest): flowing + pump jobs. argv = [recv, dest].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let dest = argv.get(1).cloned().unwrap_or(Value::Void);
+                let Some(k) = Self::obj_key(&recv) else {
+                    return Err("TypeError: pipe on non-stream".into());
+                };
+                if let Some(st) = self.stream_states.get_mut(&k) {
+                    st.dest = Some(dest.clone());
+                    st.flowing = true;
+                }
+                self.microtasks.push_back(Job::StreamPump { key: k });
+                return Ok(dest);
+            }
+            0xFFFF_FFE9 => {
+                // write(chunk) on Writable/PassThrough/Transform.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(k) = Self::obj_key(&recv) else {
+                    return Err("TypeError: write on non-stream".into());
+                };
+                if let Some(arg) = argv.get(1).cloned() {
+                    if let Some(st) = self.stream_states.get_mut(&k) {
+                        st.chunks.push_back(arg);
+                    }
+                    self.microtasks.push_back(Job::StreamPump { key: k });
+                }
+                return Ok(Value::Bool(true));
+            }
+            0xFFFF_FFEA => {
+                // end([chunk]): flush + end semantics subset.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(k) = Self::obj_key(&recv) else {
+                    return Err("TypeError: end on non-stream".into());
+                };
+                if let Some(arg) = argv.get(1).cloned()
+                    && !matches!(arg, Value::Void)
+                    && let Some(st) = self.stream_states.get_mut(&k)
+                {
+                    st.chunks.push_back(arg);
+                }
+                if let Some(st) = self.stream_states.get_mut(&k) {
+                    st.ended = true;
+                }
+                self.microtasks.push_back(Job::StreamPump { key: k });
+                return Ok(recv);
+            }
             0xFFFF_FFC8 => {
                 return Err(
                     "TypeError: Promise constructor cannot be invoked without 'new'".into(),
@@ -5641,10 +5731,19 @@ impl<'m> DynVm<'m> {
                 let ty = ty_of(1);
                 let cb = argv.get(2).cloned().unwrap_or(Value::Void);
                 let once = code == 0xFFFF_FF63;
-                self.emitter_listeners
-                    .entry(key)
-                    .or_default()
-                    .push((ty, cb.clone(), cb, once));
+                let is_stream = self.stream_states.contains_key(&key);
+                self.emitter_listeners.entry(key).or_default().push((
+                    ty.clone(),
+                    cb.clone(),
+                    cb,
+                    once,
+                ));
+                if is_stream && ty == "data" {
+                    if let Some(st) = self.stream_states.get_mut(&key) {
+                        st.flowing = true;
+                    }
+                    self.microtasks.push_back(Job::StreamPump { key });
+                }
                 Ok(recv)
             }
             0xFFFF_FF64 => {
@@ -5773,6 +5872,175 @@ impl<'m> DynVm<'m> {
         obj
     }
 
+    /// Field read helper (own + proto chain) for stream wiring.
+    fn field_get_value(&self, obj: &Value, name: &str) -> Value {
+        match obj {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                match names.iter().position(|n| n == name) {
+                    Some(i) => fields.borrow().get(i).cloned().unwrap_or(Value::Void),
+                    None => self.proto_lookup(obj, name, 0),
+                }
+            }
+            Value::Fn(cl) => {
+                if name == "prototype" {
+                    cl.proto.borrow().clone().unwrap_or(Value::Void)
+                } else {
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Void)
+                }
+            }
+            Value::Arr(a) => a.borrow().prop(name).unwrap_or(Value::Void),
+            _ => Value::Void,
+        }
+    }
+
+    /// Fire local listeners for `ty` (stream pump helper).
+    fn emit_local(&mut self, obj: &Value, ty: &str, args: &[Value]) -> Result<bool, DynFlow> {
+        let Some(key) = Self::obj_key(obj) else {
+            return Ok(false);
+        };
+        let entries = self
+            .emitter_listeners
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let matching: Vec<Value> = entries
+            .iter()
+            .filter(|(t, _, _, _)| t == ty)
+            .map(|(_, _, cb, _)| cb.clone())
+            .collect();
+        if matching.is_empty() {
+            return Ok(false);
+        }
+        if entries.iter().any(|(t, _, _, once)| t == ty && *once)
+            && let Some(list) = self.emitter_listeners.get_mut(&key)
+        {
+            list.retain(|(t, _, _, once)| !(t == ty && *once));
+        }
+        for cb in &matching {
+            self.call_fn_value(cb, args)?;
+        }
+        Ok(true)
+    }
+
+    /// Stream prototype for a ctor code (memoized per code).
+    fn stream_proto(&mut self, code: u32) -> Value {
+        if let Some(v) = self.closure_cache0.get(&(code ^ 0x1111_1111)) {
+            return v.clone();
+        }
+        let ctor = Self::sentinel_fn(code);
+        self.closure_cache0.insert(code, ctor.clone());
+        let cl = match &ctor {
+            Value::Fn(cl) => cl.clone(),
+            _ => unreachable!(),
+        };
+        let proto = self.ensure_proto(&cl);
+        for (name, mcode) in [
+            ("read", 0xFFFF_FFE7u32),
+            ("pipe", 0xFFFF_FFE8),
+            ("write", 0xFFFF_FFE9),
+            ("end", 0xFFFF_FFEA),
+            ("on", 0xFFFF_FF62),
+            ("addListener", 0xFFFF_FF62),
+            ("once", 0xFFFF_FF63),
+            ("emit", 0xFFFF_FF64),
+            ("removeListener", 0xFFFF_FF65),
+            ("off", 0xFFFF_FF65),
+            ("removeAllListeners", 0xFFFF_FF66),
+            ("listenerCount", 0xFFFF_FF67),
+            ("listeners", 0xFFFF_FF68),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
+        }
+        self.closure_cache0
+            .insert(code ^ 0x1111_1111, proto.clone());
+        proto
+    }
+
+    /// Fresh stream instance for a ctor code (Batch GR).
+    fn new_stream(&mut self, code: u32) -> Value {
+        let proto = self.stream_proto(code);
+        let inst = self.empty_obj();
+        if let Some(k) = Self::obj_key(&inst) {
+            self.proto_links.insert(k, proto);
+            self.stream_states.insert(
+                k,
+                StreamState {
+                    obj: inst.clone(),
+                    chunks: std::collections::VecDeque::new(),
+                    flowing: false,
+                    ended: false,
+                    ended_emitted: false,
+                    dest: None,
+                },
+            );
+        }
+        inst
+    }
+
+    /// `stream` module (Batch GR): ctor sentinels + Readable.from.
+    fn builtin_stream(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF1A) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("Readable", 0xFFFF_FFE0u32),
+            ("Writable", 0xFFFF_FFE1),
+            ("Transform", 0xFFFF_FFE2),
+            ("PassThrough", 0xFFFF_FFE3),
+            ("Duplex", 0xFFFF_FFE5),
+        ] {
+            let ctor = Self::sentinel_fn(code);
+            self.closure_cache0.insert(code, ctor.clone());
+            let _ = self.dyn_field_set(&m, name, ctor);
+        }
+        let readable = self.closure_cache0.get(&0xFFFF_FFE0).unwrap().clone();
+        let _ = self.dyn_field_set(&readable, "from", Self::sentinel_fn(0xFFFF_FFE6));
+        let _ = self.dyn_field_set(&m, "Stream", readable);
+        self.closure_cache0.insert(0xFFFF_FF1A, m.clone());
+        m
+    }
+
+    /// `zlib` module stub (Batch GR): gzip-family ctors are
+    /// PassThrough placeholders (no compression — documented).
+    fn builtin_zlib(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF1B) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for name in [
+            "Gzip",
+            "Inflate",
+            "Deflate",
+            "Unzip",
+            "Gunzip",
+            "InflateRaw",
+            "DeflateRaw",
+        ] {
+            let ctor = Self::sentinel_fn(0xFFFF_FFE2);
+            self.closure_cache0.insert(0xFFFF_FFE2, ctor.clone());
+            let _ = self.dyn_field_set(&m, name, ctor);
+        }
+        for name in [
+            "createGzip",
+            "createInflate",
+            "createDeflate",
+            "createUnzip",
+            "createGunzip",
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(0xFFFF_FFE2));
+        }
+        self.closure_cache0.insert(0xFFFF_FF1B, m.clone());
+        m
+    }
+
     /// Node `crypto` builtin subset (Batch GJ): createHash only.
     fn builtin_crypto(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF18) {
@@ -5808,6 +6076,7 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "Stats", stats);
         let _ = self.dyn_field_set(&m, "readFileSync", Self::sentinel_fn(0xFFFF_FFC1));
         let _ = self.dyn_field_set(&m, "existsSync", Self::sentinel_fn(0xFFFF_FFC2));
+        let _ = self.dyn_field_set(&m, "ReadStream", Self::sentinel_fn(0xFFFF_FFE7));
         self.closure_cache0.insert(0xFFFF_FF19, m.clone());
         m
     }
@@ -6676,6 +6945,64 @@ impl<'m> DynVm<'m> {
                     Err(e) => Err(e),
                 }
             }
+            Job::StreamPump { key } => {
+                // One chunk per job (Batch GR subset): emit data
+                // locally, forward to dest.write, requeue.
+                let (chunk, dest, flowing, ended, obj) = {
+                    let Some(st) = self.stream_states.get_mut(&key) else {
+                        return Ok(());
+                    };
+                    if !st.flowing {
+                        return Ok(());
+                    }
+                    let chunk = st.chunks.pop_front();
+                    (chunk, st.dest.clone(), st.flowing, st.ended, st.obj.clone())
+                };
+                let _ = flowing;
+                match chunk {
+                    Some(c) => {
+                        // local 'data' listeners
+                        self.emit_local(&obj, "data", std::slice::from_ref(&c))?;
+                        if let Some(d) = dest {
+                            let w = self.field_get_value(&d, "write");
+                            if let Value::Fn(wcl) = &w {
+                                self.dispatch_sentinel(wcl, &[d.clone(), c.clone()])?;
+                            }
+                        }
+                        let more = self
+                            .stream_states
+                            .get(&key)
+                            .map(|st| !st.chunks.is_empty() || st.ended)
+                            .unwrap_or(false);
+                        if more {
+                            self.microtasks.push_back(Job::StreamPump { key });
+                        }
+                    }
+                    None => {
+                        if ended {
+                            let already = self
+                                .stream_states
+                                .get_mut(&key)
+                                .map(|st| {
+                                    let was = st.ended_emitted;
+                                    st.ended_emitted = true;
+                                    was
+                                })
+                                .unwrap_or(true);
+                            if !already {
+                                self.emit_local(&obj, "end", &[])?;
+                                if let Some(d) = dest {
+                                    let e = self.field_get_value(&d, "end");
+                                    if let Value::Fn(ecl) = &e {
+                                        self.dispatch_sentinel(ecl, std::slice::from_ref(&d))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             Job::AllStep {
                 derived_key,
                 index,
@@ -6738,6 +7065,8 @@ impl<'m> DynVm<'m> {
             "buffer" => return Ok(self.builtin_buffer_module()),
             "crypto" => return Ok(self.builtin_crypto()),
             "fs" => return Ok(self.builtin_fs()),
+            "stream" => return Ok(self.builtin_stream()),
+            "zlib" => return Ok(self.builtin_zlib()),
             _ => {}
         }
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -7745,6 +8074,20 @@ impl<'m> DynVm<'m> {
                         stack.push(pobj);
                         continue;
                     }
+                    if matches!(
+                        cl.func,
+                        0xFFFF_FFE0 | 0xFFFF_FFE1 | 0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5
+                    ) {
+                        let inst = self.new_stream(cl.func);
+                        stack.push(inst);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FFE7 {
+                        // new fs.ReadStream(): readable placeholder.
+                        let inst = self.new_stream(0xFFFF_FFE0);
+                        stack.push(inst);
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF61 {
                         let inst = self.new_emitter();
                         stack.push(inst);
@@ -7827,6 +8170,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
