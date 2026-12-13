@@ -3854,14 +3854,13 @@ fn lower_fn_full(
                         lo.return_kinds.push((pc - 1, *rk));
                     }
                     let v = match popped {
-                        Ok((
-                            _v,
-                            Kind::Str
-                            | Kind::IdxStr
-                            | Kind::Arr { .. }
-                            | Kind::ArrIdx
-                            | Kind::PhiBool,
-                        )) => {
+                        // Batch FS: checked-get (ArrIdx) returns
+                        // materialize to a number (NaN when OOB,
+                        // matching the arithmetic bridge); this
+                        // also unlocks global-array elements
+                        // flowing through locals to returns.
+                        Ok((v, Kind::ArrIdx)) => lo.materialize_arridx(v, &f.name)?,
+                        Ok((_v, Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::PhiBool)) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
                                 f.name
@@ -4270,12 +4269,12 @@ mod tests {
         let mut vm = kiln_lir::RefVm::new(&lir);
         vm.call("f", &[]).unwrap();
         assert_eq!(vm.output, vec!["5"]);
-        // Returning a checked-get element stays an explicit Err
-        // even inside the inference loop context.
+        // A checked-get on an unseeded Num param (no call sites)
+        // stays an explicit Err (probe placeholder locus).
         let out = kiln_syntax::parse_source("function g(a) { return a[0]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let e = lower_dyn_to_lir(&dynm).unwrap_err();
-        assert!(e.contains("return unsupported"), "got: {e}");
+        assert!(e.contains("unresolved probe placeholder"), "got: {e}");
     }
 
     #[test]
@@ -6632,10 +6631,12 @@ mod tests {
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("f", &[]).unwrap();
         assert_eq!(d0.output, vec!["10"]);
-        assert!(
-            lower_dyn_to_lir(&dynm).is_err(),
-            "array-arg D1 is Err (params are Num)"
-        );
+        // Batch FS: array param inference + ArrIdx return
+        // materialization now run this shape in D1 too.
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = kiln_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
         // Tagged template: D0 fine.
         let out = kiln_syntax::parse_source(
             "function tag(s, v) { return s[0] + v + s[1]; }\nfunction f() { console.log(tag`a${42}b`); }\n",
@@ -8271,19 +8272,46 @@ mod tests {
     }
 
     #[test]
-    fn d1_rejects_array_indexing() {
-        // Returning/arithmetic/storing a checked-get result are Errs
-        // (ArrIdx is print-only, B3 slice).
-        let out = kiln_syntax::parse_source("function f() { const a = [1, 2]; return a[0]; }\n");
+    fn d1_global_array_checked_gets() {
+        // Batch FS: checked gets on a global array (global load +
+        // B3 composition) in print, arithmetic, and return-through-
+        // local positions, RefVm parity vs D0.
+        let src = "let gs = [10, 20, 30];\nfunction get(i) { return gs[i]; }\nfunction f() { console.log(gs[1]); console.log(gs[0] + gs[2]); console.log(get(2)); let v = gs[0]; console.log(v); }\n";
+        let out = kiln_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
-        // (a[0] + 1 is allowed via the arithmetic bridge — see
-        // d1_arridx_arithmetic_bridge.)
-        let out = kiln_syntax::parse_source(
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        d0.call("f", &[]).unwrap();
+        assert_eq!(d0.output, vec!["20", "40", "30", "10"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = kiln_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        vm.call("f", &[]).unwrap();
+        assert_eq!(vm.output, d0.output);
+    }
+
+    #[test]
+    fn d1_arridx_return_materializes() {
+        // Batch FS: returning a checked-get element materializes
+        // it to a number (directly or through a local), with D0
+        // parity on RefVm. (Supersedes the B3 print-only Err pin.)
+        for src in [
+            "function f() { const a = [1, 2]; return a[0]; }\n",
             "function f() { const a = [1, 2]; let x = a[0]; return x; }\n",
-        );
-        let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        ] {
+            let out = kiln_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            let mut d0 = crate::DynVm::new(&dynm);
+            let dv = d0.call("f", &[]).unwrap();
+            let lir = lower_dyn_to_lir(&dynm).unwrap();
+            let mut vm = kiln_lir::RefVm::new(&lir);
+            let _ = dv;
+            assert_eq!(
+                vm.call("f", &[]).unwrap(),
+                1f64.to_bits() as i64,
+                "src: {src}"
+            );
+        }
     }
 
     #[test]

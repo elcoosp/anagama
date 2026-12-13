@@ -3236,6 +3236,12 @@
       "value": "Number/Math builtin globals in D0: Number() ToNumber, isFinite/isInteger/isSafeInteger (no coercion), Math abs/floor/ceil/round/max/min/pow/sqrt/sign sentinel dispatch; user declarations renamed away in converter",
       "unit": "bool",
       "source": "test:d0_require_module_loading (kiln-lower-dyn, Number.isInteger/Math.abs asserts); CLI numtest probe vs Node"
+    },
+    {
+      "name": "d1_global_array_checked_gets",
+      "value": "Checked gets on global arrays compose in D1 (print/arithmetic/return-through-local/param positions) with D0 parity on RefVm; ArrIdx returns materialize to numbers (NaN OOB)",
+      "unit": "bool",
+      "source": "test:d1_global_array_checked_gets (kiln-lower-dyn); CLI d1 probes g1-g4 vs Node"
     }
   ],
   "perf": {
