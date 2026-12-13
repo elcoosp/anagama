@@ -3148,10 +3148,10 @@
       "source": "test:d1_cross_frame_string_and_nested_rethrow (kiln-lower-dyn)"
     },
     {
-      "name": "d1_mixed_throw_kinds_err",
-      "value": "Module throwing multiple kinds (Num+Obj): cross-frame dispatch has no unanimous exc kind, so lowering Errs explicitly (probe residue) instead of printing reinterpreted bits (silent garbage found by probe, fixed in FK)",
+      "name": "d1_mixed_throw_kinds_per_handler_runs",
+      "value": "Mixed thrown kinds (Num+Obj) in one module: per-callee effective exc kinds (direct throws propagated through the static call graph to a fixpoint) seed each dispatch load, so monomorphic catches run with D0 parity; module-wide unanimous kind remains only as fallback. Supersedes the Batch FK module-wide Err pin.",
       "unit": "bool",
-      "source": "test:d1_mixed_throw_kinds_err (kiln-lower-dyn)"
+      "source": "test:d1_mixed_throw_kinds_per_handler (kiln-lower-dyn)"
     },
     {
       "name": "try_finally_explicit_err",

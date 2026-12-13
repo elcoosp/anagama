@@ -238,8 +238,13 @@ struct FnLower {
     /// Catch block -> handler stack restored on entry (Batch FH:
     /// throws inside a catch body propagate to the outer handler).
     catch_handlers: std::collections::HashMap<usize, Vec<(usize, usize)>>,
-    /// Module-wide unanimous thrown kind (Batch FJ): seeds dispatch
-    /// loads at call sites. None = mixed/unknown (F64 fallback).
+    /// Per-callee unanimous effective thrown kinds (Batch FQ):
+    /// seeds dispatch loads at each static Call site from the
+    /// callee's own effective throw set. None/missing = mixed or
+    /// unknown for that callee (module fallback applies).
+    exc_kinds: std::collections::HashMap<u32, Option<Kind>>,
+    /// Module-wide unanimous thrown kind (Batch FJ fallback for
+    /// catch-entry dummies and unseeded callees).
     exc_kind: Option<Kind>,
     /// Thrown kinds recorded at Throw sites (inference input).
     throw_kinds: Vec<Kind>,
@@ -661,6 +666,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut merged: ObjKindMap = HashMap::new();
     let mut all_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
     let mut all_throw_kinds: Vec<Kind> = Vec::new();
+    let mut fn_throw_kinds: std::collections::HashMap<u32, Vec<Kind>> =
+        std::collections::HashMap::new();
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
@@ -676,6 +683,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 callee_param_kinds: &std::collections::HashMap::new(),
                 globals_id,
                 global_kinds: Vec::new(),
+                exc_kinds: std::collections::HashMap::new(),
                 exc_kind: None,
             },
         )?;
@@ -700,6 +708,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             ret_assign.insert(fi as u32, k);
         }
         all_throw_kinds.extend(thr_kinds.iter().copied());
+        fn_throw_kinds.insert(fi as u32, thr_kinds.clone());
         if probe_used {
             probe_used_fns.push(f.name.clone());
         }
@@ -736,6 +745,62 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             Some(k) if all_throw_kinds.iter().all(|x| *x == k) => Some(k),
             _ => None,
         }
+    };
+    // Per-callee effective thrown kinds (Batch FQ): direct throws
+    // plus kinds propagated through static callees (fixpoint over
+    // the Call/CallSpread graph). Unanimous-singleton sets seed
+    // that call site's dispatch load; mixed sets fall back.
+    let fn_exc_kinds: std::collections::HashMap<u32, Option<Kind>> = {
+        let mut eff: std::collections::HashMap<u32, Vec<Kind>> = m
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, _)| (i as u32, Vec::new()))
+            .collect();
+        for i in 0..m.functions.len() {
+            if let Some(ks) = fn_throw_kinds.get(&(i as u32)) {
+                eff.insert(i as u32, ks.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (i, f) in m.functions.iter().enumerate() {
+                let callees: Vec<u32> = f
+                    .code
+                    .iter()
+                    .filter_map(|inst| match inst {
+                        ByteInst::Call { func, .. } | ByteInst::CallSpread { func, .. } => {
+                            Some(*func)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let cur = eff.get(&(i as u32)).cloned().unwrap_or_default();
+                let mut next = cur.clone();
+                for c in callees {
+                    if let Some(ks) = eff.get(&c) {
+                        for k in ks {
+                            if !next.contains(k) {
+                                next.push(*k);
+                            }
+                        }
+                    }
+                }
+                if next.len() != cur.len() {
+                    eff.insert(i as u32, next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        eff.iter()
+            .map(|(i, ks)| {
+                let u = if ks.len() == 1 { Some(ks[0]) } else { None };
+                (*i, u)
+            })
+            .collect()
     };
     let mut functions: Vec<LirFunction>;
     let mut rounds = 0;
@@ -800,7 +865,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         if !any_obj_param
             && ret_assign.is_empty()
             && merged_global_kinds.is_empty()
-            && module_exc_kind.is_none()
+            && all_throw_kinds.is_empty()
         {
             if let Some(name) = probe_used_fns.first() {
                 return Err(format!(
@@ -838,6 +903,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     callee_param_kinds: &callee_params,
                     globals_id,
                     global_kinds: global_seed.clone(),
+                    exc_kinds: fn_exc_kinds.clone(),
                     exc_kind: module_exc_kind,
                 },
             )?;
@@ -861,6 +927,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     callee_param_kinds: &callee_params,
                     globals_id,
                     global_kinds: global_seed.clone(),
+                    exc_kinds: fn_exc_kinds.clone(),
                     exc_kind: module_exc_kind,
                 },
             )?;
@@ -969,6 +1036,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             callee_param_kinds: &std::collections::HashMap::new(),
             globals_id: 0,
             global_kinds: Vec::new(),
+            exc_kinds: std::collections::HashMap::new(),
             exc_kind: None,
         },
     )?;
@@ -984,7 +1052,9 @@ struct LowerSeeds<'a> {
     call_ret_kinds: &'a std::collections::HashMap<u32, Kind>,
     own_ret_kind: Kind,
     callee_param_kinds: &'a std::collections::HashMap<u32, Vec<Kind>>,
-    /// Module-wide unanimous thrown kind (Batch FJ), if any.
+    /// Per-callee unanimous effective thrown kinds (Batch FQ).
+    exc_kinds: std::collections::HashMap<u32, Option<Kind>>,
+    /// Module-wide unanimous thrown kind (Batch FJ fallback).
     exc_kind: Option<Kind>,
     /// Module instance id for packed global indices (Batch FI).
     globals_id: u32,
@@ -1051,6 +1121,7 @@ fn lower_fn_full(
         callee_param_kinds: seeds.callee_param_kinds.clone(),
         handlers: Vec::new(),
         catch_handlers: std::collections::HashMap::new(),
+        exc_kinds: seeds.exc_kinds,
         exc_kind: seeds.exc_kind,
         throw_kinds: Vec::new(),
         phi_slots: HashMap::new(),
@@ -2174,7 +2245,13 @@ fn lower_fn_full(
                         };
                         lo.cur_block = disp_b;
                         if let Some((catch_block, height)) = lo.handlers.last().copied() {
-                            let ek = lo.exc_kind.unwrap_or(Kind::Num);
+                            let ek = lo
+                                .exc_kinds
+                                .get(func)
+                                .copied()
+                                .flatten()
+                                .or(lo.exc_kind)
+                                .unwrap_or(Kind::Num);
                             let ty = match ek {
                                 Kind::Num | Kind::Bool => LTy::F64,
                                 _ => LTy::Ptr,
@@ -7380,15 +7457,24 @@ mod tests {
     }
 
     #[test]
-    fn d1_mixed_throw_kinds_err() {
-        // Mixed thrown kinds (Num + Obj) in one module: no unanimous
-        // exc kind, so inferred dispatch would misload — explicit
-        // Err instead of garbage prints (Batch FK).
-        let out = kiln_syntax::parse_source(
+    fn d1_mixed_throw_kinds_per_handler() {
+        // Mixed thrown kinds (Num + Obj) in one module (Batch FQ):
+        // per-callee effective exc kinds seed each dispatch load,
+        // so monomorphic catches run with D0 parity. (Batch FK
+        // pinned the module-wide Err; superseded here.)
+        for src in [
             "function b1() { throw 9; }\nfunction b2() { throw {code: 7}; }\nfunction f() { try { b2(); } catch (e) { console.log(e); } }\n",
-        );
-        let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+            "function b1() { throw 9; }\nfunction b2() { throw {code: 7}; }\nfunction f() { try { b1(); } catch (e1) { console.log(e1); } try { b2(); } catch (e2) { console.log(e2.code); } }\n",
+        ] {
+            let out = kiln_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            let mut d0 = crate::DynVm::new(&dynm);
+            d0.call("f", &[]).unwrap();
+            let lir = lower_dyn_to_lir(&dynm).unwrap();
+            let mut vm2 = kiln_lir::RefVm::new(&lir);
+            vm2.call("f", &[]).unwrap();
+            assert_eq!(vm2.output, d0.output, "src: {src}");
+        }
     }
 
     #[test]
