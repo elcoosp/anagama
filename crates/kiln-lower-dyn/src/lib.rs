@@ -628,6 +628,7 @@ impl Lower {
                     || n == "WeakSet"
                     || n == "Function"
                     || n == "Date"
+                    || n == "Reflect"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -661,6 +662,7 @@ impl Lower {
                             "WeakSet" => 28,
                             "Function" => 29,
                             "Date" => 30,
+                            "Reflect" => 31,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -4786,6 +4788,56 @@ impl<'m> DynVm<'m> {
             }
             pat = out;
         }
+        // Batch HK: JS character classes treat `[` as a literal
+        // and a leading `]` as a literal; the regex crate opens a
+        // nested set on `[` and rejects the empty class. Escape
+        // unescaped `[` inside classes and a leading `]`.
+        {
+            let chars: Vec<char> = pat.chars().collect();
+            let mut fixed = String::new();
+            let mut in_class = false;
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\\' {
+                    fixed.push(c);
+                    if i + 1 < chars.len() {
+                        fixed.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if !in_class && c == '[' {
+                    in_class = true;
+                    fixed.push(c);
+                    i += 1;
+                    // Optional negation, then a leading `]` is a
+                    // literal member in JS.
+                    if i < chars.len() && chars[i] == '^' {
+                        fixed.push('^');
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == ']' {
+                        fixed.push_str("\\]");
+                        i += 1;
+                    }
+                    continue;
+                }
+                if in_class && c == '[' {
+                    fixed.push_str("\\[");
+                    i += 1;
+                    continue;
+                }
+                if in_class && c == ']' {
+                    in_class = false;
+                }
+                fixed.push(c);
+                i += 1;
+            }
+            pat = fixed;
+        }
         regex::Regex::new(&pat).map_err(|e| format!("SyntaxError: invalid regex: {e}"))
     }
 
@@ -4962,6 +5014,133 @@ impl<'m> DynVm<'m> {
                 };
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
+            }
+            0xFFFF_FF04 => {
+                // Reflect.ownKeys(target) (Batch HK subset):
+                // Obj shape names; Fn length/name + own props;
+                // Arr indices + length; Str indices + length.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let elems: Vec<Value> = match &target {
+                    Value::Obj { shape, .. } => self
+                        .shape_names(shape.get())
+                        .iter()
+                        .map(|n| Value::Str(n.clone()))
+                        .collect(),
+                    Value::Fn(cl) => {
+                        let mut out: Vec<Value> = vec![
+                            Value::Str("length".to_string()),
+                            Value::Str("name".to_string()),
+                            Value::Str("prototype".to_string()),
+                        ];
+                        for (n, _) in cl.props.borrow().iter() {
+                            if !out.iter().any(|v| matches!(v, Value::Str(s) if s == n)) {
+                                out.push(Value::Str(n.clone()));
+                            }
+                        }
+                        out
+                    }
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        let mut out: Vec<Value> = (0..b.elems.len())
+                            .map(|i| Value::Str(i.to_string()))
+                            .collect();
+                        out.push(Value::Str("length".to_string()));
+                        out
+                    }
+                    Value::Str(s) => {
+                        let mut out: Vec<Value> = (0..s.chars().count())
+                            .map(|i| Value::Str(i.to_string()))
+                            .collect();
+                        out.push(Value::Str("length".to_string()));
+                        out
+                    }
+                    _ => Vec::new(),
+                };
+                return Ok(Self::arr_value(elems));
+            }
+            0xFFFF_FF05 => {
+                // Reflect.getOwnPropertyDescriptor(t, k):
+                // data descriptor (enumerable for stored fields;
+                // length/name on fns are non-enumerable).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let Value::Str(k) = &key else {
+                    return Err("TypeError: property key must be a string".into());
+                };
+                let desc = self.empty_obj();
+                let found = match &target {
+                    Value::Fn(cl) => {
+                        if k == "prototype" {
+                            let clc = cl.clone();
+                            let v = self.ensure_proto(&clc);
+                            let _ = self.dyn_field_set(&desc, "value", v);
+                            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
+                            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(false));
+                            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(false));
+                            true
+                        } else if k == "length" || k == "name" {
+                            let v = if k == "name" {
+                                let n = self
+                                    .tmpl_by_idx(cl.func)
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_default();
+                                Value::Str(n)
+                            } else {
+                                let n = self
+                                    .tmpl_by_idx(cl.func)
+                                    .map(|t| t.params.len().saturating_sub(t.this_offset))
+                                    .unwrap_or(0);
+                                Value::Num(n as f64)
+                            };
+                            let _ = self.dyn_field_set(&desc, "value", v);
+                            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(false));
+                            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(false));
+                            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
+                            true
+                        } else if let Some((_, v)) =
+                            cl.props.borrow().iter().rev().find(|(n, _)| n == k)
+                        {
+                            let v = v.clone();
+                            let _ = self.dyn_field_set(&desc, "value", v);
+                            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
+                            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
+                            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Value::Obj { shape, fields } => {
+                        let names = self.shape_names(shape.get());
+                        match names.iter().position(|n| n == k) {
+                            Some(i) => {
+                                let v = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                                let _ = self.dyn_field_set(&desc, "value", v);
+                                let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
+                                let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
+                                let _ =
+                                    self.dyn_field_set(&desc, "configurable", Value::Bool(true));
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                };
+                return Ok(if found { desc } else { Value::Void });
+            }
+            0xFFFF_FF06 => {
+                // Reflect.defineProperty(t, k, desc) subset:
+                // data descriptors (desc.value) only; returns Bool.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let Value::Str(k) = &key else {
+                    return Err("TypeError: property key must be a string".into());
+                };
+                let desc = argv.get(2).cloned().unwrap_or(Value::Void);
+                let val = self.field_get_value(&desc, "value");
+                self.dyn_field_set(&target, k, val)?;
+                return Ok(Value::Bool(true));
             }
             0xFFFF_FF4F => {
                 return Err("TypeError: Date constructor not supported in subset".into());
@@ -7498,6 +7677,25 @@ impl<'m> DynVm<'m> {
         Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(elems))))
     }
 
+    /// Reflect namespace sentinel (memoized, Batch HK):
+    /// ownKeys/getOwnPropertyDescriptor/defineProperty statics
+    /// for the mimic-fn copy idiom.
+    fn builtin_reflect(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF07) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF07);
+        for (name, code) in [
+            ("ownKeys", 0xFFFF_FF04u32),
+            ("getOwnPropertyDescriptor", 0xFFFF_FF05),
+            ("defineProperty", 0xFFFF_FF06),
+        ] {
+            let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FF07, v.clone());
+        v
+    }
+
     /// Function constructor sentinel (memoized, Batch HF):
     /// value-position `Function` (Function.prototype.call access);
     /// direct calls still lower by name to FunctionCtor.
@@ -8927,6 +9125,7 @@ impl<'m> DynVm<'m> {
                         28 => Self::sentinel_fn(0xFFFF_FFFE),
                         29 => self.function_ctor(),
                         30 => Self::sentinel_fn(0xFFFF_FF4F),
+                        31 => self.builtin_reflect(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -10400,6 +10599,7 @@ impl<'m> DynVm<'m> {
                                 | "create"
                                 | "defineProperty"
                                 | "getOwnPropertyNames"
+                                | "getOwnPropertyDescriptor"
                                 | "getPrototypeOf"
                                 | "setPrototypeOf"
                         ) {
@@ -10410,6 +10610,7 @@ impl<'m> DynVm<'m> {
                                 "assign" => 0xFFFF_FF83,
                                 "defineProperty" => 0xFFFF_FF85,
                                 "getOwnPropertyNames" => 0xFFFF_FF88,
+                                "getOwnPropertyDescriptor" => 0xFFFF_FF05,
                                 "getPrototypeOf" => 0xFFFF_FF89,
                                 "setPrototypeOf" => 0xFFFF_FF8A,
                                 _ => 0xFFFF_FF84,

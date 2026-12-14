@@ -555,9 +555,9 @@
       ],
       "expected_kiln": "err",
       "expected_err_substrings": [
-        "backreferences are not supported"
+        "look-around"
       ],
-      "losses": "Regex backreferences/lookahead unsupported by regex crate (compile-time SyntaxError, explicit)."
+      "losses": "Regex lookahead/backreferences unsupported by regex crate (compile-time SyntaxError, explicit)."
     },
     {
       "name": "es6-error",
@@ -757,6 +757,40 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "escape-string-regexp",
+      "version": "5.0.0",
+      "integrity_sha512": "sha512-/veY75JbMK4j1yjvuUxuVsiS/hr/4iHs9FTT6cgTexxdE0Ly/glccBAkloH/DofkjRbZU3bnoj38mOmhkZ0lHw==",
+      "entry": "vendor/escape-string-regexp/index.js",
+      "entry_bytes": 469,
+      "entry_sha256": "af2065ad2f2d2b91946c2121e21618daa3f4b18787af9226f8c953ca54cca2f5",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(escapeStringRegexp(\"a.b*c\"));\nconsole.log(escapeStringRegexp(\"hello-world\"));\n",
+      "expected_node_output": [
+        "a\\.b\\*c",
+        "hello\\x2dworld"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry (export default); probe unwraps .default. Needs JS character-class translation (Batch HK)."
+    },
+    {
+      "name": "mimic-fn",
+      "version": "2.1.0",
+      "integrity_sha512": "sha512-OqbOk5oEQeAZ8WXWydlu9HJjz9WVdEIvamMCcXmuqUYjTknH/sqsWvhQ3vgwKFRR1HpjvNBKQ37nbJgYzGqGcg==",
+      "entry": "vendor/mimic-fn/index.js",
+      "entry_bytes": 300,
+      "entry_sha256": "9ca2b409cdf1718ce957292dc479c83516e4ea369f4b2cb3510066d4e50074e2",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction orig() { return 42; }\nfunction copy() { return 0; }\nconsole.log(module.exports(copy, orig) === copy);\nconsole.log(copy());\n",
+      "expected_node_output": [
+        "true",
+        "0"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Reflect subset (Batch HK): ownKeys/getOwnPropertyDescriptor/defineProperty data descriptors only; accessor descriptors materialize as value+undefined."
     }
   ]
 }

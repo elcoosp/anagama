@@ -3597,6 +3597,24 @@
       "value": "Await inside try bodies (and catch bodies) of async functions desugars to try_chain.then(undefined, (err) => catch_chain) with the catch param bound from the rejection temp; return in awaited try/catch branches remains an explicit Err; nested await chains (if/block/try/loop bodies) predeclare their top-level VarDecl names in the enclosing segment/frame so later segment arrows share live cells",
       "unit": "bool",
       "source": "CLI awtry1-awtry4/aw6 probes vs Node byte-identical; D0_CASE d0-async-try (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xiv",
+      "value": "Corpus expanded to 45 pristine libs; escape-string-regexp/mimic-fn run in kiln D0 with Node-identical probe output (43/45 pinned-run; lodash.pickby + lodash.uniq pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_js_charclass_translation",
+      "value": "compile_js_regex escapes unescaped [ inside character classes and a leading ] (JS literal semantics vs regex-crate nested sets), so patterns like /[|\\\\{}()[\\]^$+*?.]/ compile",
+      "unit": "bool",
+      "source": "CLI rx2/q3 probes vs Node byte-identical"
+    },
+    {
+      "name": "d0_reflect_subset",
+      "value": "Reflect builtin global (sentinel FF07) with ownKeys (FF04), getOwnPropertyDescriptor (FF05, also Object.getOwnPropertyDescriptor), defineProperty (FF06, data descriptors); function ownKeys include length/name/prototype",
+      "unit": "bool",
+      "source": "CLI q2/q4/q5 probes vs Node byte-identical; corpus mimic-fn entry"
     }
   ],
   "perf": {

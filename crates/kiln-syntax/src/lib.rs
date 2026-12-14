@@ -425,6 +425,7 @@ impl Ctx {
             || name == "WeakSet"
             || name == "Function"
             || name == "Date"
+            || name == "Reflect"
             || name == "queueMicrotask"
             || name == "exports";
         let unique = if forced && !collides_unique {
