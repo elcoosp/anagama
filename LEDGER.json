@@ -4455,6 +4455,18 @@
       "value": "Close-out at Batch MU: 736 claims (0 dupes), 25 crates kiln-*, 137 D0 + 47 typed skeleton cases vs Node, 140 pristine corpus libs (107 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.capitalize + lodash.upperfirst + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind + lodash.partial + lodash.get + lodash.omit + lodash.mapvalues + lodash.curry + lodash.padstart + lodash.cond + lodash.iteratee + lodash.property + lodash.kebabcase + lodash.snakecase + lodash.lowercase + lodash.uppercase + lodash.has pinned Errs), cold-target check green (5.5s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch MU row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_toprimitive_array_semantics",
+      "value": "JS ToPrimitive (default hint) subset in D0 binop/loose_eq/to_number_js: arrays stringify via arr_join_js (null/undefined elems empty, nested recursed), plain objects via [object Object]; Add concatenates when either primitive is a string (3+[3]==='33'), relational compares prim strings lexically when both are strings else numerically, loose object-vs-primitive equality compares via ToPrimitive, to_number_js parses the array string form ([3]*2===6). Custom toString/valueOf still not invoked (recorded subset).",
+      "unit": "bool",
+      "source": "CLI prim1 probe byte-identical to Node; test262 d0-array-prim vs Node; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_rest_spread_flip_ary_unary_rearg_wrap",
+      "value": "Corpus expanded to 147 pristine libs; lodash.rest/lodash.spread run in kiln D0 with Node-identical probe output (109/147 pinned-run); lodash.flip/lodash.ary/lodash.unary/lodash.rearg/lodash.wrap pinned Err on bundled host-constructor lookahead regex",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {

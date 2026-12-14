@@ -1202,6 +1202,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-timers",
         "console.log(typeof setTimeout);\nsetTimeout(() => { console.log(\"t50\"); }, 50);\nsetTimeout(() => { console.log(\"t0\"); }, 0);\nPromise.resolve().then(() => console.log(\"micro\"));\nconsole.log(\"sync\");\nconst id = setTimeout(() => { console.log(\"never\"); }, 10);\nclearTimeout(id);\nlet n = 0;\nconst iv = setInterval(() => { n = n + 1; console.log(\"iv\" + n); if (n >= 3) { clearInterval(iv); } }, 100);\nsetTimeout((x) => { console.log(\"arg\" + x); }, 20, 7);\n",
     ),
+    (
+        "d0-array-prim",
+        "console.log(1 + 2 + [3]);\nconsole.log([1, 2] + [3]);\nconsole.log([] + []);\nconsole.log([3] * 2);\nconsole.log([10] - 1);\nconsole.log([10] < [2]);\nconsole.log([3] == 3);\nconsole.log([1, 2] == \"1,2\");\nconsole.log([null] + \"x\");\nconsole.log(1 + {});\nconsole.log(typeof (1 + {}));\n",
+    ),
 ];
 
 #[test]

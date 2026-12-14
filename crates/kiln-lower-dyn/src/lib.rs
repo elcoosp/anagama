@@ -3696,6 +3696,48 @@ fn decode_uri_js(s: &str, component: bool) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "URIError: URI malformed".to_string())
 }
 
+/// JS Array.prototype.toString subset (Batch MV): elems
+/// joined with ",", null/undefined rendered empty, nested
+/// arrays recursed. Object elems use the display form
+/// (custom toString ignored — recorded subset).
+fn arr_join_js(a: &Rc<std::cell::RefCell<kiln_interp::ArrVal>>) -> String {
+    a.borrow()
+        .elems
+        .iter()
+        .map(|e| match e {
+            Value::Null | Value::Void | Value::Tdz => String::new(),
+            Value::Arr(inner) => arr_join_js(inner),
+            Value::Cell(c) => match &*c.borrow() {
+                Value::Arr(inner) => arr_join_js(inner),
+                other => other.to_display(),
+            },
+            other => other.to_display(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// JS ToPrimitive (default hint) subset (Batch MV): arrays
+/// and plain objects become their string forms; everything
+/// else passes through. Custom toString/valueOf methods are
+/// not invoked here (recorded subset, as before).
+fn prim_value(v: &Value) -> Value {
+    match v {
+        Value::Cell(c) => prim_value(&c.borrow().clone()),
+        Value::Arr(a) => Value::Str(arr_join_js(a)),
+        Value::Obj { .. } | Value::ObjRt { .. } => Value::Str("[object Object]".to_string()),
+        Value::Fn(_) => Value::Str(v.to_display()),
+        other => other.clone(),
+    }
+}
+
+fn prim_display(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        other => other.to_display(),
+    }
+}
+
 fn to_number_js(v: &Value) -> f64 {
     match v {
         Value::Num(n) => *n,
@@ -3727,6 +3769,7 @@ fn to_number_js(v: &Value) -> f64 {
             }
             t.parse::<f64>().unwrap_or(f64::NAN)
         }
+        Value::Arr(a) => to_number_js(&Value::Str(arr_join_js(a))),
         _ => f64::NAN,
     }
 }
@@ -4463,6 +4506,19 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
     if is_undef(a) || is_undef(b) {
         return is_undef(a) && is_undef(b);
     }
+    // Batch MV: object-vs-primitive compares via ToPrimitive
+    // (`[3] == 3`, `[1,2] == "1,2"`); object-vs-object stays
+    // reference equality below.
+    let a_obj = matches!(a, Value::Arr(_) | Value::Obj { .. } | Value::ObjRt { .. });
+    let b_obj = matches!(b, Value::Arr(_) | Value::Obj { .. } | Value::ObjRt { .. });
+    if a_obj != b_obj {
+        let pa = prim_value(a);
+        let pb = prim_value(b);
+        return match (&pa, &pb) {
+            (Value::Str(s), Value::Str(t)) => s == t,
+            _ => to_number_js(&pa) == to_number_js(&pb),
+        };
+    }
     match (a, b) {
         (Value::Str(_), Value::Num(_))
         | (Value::Num(_), Value::Str(_))
@@ -4481,10 +4537,13 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
     let cmp = |r: bool| Value::Bool(r);
     Ok(match op {
         B::Add => {
-            if let (Value::Str(s), t) = (&x, &y) {
-                Value::Str(format!("{s}{}", t.to_display()))
-            } else if let (s, Value::Str(t)) = (&x, &y) {
-                Value::Str(format!("{}{}", s.to_display(), t))
+            // Batch MV: JS ToPrimitive first — if either
+            // primitive is a string, concatenate; arrays and
+            // plain objects stringify (`3 + [3]` is "33").
+            let px = prim_value(&x);
+            let py = prim_value(&y);
+            if matches!(px, Value::Str(_)) || matches!(py, Value::Str(_)) {
+                Value::Str(format!("{}{}", prim_display(&px), prim_display(&py)))
             } else {
                 // Batch LP: JS ToNumber coercion (undefined -> NaN,
                 // numeric strings parse, bool/null convert).
@@ -4552,7 +4611,11 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
             cmp(if op == B::Eq { eq } else { !eq })
         }
         B::Lt | B::Le | B::Gt | B::Ge => {
-            let r = match (&x, &y) {
+            // Batch MV: ToPrimitive both sides; string-vs-
+            // string compares lexically, else numerically.
+            let px = prim_value(&x);
+            let py = prim_value(&y);
+            let r = match (&px, &py) {
                 (Value::Str(a), Value::Str(b)) => match op {
                     B::Lt => a < b,
                     B::Le => a <= b,
@@ -4560,7 +4623,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
                     _ => a >= b,
                 },
                 _ => {
-                    let (m, n) = (to_number_js(&x), to_number_js(&y));
+                    let (m, n) = (to_number_js(&px), to_number_js(&py));
                     match op {
                         B::Lt => m < n,
                         B::Le => m <= n,
