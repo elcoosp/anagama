@@ -2876,6 +2876,17 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "clearTimeout",
                         "setInterval",
                         "clearInterval",
+                        "Promise",
+                        "Map",
+                        "Set",
+                        "WeakMap",
+                        "WeakSet",
+                        "Function",
+                        "Date",
+                        "Reflect",
+                        "Boolean",
+                        "RegExp",
+                        "queueMicrotask",
                     ];
                     if !ctx.is_declared(raw) && !builtins.contains(&raw) {
                         return Some(Expr::Str("undefined".to_string()));

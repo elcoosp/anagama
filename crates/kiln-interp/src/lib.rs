@@ -81,16 +81,69 @@ pub enum Value {
     Void,
 }
 
+/// JS Number::toString (radix 10) subset (Batch NF):
+/// shortest round-trip decimal, exponential form for
+/// |n| >= 1e21 or 0 < |n| < 1e-6, "Infinity"/"NaN", -0 -> "0".
+pub fn js_num_to_string(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        };
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    let a = n.abs();
+    if a >= 1e21 || a < 1e-6 {
+        let s = format!("{:e}", n);
+        return match s.find('e') {
+            Some(pos) => {
+                let (m, e) = s.split_at(pos);
+                let exp = &e[1..];
+                if exp.starts_with('-') {
+                    s
+                } else {
+                    format!("{m}e+{exp}")
+                }
+            }
+            None => s,
+        };
+    }
+    if n == n.trunc() && a <= 9_007_199_254_740_991.0 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Canonical array index (Batch NF): integer-valued,
+/// 0 <= n < 2^32-1, for Num values or canonical numeric
+/// strings ("0", "12"; not "01", "-1", "1.5").
+pub fn array_index_of(v: &Value) -> Option<usize> {
+    match v {
+        Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => Some(*n as usize),
+        Value::Str(s) => {
+            if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+                return None;
+            }
+            match s.parse::<u64>() {
+                Ok(n) if n < 4_294_967_295 => Some(n as usize),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 impl Value {
     pub fn to_display(&self) -> String {
         match self {
-            Value::Num(n) => {
-                if *n == n.trunc() && n.abs() < 1e15 {
-                    format!("{}", *n as i64)
-                } else {
-                    format!("{n}")
-                }
-            }
+            Value::Num(n) => js_num_to_string(*n),
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => s.clone(),
             Value::Fn(_) => "function".into(),
@@ -539,26 +592,66 @@ impl<'m> Vm<'m> {
                 set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(fs)))), vals);
             }
             Op::ArrayGet { arr, idx } => {
-                let i = vals[*idx as usize].as_num()? as usize;
+                // Batch NF: canonical indices read elements;
+                // other keys read the named property (never a
+                // saturating `as usize` cast of -1.0).
+                let idxv = vals[*idx as usize].clone();
                 let Value::Arr(a) = &vals[*arr as usize] else {
                     return Err("index on non-array".into());
                 };
-                let v = a.borrow().elems.get(i).cloned().unwrap_or(Value::Void);
+                let v = match array_index_of(&idxv) {
+                    Some(i) => a.borrow().elems.get(i).cloned().unwrap_or(Value::Void),
+                    None => {
+                        if matches!(&idxv, Value::Str(s) if s == "length") {
+                            Value::Num(a.borrow().elems.len() as f64)
+                        } else {
+                            let name = match &idxv {
+                                Value::Str(s) => s.clone(),
+                                Value::Num(n) => js_num_to_string(*n),
+                                other => other.to_display(),
+                            };
+                            a.borrow().prop(&name).unwrap_or(Value::Void)
+                        }
+                    }
+                };
                 set(v, vals);
             }
             Op::ArraySet { arr, idx, val } => {
-                let i = vals[*idx as usize].as_num()? as usize;
+                // Batch NF: canonical indices write elements
+                // (T0 keeps its explicit OOB Err); other keys
+                // write the named property.
+                let idxv = vals[*idx as usize].clone();
                 let Value::Arr(a) = &vals[*arr as usize] else {
                     return Err("index set on non-array".into());
                 };
-                let mut b = a.borrow_mut();
-                if i >= b.elems.len() {
-                    return Err(format!(
-                        "array index {i} out of bounds (len {})",
-                        b.elems.len()
-                    ));
+                match array_index_of(&idxv) {
+                    Some(i) => {
+                        let mut b = a.borrow_mut();
+                        if i >= b.elems.len() {
+                            return Err(format!(
+                                "array index {i} out of bounds (len {})",
+                                b.elems.len()
+                            ));
+                        }
+                        b.elems[i] = vals[*val as usize].clone();
+                    }
+                    None => {
+                        let name = match &idxv {
+                            Value::Str(s) if s == "length" => {
+                                let n = vals[*val as usize].as_num()?;
+                                if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
+                                    return Err("RangeError: Invalid array length".into());
+                                }
+                                a.borrow_mut().elems.resize(n as usize, Value::Void);
+                                return Ok(());
+                            }
+                            Value::Str(s) => s.clone(),
+                            Value::Num(n) => js_num_to_string(*n),
+                            other => other.to_display(),
+                        };
+                        a.borrow_mut().set_prop(&name, vals[*val as usize].clone());
+                    }
                 }
-                b.elems[i] = vals[*val as usize].clone();
             }
             Op::ArrayLen(a) => {
                 let n = match &vals[*a as usize] {

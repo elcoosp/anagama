@@ -1219,6 +1219,11 @@ impl Lower {
                     }
                     if matches!(&**obj, Expr::Ident(n) if n == "Math")
                         && let Some(kind) = kiln_std::IntrinsicKind::from_math_name(m)
+                        // Batch NF: the fixed-arity Intrinsic
+                        // fast path only matches JS arity;
+                        // variadic max/min (and 0-arg calls)
+                        // fall through to the sentinel dispatch.
+                        && (spread_counts.is_some() || args.len() == kind.arity())
                     {
                         match &spread_counts {
                             Some(counts) => {
@@ -1258,6 +1263,7 @@ impl Lower {
                             | "sort"
                             | "forEach"
                             | "filter"
+                            | "with"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -3586,10 +3592,7 @@ fn num_to_string_radix(n: f64, radix: u32) -> String {
         };
     }
     if radix == 10 {
-        if n == n.trunc() && n.abs() < 1e21 {
-            return format!("{}", n as i64);
-        }
-        return format!("{n}");
+        return kiln_interp::js_num_to_string(n);
     }
     if !(2..=36).contains(&radix) {
         return "NaN".to_string();
@@ -3863,6 +3866,25 @@ fn arr_method_value(
                 Some(i) => i as f64,
                 None => -1.0,
             }))
+        }
+        "with" => {
+            // Array.prototype.with (Batch NF): immutable copy
+            // with one element replaced.
+            if args.len() != 2 {
+                return Err("D0 array with bad arity".into());
+            }
+            let len = a.borrow().elems.len() as i64;
+            let raw = to_number_js(&args[0]);
+            let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+            let rel = if idx < 0 { len + idx } else { idx };
+            if rel < 0 || rel >= len {
+                return Err("RangeError: Invalid index".into());
+            }
+            let mut elems = a.borrow().elems.clone();
+            elems[rel as usize] = args[1].clone();
+            Ok(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                elems,
+            )))))
         }
         "at" => {
             // Batch IK: Array.prototype.at (negative from end).
@@ -4310,13 +4332,18 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(parts))))
         }
         "charCodeAt" => {
-            let idx = match args.first() {
-                Some(v) => to_number_js(v) as usize,
-                None => 0,
-            };
-            match s.chars().nth(idx) {
-                Some(c) => Value::Num(c as u32 as f64),
-                None => Value::Num(f64::NAN),
+            // Batch NF: ToIntegerOrInfinity; out of range is
+            // NaN (a saturating cast read char 0 for -1).
+            let raw = args.first().map(to_number_js).unwrap_or(0.0);
+            let i = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+            let len = s.chars().count() as i64;
+            if i < 0 || i >= len {
+                Value::Num(f64::NAN)
+            } else {
+                match s.chars().nth(i as usize) {
+                    Some(c) => Value::Num(c as u32 as f64),
+                    None => Value::Num(f64::NAN),
+                }
             }
         }
         "lastIndexOf" => {
@@ -7343,11 +7370,107 @@ impl<'m> DynVm<'m> {
                 let s: String = argv
                     .iter()
                     .map(|v| {
-                        let n = to_number_js(v) as u32 & 0xFFFF;
-                        char::from_u32(n).unwrap_or('\u{FFFD}')
+                        // Batch NF: ToUint16(ToInteger(x)) wraps
+                        // mod 2^16 (a saturating cast lost -1).
+                        let t = to_number_js(v);
+                        let u = if t.is_nan() { 0.0 } else { t.trunc() };
+                        let n = ((u % 65536.0) + 65536.0) % 65536.0;
+                        char::from_u32(n as u32).unwrap_or('\u{FFFD}')
                     })
                     .collect();
                 return Ok(Value::Str(s));
+            }
+            0xFFFF_FFBA => {
+                // Object.hasOwn(obj, key) (Batch NF).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(target, Value::Null | Value::Void) {
+                    return Err("TypeError: Cannot convert undefined or null to object".into());
+                }
+                let name = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Num(n)) => kiln_interp::js_num_to_string(*n),
+                    Some(Value::Bool(b)) => b.to_string(),
+                    Some(other) => match symbol_key(other) {
+                        Some(k) => k,
+                        None => "undefined".to_string(),
+                    },
+                    None => "undefined".to_string(),
+                };
+                let has = match &target {
+                    Value::Obj { shape, .. } => {
+                        self.shape_names(shape.get()).iter().any(|n| n == &name)
+                    }
+                    Value::Fn(cl) => cl.props.borrow().iter().any(|(n, _)| n == &name),
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        b.prop(&name).is_some()
+                            || name
+                                .parse::<usize>()
+                                .map(|i| i < b.elems.len())
+                                .unwrap_or(false)
+                            || name == "length"
+                    }
+                    Value::Str(s) => {
+                        name == "length"
+                            || name
+                                .parse::<usize>()
+                                .map(|i| i < s.chars().count())
+                                .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                return Ok(Value::Bool(has));
+            }
+            0xFFFF_FFBB => {
+                // Array.from(source[, mapFn]) subset (Batch NF):
+                // arrays, strings, Map/Set holders, array-likes;
+                // thisArg ignored (recorded).
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                let mut elems: Vec<Value> = Vec::new();
+                if let Some(id) = self.coll_key(&src, "__kiln_map_id") {
+                    let entries = self.map_states.get(&id).cloned().unwrap_or_default();
+                    elems = entries
+                        .into_iter()
+                        .map(|(k, v)| Self::arr_value(vec![k, v]))
+                        .collect();
+                } else if let Some(id) = self.coll_key(&src, "__kiln_set_id") {
+                    elems = self.set_states.get(&id).cloned().unwrap_or_default();
+                } else {
+                    match &src {
+                        Value::Arr(a) => elems = a.borrow().elems.clone(),
+                        Value::Str(s) => {
+                            elems = s.chars().map(|c| Value::Str(c.to_string())).collect()
+                        }
+                        Value::Null | Value::Void => {}
+                        _ => {
+                            let len_f = to_number_js(&self.field_get_value(&src, "length"));
+                            let len = if len_f.is_nan() || len_f < 0.0 {
+                                0
+                            } else {
+                                len_f.trunc() as usize
+                            };
+                            if len > 1_000_000 {
+                                return Err(
+                                    "RangeError: Array.from length too large (subset cap)".into()
+                                );
+                            }
+                            for i in 0..len {
+                                elems.push(self.field_get_value(&src, &i.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = argv.get(1)
+                    && matches!(f, Value::Fn(_))
+                {
+                    let f = f.clone();
+                    let mut out = Vec::with_capacity(elems.len());
+                    for (i, e) in elems.into_iter().enumerate() {
+                        out.push(self.call_fn_value(&f, &[e, Value::Num(i as f64)])?);
+                    }
+                    elems = out;
+                }
+                return Ok(Self::arr_value(elems));
             }
             0xFFFF_FF8C => {
                 // hasOwnProperty subset (Batch GV): recv-prefixed.
@@ -9007,6 +9130,8 @@ impl<'m> DynVm<'m> {
             ("log", 0xFFFF_FF29),
             // Batch LT: Math.random (time-seeded splitmix).
             ("random", 0xFFFF_FF5C),
+            // Batch NF: Math.hypot (scaled sum of squares).
+            ("hypot", 0xFFFF_FFBC),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -9041,13 +9166,37 @@ impl<'m> DynVm<'m> {
             } else {
                 (n0 + 0.5).ceil()
             }),
-            0xFFFF_FF24 => Value::Num(
+            // Batch NF: NaN propagates (f64::max/min skip NaN).
+            0xFFFF_FF24 => Value::Num(if argv.iter().any(|v| to_number_js(v).is_nan()) {
+                f64::NAN
+            } else {
                 argv.iter()
                     .map(to_number_js)
-                    .fold(f64::NEG_INFINITY, f64::max),
-            ),
-            0xFFFF_FF25 => Value::Num(argv.iter().map(to_number_js).fold(f64::INFINITY, f64::min)),
+                    .fold(f64::NEG_INFINITY, f64::max)
+            }),
+            0xFFFF_FF25 => Value::Num(if argv.iter().any(|v| to_number_js(v).is_nan()) {
+                f64::NAN
+            } else {
+                argv.iter().map(to_number_js).fold(f64::INFINITY, f64::min)
+            }),
             0xFFFF_FF26 => Value::Num(n0.powf(argv.get(1).map(to_number_js).unwrap_or(0.0))),
+            0xFFFF_FFBC => {
+                // Math.hypot (Batch NF): any infinite -> +inf,
+                // else any NaN -> NaN, else scaled sqrt.
+                let xs: Vec<f64> = argv.iter().map(to_number_js).collect();
+                if xs.iter().any(|x| x.is_infinite()) {
+                    Value::Num(f64::INFINITY)
+                } else if xs.iter().any(|x| x.is_nan()) {
+                    Value::Num(f64::NAN)
+                } else {
+                    let m = xs.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+                    if m == 0.0 {
+                        Value::Num(0.0)
+                    } else {
+                        Value::Num(m * xs.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt())
+                    }
+                }
+            }
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
             0xFFFF_FF29 => Value::Num(n0.ln()),
             0xFFFF_FF28 => Value::Num(if n0 > 0.0 {
@@ -12545,20 +12694,24 @@ impl<'m> DynVm<'m> {
                         let ch = match &idx {
                             Value::Str(k) if k == "length" => Value::Num(s.chars().count() as f64),
                             Value::Str(k) => match k.trim().parse::<f64>() {
-                                Ok(n) if n >= 0.0 => s
+                                // Batch NF: canonical index only
+                                // (trunc check; "1.5"/"-1" read Void).
+                                Ok(n) if n >= 0.0 && n == n.trunc() && n < 4_294_967_295.0 => s
                                     .chars()
                                     .nth(n as usize)
                                     .map(|c| Value::Str(c.to_string()))
                                     .unwrap_or(Value::Void),
                                 _ => Value::Void,
                             },
-                            _ => {
-                                let i = as_num(&idx)? as usize;
+                            Value::Num(n)
+                                if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 =>
+                            {
                                 s.chars()
-                                    .nth(i)
+                                    .nth(*n as usize)
                                     .map(|c| Value::Str(c.to_string()))
                                     .unwrap_or(Value::Void)
                             }
+                            _ => Value::Void,
                         };
                         stack.push(ch);
                         continue;
@@ -12741,7 +12894,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::IntToStr => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = as_num(&v)?;
-                    stack.push(Value::Str((n.trunc() as i64).to_string()));
+                    stack.push(Value::Str(kiln_interp::js_num_to_string(n.trunc())));
                 }
                 ByteInst::ToNumber => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -13603,6 +13756,7 @@ impl<'m> DynVm<'m> {
                                 | "getOwnPropertyDescriptor"
                                 | "getPrototypeOf"
                                 | "setPrototypeOf"
+                                | "hasOwn"
                         ) {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
@@ -13614,6 +13768,7 @@ impl<'m> DynVm<'m> {
                                 "getOwnPropertyDescriptor" => 0xFFFF_FF05,
                                 "getPrototypeOf" => 0xFFFF_FF89,
                                 "setPrototypeOf" => 0xFFFF_FF8A,
+                                "hasOwn" => 0xFFFF_FFBA,
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));
@@ -13625,6 +13780,10 @@ impl<'m> DynVm<'m> {
                         }
                         if name == "fromCharCode" && cl.func == 0xFFFF_FF48 {
                             stack.push(Self::sentinel_fn(0xFFFF_FF8B));
+                            continue;
+                        }
+                        if name == "from" && cl.func == 0xFFFF_FF11 {
+                            stack.push(Self::sentinel_fn(0xFFFF_FFBB));
                             continue;
                         }
                         if name == "hasOwnProperty" {
