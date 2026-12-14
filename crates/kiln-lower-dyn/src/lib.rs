@@ -2950,12 +2950,23 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
 /// explicit-stack frames are the structural fix, deferred).
 pub const MAX_CALL_DEPTH: usize = 128;
 
+/// Batch NO: synchronous desugar-executor nesting budget for
+/// the seg0 trampoline (agent3 design option b). Past this,
+/// async seg0 execution defers to a microtask job instead of
+/// cascading synchronously through nested Promise executors.
+pub const MAX_SYNC_EXECUTOR_NESTING: usize = 32;
+/// Near the hard depth cliff, defer earlier (margin in frames).
+pub const EXECUTOR_DEPTH_MARGIN: usize = 16;
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn kiln_host::Host>>,
     pub output: Vec<String>,
     depth: usize,
     depth_limit: usize,
+    /// Synchronous Promise-executor nesting on the current
+    /// native stack (Batch NO seg0 trampoline budget count).
+    executor_depth: usize,
     /// Runtime shape table (cloned from the module; FieldSet may append
     /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
     shapes: RefCell<Vec<Vec<String>>>,
@@ -4804,6 +4815,13 @@ enum Job {
     StreamPump {
         key: usize,
     },
+    /// Deferred Promise executor (Batch NO seg0 trampoline).
+    PromiseExecutor {
+        key: usize,
+        exec: Value,
+        resolve: Value,
+        reject: Value,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -4914,6 +4932,7 @@ impl<'m> DynVm<'m> {
             output: Vec::new(),
             depth: 0,
             depth_limit: MAX_CALL_DEPTH,
+            executor_depth: 0,
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
             globals: (0..module.globals.len())
@@ -11307,8 +11326,45 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Desugared async executor marker (Batch NO): closures
+    /// minted by chain_from_segments have a first param named
+    /// __await_res_<n>. User-written executors never match.
+    fn is_desugar_executor(&self, exec: &Value) -> bool {
+        let Value::Fn(cl) = exec else {
+            return false;
+        };
+        match self.tmpl_by_idx(cl.func) {
+            Some(t) => t
+                .params
+                .first()
+                .map(|p| p.starts_with("__await_res_"))
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
     fn run_job(&mut self, job: Job) -> Result<(), DynFlow> {
         match job {
+            Job::PromiseExecutor {
+                key,
+                exec,
+                resolve,
+                reject,
+            } => {
+                // Batch NO: deferred seg0 execution; executor
+                // nesting budget re-arms per job chunk.
+                self.executor_depth += 1;
+                let r = self.call_fn_value(&exec, &[resolve, reject]);
+                self.executor_depth -= 1;
+                match r {
+                    Ok(_) => Ok(()),
+                    Err(DynFlow::Throw(v)) => {
+                        self.reject_promise(key, v);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Job::Call(f, args) => {
                 self.call_fn_value(&f, &args)?;
                 Ok(())
@@ -12655,10 +12711,35 @@ impl<'m> DynVm<'m> {
                         let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![pobj.clone()]);
                         let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![pobj.clone()]);
                         let exec_fn = argv.first().cloned().unwrap_or(Value::Void);
-                        match self.call_fn_value(&exec_fn, &[resolve, reject]) {
-                            Ok(_) => {}
-                            Err(DynFlow::Throw(v)) => self.reject_promise(pk, v),
-                            Err(e) => return Err(e),
+                        // Batch NO: seg0 trampoline (design option
+                        // b). Desugared async executors run
+                        // synchronously within budget (spec-exact
+                        // sync prefix); past the budget (or near
+                        // the depth cliff) execution defers to a
+                        // microtask job so delegation cascades
+                        // stay O(1) deep per chunk. User-written
+                        // executors are never deferred.
+                        let defer = self.is_desugar_executor(&exec_fn)
+                            && (self.executor_depth >= MAX_SYNC_EXECUTOR_NESTING
+                                || (self.executor_depth >= 1
+                                    && self.depth.saturating_add(EXECUTOR_DEPTH_MARGIN)
+                                        >= self.depth_limit));
+                        if defer {
+                            self.microtasks.push_back(Job::PromiseExecutor {
+                                key: pk,
+                                exec: exec_fn,
+                                resolve,
+                                reject,
+                            });
+                        } else {
+                            self.executor_depth += 1;
+                            let r = self.call_fn_value(&exec_fn, &[resolve, reject]);
+                            self.executor_depth -= 1;
+                            match r {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(v)) => self.reject_promise(pk, v),
+                                Err(e) => return Err(e),
+                            }
                         }
                         stack.push(pobj);
                         continue;

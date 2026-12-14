@@ -1210,6 +1210,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-neg-index",
         "const a = [10, 20, 30];\na[-1] = 99;\nconsole.log(a[0] + \",\" + a[1] + \",\" + a.length);\nconsole.log(a[-1]);\nconsole.log(a[-2]);\na[1.5] = 7;\nconsole.log(a[1.5] + \",\" + a.length);\nconst b = [1, 2];\nb[true] = 5;\nconsole.log(b[1] + \",\" + b.length + \",\" + b[true]);\nconsole.log([1, 2, 3][-1]);\n",
     ),
+    (
+        "d0-async-syncprefix",
+        "async function f() { console.log(\"seg0\"); await 1; console.log(\"seg1\"); }\nf();\nconsole.log(\"after\");\nqueueMicrotask(() => console.log(\"qm\"));\n",
+    ),
+    (
+        "d0-promise-executor-sync",
+        "new Promise((r) => { console.log(\"exec\"); r(1); }).then((v) => console.log(\"then\" + v));\nconsole.log(\"after\");\nasync function bad() { await 1; throw new Error(\"boom\"); }\nbad().finally(() => console.log(\"fin\")).then(() => console.log(\"then2\"), (e) => console.log(\"caught:\" + e.message));\n",
+    ),
 ];
 
 #[test]
@@ -1283,4 +1291,21 @@ fn d0_host_sim_determinism() {
     let err = vm.call("main", &[]).unwrap_err();
     assert!(err.contains("capability denied"), "{err}");
     let _ = kiln_host::SimHost::new(0); // keep trait in scope for Host methods above
+}
+
+/// Batch NO: seg0 trampoline — a 300-deep first-await
+/// delegation chain completes under the default depth limit
+/// (128) instead of Err-ing with call-depth-exceeded.
+/// Recorded divergence: past the 32-executor budget the
+/// remaining seg0 side effects run after the sync caller
+/// (Node interleaves them synchronously); completion and
+/// final settlement order are preserved.
+#[test]
+fn d0_async_delegation_depth_trampoline() {
+    let src = "async function down(n) { if (n > 0) { await down(n - 1); } return n; }\ndown(300).then((v) => console.log(\"done\" + v));\nconsole.log(\"sync\");\n";
+    let outcome = kiln_syntax::parse_source(src);
+    let m = kiln_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = kiln_lower_dyn::DynVm::new(&m);
+    vm.call("main", &[]).unwrap();
+    assert_eq!(vm.output, vec!["sync".to_string(), "done300".to_string()]);
 }
