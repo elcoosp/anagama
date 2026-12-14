@@ -1308,6 +1308,43 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (Buffer tags [object Uint8Array] in kiln). Vendored in Batch IR; manifested here."
+    },
+    {
+      "name": "lodash.isplainobject",
+      "version": "4.0.6",
+      "integrity_sha512": "sha512-oSXzaWypCMHkPC3NvBEaPHf0KsA5mvPrOPgQWDsbg8n7orZ290M0BmC/jgRZ4vcJ6DTAhjrsSYgdsW/F+MFOBA==",
+      "entry": "vendor/lodash.isplainobject/index.js",
+      "entry_bytes": 3673,
+      "entry_sha256": "0f8359da5d7830204b85d5afc6c6321ea35adee76b600531418382930cb90dba",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({}));\nconsole.log(module.exports([]));\nfunction F() {}\nconsole.log(module.exports(new F()));\nconsole.log(module.exports(Object.create(null)));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs Symbol-free plain-object detection (Batch IY null-proto ToPrimitive throw is what makes its isHostObject probe pass)."
+    },
+    {
+      "name": "lodash.issymbol",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-mAfKUdN+egn6qDXR1fPqFtrrgpZRJlSZMpx6GFvGCzfrQQfdIRgC7rrJC+soC5s1+YM+s6EORZmcRDbWXkkaqw==",
+      "entry": "vendor/lodash.issymbol/index.js",
+      "entry_bytes": 1828,
+      "entry_sha256": "069db0157cd7d87c2a84173a294d8e3337040440213ea837f1b251d130e897ca",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(Symbol(\"x\")));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(1));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Minimal Symbol subset (Batch IY): tagged unique values with typeof/toString identity; Symbol.for, well-known symbols, and symbol-keyed properties are not modeled."
     }
   ]
 }

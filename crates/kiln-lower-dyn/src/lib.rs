@@ -634,6 +634,7 @@ impl Lower {
                     || n == "Reflect"
                     || n == "global"
                     || n == "globalThis"
+                    || n == "Symbol"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -669,6 +670,7 @@ impl Lower {
                             "Date" => 30,
                             "Reflect" => 31,
                             "global" | "globalThis" => 32,
+                            "Symbol" => 34,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -1454,6 +1456,7 @@ impl Lower {
                             | "WeakSet"
                             | "queueMicrotask"
                             | "RegExp"
+                            | "Symbol"
                     ) || name.starts_with("__kiln_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -5030,6 +5033,14 @@ impl<'m> DynVm<'m> {
         false
     }
 
+    /// Own-field presence on an Obj (Batch IY2 guard helper).
+    fn obj_has_own(&self, v: &Value, name: &str) -> bool {
+        let Value::Obj { shape, .. } = v else {
+            return false;
+        };
+        self.shape_names(shape.get()).iter().any(|n| n == name)
+    }
+
     /// Compile a JS regex (subset) via the regex crate (Batch FT).
     fn compile_js_regex(pattern: &str, flags: &str) -> Result<regex::Regex, String> {
         let mut pat = String::new();
@@ -5319,6 +5330,11 @@ impl<'m> DynVm<'m> {
                         } else if matches!(a.borrow().prop("__kiln_regex"), Some(Value::Bool(true)))
                         {
                             "[object RegExp]"
+                        } else if matches!(
+                            a.borrow().prop("__kiln_symbol"),
+                            Some(Value::Bool(true))
+                        ) {
+                            "[object Symbol]"
                         } else if a.borrow().prop("callee").is_some() {
                             "[object Arguments]"
                         } else {
@@ -5408,6 +5424,22 @@ impl<'m> DynVm<'m> {
                     _ => false,
                 };
                 return Ok(Value::Bool(has));
+            }
+            0xFFFF_FFFF => {
+                // Object(x) plain call (Batch IY).
+                return Ok(self.object_call(argv));
+            }
+            0xFFFF_FF10 => {
+                // Symbol(desc) (Batch IY): unique tagged Arr
+                // (typeof/toString identity subset; Symbol.for
+                // and well-known symbols are not modeled).
+                let desc = match argv.first() {
+                    Some(v) => v.to_display(),
+                    None => String::new(),
+                };
+                let mut av = kiln_interp::ArrVal::new(vec![Value::Str(desc)]);
+                av.set_prop("__kiln_symbol", Value::Bool(true));
+                return Ok(Value::Arr(Rc::new(RefCell::new(av))));
             }
             0xFFFF_FF0D => {
                 // Object.prototype.isPrototypeOf(other) (Batch HZ):
@@ -6231,8 +6263,24 @@ impl<'m> DynVm<'m> {
                 )))));
             }
             0xFFFF_FF89 => {
-                // Object.getPrototypeOf subset.
-                let target = argv.first().cloned().unwrap_or(Value::Void);
+                // Object.getPrototypeOf subset. Recv-prefixed via
+                // CallValueThis ([Object, x]) or plain ([x]) via
+                // overArg-style extracted references (Batch IY).
+                let target = if argv.len() >= 2
+                    && matches!(&argv[0], Value::Fn(cl) if cl.func == u32::MAX)
+                {
+                    argv[1].clone()
+                } else {
+                    argv.first().cloned().unwrap_or(Value::Void)
+                };
+                // Batch IY2: direct null-prototype -> Null.
+                if let Some(mp) = self.null_proto.as_ref()
+                    && let Some(k) = Self::obj_key(&target)
+                    && let Some(p) = self.proto_links.get(&k)
+                    && Self::obj_key(p) == Self::obj_key(mp)
+                {
+                    return Ok(Value::Null);
+                }
                 if let Value::Fn(cl) = &target {
                     let k = Rc::as_ptr(cl) as usize;
                     if let Some(p) = self.proto_links.get(&k) {
@@ -6245,12 +6293,51 @@ impl<'m> DynVm<'m> {
                     return Ok(p.clone());
                 }
                 return Ok(match &target {
-                    Value::Obj { .. }
-                    | Value::Arr(_)
-                    | Value::Fn(_)
-                    | Value::Str(_)
-                    | Value::Num(_)
-                    | Value::Bool(_) => self.object_proto_value(),
+                    // Batch IY2: per-kind prototype fallbacks.
+                    Value::Arr(_) => {
+                        let c = self.builtin_array();
+                        match &c {
+                            Value::Fn(cl) => self.ensure_proto(cl),
+                            _ => self.object_proto_value(),
+                        }
+                    }
+                    Value::Str(_) => {
+                        let c = self.string_ctor();
+                        match &c {
+                            Value::Fn(cl) => self.ensure_proto(cl),
+                            _ => self.object_proto_value(),
+                        }
+                    }
+                    Value::Num(_) => {
+                        let c = self.builtin_number();
+                        match &c {
+                            Value::Fn(cl) => self.ensure_proto(cl),
+                            _ => self.object_proto_value(),
+                        }
+                    }
+                    Value::Bool(_) => {
+                        let c = self.boolean_ctor();
+                        match &c {
+                            Value::Fn(cl) => self.ensure_proto(cl),
+                            _ => self.object_proto_value(),
+                        }
+                    }
+                    Value::Fn(_) => {
+                        let c = self.function_ctor();
+                        match &c {
+                            Value::Fn(cl) => self.ensure_proto(cl),
+                            _ => self.object_proto_value(),
+                        }
+                    }
+                    Value::Obj { .. } => {
+                        // Object.prototype itself (Batch IY identity
+                        // for lodash proto comparisons).
+                        let oc = self.builtin_object();
+                        match &oc {
+                            Value::Fn(cl) => self.ensure_proto(cl),
+                            _ => self.object_proto_value(),
+                        }
+                    }
                     _ => Value::Null,
                 });
             }
@@ -7682,6 +7769,16 @@ impl<'m> DynVm<'m> {
     }
 
     /// String constructor sentinel (memoized, Batch GV).
+    /// Boolean constructor sentinel (memoized, Batch IY2).
+    fn boolean_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC6) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFC6);
+        self.closure_cache0.insert(0xFFFF_FFC6, v.clone());
+        v
+    }
+
     fn string_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF48) {
             return v.clone();
@@ -7876,6 +7973,11 @@ impl<'m> DynVm<'m> {
                         {
                             // Batch HW: RegExp values are tagged Arrs.
                             "[object RegExp]"
+                        } else if matches!(
+                            a.borrow().prop("__kiln_symbol"),
+                            Some(Value::Bool(true))
+                        ) {
+                            "[object Symbol]"
                         } else if a.borrow().prop("callee").is_some() {
                             "[object Arguments]"
                         } else {
@@ -7985,8 +8087,62 @@ impl<'m> DynVm<'m> {
         self.object_proto.clone().unwrap()
     }
 
+    /// Console-print display (Batch IY2): Number/Boolean
+    /// wrappers inspect as `[Number: 5]` / `[Boolean: true]`.
+    fn print_display(&self, v: &Value) -> String {
+        if let Value::Obj { shape, fields } = v {
+            let names = self.shape_names(shape.get());
+            if names.len() == 1
+                && names[0] == "__kiln_number"
+                && let Some(Value::Num(n)) = fields.borrow().first()
+            {
+                return format!("[Number: {}]", Value::Num(*n).to_display());
+            }
+            if names.len() == 1
+                && names[0] == "__kiln_bool"
+                && let Some(Value::Bool(b)) = fields.borrow().first()
+            {
+                return format!("[Boolean: {b}]");
+            }
+        }
+        v.to_display()
+    }
+
+    /// Object(x) conversion (Batch IY): object values pass
+    /// through; primitives box into wrappers; null/undefined
+    /// and no-arg produce a fresh plain object.
+    fn object_call(&mut self, argv: &[Value]) -> Value {
+        match argv.first() {
+            None | Some(Value::Void) | Some(Value::Null) | Some(Value::Tdz) => self.empty_obj(),
+            Some(v @ (Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))) => v.clone(),
+            Some(Value::Str(s)) => {
+                let obj = self.empty_obj();
+                for (i, ch) in s.chars().enumerate() {
+                    let _ = self.dyn_field_set(&obj, &i.to_string(), Value::Str(ch.to_string()));
+                }
+                let _ = self.dyn_field_set(&obj, "length", Value::Num(s.chars().count() as f64));
+                obj
+            }
+            Some(Value::Num(n)) => {
+                let obj = self.empty_obj();
+                let _ = self.dyn_field_set(&obj, "__kiln_number", Value::Num(*n));
+                obj
+            }
+            Some(Value::Bool(b)) => {
+                let obj = self.empty_obj();
+                let _ = self.dyn_field_set(&obj, "__kiln_bool", Value::Bool(*b));
+                obj
+            }
+            Some(Value::Cell(c)) => {
+                let inner = c.borrow().clone();
+                self.object_call(&[inner])
+            }
+            Some(Value::ObjRt { .. }) => self.empty_obj(),
+        }
+    }
+
     /// The builtin Object constructor singleton (func sentinel
-    /// u32::MAX; calling it is an explicit Err downstream).
+    /// u32::MAX; Object(x) dispatch lives in builtin_dispatch).
     fn builtin_object(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&u32::MAX) {
             return v.clone();
@@ -9340,6 +9496,14 @@ impl<'m> DynVm<'m> {
                             Value::Fn(_) => "function",
                             Value::Void | Value::Tdz => "undefined",
                             Value::Null => "object",
+                            Value::Arr(a)
+                                if matches!(
+                                    a.borrow().prop("__kiln_symbol"),
+                                    Some(Value::Bool(true))
+                                ) =>
+                            {
+                                "symbol"
+                            }
                             _ => "object",
                         },
                         Value::Num(_) => "number",
@@ -9347,6 +9511,14 @@ impl<'m> DynVm<'m> {
                         Value::Str(_) => "string",
                         Value::Fn(_) => "function",
                         Value::Void | Value::Tdz => "undefined",
+                        Value::Arr(a)
+                            if matches!(
+                                a.borrow().prop("__kiln_symbol"),
+                                Some(Value::Bool(true))
+                            ) =>
+                        {
+                            "symbol"
+                        }
                         _ => "object",
                     };
                     stack.push(Value::Str(s.to_string()));
@@ -9486,6 +9658,30 @@ impl<'m> DynVm<'m> {
                     } else if op == kiln_syntax::BinOpKind::Instanceof {
                         let r = self.instance_of(&x, &y)?;
                         stack.push(Value::Bool(r));
+                    } else if op == kiln_syntax::BinOpKind::Add
+                        && ((matches!(x, Value::Obj { .. })
+                            && self.chain_reaches_null_proto(&x)
+                            && !self.obj_has_own(&x, "toString")
+                            && !self.obj_has_own(&x, "valueOf")
+                            && matches!(self.proto_lookup(&x, "toString", 0), Value::Void)
+                            && matches!(self.proto_lookup(&x, "valueOf", 0), Value::Void))
+                            || (matches!(y, Value::Obj { .. })
+                                && self.chain_reaches_null_proto(&y)
+                                && !self.obj_has_own(&y, "toString")
+                                && !self.obj_has_own(&y, "valueOf")
+                                && matches!(self.proto_lookup(&y, "toString", 0), Value::Void)
+                                && matches!(self.proto_lookup(&y, "valueOf", 0), Value::Void)))
+                    {
+                        // Batch IY2: ToPrimitive on a null-prototype
+                        // object without toString/valueOf throws.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            Value::Str(
+                                "TypeError: Cannot convert object to primitive value".to_string(),
+                            ),
+                        )?
                     } else {
                         stack.push(binop(op, x, y)?);
                     }
@@ -9706,7 +9902,7 @@ impl<'m> DynVm<'m> {
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
                         19 => self.builtin_process(),
-                        21 => Self::sentinel_fn(0xFFFF_FFC6),
+                        21 => self.boolean_ctor(),
                         22 => self.promise_ctor(),
                         23 => Self::sentinel_fn(0xFFFF_FFD0),
                         20 => self.buffer_ctor(),
@@ -9720,6 +9916,7 @@ impl<'m> DynVm<'m> {
                         31 => self.builtin_reflect(),
                         32 => self.global_object(),
                         33 => Self::sentinel_fn(0xFFFF_FF0C),
+                        34 => Self::sentinel_fn(0xFFFF_FF10),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -9993,6 +10190,14 @@ impl<'m> DynVm<'m> {
                         Self::compile_js_regex(&pattern, &flags)?;
                         stack.push(Self::make_regex_value(&pattern, &flags));
                         continue;
+                    }
+                    if cl.func == u32::MAX {
+                        let o = self.object_call(&argv);
+                        stack.push(o);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FF10 {
+                        return Err("TypeError: Symbol is not a constructor".into());
                     }
                     if cl.func == 0xFFFF_FF00 {
                         // Batch IL: new Number(x) wrapper object
@@ -10378,7 +10583,7 @@ impl<'m> DynVm<'m> {
                     let vals = expand_spread_counts(&mut stack, &counts)?;
                     self.output.push(
                         vals.iter()
-                            .map(|v| v.to_display())
+                            .map(|v| self.print_display(v))
                             .collect::<Vec<_>>()
                             .join(" "),
                     );
@@ -10394,7 +10599,7 @@ impl<'m> DynVm<'m> {
                     vals.reverse();
                     self.output.push(
                         vals.iter()
-                            .map(|v| v.to_display())
+                            .map(|v| self.print_display(v))
                             .collect::<Vec<_>>()
                             .join(" "),
                     );

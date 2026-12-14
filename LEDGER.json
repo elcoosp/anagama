@@ -3921,6 +3921,24 @@
       "value": "String.prototype.padStart/padEnd in D0 (default space pad, empty pad returns receiver, target truncates with NaN -> 0; char-indexed subset for astral text recorded)",
       "unit": "bool",
       "source": "CLI pad1/pad2 probes vs Node byte-identical"
+    },
+    {
+      "name": "corpus_expansion_xxvii",
+      "value": "Corpus expanded to 75 pristine libs; lodash.isplainobject/lodash.issymbol run in kiln D0 with Node-identical probe output (69/75 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isdate)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_symbol_minimal_subset",
+      "value": "Symbol() creates unique tagged values (typeof 'symbol', [object Symbol] tag, identity equality; new Symbol() explicit TypeError); Symbol.for/well-known symbols/symbol-keyed props not modeled (recorded)",
+      "unit": "bool",
+      "source": "CLI z11/z12 probes vs Node byte-identical; corpus lodash.issymbol entry"
+    },
+    {
+      "name": "d0_object_call_and_getprototypeof",
+      "value": "Object(x) plain/new conversion (pass-through objects, primitive wrappers, fresh object for null/undefined); Object.getPrototypeOf per-kind fallbacks (Array/String/Number/Boolean/Function/Object prototypes, memoized Boolean ctor) and direct null-prototype -> null; null-prototype objects without toString/valueOf throw TypeError on + (own/proto method check first; invoking custom toString in + remains display-coercion subset, recorded)",
+      "unit": "bool",
+      "source": "CLI z11/z14/z15 probes vs Node byte-identical; corpus lodash.isplainobject entry"
     }
   ],
   "perf": {
