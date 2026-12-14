@@ -1162,6 +1162,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-async-loops",
         "async function main2() { let i = 0; while (i < 3) { await Promise.resolve(i); i = i + 1; } console.log(i); for (let j = 0; j < 2; j++) { await Promise.resolve(j); console.log(j); } console.log(\"done\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
+    (
+        "d0-map-set",
+        "const m = new Map([[\"a\", 1], [\"b\", 2]]);\nconsole.log(m.get(\"b\"));\nconsole.log(m.size);\nm.set(\"a\", 9);\nconsole.log(m.get(\"a\"));\nconsole.log(m.delete(\"b\"));\nconsole.log(m.has(\"b\"));\nconst s = new Set([1, 1, 2, 3]);\nconsole.log(s.size);\nconsole.log(s.has(2));\ns.add(4);\nconsole.log(s.size);\nfor (const v of s) { console.log(v); }\nm.forEach((v, k) => { console.log(k + \"=\" + v); });\nconsole.log(m instanceof Map);\nconsole.log(s instanceof Set);\n",
+    ),
 ];
 
 #[test]

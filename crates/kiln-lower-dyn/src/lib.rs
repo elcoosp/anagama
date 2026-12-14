@@ -475,11 +475,20 @@ impl Lower {
             cell_names: sub_cells,
             global_index: self.global_index.clone(),
             tmp_seq: self.tmp_seq,
-            declared: sub_locals
-                .iter()
-                .filter(|n| !self.global_index.contains_key(*n))
-                .cloned()
-                .collect(),
+            // Params always count as frame-declared even when
+            // their name matches a global (Batch HE: a for-of
+            // local's scope pops before a later arrow param of
+            // the same name converts, so the param keeps the
+            // plain name and must shadow the global here).
+            declared: {
+                let mut d: Vec<String> = tmpl_params.clone();
+                for n in &sub_locals {
+                    if !self.global_index.contains_key(n) && !d.contains(n) {
+                        d.push(n.clone());
+                    }
+                }
+                d
+            },
             loops: Vec::new(),
             pending_labels: Vec::new(),
             errors: Vec::new(),
@@ -613,6 +622,10 @@ impl Lower {
                     || n == "queueMicrotask"
                     || n == "RegExp"
                     || n == "Buffer"
+                    || n == "Map"
+                    || n == "Set"
+                    || n == "WeakMap"
+                    || n == "WeakSet"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -640,6 +653,10 @@ impl Lower {
                             "process" => 19,
                             "Buffer" => 20,
                             "RegExp" => 24,
+                            "Map" => 25,
+                            "Set" => 26,
+                            "WeakMap" => 27,
+                            "WeakSet" => 28,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -1397,6 +1414,10 @@ impl Lower {
                             | "URIError"
                             | "Boolean"
                             | "Promise"
+                            | "Map"
+                            | "Set"
+                            | "WeakMap"
+                            | "WeakSet"
                             | "queueMicrotask"
                             | "RegExp"
                     ) || self.global_slot(name).is_some()
@@ -2232,11 +2253,18 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         let mut locals: Vec<String> = tmpl_params.clone();
         Lower::collect_locals(body, &mut locals);
         let cell_names = captured_names(body, fn_index);
-        let declared: Vec<String> = locals
-            .iter()
-            .filter(|n| !global_index.contains_key(*n))
-            .cloned()
-            .collect();
+        // Params are frame-declared even when global-named
+        // (Batch HE param-shadow fix; main's params are empty
+        // so toplevel behavior is unchanged).
+        let declared: Vec<String> = {
+            let mut d: Vec<String> = tmpl_params.clone();
+            for n in &locals {
+                if !global_index.contains_key(n) && !d.contains(n) {
+                    d.push(n.clone());
+                }
+            }
+            d
+        };
         let mut lo = Lower {
             hoisted_here: Vec::new(),
             fn_index: fn_index.clone(),
@@ -2769,6 +2797,12 @@ pub struct DynVm<'m> {
     emitter_listeners: std::collections::HashMap<usize, Vec<(String, Value, Value, bool)>>,
     /// Resolved path -> exports memo (Batch FR).
     require_cache: std::collections::HashMap<String, Value>,
+    /// Map/Set states by monotonic collection id (Batch HE;
+    /// SameValueZero key equality, insertion order preserved).
+    map_states: std::collections::HashMap<usize, Vec<(Value, Value)>>,
+    set_states: std::collections::HashMap<usize, Vec<Value>>,
+    next_map_id: usize,
+    next_set_id: usize,
     /// Shared Object.prototype anchor (Batch FP): every
     /// constructor prototype created via ensure_proto chains here.
     object_proto: Option<Value>,
@@ -3847,6 +3881,17 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// SameValueZero (Map/Set keys): NaN equals NaN, +0 equals -0.
+fn same_value_zero(a: &Value, b: &Value) -> bool {
+    if let (Value::Num(x), Value::Num(y)) = (a, b)
+        && x.is_nan()
+        && y.is_nan()
+    {
+        return true;
+    }
+    dyn_eq(a, b)
+}
+
 fn dyn_eq(a: &Value, b: &Value) -> bool {
     // Strict equality incl. reference identity for aggregates (indexOf).
     match (a, b) {
@@ -4150,6 +4195,10 @@ impl<'m> DynVm<'m> {
             promises: std::collections::HashMap::new(),
             next_promise_id: 1,
             promise_all: std::collections::HashMap::new(),
+            map_states: std::collections::HashMap::new(),
+            set_states: std::collections::HashMap::new(),
+            next_map_id: 1,
+            next_set_id: 1,
         };
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
@@ -4773,6 +4822,206 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FFEB | 0xFFFF_FFEC => {
+                let name = if code == 0xFFFF_FFEB { "Map" } else { "Set" };
+                return Err(format!(
+                    "TypeError: {name} constructor cannot be invoked without 'new'"
+                )
+                .into());
+            }
+            0xFFFF_FFFD | 0xFFFF_FFFE => {
+                let name = if code == 0xFFFF_FFFD {
+                    "WeakMap"
+                } else {
+                    "WeakSet"
+                };
+                return Err(format!("TypeError: {name} not supported in subset").into());
+            }
+            0xFFFF_FFED => {
+                // Map.get(key); argv = [recv, key].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map.prototype.get on incompatible receiver".into());
+                };
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let found = self
+                    .map_states
+                    .get(&id)
+                    .and_then(|es| {
+                        es.iter()
+                            .find(|(k, _)| same_value_zero(k, &key))
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or(Value::Void);
+                return Ok(found);
+            }
+            0xFFFF_FFEE => {
+                // Map.set(key, value) -> this; argv = [recv, k, v].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map.prototype.set on incompatible receiver".into());
+                };
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let val = argv.get(2).cloned().unwrap_or(Value::Void);
+                if let Some(entries) = self.map_states.get_mut(&id) {
+                    if let Some(e) = entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                        e.1 = val;
+                    } else {
+                        entries.push((key, val));
+                    }
+                }
+                return Ok(recv);
+            }
+            0xFFFF_FFEF => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map.prototype.has on incompatible receiver".into());
+                };
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let has = self
+                    .map_states
+                    .get(&id)
+                    .map(|es| es.iter().any(|(k, _)| same_value_zero(k, &key)))
+                    .unwrap_or(false);
+                return Ok(Value::Bool(has));
+            }
+            0xFFFF_FFF0 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map.prototype.delete on incompatible receiver".into());
+                };
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let mut removed = false;
+                if let Some(entries) = self.map_states.get_mut(&id)
+                    && let Some(pos) = entries.iter().position(|(k, _)| same_value_zero(k, &key))
+                {
+                    entries.remove(pos);
+                    removed = true;
+                }
+                return Ok(Value::Bool(removed));
+            }
+            0xFFFF_FFF1 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map.prototype.clear on incompatible receiver".into());
+                };
+                if let Some(entries) = self.map_states.get_mut(&id) {
+                    entries.clear();
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFF2..=0xFFFF_FFF4 => {
+                // Map keys()/values()/entries() -> Arr (subset: no
+                // iterator protocol; entries are [k, v] arrays).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map iterator on incompatible receiver".into());
+                };
+                let entries = self.map_states.get(&id).cloned().unwrap_or_default();
+                let elems: Vec<Value> = match code {
+                    0xFFFF_FFF2 => entries.into_iter().map(|(k, _)| k).collect(),
+                    0xFFFF_FFF3 => entries.into_iter().map(|(_, v)| v).collect(),
+                    _ => entries
+                        .into_iter()
+                        .map(|(k, v)| Self::arr_value(vec![k, v]))
+                        .collect(),
+                };
+                return Ok(Self::arr_value(elems));
+            }
+            0xFFFF_FFF5 => {
+                // Map.forEach(cb): cb(value, key, map); thisArg ignored.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_map_id") else {
+                    return Err("TypeError: Map.prototype.forEach on incompatible receiver".into());
+                };
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                let entries = self.map_states.get(&id).cloned().unwrap_or_default();
+                for (k, v) in entries {
+                    self.call_fn_value(&cb, &[v, k, recv.clone()])?;
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFF6 => {
+                // Set.add(value) -> this; argv = [recv, v].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_set_id") else {
+                    return Err("TypeError: Set.prototype.add on incompatible receiver".into());
+                };
+                let val = argv.get(1).cloned().unwrap_or(Value::Void);
+                if let Some(st) = self.set_states.get_mut(&id)
+                    && !st.iter().any(|e| same_value_zero(e, &val))
+                {
+                    st.push(val);
+                }
+                return Ok(recv);
+            }
+            0xFFFF_FFF7 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_set_id") else {
+                    return Err("TypeError: Set.prototype.has on incompatible receiver".into());
+                };
+                let val = argv.get(1).cloned().unwrap_or(Value::Void);
+                let has = self
+                    .set_states
+                    .get(&id)
+                    .map(|st| st.iter().any(|e| same_value_zero(e, &val)))
+                    .unwrap_or(false);
+                return Ok(Value::Bool(has));
+            }
+            0xFFFF_FFF8 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_set_id") else {
+                    return Err("TypeError: Set.prototype.delete on incompatible receiver".into());
+                };
+                let val = argv.get(1).cloned().unwrap_or(Value::Void);
+                let mut removed = false;
+                if let Some(st) = self.set_states.get_mut(&id)
+                    && let Some(pos) = st.iter().position(|e| same_value_zero(e, &val))
+                {
+                    st.remove(pos);
+                    removed = true;
+                }
+                return Ok(Value::Bool(removed));
+            }
+            0xFFFF_FFF9 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_set_id") else {
+                    return Err("TypeError: Set.prototype.clear on incompatible receiver".into());
+                };
+                if let Some(st) = self.set_states.get_mut(&id) {
+                    st.clear();
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFFA..=0xFFFF_FFFB => {
+                // Set keys()/values() -> values; entries() -> [v, v].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_set_id") else {
+                    return Err("TypeError: Set iterator on incompatible receiver".into());
+                };
+                let vals = self.set_states.get(&id).cloned().unwrap_or_default();
+                let elems: Vec<Value> = if code == 0xFFFF_FFFA {
+                    vals
+                } else {
+                    vals.into_iter()
+                        .map(|v| Self::arr_value(vec![v.clone(), v]))
+                        .collect()
+                };
+                return Ok(Self::arr_value(elems));
+            }
+            0xFFFF_FFFC => {
+                // Set.forEach(cb): cb(value, value, set); thisArg ignored.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__kiln_set_id") else {
+                    return Err("TypeError: Set.prototype.forEach on incompatible receiver".into());
+                };
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                let vals = self.set_states.get(&id).cloned().unwrap_or_default();
+                for v in vals {
+                    self.call_fn_value(&cb, &[v.clone(), v, recv.clone()])?;
+                }
+                return Ok(Value::Void);
+            }
             0xFFFF_FFE6 => {
                 // Readable.from(iterable subset: arrays)
                 let elems: Vec<Value> = match argv.first() {
@@ -7005,6 +7254,188 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Hidden-id field reader for Map/Set side tables (Batch HE).
+    fn coll_key(&self, v: &Value, field: &str) -> Option<usize> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let i = names.iter().position(|n| n == field)?;
+        match fields.borrow().get(i) {
+            Some(Value::Num(n)) => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    fn arr_value(elems: Vec<Value>) -> Value {
+        Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(elems))))
+    }
+
+    /// Map constructor sentinel (memoized, Batch HE).
+    fn map_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFEB) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFEB);
+        self.closure_cache0.insert(0xFFFF_FFEB, v.clone());
+        v
+    }
+
+    /// Set constructor sentinel (memoized, Batch HE).
+    fn set_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFEC) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFEC);
+        self.closure_cache0.insert(0xFFFF_FFEC, v.clone());
+        v
+    }
+
+    /// Map.prototype object (method sentinels, Batch HE).
+    fn map_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&(0xFFFF_FFEB ^ 0x1111_1111)) {
+            return v.clone();
+        }
+        let ctor = self.map_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        for (name, code) in [
+            ("get", 0xFFFF_FFEDu32),
+            ("set", 0xFFFF_FFEE),
+            ("has", 0xFFFF_FFEF),
+            ("delete", 0xFFFF_FFF0),
+            ("clear", 0xFFFF_FFF1),
+            ("keys", 0xFFFF_FFF2),
+            ("values", 0xFFFF_FFF3),
+            ("entries", 0xFFFF_FFF4),
+            ("forEach", 0xFFFF_FFF5),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0
+            .insert(0xFFFF_FFEB ^ 0x1111_1111, m.clone());
+        m
+    }
+
+    /// Set.prototype object (method sentinels, Batch HE).
+    fn set_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&(0xFFFF_FFEC ^ 0x1111_1111)) {
+            return v.clone();
+        }
+        let ctor = self.set_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        for (name, code) in [
+            ("add", 0xFFFF_FFF6u32),
+            ("has", 0xFFFF_FFF7),
+            ("delete", 0xFFFF_FFF8),
+            ("clear", 0xFFFF_FFF9),
+            ("keys", 0xFFFF_FFFA),
+            ("values", 0xFFFF_FFFA),
+            ("entries", 0xFFFF_FFFB),
+            ("forEach", 0xFFFF_FFFC),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0
+            .insert(0xFFFF_FFEC ^ 0x1111_1111, m.clone());
+        m
+    }
+
+    /// Allocate a Map instance; init = array of [k, v] pairs or a
+    /// Map to copy (Batch HE subset; strings/objects Err).
+    fn new_map(&mut self, init: Option<&Value>) -> Result<Value, DynFlow> {
+        let proto = self.map_proto();
+        let obj = self.empty_obj();
+        let id = self.next_map_id;
+        self.next_map_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__kiln_map_id", Value::Num(id as f64));
+        self.map_states.insert(id, Vec::new());
+        let pairs: Vec<(Value, Value)> = match init {
+            None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
+            Some(Value::Arr(a)) => {
+                let elems = a.borrow().elems.clone();
+                let mut out = Vec::new();
+                for e in &elems {
+                    let Value::Arr(pa) = e else {
+                        return Err("TypeError: Map init entry is not a pair (subset)".into());
+                    };
+                    let pb = pa.borrow();
+                    let k = pb.elems.first().cloned().unwrap_or(Value::Void);
+                    let v = pb.elems.get(1).cloned().unwrap_or(Value::Void);
+                    out.push((k, v));
+                }
+                out
+            }
+            Some(other) => {
+                let Some(src_id) = self.coll_key(other, "__kiln_map_id") else {
+                    return Err(
+                        "TypeError: Map constructor expects an iterable of pairs (subset)".into(),
+                    );
+                };
+                self.map_states.get(&src_id).cloned().unwrap_or_default()
+            }
+        };
+        if let Some(entries) = self.map_states.get_mut(&id) {
+            for (k, v) in pairs {
+                if let Some(e) = entries.iter_mut().find(|(ek, _)| same_value_zero(ek, &k)) {
+                    e.1 = v;
+                } else {
+                    entries.push((k, v));
+                }
+            }
+        }
+        Ok(obj)
+    }
+
+    /// Allocate a Set instance; init = array, string chars, a Set
+    /// to copy, or a Map (its keys) (Batch HE subset).
+    fn new_set(&mut self, init: Option<&Value>) -> Result<Value, DynFlow> {
+        let proto = self.set_proto();
+        let obj = self.empty_obj();
+        let id = self.next_set_id;
+        self.next_set_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__kiln_set_id", Value::Num(id as f64));
+        self.set_states.insert(id, Vec::new());
+        let vals: Vec<Value> = match init {
+            None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
+            Some(Value::Arr(a)) => a.borrow().elems.clone(),
+            Some(Value::Str(s)) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+            Some(other) => {
+                if let Some(src_id) = self.coll_key(other, "__kiln_set_id") {
+                    self.set_states.get(&src_id).cloned().unwrap_or_default()
+                } else if let Some(src_id) = self.coll_key(other, "__kiln_map_id") {
+                    self.map_states
+                        .get(&src_id)
+                        .map(|es| es.iter().map(|(k, _)| k.clone()).collect())
+                        .unwrap_or_default()
+                } else {
+                    return Err("TypeError: Set constructor expects an iterable (subset)".into());
+                }
+            }
+        };
+        if let Some(st) = self.set_states.get_mut(&id) {
+            for v in vals {
+                if !st.iter().any(|e| same_value_zero(e, &v)) {
+                    st.push(v);
+                }
+            }
+        }
+        Ok(obj)
+    }
+
     /// Promise constructor sentinel value (memoized, Batch GQ).
     fn promise_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC8) {
@@ -8237,6 +8668,10 @@ impl<'m> DynVm<'m> {
                         23 => Self::sentinel_fn(0xFFFF_FFD0),
                         20 => self.buffer_ctor(),
                         24 => Self::sentinel_fn(0xFFFF_FF87),
+                        25 => self.map_ctor(),
+                        26 => self.set_ctor(),
+                        27 => Self::sentinel_fn(0xFFFF_FFFD),
+                        28 => Self::sentinel_fn(0xFFFF_FFFE),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -8427,6 +8862,27 @@ impl<'m> DynVm<'m> {
                         stack.push(e);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FFEB {
+                        let inst = self.new_map(argv.first())?;
+                        stack.push(inst);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FFEC {
+                        let inst = self.new_set(argv.first())?;
+                        stack.push(inst);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FFFD || cl.func == 0xFFFF_FFFE {
+                        return Err(format!(
+                            "TypeError: {} not supported in subset",
+                            if cl.func == 0xFFFF_FFFD {
+                                "WeakMap"
+                            } else {
+                                "WeakSet"
+                            }
+                        )
+                        .into());
+                    }
                     if cl.func == 0xFFFF_FFAF {
                         let b = self.buffer_alloc_dispatch(&argv);
                         stack.push(b);
@@ -8588,6 +9044,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
+                            || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
@@ -8846,6 +9303,35 @@ impl<'m> DynVm<'m> {
                         stack.push(ch);
                         continue;
                     }
+                    // Batch HE: numeric index on Map/Set reads the
+                    // i-th entry/value (for-of desugar support;
+                    // recorded divergence: m[i] is undefined in JS).
+                    if let Some(id) = self.coll_key(&arr, "__kiln_map_id")
+                        && let Value::Num(n) = &idx
+                    {
+                        let i = *n as usize;
+                        let v = self
+                            .map_states
+                            .get(&id)
+                            .and_then(|es| es.get(i))
+                            .map(|(k, val)| Self::arr_value(vec![k.clone(), val.clone()]))
+                            .unwrap_or(Value::Void);
+                        stack.push(v);
+                        continue;
+                    }
+                    if let Some(id) = self.coll_key(&arr, "__kiln_set_id")
+                        && let Value::Num(n) = &idx
+                    {
+                        let i = *n as usize;
+                        let v = self
+                            .set_states
+                            .get(&id)
+                            .and_then(|st| st.get(i))
+                            .cloned()
+                            .unwrap_or(Value::Void);
+                        stack.push(v);
+                        continue;
+                    }
                     if let Value::Obj { shape, fields } = &arr {
                         // Computed member access on objects: o[k]
                         // with a string key reads the named field
@@ -8922,6 +9408,19 @@ impl<'m> DynVm<'m> {
                         Value::Arr(a) => stack.push(Value::Num(a.borrow().elems.len() as f64)),
                         Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
                         Value::Obj { shape, fields } => {
+                            // Batch HE: Map/Set .length reads size
+                            // (for-of desugar support; JS reads
+                            // undefined — recorded divergence).
+                            if let Some(id) = self.coll_key(&v, "__kiln_map_id") {
+                                let n = self.map_states.get(&id).map(|e| e.len()).unwrap_or(0);
+                                stack.push(Value::Num(n as f64));
+                                continue;
+                            }
+                            if let Some(id) = self.coll_key(&v, "__kiln_set_id") {
+                                let n = self.set_states.get(&id).map(|e| e.len()).unwrap_or(0);
+                                stack.push(Value::Num(n as f64));
+                                continue;
+                            }
                             let names = self.shape_names(shape.get());
                             match names.iter().position(|n| n == "length") {
                                 Some(i) => stack
@@ -9251,10 +9750,24 @@ impl<'m> DynVm<'m> {
                         }
                         argv0.reverse();
                         let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        // Batch HE: Map/Set forEach arrive via the
+                        // ArrCall method-name list; delegate.
+                        if self.coll_key(&recv, "__kiln_map_id").is_some() {
+                            let r =
+                                self.builtin_dispatch(0xFFFF_FFF5, &[recv.clone(), cb.clone()])?;
+                            stack.push(r);
+                            continue;
+                        }
+                        if self.coll_key(&recv, "__kiln_set_id").is_some() {
+                            let r =
+                                self.builtin_dispatch(0xFFFF_FFFC, &[recv.clone(), cb.clone()])?;
+                            stack.push(r);
+                            continue;
+                        }
                         let Value::Arr(a) = &recv else {
                             return Err("D0 forEach on non-array".into());
                         };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
                         let elems = a.borrow().elems.clone();
                         for (i, el) in elems.iter().enumerate() {
                             self.call_fn_value(
@@ -9522,6 +10035,10 @@ impl<'m> DynVm<'m> {
                                 0xFFFF_FF95 => Some("URIError"),
                                 0xFFFF_FFAF => Some("Buffer"),
                                 0xFFFF_FFC8 => Some("Promise"),
+                                0xFFFF_FFEB => Some("Map"),
+                                0xFFFF_FFEC => Some("Set"),
+                                0xFFFF_FFFD => Some("WeakMap"),
+                                0xFFFF_FFFE => Some("WeakSet"),
                                 _ => None,
                             };
                             if let Some(sn) = sentinel_name {
@@ -9581,6 +10098,20 @@ impl<'m> DynVm<'m> {
                             .unwrap_or(Value::Void);
                         stack.push(v);
                         continue;
+                    }
+                    if name == "size" {
+                        if let Some(id) = self.coll_key(&obj, "__kiln_map_id")
+                            && let Some(entries) = self.map_states.get(&id)
+                        {
+                            stack.push(Value::Num(entries.len() as f64));
+                            continue;
+                        }
+                        if let Some(id) = self.coll_key(&obj, "__kiln_set_id")
+                            && let Some(vals) = self.set_states.get(&id)
+                        {
+                            stack.push(Value::Num(vals.len() as f64));
+                            continue;
+                        }
                     }
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field access on non-object".into());

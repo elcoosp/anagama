@@ -3537,6 +3537,18 @@
       "value": "Await inside while/for loop bodies in async functions desugars to recursive loop-arrow Promise chains (conditions/init evaluated outside, update runs before recursion); await in conditions/init, return/break/continue in awaited loops remain explicit Errs; top-level var names of async fn are predeclared in the function frame so segment arrows share live cells",
       "unit": "bool",
       "source": "CLI aw1/aw2/aw4/aw5 probes vs Node byte-identical; D0_CASE d0-async-loops (kiln-driver test262)"
+    },
+    {
+      "name": "d0_map_set_globals",
+      "value": "Map/Set builtin globals in D0: sentinel ctors (FFEB/FFEC) + prototypes with get/set/has/delete/clear/keys/values/entries/forEach and add/has/delete/clear/keys/values/entries/forEach; VM side tables keyed by monotonic ids with SameValueZero equality and insertion order; .size reads entry count; constructors accept array/string/Map/Set init subsets; new Map/Set callable without new and WeakMap/WeakSet are explicit Errs; keys/values/entries return arrays (no iterator protocol) and console.log of a Map/Set prints [object Object] (recorded divergences)",
+      "unit": "bool",
+      "source": "CLI map1/map2/map3/map5 probes vs Node byte-identical; D0_CASE d0-map-set (kiln-driver test262)"
+    },
+    {
+      "name": "d0_param_shadows_global_fix",
+      "value": "Dyn lowering: function params are always frame-declared even when the name matches a top-level global (previously filtered out of `declared`, so an arrow param named like a popped-scope for-of local resolved to the global instead of the param slot)",
+      "unit": "bool",
+      "source": "CLI sc1/sc3/sc4/sc5 probes vs Node byte-identical; D0_CASE d0-map-set (kiln-driver test262)"
     }
   ],
   "perf": {

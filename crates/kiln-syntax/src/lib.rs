@@ -419,6 +419,10 @@ impl Ctx {
             || name == "Buffer"
             || name == "RegExp"
             || name == "Promise"
+            || name == "Map"
+            || name == "Set"
+            || name == "WeakMap"
+            || name == "WeakSet"
             || name == "queueMicrotask"
             || name == "exports";
         let unique = if forced && !collides_unique {
