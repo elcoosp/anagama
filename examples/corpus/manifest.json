@@ -3653,6 +3653,191 @@
         "look-around"
       ],
       "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.sorteduniq",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-w2QKhCYv/Hk8B7XD/3bG7JJENYELKtcR5nDA0gDg2qRTtXu2skvEv3VEuxOlbhdGGSyd2PSYoVurCjLL0Pt/iw==",
+      "entry": "vendor/lodash.sorteduniq/index.js",
+      "entry_bytes": 2326,
+      "entry_sha256": "ec852cb996684e6da6a1d61704d57abd0287dee3b858853814ed9754a857b8a9",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([1, 1, 2])));\nconsole.log(JSON.stringify(module.exports([1, 2, 1, 2])));\nconsole.log(JSON.stringify(module.exports([])));\nconsole.log(JSON.stringify(module.exports(['a', 'a', 'b'])));\n",
+      "expected_node_output": [
+        "[1,2]",
+        "[1,2,1,2]",
+        "[]",
+        "[\"a\",\"b\"]"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 5)."
+    },
+    {
+      "name": "lodash.flattendeep",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-uHaJFihxmJcEX3kT4I23ABqKKalJ/zDrDg0lsFtc1h+3uw49SIJ5beyhx5ExVRti3AvKoOJngIj7xz3oylPdWQ==",
+      "entry": "vendor/lodash.flattendeep/index.js",
+      "entry_bytes": 8925,
+      "entry_sha256": "2d5b685bb053fea27c4fbd21b9b550fffb2220abfd532ba4361ba492ee43fa8b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([1, [2], [3, [[4]]]])));\nconsole.log(JSON.stringify(module.exports([1, [2, [3, [4]], 5]])));\nconsole.log(JSON.stringify(module.exports([])));\nconsole.log(JSON.stringify(module.exports([[], [[]]])));\n",
+      "expected_node_output": [
+        "[1,2,3,4]",
+        "[1,2,3,4,5]",
+        "[]",
+        "[]"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 5)."
+    },
+    {
+      "name": "lodash.sorteduniqby",
+      "version": "4.7.0",
+      "integrity_sha512": "sha512-JVsxGHGkzXR+HFdp6J8ZT7dpVnyPurMLC+k3yfBehd7L1QdsnQj8PmC2hxz+/9Me35fqI4vphbs1f3vW1Tp7iQ==",
+      "entry": "vendor/lodash.sorteduniqby/index.js",
+      "entry_bytes": 60201,
+      "entry_sha256": "ad64102bdffd4c248acb9aebf4e4cc09f76a653d24f8b418670f8f0e9b055b69",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([1.2, 1.5, 2.3, 2.4], function (n) { return Math.floor(n); })));\n",
+      "expected_node_output": [
+        "[1.2,2.3]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.unionwith",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-Hk8otPCkVM4UxRoft3E5dAREwExyXci6iVPCibHIEiG7neb9KAdWHYS75MYpVTvxDrnpp7WCJNZ84vAk7j7tVA==",
+      "entry": "vendor/lodash.unionwith/index.js",
+      "entry_bytes": 30164,
+      "entry_sha256": "b7c2bcce015e2ab819be09e87914cdb5cc6ca086f1e3ae305402e1e1e5efa94e",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([{ x: 1 }, { x: 2 }], [{ x: 2 }, { x: 3 }], function (a, b) { return a.x === b.x; })));\n",
+      "expected_node_output": [
+        "[{\"x\":1},{\"x\":2},{\"x\":3}]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "array holes"
+      ],
+      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
+    },
+    {
+      "name": "lodash.xorwith",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-QvNapombeCFdZY2m/gXUU8Kux7+k1z4CfXsV+WMguseBjLtuZe2MsJu5tvC9M06GGfp+16tyCWKJGB0ES0cvJg==",
+      "entry": "vendor/lodash.xorwith/index.js",
+      "entry_bytes": 31076,
+      "entry_sha256": "3b0846814f1a455ffebe6d21a27c4ad06f1e3d31b8b51ff997e8ee20d5cfd28f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([1, 2], [2, 3], function (a, b) { return a === b; })));\n",
+      "expected_node_output": [
+        "[1,3]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "array holes"
+      ],
+      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
+    },
+    {
+      "name": "lodash.intersectionwith",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-C7XTc7vhofW4tEq5PnsM5hTgQ3qemR06ytO2NNXey3PuFb4D7u6sgmVqsf4VJG57BuSbhJeosueF37HvLJcGTA==",
+      "entry": "vendor/lodash.intersectionwith/index.js",
+      "entry_bytes": 27563,
+      "entry_sha256": "8c9b8b210074492fb8e18ca7f9ebb22f936469f8d7a952bef49c471c514427dc",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([1, 2, 3], [2, 3, 4], function (a, b) { return a === b; })));\n",
+      "expected_node_output": [
+        "[2,3]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.conforms",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-dYSIQ9/Vj+5cvksP+FsgIiq5+ov9/2ctsgn212VjnC08muTAo2Oxk6CW97GUqnYTQP0cNC5YXbJna+PduFAdOg==",
+      "entry": "vendor/lodash.conforms/index.js",
+      "entry_bytes": 46376,
+      "entry_sha256": "2128f08e07c556853c1979e1c1fac5ca3d8cd94d96c3d792c9680579a750ab99",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst check = module.exports({ a: function (n) { return n > 0; }, b: function (s) { return typeof s === 'string'; } });\nconsole.log(check({ a: 1, b: 'x' }));\nconsole.log(check({ a: -1, b: 'x' }));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.matches",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-itQFfvxQETfkYkqZwUCvYXTSO9hyJuC/pUG3ckz8c5ioDR4gYfK117Bza6bKRRxB1MAX0Aezj79tqL3zINCiRA==",
+      "entry": "vendor/lodash.matches/index.js",
+      "entry_bytes": 63686,
+      "entry_sha256": "0dcce136a22658709790cf797c1ce0ae1eddb4c02c07a3f01f4f6465320b264c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({ a: 1, b: 2 })({ a: 1, b: 2 }));\n",
+      "expected_node_output": [
+        "true"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.propertyof",
+      "version": "4.4.2",
+      "integrity_sha512": "sha512-StCP9mW9nFZ9BnoiDA+PCvaad2WXYS9oBPYbTlnMkG7sRrovQ+vEO3pO7FPBooOxvMxjCjTFiJdcMqhECv+T9A==",
+      "entry": "vendor/lodash.propertyof/index.js",
+      "entry_bytes": 23246,
+      "entry_sha256": "ddb561c1f2babec0756c86d0d89551c73d7e7ea26cfd64a70bfe6dc00343a651",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst get = module.exports({ a: 1, b: { c: 2 }, arr: [10, 20] });\nconsole.log(get('a'));\nconsole.log(get('b.c'));\nconsole.log(get('arr[1]'));\n",
+      "expected_node_output": [
+        "1",
+        "2",
+        "20"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.invertby",
+      "version": "4.7.0",
+      "integrity_sha512": "sha512-g8De/tO/+KBzNq06BX1OCOrker+Mfvx3rkmice8m5QJNQzHeFDmBJt5S59K0bXRjW0DvBsueGl6vUPtpxBilcA==",
+      "entry": "vendor/lodash.invertby/index.js",
+      "entry_bytes": 62537,
+      "entry_sha256": "87aeae3d7cc6c01734243bd3615a79303f3e7b277f785d27790c1c7ffbb8ae70",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports({ a: 1, b: 2, c: 1 })));\n",
+      "expected_node_output": [
+        "{\"1\":[\"a\",\"c\"],\"2\":[\"b\"]}"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
     }
   ]
 }

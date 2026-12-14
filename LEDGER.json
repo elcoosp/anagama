@@ -4641,6 +4641,12 @@
       "value": "Buffer prototype identity fixed (Batch NV): buffer_proto now links the Buffer ctor ensured proto itself (was a fresh empty_obj, so buf instanceof Buffer was false) and chains it to the Uint8Array prototype (buf instanceof Uint8Array true, as in Node). Byte iterator methods values/keys/entries on both Buffer and Uint8Array protos via one capture-coded sentinel (FFDF; dispatch_sentinel reads the method-name capture, recv-prefixed sites route FFDF through dispatch_sentinel), returning Arr snapshots (iterator-object subset recorded; spread/for-of/Array.from work over them).",
       "unit": "bool",
       "source": "CLI nv1 probe byte-identical to Node (instanceof Buffer/Uint8Array, values/keys/entries on both, .call extraction); kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_round5_sorteduniq_flattendeep",
+      "value": "Corpus expanded to 215 pristine libs (scout round 5, Batch NW); lodash.sorteduniq/lodash.flattendeep run in kiln D0 with Node-identical probe output (138/215 pinned-run); lodash.sorteduniqby/lodash.intersectionwith/lodash.conforms/lodash.matches/lodash.propertyof/lodash.invertby pinned Err on bundled lookahead regexes, lodash.unionwith/lodash.xorwith pinned Err (array holes in source) (77 pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
