@@ -4203,6 +4203,12 @@
       "value": "Bare `module` ident loads a fresh {exports} wrapper around the current exports value (module.exports === exports holds, as in CJS; member special-casing unchanged) and the global object carries Buffer, unblocking lodash freeModule/root.Buffer detection chains",
       "unit": "bool",
       "source": "CLI z39/z40 probes vs Node (identity lines identical); corpus lodash.isbuffer entry"
+    },
+    {
+      "name": "continuation_closeout_counts_lm",
+      "value": "Close-out at Batch LM: 695 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 98 pristine corpus libs (82 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart pinned Errs), cold-target check green (7.8s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch LM row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
