@@ -1233,6 +1233,43 @@
         "Date constructor not supported"
       ],
       "losses": "Date is a sentinel global for instanceof only; Date construction is an explicit Err (no Date value representation yet)."
+    },
+    {
+      "name": "lodash.isarguments",
+      "version": "3.1.0",
+      "integrity_sha512": "sha512-chi4NHZlZqZD18a0imDHnZPrDeBbTtVN7GXMwuGdRH9qotxAjYs3aVLKc7zNOG9eddR5Ksd8rvFEBc9SsggPpg==",
+      "entry": "vendor/lodash.isarguments/index.js",
+      "entry_bytes": 5712,
+      "entry_sha256": "5c3ee744467ddb5601fcf166d5119e5dbcaa5f33699c78eb8556ed80e2696d24",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction probe() { return module.exports(arguments); }\nconsole.log(probe(1, 2));\nconsole.log(module.exports([1, 2]));\nconsole.log(module.exports({}));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs arguments callee marker + propertyIsEnumerable + Arguments tag (Batch IR)."
+    },
+    {
+      "name": "lodash.isinteger",
+      "version": "4.0.4",
+      "integrity_sha512": "sha512-DBwtEWN2caHQ9/imiNeEA5ys1JoRtRfY3d7V9wkqtbycnAmTvRRmbHKDV4a0EYc678/dia0jrte4tjYwVBaZUA==",
+      "entry": "vendor/lodash.isinteger/index.js",
+      "entry_bytes": 6036,
+      "entry_sha256": "f08d39de94700d1d233ef6fc7dce458b0959dff006e97a1f071b3c33f4ed1631",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(5));\nconsole.log(module.exports(5.5));\nconsole.log(module.exports(\"5\"));\nconsole.log(module.exports(Infinity));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
     }
   ]
 }

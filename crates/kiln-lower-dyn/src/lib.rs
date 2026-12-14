@@ -5236,6 +5236,8 @@ impl<'m> DynVm<'m> {
                         } else if matches!(a.borrow().prop("__kiln_regex"), Some(Value::Bool(true)))
                         {
                             "[object RegExp]"
+                        } else if a.borrow().prop("callee").is_some() {
+                            "[object Arguments]"
                         } else {
                             "[object Array]"
                         }
@@ -5288,6 +5290,41 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 return Ok(Value::Str(out));
+            }
+            0xFFFF_FF0F => {
+                // Object.prototype.propertyIsEnumerable (Batch IR):
+                // recv-prefixed; length/name/prototype excluded on
+                // fns, length excluded on arrays/strings.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let name = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err("TypeError: property name must be a string".into()),
+                };
+                let has = match &recv {
+                    Value::Obj { shape, .. } => {
+                        self.shape_names(shape.get()).iter().any(|n| n == &name)
+                    }
+                    Value::Fn(cl) => {
+                        name != "length"
+                            && name != "name"
+                            && name != "prototype"
+                            && cl.props.borrow().iter().any(|(n, _)| n == &name)
+                    }
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        b.prop(&name).is_some()
+                            || name
+                                .parse::<usize>()
+                                .map(|i| i < b.elems.len())
+                                .unwrap_or(false)
+                    }
+                    Value::Str(s) => name
+                        .parse::<usize>()
+                        .map(|i| i < s.chars().count())
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                return Ok(Value::Bool(has));
             }
             0xFFFF_FF0D => {
                 // Object.prototype.isPrototypeOf(other) (Batch HZ):
@@ -6396,7 +6433,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -6432,7 +6469,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7756,6 +7793,8 @@ impl<'m> DynVm<'m> {
                         {
                             // Batch HW: RegExp values are tagged Arrs.
                             "[object RegExp]"
+                        } else if a.borrow().prop("callee").is_some() {
+                            "[object Arguments]"
                         } else {
                             "[object Array]"
                         }
@@ -7881,6 +7920,11 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&anchor, "toString", Self::sentinel_fn(0xFFFF_FFC3));
         let _ = self.dyn_field_set(&anchor, "hasOwnProperty", Self::sentinel_fn(0xFFFF_FF8C));
         let _ = self.dyn_field_set(&anchor, "isPrototypeOf", Self::sentinel_fn(0xFFFF_FF0D));
+        let _ = self.dyn_field_set(
+            &anchor,
+            "propertyIsEnumerable",
+            Self::sentinel_fn(0xFFFF_FF0F),
+        );
         self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
@@ -9070,9 +9114,11 @@ impl<'m> DynVm<'m> {
         if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
             && pos >= f.params.len()
         {
-            locals[pos] = Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
-                argv.to_vec(),
-            ))));
+            // Batch IR: callee marker prop (hasOwnProperty sees
+            // it; reads still hit the strict poison intercept).
+            let mut av = kiln_interp::ArrVal::new(argv.to_vec());
+            av.set_prop("callee", Value::Bool(true));
+            locals[pos] = Value::Arr(Rc::new(RefCell::new(av)));
         }
         // Rest parameter: trailing argv as an array (rest_index is
         // a locals index; argv excludes any `this` slot).
@@ -10008,6 +10054,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
+                            || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -10088,6 +10135,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
+                            || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
@@ -11317,6 +11365,7 @@ impl<'m> DynVm<'m> {
                                     "hasOwnProperty" => Self::sentinel_fn(0xFFFF_FF8C),
                                     "toString" => Self::sentinel_fn(0xFFFF_FFC3),
                                     "isPrototypeOf" => Self::sentinel_fn(0xFFFF_FF0D),
+                                    "propertyIsEnumerable" => Self::sentinel_fn(0xFFFF_FF0F),
                                     // Batch HZ: {}.constructor === Object.
                                     "constructor" => self.builtin_object(),
                                     _ => v,

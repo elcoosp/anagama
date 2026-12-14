@@ -3873,6 +3873,18 @@
       "value": "Array.prototype.some/every in D0 via ArrCall branches (short-circuit callback search; empty-array identities false/true; thisArg ignored recorded)",
       "unit": "bool",
       "source": "CLI se1 probe vs Node byte-identical incl. short-circuit counts"
+    },
+    {
+      "name": "corpus_expansion_xxv",
+      "value": "Corpus expanded to 71 pristine libs; lodash.isarguments/lodash.isinteger run in kiln D0 with Node-identical probe output (65/71 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isdate)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_arguments_object_semantics",
+      "value": "arguments objects carry a callee marker prop (own for hasOwnProperty; reads still hit the strict poison intercept) and tag [object Arguments] in Object.prototype.toString; Object.prototype.propertyIsEnumerable sentinel (FF0F) on the anchor + literal fallback with recv-prefixed dispatch composition",
+      "unit": "bool",
+      "source": "CLI z6/z7 probes vs Node byte-identical; corpus lodash.isarguments entry"
     }
   ],
   "perf": {
