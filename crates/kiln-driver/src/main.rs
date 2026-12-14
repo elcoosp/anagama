@@ -327,6 +327,30 @@ fn real_main() -> ExitCode {
                             kiln_cg_clif::host::kiln_math_imul as *const () as usize,
                         );
                         kiln_cg_patch::register_host(
+                            "kiln_math_pow",
+                            kiln_cg_clif::host::kiln_math_pow as *const () as usize,
+                        );
+                        kiln_cg_patch::register_host(
+                            "kiln_math_round",
+                            kiln_cg_clif::host::kiln_math_round as *const () as usize,
+                        );
+                        kiln_cg_patch::register_host(
+                            "kiln_math_trunc",
+                            kiln_cg_clif::host::kiln_math_trunc as *const () as usize,
+                        );
+                        kiln_cg_patch::register_host(
+                            "kiln_math_sign",
+                            kiln_cg_clif::host::kiln_math_sign as *const () as usize,
+                        );
+                        kiln_cg_patch::register_host(
+                            "kiln_math_hypot",
+                            kiln_cg_clif::host::kiln_math_hypot as *const () as usize,
+                        );
+                        kiln_cg_patch::register_host(
+                            "kiln_math_log",
+                            kiln_cg_clif::host::kiln_math_log as *const () as usize,
+                        );
+                        kiln_cg_patch::register_host(
                             "kiln_now_ms",
                             kiln_cg_clif::host::kiln_now_ms as *const () as usize,
                         );

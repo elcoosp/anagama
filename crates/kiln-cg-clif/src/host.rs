@@ -670,6 +670,30 @@ pub extern "C" fn kiln_math_max(a: f64, b: f64) -> f64 {
 pub extern "C" fn kiln_math_imul(a: f64, b: f64) -> f64 {
     kiln_std::eval(kiln_std::IntrinsicKind::Imul, &[a, b])
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_pow(a: f64, b: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Pow, &[a, b])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_round(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Round, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_trunc(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Trunc, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_sign(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Sign, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_hypot(a: f64, b: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Hypot, &[a, b])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_log(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Log, &[a])
+}
 
 fn real_host() -> &'static std::sync::Mutex<kiln_host::RealHost> {
     static H: std::sync::OnceLock<std::sync::Mutex<kiln_host::RealHost>> =

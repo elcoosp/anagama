@@ -11,6 +11,13 @@ pub enum IntrinsicKind {
     Min = 4,
     Max = 5,
     Imul = 6,
+    // Batch OH (agent7 recipe): appended codes, never reused.
+    Pow = 7,
+    Round = 8,
+    Trunc = 9,
+    Sign = 10,
+    Hypot = 11,
+    Log = 12,
 }
 
 impl IntrinsicKind {
@@ -23,6 +30,12 @@ impl IntrinsicKind {
             4 => IntrinsicKind::Min,
             5 => IntrinsicKind::Max,
             6 => IntrinsicKind::Imul,
+            7 => IntrinsicKind::Pow,
+            8 => IntrinsicKind::Round,
+            9 => IntrinsicKind::Trunc,
+            10 => IntrinsicKind::Sign,
+            11 => IntrinsicKind::Hypot,
+            12 => IntrinsicKind::Log,
             _ => return None,
         })
     }
@@ -38,6 +51,12 @@ impl IntrinsicKind {
             "min" => IntrinsicKind::Min,
             "max" => IntrinsicKind::Max,
             "imul" => IntrinsicKind::Imul,
+            "pow" => IntrinsicKind::Pow,
+            "round" => IntrinsicKind::Round,
+            "trunc" => IntrinsicKind::Trunc,
+            "sign" => IntrinsicKind::Sign,
+            "hypot" => IntrinsicKind::Hypot,
+            "log" => IntrinsicKind::Log,
             _ => return None,
         })
     }
@@ -50,6 +69,12 @@ impl IntrinsicKind {
             IntrinsicKind::Min => "min",
             IntrinsicKind::Max => "max",
             IntrinsicKind::Imul => "imul",
+            IntrinsicKind::Pow => "pow",
+            IntrinsicKind::Round => "round",
+            IntrinsicKind::Trunc => "trunc",
+            IntrinsicKind::Sign => "sign",
+            IntrinsicKind::Hypot => "hypot",
+            IntrinsicKind::Log => "log",
         }
     }
     pub fn host_name(&self) -> &'static str {
@@ -61,11 +86,21 @@ impl IntrinsicKind {
             IntrinsicKind::Min => "kiln_math_min",
             IntrinsicKind::Max => "kiln_math_max",
             IntrinsicKind::Imul => "kiln_math_imul",
+            IntrinsicKind::Pow => "kiln_math_pow",
+            IntrinsicKind::Round => "kiln_math_round",
+            IntrinsicKind::Trunc => "kiln_math_trunc",
+            IntrinsicKind::Sign => "kiln_math_sign",
+            IntrinsicKind::Hypot => "kiln_math_hypot",
+            IntrinsicKind::Log => "kiln_math_log",
         }
     }
     pub fn arity(&self) -> usize {
         match self {
-            IntrinsicKind::Min | IntrinsicKind::Max | IntrinsicKind::Imul => 2,
+            IntrinsicKind::Min
+            | IntrinsicKind::Max
+            | IntrinsicKind::Imul
+            | IntrinsicKind::Pow
+            | IntrinsicKind::Hypot => 2,
             _ => 1,
         }
     }
@@ -97,6 +132,40 @@ pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
             let b = args[1].trunc() as i32;
             a.wrapping_mul(b) as f64
         }
+        // Batch OH: JS-exact semantics (Round is half toward
+        // +inf with -0 preserved; Sign preserves NaN and ±0).
+        IntrinsicKind::Pow => args[0].powf(args[1]),
+        IntrinsicKind::Round => {
+            let r = (args[0] + 0.5).floor();
+            if r == 0.0 && args[0] < 0.0 { -0.0 } else { r }
+        }
+        IntrinsicKind::Trunc => args[0].trunc(),
+        IntrinsicKind::Sign => {
+            if args[0].is_nan() {
+                f64::NAN
+            } else if args[0] > 0.0 {
+                1.0
+            } else if args[0] < 0.0 {
+                -1.0
+            } else {
+                args[0]
+            }
+        }
+        IntrinsicKind::Hypot => {
+            if args.iter().any(|x| x.is_infinite()) {
+                f64::INFINITY
+            } else if args.iter().any(|x| x.is_nan()) {
+                f64::NAN
+            } else {
+                let m = args.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+                if m == 0.0 {
+                    0.0
+                } else {
+                    m * args.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt()
+                }
+            }
+        }
+        IntrinsicKind::Log => args[0].ln(),
     }
 }
 
@@ -118,5 +187,14 @@ mod tests {
             eval(IntrinsicKind::Imul, &[0xFFFF_FFFFu32 as i32 as f64, 2.0]),
             -2.0
         );
+        assert_eq!(eval(IntrinsicKind::Pow, &[2.0, 10.0]), 1024.0);
+        assert_eq!(eval(IntrinsicKind::Round, &[2.5]), 3.0);
+        assert_eq!(eval(IntrinsicKind::Round, &[-2.5]), -2.0);
+        assert_eq!(eval(IntrinsicKind::Round, &[-0.5]), -0.0);
+        assert_eq!(eval(IntrinsicKind::Trunc, &[-2.7]), -2.0);
+        assert!(eval(IntrinsicKind::Sign, &[f64::NAN]).is_nan());
+        assert_eq!(eval(IntrinsicKind::Sign, &[-0.0]), -0.0);
+        assert_eq!(eval(IntrinsicKind::Hypot, &[3.0, 4.0]), 5.0);
+        assert_eq!(eval(IntrinsicKind::Log, &[std::f64::consts::E]), 1.0);
     }
 }

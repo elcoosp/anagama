@@ -370,6 +370,12 @@ impl<'m> Emitter<'m> {
                             "kiln_math_min",
                             "kiln_math_max",
                             "kiln_math_imul",
+                            "kiln_math_pow",
+                            "kiln_math_round",
+                            "kiln_math_trunc",
+                            "kiln_math_sign",
+                            "kiln_math_hypot",
+                            "kiln_math_log",
                         ]
                         .iter()
                         .position(|x| *x == n)
@@ -1471,6 +1477,12 @@ mod wasm_tests {
                             "kiln_math_min",
                             "kiln_math_max",
                             "kiln_math_imul",
+                            "kiln_math_pow",
+                            "kiln_math_round",
+                            "kiln_math_trunc",
+                            "kiln_math_sign",
+                            "kiln_math_hypot",
+                            "kiln_math_log",
                         ]
                         .iter()
                         .position(|x| *x == n)
@@ -1936,6 +1948,12 @@ mod wasm_e2e_tests {
                             "kiln_math_min",
                             "kiln_math_max",
                             "kiln_math_imul",
+                            "kiln_math_pow",
+                            "kiln_math_round",
+                            "kiln_math_trunc",
+                            "kiln_math_sign",
+                            "kiln_math_hypot",
+                            "kiln_math_log",
                         ]
                         .iter()
                         .position(|x| *x == n)
@@ -2226,6 +2244,12 @@ mod wasm_witness_tests {
                             "kiln_math_min",
                             "kiln_math_max",
                             "kiln_math_imul",
+                            "kiln_math_pow",
+                            "kiln_math_round",
+                            "kiln_math_trunc",
+                            "kiln_math_sign",
+                            "kiln_math_hypot",
+                            "kiln_math_log",
                         ]
                         .iter()
                         .position(|x| *x == n)

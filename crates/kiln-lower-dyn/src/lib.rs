@@ -10640,6 +10640,7 @@ impl<'m> DynVm<'m> {
             ("random", 0xFFFF_FF5C),
             // Batch NF: Math.hypot (scaled sum of squares).
             ("hypot", 0xFFFF_FFBC),
+            ("trunc", 0xFFFF_FFE4),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -10711,12 +10712,16 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
             0xFFFF_FF29 => Value::Num(n0.ln()),
-            0xFFFF_FF28 => Value::Num(if n0 > 0.0 {
+            0xFFFF_FFE4 => Value::Num(n0.trunc()),
+            // Batch OH: JS-exact sign (NaN propagates, ±0 kept).
+            0xFFFF_FF28 => Value::Num(if n0.is_nan() {
+                f64::NAN
+            } else if n0 > 0.0 {
                 1.0
             } else if n0 < 0.0 {
                 -1.0
             } else {
-                0.0
+                n0
             }),
             0xFFFF_FF52 => {
                 // path.join (posix subset)
