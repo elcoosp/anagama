@@ -2977,6 +2977,53 @@ fn lower_fn_full(
                     );
                     lo.push_k(v, Kind::Num);
                 }
+                ByteInst::ParseNum { mode, has_radix } => {
+                    // Batch OU: Str|IdxStr -> Num parse. Number()
+                    // also accepts Num (identity) and Bool
+                    // (TO_NUM_I); parseInt/parseFloat are Str-only.
+                    let radix = if *has_radix {
+                        let (r, rk) = lo.pop_k()?;
+                        if !matches!(rk, Kind::Num) {
+                            return Err(format!(
+                                "D1 v0: parse radix kind {rk:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        lo.fresh(op::TO_INT_F, LTy::I64, r, 0, 0, 0, 0)
+                    } else {
+                        lo.const_i(0)
+                    };
+                    let (v, k) = lo.pop_k()?;
+                    if lo.probe_obj && k == Kind::Num && *mode != 0 {
+                        // Probe pass: a Str param looks Num until
+                        // call sites are collected.
+                        lo.probe_used = true;
+                        let dummy = lo.alloc();
+                        lo.push_k(dummy, Kind::Num);
+                        continue;
+                    }
+                    let out = match (*mode, k) {
+                        (0, Kind::Num) => v,
+                        (_, Kind::ArrIdx) => {
+                            let m = lo.materialize_arridx(v, &f.name)?;
+                            let md = lo.const_i(*mode as i64);
+                            lo.fresh(op::PARSE_NUM, LTy::F64, m, radix, md, 0, 0)
+                        }
+                        (_, Kind::Str | Kind::IdxStr) => {
+                            let md = lo.const_i(*mode as i64);
+                            lo.fresh(op::PARSE_NUM, LTy::F64, v, radix, md, 0, 0)
+                        }
+                        // Bool slots are F64-or-I64 by provenance
+                        // (mixed convention) — no sound static coercion.
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: parse arg kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    };
+                    lo.push_k(out, Kind::Num);
+                }
                 ByteInst::NumPred(pred) => {
                     // Batch OQ: predicate decomposition (mirrors
                     // the LIR conversion of TIR NumPred). Strict
@@ -2988,7 +3035,14 @@ fn lower_fn_full(
                     let x = match k {
                         Kind::Num => v,
                         Kind::ArrIdx => lo.materialize_arridx(v, &f.name)?,
-                        Kind::Bool if coerce => lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0),
+                        // Bool slots are F64-or-I64 by provenance
+                        // (mixed convention) — no sound static coercion.
+                        Kind::Bool if coerce => {
+                            return Err(format!(
+                                "D1 v0: coercing predicate on Bool unsupported in {}",
+                                f.name
+                            ));
+                        }
                         // Strict predicates on non-numbers are
                         // false in JS (no coercion) — no Err.
                         // (Coercing globals on Str stay an Err

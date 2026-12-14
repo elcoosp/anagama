@@ -87,6 +87,13 @@ pub enum ByteInst {
     /// (mirrors anagama-tir NUMPRED_*), 4/5 coercing global
     /// isNaN/isFinite. D0 delegates to the existing sentinels.
     NumPred(u8),
+    /// Batch OU: parse/conversion of a string value.
+    /// mode 0 ToNumber, 1 parseFloat, 2 parseInt; has_radix
+    /// means a radix value sits under the source on the stack.
+    ParseNum {
+        mode: u8,
+        has_radix: bool,
+    },
     HostIo(u8),
     ArrCallSpread {
         method: String,
@@ -1259,6 +1266,21 @@ impl Lower {
                         }
                         return;
                     }
+                    // Batch OU: Number.parseInt/parseFloat.
+                    if matches!(&**obj, Expr::Ident(n) if n == "Number")
+                        && spread_counts.is_none()
+                        && matches!(m.as_str(), "parseInt" | "parseFloat")
+                        && (1..=2).contains(&args.len())
+                    {
+                        let mode = if m == "parseInt" { 2u8 } else { 1u8 };
+                        self.expr(&args[0]);
+                        let has_radix = mode == 2 && args.len() == 2;
+                        if has_radix {
+                            self.expr(&args[1]);
+                        }
+                        self.emit(ByteInst::ParseNum { mode, has_radix });
+                        return;
+                    }
                     // Batch OQ: Number.is* predicates.
                     if matches!(&**obj, Expr::Ident(n) if n == "Number")
                         && spread_counts.is_none()
@@ -1454,6 +1476,27 @@ impl Lower {
                         self.errors
                             .push("D0: spread in String() calls unsupported".into());
                         self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    // Batch OU: Number()/parseInt/parseFloat.
+                    if spread_counts.is_none()
+                        && matches!(name.as_str(), "Number" | "parseInt" | "parseFloat")
+                    {
+                        if name == "Number" && args.is_empty() {
+                            self.emit(ByteInst::ConstNum(0.0));
+                            return;
+                        }
+                        let mode = match name.as_str() {
+                            "Number" => 0u8,
+                            "parseFloat" => 1,
+                            _ => 2,
+                        };
+                        self.expr(&args[0]);
+                        let has_radix = mode == 2 && args.len() == 2;
+                        if has_radix {
+                            self.expr(&args[1]);
+                        }
+                        self.emit(ByteInst::ParseNum { mode, has_radix });
                         return;
                     }
                     // Batch OQ: coercing global predicates.
@@ -14148,6 +14191,23 @@ impl<'m> DynVm<'m> {
                         _ => return Err(DynFlow::Error("bad host io kind".into())),
                     };
                     stack.push(v);
+                }
+                ByteInst::ParseNum { mode, has_radix } => {
+                    // Batch OU: delegate to the existing D0 parse
+                    // helpers (single semantics with the dyn tier).
+                    let radix = if has_radix {
+                        stack.pop().ok_or("D0 stack underflow")?
+                    } else {
+                        Value::Void
+                    };
+                    let radix_f = to_number_js(&radix);
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let n = match mode {
+                        0 => to_number_js(&v),
+                        1 => parse_float_js(&v),
+                        _ => parse_int_js(&v, radix_f),
+                    };
+                    stack.push(Value::Num(n));
                 }
                 ByteInst::NumPred(pred) => {
                     // Batch OQ: delegate to the existing sentinel

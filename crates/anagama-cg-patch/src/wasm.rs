@@ -288,6 +288,7 @@ impl<'m> Emitter<'m> {
                         op::STR_LAST_INDEX_OF => needed.push("anagama_str_last_index_of".into()),
                         op::STR_STARTS_WITH => needed.push("anagama_str_starts_with".into()),
                         op::STR_ENDS_WITH => needed.push("anagama_str_ends_with".into()),
+                        op::PARSE_NUM => needed.push("anagama_parse_num".into()),
                         op::INT_TO_STR => needed.push("anagama_int_to_str".into()),
                         op::NUM_TO_STR => needed.push("anagama_num_to_str".into()),
                         op::BOOL_TO_STR => needed.push("anagama_bool_to_str".into()),
@@ -372,6 +373,10 @@ impl<'m> Emitter<'m> {
                 | "anagama_str_ends_with" => (
                     vec![ValType::I32, ValType::I32, ValType::I64],
                     vec![ValType::I32],
+                ),
+                "anagama_parse_num" => (
+                    vec![ValType::I32, ValType::I64, ValType::I64],
+                    vec![ValType::F64],
                 ),
                 "anagama_int_to_str" => (vec![ValType::I64], vec![ValType::I32]),
                 "anagama_num_to_str" => (vec![ValType::F64], vec![ValType::I32]),
@@ -1046,6 +1051,16 @@ impl<'m> Emitter<'m> {
                     get!(inst.c),
                     Instruction::Call(self.import_map["anagama_str_slice"]),
                     Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::PARSE_NUM => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    get!(inst.c),
+                    Instruction::Call(self.import_map["anagama_parse_num"]),
                 ]);
                 set_dst!();
             }

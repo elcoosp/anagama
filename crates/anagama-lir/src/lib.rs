@@ -123,6 +123,9 @@ pub mod op {
     pub const STR_LAST_INDEX_OF: u8 = 112;
     pub const STR_STARTS_WITH: u8 = 113;
     pub const STR_ENDS_WITH: u8 = 114;
+    /// Batch OU: Str -> F64 parse. a=string, b=radix i64,
+    /// c=mode i64 (0 ToNumber, 1 parseFloat, 2 parseInt).
+    pub const PARSE_NUM: u8 = 115;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -968,6 +971,21 @@ fn lower_inst(
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
             em.emit(Inst::new(op::STR_CONCAT, LTy::Ptr, d, lx, ly, 0, 0, 0));
+        }
+        T::ParseNum { mode, src, radix } => {
+            let ls = a(idmap, *src);
+            let lr = match radix {
+                Some(r) => {
+                    let lv = a(idmap, *r);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lv, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(0).plain().0,
+            };
+            let lm = em.const_int(*mode as i64).plain().0;
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(op::PARSE_NUM, LTy::F64, d, ls, lr, lm, 0, 0));
         }
         T::StrIncludes(recv, needle) => {
             let (lr, ln) = (a(idmap, *recv), a(idmap, *needle));
@@ -1939,6 +1957,16 @@ impl<'m> RefVm<'m> {
                 };
                 set(vals, inst, r);
             }
+            op::PARSE_NUM => {
+                let s = self.str_of(get(vals, inst.a));
+                let radix = get(vals, inst.b);
+                let mode = get(vals, inst.c);
+                set(
+                    vals,
+                    inst,
+                    parse_str_to_num(&s, mode as u32, radix).to_bits() as i64,
+                );
+            }
             op::CONST_FN => {
                 set(vals, inst, FNPTR_BASE + inst.aux as i64);
             }
@@ -2260,6 +2288,12 @@ pub fn serialize_obj_fields(
     format!("{{{}}}", parts.join(","))
 }
 
+/// Batch OU: shared JS string-to-number parse (canonical in
+/// anagama-interp, like js_num_to_string; D0/D1/clif use it).
+pub fn parse_str_to_num(s: &str, mode: u32, radix: i64) -> f64 {
+    anagama_interp::parse_str_to_num(s, mode, radix)
+}
+
 pub fn fmt_num(n: f64) -> String {
     // Batch OB: shared JS Number::toString (was Rust Display:
     // inf/1e21/5e-324 divergences on lir/clif/patch/wasm).
@@ -2333,6 +2367,7 @@ mod tests {
             ("STR_LAST_INDEX_OF", op::STR_LAST_INDEX_OF),
             ("STR_STARTS_WITH", op::STR_STARTS_WITH),
             ("STR_ENDS_WITH", op::STR_ENDS_WITH),
+            ("PARSE_NUM", op::PARSE_NUM),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2354,7 +2389,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 67, "op const added/removed: update this list");
+        assert_eq!(all.len(), 68, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

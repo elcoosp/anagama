@@ -4785,6 +4785,12 @@
       "value": "Sealed-tier string search methods (Batch OT, agent9 slices 2-3): TIR ops StrIncludes/StrIndexOf/StrLastIndexOf/StrStartsWith/StrEndsWith (optional from), LIR conversion reusing the Batch ON ops 111-114 (+ TO_INT_F positions, TO_NUM_I for numeric results), T0 arms with shared byte-indexed helpers mirroring RefVm, and sealed lower gates (Str receiver required, Str needle, Num position, 1..=2 args). All tiers agree on typed probes; Remaining recorded subset (pre-existing, verified on the pre-OT tree): a Bool-returning CALL result prints 1/0 at D1 toplevel (return-kind inference covers Obj only) while locals print true/false.",
       "unit": "bool",
       "source": "strsealed.ts: clif/lir/patch/t0/d0 identical to Node; d1 identical after the print fix except call-result print; strsearch3 regression identical on d0/d1"
+    },
+    {
+      "name": "parse_num_shared_parse",
+      "value": "Str->Num parse pipeline (Batch OU, agent9 slice 4): shared JS parse in anagama-interp (parse_str_to_num: mode 0 ToNumber, 1 parseFloat prefix, 2 parseInt radix) with anagama-lir delegating to it; new LIR op PARSE_NUM=115 (a=Str, b=radix i64, c=mode) implemented in RefVm, Clif host (anagama_parse_num), both stencils, wasm and driver registration; TIR ParseNum{mode,src,radix} with conversion; sealed gates for Number.parseInt/parseFloat, global parseInt/parseFloat/Number (Str args required; Number(x) Num identity, no-arg 0; Bool is an explicit Err in sealed and D1). D0 intercepts via ByteInst::ParseNum delegating to the existing dyn helpers (byte-identical). D1 parses Str/IdxStr with a probe-pass dummy; Bool stays an Err (slot convention is F64-or-I64 by provenance, no sound static coercion). Recorded: untyped D0-only patterns like Number(true) still Err on D1.",
+      "unit": "bool",
+      "source": "parse1.cjs identical on d0 vs Node; parse2.ts identical on clif/lir/patch/t0/d0/d1 vs Node"
     }
   ],
   "perf": {

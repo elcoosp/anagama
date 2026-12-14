@@ -124,6 +124,116 @@ pub fn js_num_to_string(n: f64) -> String {
 /// Canonical array index (Batch NF): integer-valued,
 /// 0 <= n < 2^32-1, for Num values or canonical numeric
 /// strings ("0", "12"; not "01", "-1", "1.5").
+/// Batch OU: shared JS string-to-number parse (D0 semantics,
+/// byte-for-byte with the dyn-tier helpers). mode: 0 ToNumber,
+/// 1 parseFloat prefix, 2 parseInt with radix (0 = auto/hex).
+pub fn parse_str_to_num(s: &str, mode: u32, radix: i64) -> f64 {
+    if mode == 2 {
+        // parseInt subset (Batch FV): radix 2..36 (0 = auto/hex).
+        let mut t = s.trim_start();
+        let mut neg = false;
+        if let Some(r) = t.strip_prefix('-') {
+            neg = true;
+            t = r;
+        } else if let Some(r) = t.strip_prefix('+') {
+            t = r;
+        }
+        let mut radix = radix;
+        if radix == 0 {
+            if t.starts_with("0x") || t.starts_with("0X") {
+                radix = 16;
+                t = &t[2..];
+            } else {
+                radix = 10;
+            }
+        } else if !(2..=36).contains(&radix) {
+            return f64::NAN;
+        } else if radix == 16 && (t.starts_with("0x") || t.starts_with("0X")) {
+            t = &t[2..];
+        }
+        let mut val: f64 = 0.0;
+        let mut any = false;
+        for ch in t.chars() {
+            let d = match ch.to_digit(radix as u32) {
+                Some(d) => d as f64,
+                None => break,
+            };
+            val = val * radix as f64 + d;
+            any = true;
+        }
+        if !any {
+            return f64::NAN;
+        }
+        return if neg { -val } else { val };
+    }
+    if mode == 1 {
+        // parseFloat prefix (Batch FV).
+        let t = s.trim_start();
+        let mut end = 0usize;
+        let b = t.as_bytes();
+        if end < b.len() && (b[end] == b'+' || b[end] == b'-') {
+            end += 1;
+        }
+        if t[end..].starts_with("Infinity") {
+            return if t.starts_with('-') {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let mut seen_digit = false;
+        while end < b.len() && b[end].is_ascii_digit() {
+            end += 1;
+            seen_digit = true;
+        }
+        if end < b.len() && b[end] == b'.' {
+            let mut j = end + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+                seen_digit = true;
+            }
+            if seen_digit {
+                end = j;
+            }
+        }
+        if !seen_digit {
+            return f64::NAN;
+        }
+        if end < b.len() && (b[end] == b'e' || b[end] == b'E') {
+            let mut j = end + 1;
+            if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                j += 1;
+            }
+            let mut exp_digits = false;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+                exp_digits = true;
+            }
+            if exp_digits {
+                end = j;
+            }
+        }
+        return t[..end].parse::<f64>().unwrap_or(f64::NAN);
+    }
+    // mode 0: JS ToNumber on a string (Batch FR semantics).
+    let t = s.trim();
+    if t.is_empty() {
+        return 0.0;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN);
+    }
+    if t == "Infinity" || t == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if t == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
 pub fn array_index_of(v: &Value) -> Option<usize> {
     match v {
         Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => Some(*n as usize),
@@ -733,6 +843,14 @@ impl<'m> Vm<'m> {
             }
             // Batch OT: string search (byte-indexed, mirroring
             // RefVm; values via to_display like StrEq).
+            Op::ParseNum { src, radix, mode } => {
+                let s = vals[*src as usize].to_display();
+                let r = match radix {
+                    Some(r) => vals[*r as usize].as_num()? as i64,
+                    None => 0,
+                };
+                set(Value::Num(parse_str_to_num(&s, *mode as u32, r)), vals);
+            }
             Op::StrIncludes(recv, needle) => {
                 let s = vals[*recv as usize].to_display();
                 let n = vals[*needle as usize].to_display();

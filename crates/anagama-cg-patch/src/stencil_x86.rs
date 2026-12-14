@@ -192,6 +192,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
             7 + 7 + 7 + 10 + 3 + 2 + 7
         }
+        op::PARSE_NUM => 7 + 7 + 7 + 10 + 3 + 2 + 8,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         // (ARR_LEN sized at its arm below; a stray emit fragment
         // here broke the x86_64 build — removed Batch OK.)
@@ -318,6 +319,7 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_last_index_of",
         "anagama_str_starts_with",
         "anagama_str_ends_with",
+        "anagama_parse_num",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -458,6 +460,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_ENDS_WITH => {
                 needed.insert("anagama_str_ends_with");
+            }
+            op::PARSE_NUM => {
+                needed.insert("anagama_parse_num");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -758,6 +763,13 @@ fn emit_inst(
             put!(&load_reg(2, inst.c)); // rdx = arg2 (SysV)
             host_call!("anagama_str_slice");
             put!(&store_reg(0, dst));
+        }
+        op::PARSE_NUM => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            put!(&load_reg(2, inst.c)); // rdx = arg2 (SysV)
+            host_call!("anagama_parse_num");
+            put!(&store_xmm(0, dst));
         }
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
             put!(&load_reg(7, inst.a));

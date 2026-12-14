@@ -384,6 +384,20 @@ impl<'a> FnLower<'a> {
                 es.first().map(|x| self.infer(env, x)).unwrap_or(Ty::Num),
             )),
             Expr::Call(callee, _) => match &**callee {
+                // Batch OU: conversions / parsers -> Num.
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Number")
+                        && matches!(m.as_str(), "parseInt" | "parseFloat") =>
+                {
+                    Ty::Num
+                }
+                Expr::Ident(n)
+                    if matches!(n.as_str(), "parseInt" | "parseFloat" | "Number")
+                        && !self.sigs.contains_key(n)
+                        && env_get(env, n).is_none() =>
+                {
+                    Ty::Num
+                }
                 // Batch OQ: global isNaN/isFinite predicates -> Bool.
                 Expr::Ident(n)
                     if matches!(n.as_str(), "isNaN" | "isFinite")
@@ -1161,6 +1175,31 @@ impl<'a> FnLower<'a> {
                 let v = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
                 return Ok(self.emit(Op::NumPred(v, pred), true));
             }
+            // Batch OU: Number.parseInt/parseFloat.
+            if matches!(&**obj, Expr::Ident(n) if n == "Number")
+                && matches!(m.as_str(), "parseInt" | "parseFloat")
+            {
+                let mode = if m == "parseInt" { 2u8 } else { 1u8 };
+                let max = if mode == 2 { 2 } else { 1 };
+                if args.is_empty() || args.len() > max {
+                    return Err(format!("Number.{m} bad arity"));
+                }
+                let st = self.infer(env, &args[0]);
+                if st != Ty::Str {
+                    return Err(format!("Number.{m} expects string args, got {st:?}"));
+                }
+                let src = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                let radix = if args.len() == 2 {
+                    let rt = self.infer(env, &args[1]);
+                    if rt != Ty::Num {
+                        return Err(format!("Number.{m} expects number radix, got {rt:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
+            }
             // Batch OT: string search methods on Str receivers.
             if matches!(
                 m.as_str(),
@@ -1261,6 +1300,57 @@ impl<'a> FnLower<'a> {
             }
             // Batch OQ: global isNaN/isFinite (Num args only in
             // the sealed subset; JS coercion of Str/Bool is D0/D1).
+            // Batch OU: global Number()/parseInt/parseFloat.
+            if matches!(name.as_str(), "Number" | "parseInt" | "parseFloat")
+                && !self.sigs.contains_key(name)
+            {
+                if name == "Number" {
+                    if args.len() > 1 {
+                        return Err("Number expects 0..=1 args".into());
+                    }
+                    let Some(arg) = args.first() else {
+                        return Ok(self.emit(Op::ConstNum(0.0), true));
+                    };
+                    let at = self.infer(env, arg);
+                    return match at {
+                        Ty::Num => self.lower_expr(env, arg, Some(&Ty::Num)),
+                        Ty::Str => {
+                            let src = self.lower_expr(env, arg, Some(&Ty::Str))?;
+                            Ok(self.emit(
+                                Op::ParseNum {
+                                    mode: 0,
+                                    src,
+                                    radix: None,
+                                },
+                                true,
+                            ))
+                        }
+                        _ => Err(format!(
+                            "Number({at:?}) unsupported in sealed tier (D0/D1 only)"
+                        )),
+                    };
+                }
+                let mode = if name == "parseInt" { 2u8 } else { 1u8 };
+                let max = if mode == 2 { 2 } else { 1 };
+                if args.is_empty() || args.len() > max {
+                    return Err(format!("{name} bad arity"));
+                }
+                let st = self.infer(env, &args[0]);
+                if st != Ty::Str {
+                    return Err(format!("{name} expects string args, got {st:?}"));
+                }
+                let src = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                let radix = if args.len() == 2 {
+                    let rt = self.infer(env, &args[1]);
+                    if rt != Ty::Num {
+                        return Err(format!("{name} expects number radix, got {rt:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
+            }
             if matches!(name.as_str(), "isNaN" | "isFinite") && !self.sigs.contains_key(name) {
                 if args.len() != 1 {
                     return Err(format!("{name} expects 1 arg"));

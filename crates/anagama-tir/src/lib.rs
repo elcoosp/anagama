@@ -136,6 +136,13 @@ pub enum Op {
         needle: u32,
         from: Option<u32>,
     },
+    /// Batch OU: Str -> F64 parse. mode 0 ToNumber, 1
+    /// parseFloat, 2 parseInt (optional radix value).
+    ParseNum {
+        mode: u8,
+        src: u32,
+        radix: Option<u32>,
+    },
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
     /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
@@ -421,6 +428,12 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*needle);
             if let Some(f) = from {
                 out.push(*f);
+            }
+        }
+        Op::ParseNum { src, radix, .. } => {
+            out.push(*src);
+            if let Some(r) = radix {
+                out.push(*r);
             }
         }
         Op::Neg(a)

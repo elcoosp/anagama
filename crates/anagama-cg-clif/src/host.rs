@@ -250,6 +250,15 @@ pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
     hay[..p].ends_with(ndl.as_slice()) as i64
 }
 
+/// Batch OU: shared string-to-number parse (mode 0/1/2) on
+/// the same semantics as the dyn tier.
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_parse_num(ptr: i64, radix: i64, mode: i64) -> f64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    anagama_lir::parse_str_to_num(&s, mode as u32, radix)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_bool_to_str(n: i64) -> i64 {
     alloc_str_bytes(if n != 0 { b"true" } else { b"false" })
