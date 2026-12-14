@@ -1027,7 +1027,7 @@ fn stmt_assigns_flag(s: &Stmt, flags: &[String]) -> bool {
 /// the remainder of each affected statement list is guarded by
 /// `if (!brk) { if (!cont) { ... } }`. Nested loops/fns are not
 /// descended into (their breaks are their own).
-fn xform_flag_list(ctx: &mut Ctx, stmts: Vec<Stmt>, brk: &str, cont: &str) -> Vec<Stmt> {
+fn xform_flag_list(ctx: &mut Ctx, stmts: Vec<Stmt>, brk: &str, cont: Option<&str>) -> Vec<Stmt> {
     fn assign_true(ctx: &mut Ctx, name: &str) -> Stmt {
         Stmt {
             id: ctx.id(),
@@ -1037,10 +1037,16 @@ fn xform_flag_list(ctx: &mut Ctx, stmts: Vec<Stmt>, brk: &str, cont: &str) -> Ve
             },
         }
     }
-    fn xform_stmt(ctx: &mut Ctx, s: Stmt, brk: &str, cont: &str) -> Stmt {
+    fn xform_stmt(ctx: &mut Ctx, s: Stmt, brk: &str, cont: Option<&str>) -> Stmt {
         match s.kind {
             StmtKind::Break => assign_true(ctx, brk),
-            StmtKind::Continue => assign_true(ctx, cont),
+            StmtKind::Continue => match cont {
+                Some(c) => assign_true(ctx, c),
+                None => Stmt {
+                    id: s.id,
+                    kind: StmtKind::Continue,
+                },
+            },
             StmtKind::If { cond, then, els } => Stmt {
                 id: s.id,
                 kind: StmtKind::If {
@@ -1071,7 +1077,10 @@ fn xform_flag_list(ctx: &mut Ctx, stmts: Vec<Stmt>, brk: &str, cont: &str) -> Ve
             },
         }
     }
-    let flags = vec![brk.to_string(), cont.to_string()];
+    let mut flags = vec![brk.to_string()];
+    if let Some(c) = cont {
+        flags.push(c.to_string());
+    }
     let mut out: Vec<Stmt> = Vec::new();
     let mut iter = stmts.into_iter();
     while let Some(s) = iter.next() {
@@ -1082,18 +1091,22 @@ fn xform_flag_list(ctx: &mut Ctx, stmts: Vec<Stmt>, brk: &str, cont: &str) -> Ve
             let rest: Vec<Stmt> = iter.collect();
             if !rest.is_empty() {
                 let guarded = xform_flag_list(ctx, rest, brk, cont);
+                let then_body = match cont {
+                    Some(c) => vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond: Expr::UnaryNot(Box::new(Expr::Ident(c.to_string()))),
+                            then: guarded,
+                            els: Vec::new(),
+                        },
+                    }],
+                    None => guarded,
+                };
                 out.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::If {
                         cond: Expr::UnaryNot(Box::new(Expr::Ident(brk.to_string()))),
-                        then: vec![Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::If {
-                                cond: Expr::UnaryNot(Box::new(Expr::Ident(cont.to_string()))),
-                                then: guarded,
-                                els: Vec::new(),
-                            },
-                        }],
+                        then: then_body,
                         els: Vec::new(),
                     },
                 });
@@ -1282,7 +1295,7 @@ fn build_segments(
                 // Batch HP: unlabeled break/continue flag-desugar.
                 let brk_name = format!("__brk_{}", ctx.id());
                 let cont_name = format!("__cont_{}", ctx.id());
-                let wbody_x = xform_flag_list(ctx, wbody.clone(), &brk_name, &cont_name);
+                let wbody_x = xform_flag_list(ctx, wbody.clone(), &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&wbody_x);
                 let body_chain = chain_from_stmts(ctx, name, wbody_x, Some(&body_decls))?;
                 let recurse = Expr::FnExpr {
@@ -1389,7 +1402,7 @@ fn build_segments(
                 // Batch HP: unlabeled break/continue flag-desugar.
                 let brk_name = format!("__brk_{}", ctx.id());
                 let cont_name = format!("__cont_{}", ctx.id());
-                let fbody_x = xform_flag_list(ctx, fbody.clone(), &brk_name, &cont_name);
+                let fbody_x = xform_flag_list(ctx, fbody.clone(), &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&fbody_x);
                 let body_chain = chain_from_stmts(ctx, name, fbody_x, Some(&body_decls))?;
                 // for-update runs unless broken; break exits
@@ -2494,6 +2507,10 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             // throw) ++ suffix[i+1] when it falls through. Chain
             // order: tests in source order, default last as else.
             let disc_name = format!("__switch_disc_{}", ctx.id());
+            // Batch HV: flag for breaks nested in if/block/try
+            // inside case bodies (direct top-level breaks still
+            // truncate via switch_suffix).
+            let brk_name = format!("__switch_brk_{}", ctx.id());
             let disc_expr = convert_expr(ctx, &sw.discriminant)?;
             // Convert bodies + tests in source order.
             let mut bodies: Vec<Vec<Stmt>> = Vec::new();
@@ -2519,9 +2536,17 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let mut suffixes: Vec<Vec<Stmt>> = vec![Vec::new(); n];
             let mut next_suffix: Vec<Stmt> = Vec::new();
             for i in (0..n).rev() {
-                let (mut suf, falls) = switch_suffix(&bodies[i]);
-                if falls {
-                    suf.extend(next_suffix.iter().cloned());
+                let (trunc, falls) = switch_suffix(&bodies[i]);
+                let mut suf = xform_flag_list(ctx, trunc, &brk_name, None);
+                if falls && !next_suffix.is_empty() {
+                    suf.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond: Expr::UnaryNot(Box::new(Expr::Ident(brk_name.clone()))),
+                            then: next_suffix.clone(),
+                            els: Vec::new(),
+                        },
+                    });
                 }
                 next_suffix = suf.clone();
                 suffixes[i] = suf;
@@ -2560,6 +2585,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         init: disc_expr,
                     },
                 },
+                flag_init_stmt(ctx, &brk_name),
                 Stmt {
                     id: ctx.id(),
                     kind: StmtKind::Block(els),
