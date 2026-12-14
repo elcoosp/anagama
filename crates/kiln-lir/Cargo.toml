@@ -12,9 +12,9 @@ hashbrown = "=0.17.2"
 foldhash = "=0.2.0"
 kiln-tir = { path = "../kiln-tir" }
 kiln-repr = { path = "../kiln-repr" }
+kiln-interp = { path = "../kiln-interp" }
 
 [dev-dependencies]
 kiln-syntax = { path = "../kiln-syntax" }
 kiln-types = { path = "../kiln-types" }
 kiln-lower = { path = "../kiln-lower" }
-kiln-interp = { path = "../kiln-interp" }

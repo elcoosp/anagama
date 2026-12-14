@@ -1709,11 +1709,7 @@ impl<'m> RefVm<'m> {
             }
             op::NUM_TO_STR => {
                 let n = frombits(get(vals, inst.a));
-                let s = if n == n.trunc() && n.abs() < 1e15 {
-                    format!("{}", n as i64)
-                } else {
-                    format!("{n}")
-                };
+                let s = kiln_interp::js_num_to_string(n);
                 let id = self.alloc(HeapObj::Str(s));
                 set(vals, inst, id);
             }
@@ -2063,11 +2059,9 @@ pub fn serialize_obj_fields(
 }
 
 pub fn fmt_num(n: f64) -> String {
-    if n == n.trunc() && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
+    // Batch OB: shared JS Number::toString (was Rust Display:
+    // inf/1e21/5e-324 divergences on lir/clif/patch/wasm).
+    kiln_interp::js_num_to_string(n)
 }
 
 fn cmp_op(aux: u32, eq: bool, ne: bool, lt: bool, le: bool, gt: bool, ge: bool) -> bool {

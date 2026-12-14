@@ -202,13 +202,8 @@ pub extern "C" fn kiln_bool_to_str(n: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kiln_num_to_str(n: f64) -> i64 {
-    // Mirrors kiln_interp::Value::to_display for Num (integral
-    // |n| < 1e15 prints plain, else Rust Display).
-    let s = if n == n.trunc() && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    };
+    // Batch OB: shared JS Number::toString via interp.
+    let s = kiln_lir::fmt_num(n);
     alloc_str_bytes(s.as_bytes())
 }
 

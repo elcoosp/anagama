@@ -462,7 +462,10 @@ fn emit_inst<M: ClifModule>(
             def!(v, i64t);
         }
         op::TO_INT_F => {
-            let v = builder.ins().fcvt_to_sint(i64t, va.unwrap());
+            // Batch OB (agent6 C1): saturating convert maps
+            // NaN -> 0 (JS ToInt32); plain fcvt_to_sint traps
+            // (SIGILL) on NaN on some targets.
+            let v = builder.ins().fcvt_to_sint_sat(i64t, va.unwrap());
             def!(v, i64t);
         }
         op::TO_NUM_I => {

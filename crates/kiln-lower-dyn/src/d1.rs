@@ -243,6 +243,10 @@ struct FnLower {
     /// callee's own effective throw set. None/missing = mixed or
     /// unknown for that callee (module fallback applies).
     exc_kinds: std::collections::HashMap<u32, Option<Kind>>,
+    /// Per-callee effective thrown-kind sets (Batch OB):
+    /// non-empty non-singleton sets at a Call dispatch site
+    /// are a loud Err instead of a Num-fallback garbage load.
+    exc_sets: std::collections::HashMap<u32, Vec<Kind>>,
     /// Module-wide unanimous thrown kind (Batch FJ fallback for
     /// catch-entry dummies and unseeded callees).
     exc_kind: Option<Kind>,
@@ -684,6 +688,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 globals_id,
                 global_kinds: Vec::new(),
                 exc_kinds: std::collections::HashMap::new(),
+                exc_sets: std::collections::HashMap::new(),
                 exc_kind: None,
             },
         )?;
@@ -750,7 +755,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // plus kinds propagated through static callees (fixpoint over
     // the Call/CallSpread graph). Unanimous-singleton sets seed
     // that call site's dispatch load; mixed sets fall back.
-    let fn_exc_kinds: std::collections::HashMap<u32, Option<Kind>> = {
+    let (fn_exc_kinds, fn_exc_sets): (
+        std::collections::HashMap<u32, Option<Kind>>,
+        std::collections::HashMap<u32, Vec<Kind>>,
+    ) = {
         let mut eff: std::collections::HashMap<u32, Vec<Kind>> = m
             .functions
             .iter()
@@ -795,12 +803,15 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 break;
             }
         }
-        eff.iter()
+        let sets = eff.clone();
+        let kinds = eff
+            .iter()
             .map(|(i, ks)| {
                 let u = if ks.len() == 1 { Some(ks[0]) } else { None };
                 (*i, u)
             })
-            .collect()
+            .collect();
+        (kinds, sets)
     };
     let mut functions: Vec<LirFunction>;
     let mut rounds = 0;
@@ -904,6 +915,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     globals_id,
                     global_kinds: global_seed.clone(),
                     exc_kinds: fn_exc_kinds.clone(),
+                    exc_sets: fn_exc_sets.clone(),
                     exc_kind: module_exc_kind,
                 },
             )?;
@@ -928,6 +940,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     globals_id,
                     global_kinds: global_seed.clone(),
                     exc_kinds: fn_exc_kinds.clone(),
+                    exc_sets: fn_exc_sets.clone(),
                     exc_kind: module_exc_kind,
                 },
             )?;
@@ -1047,6 +1060,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             globals_id: 0,
             global_kinds: Vec::new(),
             exc_kinds: std::collections::HashMap::new(),
+            exc_sets: std::collections::HashMap::new(),
             exc_kind: None,
         },
     )?;
@@ -1064,6 +1078,8 @@ struct LowerSeeds<'a> {
     callee_param_kinds: &'a std::collections::HashMap<u32, Vec<Kind>>,
     /// Per-callee unanimous effective thrown kinds (Batch FQ).
     exc_kinds: std::collections::HashMap<u32, Option<Kind>>,
+    /// Per-callee effective thrown-kind sets (Batch OB).
+    exc_sets: std::collections::HashMap<u32, Vec<Kind>>,
     /// Module-wide unanimous thrown kind (Batch FJ fallback).
     exc_kind: Option<Kind>,
     /// Module instance id for packed global indices (Batch FI).
@@ -1132,6 +1148,7 @@ fn lower_fn_full(
         handlers: Vec::new(),
         catch_handlers: std::collections::HashMap::new(),
         exc_kinds: seeds.exc_kinds,
+        exc_sets: seeds.exc_sets,
         exc_kind: seeds.exc_kind,
         throw_kinds: Vec::new(),
         phi_slots: HashMap::new(),
@@ -2255,6 +2272,18 @@ fn lower_fn_full(
                         };
                         lo.cur_block = disp_b;
                         if let Some((catch_block, height)) = lo.handlers.last().copied() {
+                            // Batch OB (agent6 S1): a callee whose
+                            // effective thrown set is mixed must
+                            // Err loudly — loading the exception
+                            // cell as Num reinterprets Str bits.
+                            if let Some(set) = lo.exc_sets.get(func)
+                                && set.len() > 1
+                            {
+                                return Err(format!(
+                                    "D1 v0: mixed thrown kinds {set:?} from call in {} (catch var kind ambiguous)",
+                                    f.name
+                                ));
+                            }
                             let ek = lo
                                 .exc_kinds
                                 .get(func)
@@ -2551,13 +2580,20 @@ fn lower_fn_full(
                         }
                     }
                     let obj = lo.fresh(op::ALLOC_OBJ, LTy::Ptr, 0, 0, 0, *shape as i64, n as u32);
-                    for (i, (v, _)) in vals.iter().enumerate() {
+                    for (i, (v, k)) in vals.iter().enumerate() {
+                        // Batch OB (agent6 S3): Bool slots are
+                        // I64-typed; d1 Bool values are f64 SSA.
+                        let sv = if *k == Kind::Bool {
+                            lo.fresh(op::TO_INT_F, LTy::I64, *v, 0, 0, 0, 0)
+                        } else {
+                            *v
+                        };
                         lo.emit(LInst::new(
                             op::STORE_SLOT,
                             LTy::Void,
                             u32::MAX,
                             obj,
-                            *v,
+                            sv,
                             0,
                             0,
                             i as u32,
@@ -2608,10 +2644,18 @@ fn lower_fn_full(
                             .and_then(|ks| ks.get(slot).copied())
                             .ok_or("D1 internal: FieldGet without recorded kinds")?;
                         let ty = match fk {
-                            Kind::Num | Kind::Bool => LTy::F64,
+                            Kind::Bool => LTy::I64,
+                            Kind::Num => LTy::F64,
                             _ => LTy::Ptr,
                         };
-                        let v = lo.fresh(op::LOAD_SLOT, ty, guarded, 0, 0, 0, slot as u32);
+                        let raw = lo.fresh(op::LOAD_SLOT, ty, guarded, 0, 0, 0, slot as u32);
+                        // Batch OB (agent6 S3): Bool slots are
+                        // I64; d1 Bool values are f64 SSA.
+                        let v = if fk == Kind::Bool {
+                            lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                        } else {
+                            raw
+                        };
                         lo.push_k(v, fk);
                         continue;
                     }
@@ -2647,10 +2691,17 @@ fn lower_fn_full(
                         .and_then(|ks| ks.get(slot).copied())
                         .ok_or("D1 internal: FieldGet without recorded kinds")?;
                     let ty = match fk {
-                        Kind::Num | Kind::Bool => LTy::F64,
+                        Kind::Bool => LTy::I64,
+                        Kind::Num => LTy::F64,
                         _ => LTy::Ptr,
                     };
-                    let v = lo.fresh(op::LOAD_SLOT, ty, obj, 0, 0, 0, slot as u32);
+                    let raw = lo.fresh(op::LOAD_SLOT, ty, obj, 0, 0, 0, slot as u32);
+                    // Batch OB (agent6 S3): Bool slots are I64.
+                    let v = if fk == Kind::Bool {
+                        lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                    } else {
+                        raw
+                    };
                     lo.push_k(v, fk);
                 }
                 ByteInst::FieldSet(_) | ByteInst::FieldSetKeep(_) | ByteInst::FieldSetDup(_) => {
@@ -2720,12 +2771,17 @@ fn lower_fn_full(
                                 f.name
                             ));
                         };
+                        let store_id = if fk == Kind::Bool {
+                            lo.fresh(op::TO_INT_F, LTy::I64, val_id, 0, 0, 0, 0)
+                        } else {
+                            val_id
+                        };
                         lo.emit(LInst::new(
                             op::STORE_SLOT,
                             LTy::Void,
                             u32::MAX,
                             guarded,
-                            val_id,
+                            store_id,
                             0,
                             0,
                             slot as u32,
@@ -2773,12 +2829,17 @@ fn lower_fn_full(
                             f.name
                         ));
                     };
+                    let store_id = if fk == Kind::Bool {
+                        lo.fresh(op::TO_INT_F, LTy::I64, val_id, 0, 0, 0, 0)
+                    } else {
+                        val_id
+                    };
                     lo.emit(LInst::new(
                         op::STORE_SLOT,
                         LTy::Void,
                         u32::MAX,
                         obj,
-                        val_id,
+                        store_id,
                         0,
                         0,
                         slot as u32,
@@ -2891,6 +2952,16 @@ fn lower_fn_full(
                         ));
                     }
                     let (obj, kobj) = lo.pop_k()?;
+                    // Batch OB (agent6 S4): probe pass loads
+                    // globals as Num placeholders — stringify of
+                    // a placeholder must not abort pass A (the
+                    // strict pass re-lowers with seeded kinds).
+                    if lo.probe_obj && kobj == Kind::Num {
+                        lo.probe_used = true;
+                        let s = lo.const_str("");
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
                     let Kind::Obj { shape } = kobj else {
                         return Err(format!(
                             "D1 v0: JSON.stringify of kind {kobj:?} unsupported in {}",
@@ -3997,7 +4068,9 @@ fn emit_stringify(
         let v = lo.fresh(
             op::LOAD_SLOT,
             match kind {
-                Kind::Num | Kind::Bool => LTy::F64,
+                // Batch OB (agent6 S3): Bool slots are I64.
+                Kind::Bool => LTy::I64,
+                Kind::Num => LTy::F64,
                 _ => LTy::Ptr,
             },
             obj,
@@ -4008,10 +4081,7 @@ fn emit_stringify(
         );
         let vs = match kind {
             Kind::Num => lo.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0),
-            Kind::Bool => {
-                let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
-                lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
-            }
+            Kind::Bool => lo.fresh(op::BOOL_TO_STR, LTy::Ptr, v, 0, 0, 0, 0),
             Kind::Str | Kind::IdxStr => lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, v, 0, 0, 0, 0),
             Kind::Null => lo.const_str("null"),
             Kind::Obj { shape: s2 } => emit_stringify(lo, v, *s2, depth + 1, fname)?,
