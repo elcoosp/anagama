@@ -3939,6 +3939,12 @@
       "value": "Object(x) plain/new conversion (pass-through objects, primitive wrappers, fresh object for null/undefined); Object.getPrototypeOf per-kind fallbacks (Array/String/Number/Boolean/Function/Object prototypes, memoized Boolean ctor) and direct null-prototype -> null; null-prototype objects without toString/valueOf throw TypeError on + (own/proto method check first; invoking custom toString in + remains display-coercion subset, recorded)",
       "unit": "bool",
       "source": "CLI z11/z14/z15 probes vs Node byte-identical; corpus lodash.isplainobject entry"
+    },
+    {
+      "name": "continuation_closeout_counts_iz",
+      "value": "Close-out at Batch IZ: 651 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 75 pristine corpus libs (69 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate pinned Errs), cold-target check green (8.8s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch IZ row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
