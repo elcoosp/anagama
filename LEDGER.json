@@ -3699,6 +3699,12 @@
       "value": "String.prototype.repeat in D0 (StrCall route; negative/NaN/>1e6 counts are explicit RangeErrors)",
       "unit": "bool",
       "source": "CLI t2 probe vs Node byte-identical"
+    },
+    {
+      "name": "continuation_closeout_counts_hu",
+      "value": "Close-out at Batch HU: 611 claims (0 dupes), 25 crates kiln-*, 132 D0 + 47 typed skeleton cases vs Node, 52 pristine corpus libs (50 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (6.9s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch HU row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
