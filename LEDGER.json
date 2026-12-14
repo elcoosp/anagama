@@ -4827,6 +4827,12 @@
       "value": "padStart/padEnd + sealed String() (Batch PA): LIR STR_PAD=118 (a=str, b=target i64, c=pad, aux 0 start / 1 end; canonical pad_str in interp) on RefVm, Clif host, both stencils, wasm and driver; TIR StrPad{src,target,pad,start} + StrPad conversion (default space pad interned); sealed gates (Str receiver, Num target, optional Str pad); D1 StrCall arm with const-space default. Also adds sealed String(x) for Num/Bool via existing NUM_TO_STR/BOOL_TO_STR ops (TIR NumToStr/BoolToStr), closing agent9 slice 5. Recorded: pad/repeat results still cannot cross a D1 return (string-return gate, pre-existing).",
       "unit": "bool",
       "source": "pad1.cjs identical on d0/d1 vs Node; pad2.ts identical on clif/lir/patch/t0/d0 (d1 inline identical, return gate recorded)"
+    },
+    {
+      "name": "continuation_closeout_counts_pc",
+      "value": "Close-out at Batch PC: 799 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 252 pristine corpus libs (156 pinned-run, 96 pinned Errs), cold-target check green. Rows OZ/PB lifted the D1 Bool call-result print subset and added padStart/padEnd + sealed String(); supersedes OY counts.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PC row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
