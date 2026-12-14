@@ -1304,6 +1304,8 @@ impl Lower {
                             | "toLowerCase"
                             | "trim"
                             | "includes"
+                            | "startsWith"
+                            | "endsWith"
                             | "slice"
                             | "charAt"
                             | "substring"
@@ -4336,6 +4338,34 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             let hay: String = s.chars().skip(from).collect();
             Value::Bool(hay.contains(&needle))
         }
+        "startsWith" => {
+            // Batch ON: char-indexed like includes (JS clamps
+            // negative positions to 0, beyond-end to len).
+            arity(1..=2)?;
+            let needle = arg_str(0)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let from = if args.len() > 1 {
+                (arg_num(1)?.trunc() as i64).clamp(0, len) as usize
+            } else {
+                0
+            };
+            let hay: String = chars[from..].iter().collect();
+            Value::Bool(hay.starts_with(&needle))
+        }
+        "endsWith" => {
+            arity(1..=2)?;
+            let needle = arg_str(0)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let end = if args.len() > 1 {
+                (arg_num(1)?.trunc() as i64).clamp(0, len) as usize
+            } else {
+                chars.len()
+            };
+            let hay: String = chars[..end].iter().collect();
+            Value::Bool(hay.ends_with(&needle))
+        }
         "slice" => {
             arity(1..=2)?;
             let chars: Vec<char> = s.chars().collect();
@@ -4519,12 +4549,37 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             }
         }
         "lastIndexOf" => {
-            let needle = match args.first() {
-                Some(Value::Str(s)) => s.clone(),
-                _ => return Err("D0 string lastIndexOf arg must be string".into()),
+            // Batch ON fix: honor the position argument (was
+            // ignored — plain rfind). JS: last occurrence whose
+            // start is <= pos (default len); NaN pos -> 0;
+            // empty needle -> clamped pos. Char-indexed subset.
+            arity(1..=2)?;
+            let needle = arg_str(0)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let pos_f = if args.len() > 1 {
+                arg_num(1)?
+            } else {
+                len as f64
             };
-            match s.rfind(&needle) {
-                Some(byte) => Value::Num(s[..byte].chars().count() as f64),
+            let pos = if pos_f.is_nan() {
+                0
+            } else {
+                (pos_f.trunc() as i64).clamp(0, len) as usize
+            };
+            if needle.is_empty() {
+                return Ok(Value::Num(pos as f64));
+            }
+            let ndl: Vec<char> = needle.chars().collect();
+            if ndl.len() > chars.len() {
+                return Ok(Value::Num(-1.0));
+            }
+            let max_start = pos.min(chars.len() - ndl.len());
+            let found = (0..=max_start)
+                .rev()
+                .find(|&i| chars[i..i + ndl.len()] == ndl[..]);
+            match found {
+                Some(i) => Value::Num(i as f64),
                 None => Value::Num(-1.0),
             }
         }

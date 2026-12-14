@@ -2397,6 +2397,54 @@ fn lower_fn_full(
                             let v = lo.fresh(op::STR_SLICE, LTy::Ptr, recv, start, end, 0, 0);
                             lo.push_k(v, Kind::Str);
                         }
+                        // Batch ON: startsWith/endsWith (Bool) and
+                        // lastIndexOf (Num) over Str/IdxStr needles.
+                        "startsWith" | "endsWith" if *argc == 1 || *argc == 2 => {
+                            let (sarg, sk) = argvk[0];
+                            if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: {method} arg kind {sk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let pos = if *argc == 2 {
+                                let (parg, pk) = argvk[1];
+                                lo.no_str("search position", pk)?;
+                                lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0)
+                            } else if method == "startsWith" {
+                                lo.const_i(0)
+                            } else {
+                                lo.const_i(i64::MAX)
+                            };
+                            let opcode = if method == "startsWith" {
+                                op::STR_STARTS_WITH
+                            } else {
+                                op::STR_ENDS_WITH
+                            };
+                            let e = lo.fresh(opcode, LTy::I64, recv, sarg, pos, 0, 0);
+                            let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                            lo.push_k(v, Kind::Bool);
+                        }
+                        "lastIndexOf" if *argc == 1 || *argc == 2 => {
+                            let (sarg, sk) = argvk[0];
+                            if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: lastIndexOf arg kind {sk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let pos = if *argc == 2 {
+                                let (parg, pk) = argvk[1];
+                                lo.no_str("lastIndexOf position", pk)?;
+                                lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0)
+                            } else {
+                                lo.const_i(i64::MAX)
+                            };
+                            let e =
+                                lo.fresh(op::STR_LAST_INDEX_OF, LTy::I64, recv, sarg, pos, 0, 0);
+                            let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                            lo.push_k(v, Kind::Num);
+                        }
                         _ => {
                             return Err(format!(
                                 "D1 v0: string method {method} arity {argc} unsupported in {}",
@@ -3968,6 +4016,46 @@ fn lower_fn_full(
                     };
                     lo.blocks[lo.cur_block].term = LTerm::Return(Some(v));
                     terminated = true;
+                }
+                // Batch ON: String.prototype.indexOf arrives via
+                // ArrCall (converter routes by name); only the
+                // Str/IdxStr receiver kind is supported in D1 v0.
+                ByteInst::ArrCall { method, argc } => {
+                    let mut argvk = Vec::new();
+                    for _ in 0..*argc {
+                        argvk.push(lo.pop_k()?);
+                    }
+                    argvk.reverse();
+                    let (recv, rkind) = lo.pop_k()?;
+                    if method != "indexOf" || !matches!(rkind, Kind::Str | Kind::IdxStr) {
+                        return Err(format!(
+                            "D1 v0 unsupported bytecode in {}: ArrCall {method} on {rkind:?}",
+                            f.name
+                        ));
+                    }
+                    if !(1..=2).contains(argc) {
+                        return Err(format!(
+                            "D1 v0: indexOf arity {argc} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let (sarg, sk) = argvk[0];
+                    if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                        return Err(format!(
+                            "D1 v0: indexOf arg kind {sk:?} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let pos = if *argc == 2 {
+                        let (parg, pk) = argvk[1];
+                        lo.no_str("indexOf position", pk)?;
+                        lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0)
+                    } else {
+                        lo.const_i(0)
+                    };
+                    let e = lo.fresh(op::STR_INDEX_OF, LTy::I64, recv, sarg, pos, 0, 0);
+                    let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                    lo.push_k(v, Kind::Num);
                 }
                 other => {
                     return Err(format!(

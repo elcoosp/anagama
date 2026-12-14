@@ -4743,6 +4743,12 @@
       "value": "Full brand rename to anagama (Batch OM): prior brand was taken externally; anagama (a tunnel firing oven \u2014 the machine itself, like the prior name's semantics) verified free on crates.io and npm at selection time (GitHub username held by an unrelated account; repo lives under the owner account). 90 files rewritten (all case forms), 25 crate dirs renamed anagama-*, binary anagama, env vars ANAGAMA_*, internal markers __anagama_*, host fns anagama_*, manifest field expected_anagama. Zero old-brand residue in the tree outside .git/target (vendor pristine untouched, verified clean). Full gate green post-rename.",
       "unit": "bool",
       "source": "registry availability probes 2026-12-14 (crates.io/npm 404 = free); grep residue check empty; fmt/clippy/lib/differential/test262/corpus/wasm-e2e green"
+    },
+    {
+      "name": "d1_d0_string_search_methods",
+      "value": "String search methods (Batch ON): D0 gains startsWith/endsWith (converter StrCall list + str_method_value arms, JS clamped positions) and a fix to lastIndexOf which ignored its position argument (now JS last-occurrence-at-or-before-pos, NaN pos -> 0). D1 gains startsWith/endsWith/lastIndexOf via StrCall and indexOf via ArrCall-on-Str-receiver, over new LIR ops STR_INDEX_OF/111, STR_LAST_INDEX_OF/112, STR_STARTS_WITH/113, STR_ENDS_WITH/114 with byte-indexed host fns registered on RefVm/Clif/both stencils/wasm/driver (mirroring STR_INCLUDES; non-ASCII byte-vs-code-unit divergence recorded). Sealed tier still rejects these method calls (agent9 probe mapping follow-up); D1 string parameters remain Num-kind in probe (pre-existing subset, locals work).",
+      "unit": "bool",
+      "source": "strsearch3 cjs byte-identical d0 vs Node; strsearch5 ts byte-identical d1 vs Node"
     }
   ],
   "perf": {

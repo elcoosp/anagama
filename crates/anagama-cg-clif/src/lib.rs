@@ -52,6 +52,26 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::I64, LTy::I64],
         LTy::Ptr,
     ),
+    (
+        "anagama_str_index_of",
+        &[LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::I64,
+    ),
+    (
+        "anagama_str_last_index_of",
+        &[LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::I64,
+    ),
+    (
+        "anagama_str_starts_with",
+        &[LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::I64,
+    ),
+    (
+        "anagama_str_ends_with",
+        &[LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::I64,
+    ),
     ("anagama_int_to_str", &[LTy::I64], LTy::Ptr),
     ("anagama_num_to_str", &[LTy::F64], LTy::Ptr),
     ("anagama_bool_to_str", &[LTy::I64], LTy::Ptr),
@@ -129,6 +149,10 @@ fn host_ptr(name: &str) -> usize {
         "anagama_str_trim" => host::anagama_str_trim as *const () as usize,
         "anagama_str_includes" => host::anagama_str_includes as *const () as usize,
         "anagama_str_slice" => host::anagama_str_slice as *const () as usize,
+        "anagama_str_index_of" => host::anagama_str_index_of as *const () as usize,
+        "anagama_str_last_index_of" => host::anagama_str_last_index_of as *const () as usize,
+        "anagama_str_starts_with" => host::anagama_str_starts_with as *const () as usize,
+        "anagama_str_ends_with" => host::anagama_str_ends_with as *const () as usize,
         "anagama_int_to_str" => host::anagama_int_to_str as *const () as usize,
         "anagama_num_to_str" => host::anagama_num_to_str as *const () as usize,
         "anagama_bool_to_str" => host::anagama_bool_to_str as *const () as usize,
@@ -735,6 +759,17 @@ fn emit_inst<M: ClifModule>(
                 "anagama_str_slice",
                 &[va.unwrap(), vb.unwrap(), vc.unwrap()]
             );
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
+            let name = match inst.op {
+                op::STR_INDEX_OF => "anagama_str_index_of",
+                op::STR_LAST_INDEX_OF => "anagama_str_last_index_of",
+                op::STR_STARTS_WITH => "anagama_str_starts_with",
+                _ => "anagama_str_ends_with",
+            };
+            let r = host_call!(name, &[va.unwrap(), vb.unwrap(), vc.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }

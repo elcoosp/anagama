@@ -284,6 +284,10 @@ impl<'m> Emitter<'m> {
                         op::STR_TRIM => needed.push("anagama_str_trim".into()),
                         op::STR_INCLUDES => needed.push("anagama_str_includes".into()),
                         op::STR_SLICE => needed.push("anagama_str_slice".into()),
+                        op::STR_INDEX_OF => needed.push("anagama_str_index_of".into()),
+                        op::STR_LAST_INDEX_OF => needed.push("anagama_str_last_index_of".into()),
+                        op::STR_STARTS_WITH => needed.push("anagama_str_starts_with".into()),
+                        op::STR_ENDS_WITH => needed.push("anagama_str_ends_with".into()),
                         op::INT_TO_STR => needed.push("anagama_int_to_str".into()),
                         op::NUM_TO_STR => needed.push("anagama_num_to_str".into()),
                         op::BOOL_TO_STR => needed.push("anagama_bool_to_str".into()),
@@ -360,6 +364,13 @@ impl<'m> Emitter<'m> {
                 "anagama_str_includes" => (vec![ValType::I32, ValType::I32], vec![ValType::I32]),
                 "anagama_str_slice" => (
                     vec![ValType::I32, ValType::I64, ValType::I64],
+                    vec![ValType::I32],
+                ),
+                "anagama_str_index_of"
+                | "anagama_str_last_index_of"
+                | "anagama_str_starts_with"
+                | "anagama_str_ends_with" => (
+                    vec![ValType::I32, ValType::I32, ValType::I64],
                     vec![ValType::I32],
                 ),
                 "anagama_int_to_str" => (vec![ValType::I64], vec![ValType::I32]),
@@ -1034,6 +1045,24 @@ impl<'m> Emitter<'m> {
                     get!(inst.b),
                     get!(inst.c),
                     Instruction::Call(self.import_map["anagama_str_slice"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
+                let host = match inst.op {
+                    op::STR_INDEX_OF => "anagama_str_index_of",
+                    op::STR_LAST_INDEX_OF => "anagama_str_last_index_of",
+                    op::STR_STARTS_WITH => "anagama_str_starts_with",
+                    _ => "anagama_str_ends_with",
+                };
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    get!(inst.c),
+                    Instruction::Call(self.import_map[host]),
                     Instruction::I64ExtendI32U,
                 ]);
                 set_dst!();

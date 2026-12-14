@@ -115,6 +115,14 @@ pub mod op {
     pub const HOST_CALL: u8 = 102;
     pub const HOST_IO: u8 = 103;
     pub const NOP: u8 = 110;
+    /// String search (Batch ON): a=recv, b=needle, c=position i64
+    /// (i64::MAX = omitted-end sentinel, clamped host-side).
+    /// index_of/last_index_of return a byte index or -1;
+    /// starts/ends_with return 0/1.
+    pub const STR_INDEX_OF: u8 = 111;
+    pub const STR_LAST_INDEX_OF: u8 = 112;
+    pub const STR_STARTS_WITH: u8 = 113;
+    pub const STR_ENDS_WITH: u8 = 114;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -1760,6 +1768,48 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
+            op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
+                // Batch ON: byte-indexed search (JS code-unit
+                // indices diverge for non-ASCII — recorded subset,
+                // same class as STR_INCLUDES byte semantics).
+                let s = self.str_of(get(vals, inst.a));
+                let needle = self.str_of(get(vals, inst.b));
+                let hay = s.as_bytes();
+                let ndl = needle.as_bytes();
+                let p = get(vals, inst.c).clamp(0, hay.len() as i64) as usize;
+                let r: i64 = match inst.op {
+                    op::STR_INDEX_OF => {
+                        if ndl.is_empty() {
+                            p as i64
+                        } else if hay.len() < ndl.len() || p > hay.len() - ndl.len() {
+                            -1
+                        } else {
+                            hay[p..]
+                                .windows(ndl.len())
+                                .position(|w| w == ndl)
+                                .map(|i| (p + i) as i64)
+                                .unwrap_or(-1)
+                        }
+                    }
+                    op::STR_LAST_INDEX_OF => {
+                        if ndl.is_empty() {
+                            p as i64
+                        } else if hay.len() < ndl.len() {
+                            -1
+                        } else {
+                            let max_start = p.min(hay.len() - ndl.len());
+                            (0..=max_start)
+                                .rev()
+                                .find(|&i| &hay[i..i + ndl.len()] == ndl)
+                                .map(|i| i as i64)
+                                .unwrap_or(-1)
+                        }
+                    }
+                    op::STR_STARTS_WITH => (p <= hay.len() && hay[p..].starts_with(ndl)) as i64,
+                    _ => hay[..p].ends_with(ndl) as i64,
+                };
+                set(vals, inst, r);
+            }
             op::CONST_FN => {
                 set(vals, inst, FNPTR_BASE + inst.aux as i64);
             }
@@ -2150,6 +2200,10 @@ mod tests {
             ("STR_TRIM", op::STR_TRIM),
             ("STR_INCLUDES", op::STR_INCLUDES),
             ("STR_SLICE", op::STR_SLICE),
+            ("STR_INDEX_OF", op::STR_INDEX_OF),
+            ("STR_LAST_INDEX_OF", op::STR_LAST_INDEX_OF),
+            ("STR_STARTS_WITH", op::STR_STARTS_WITH),
+            ("STR_ENDS_WITH", op::STR_ENDS_WITH),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2171,7 +2225,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 63, "op const added/removed: update this list");
+        assert_eq!(all.len(), 67, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

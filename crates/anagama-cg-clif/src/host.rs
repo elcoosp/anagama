@@ -195,6 +195,61 @@ pub extern "C" fn anagama_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
     }
 }
 
+/// Batch ON: string search host fns (byte semantics; position
+/// clamped to [0, len], i64::MAX = "to the end" sentinel from D1).
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_index_of(a: i64, b: i64, pos: i64) -> i64 {
+    let hay = unsafe { str_bytes(a) };
+    let ndl = unsafe { str_bytes(b) };
+    let p = pos.clamp(0, hay.len() as i64) as usize;
+    if ndl.is_empty() {
+        return p as i64;
+    }
+    if hay.len() < ndl.len() || p > hay.len() - ndl.len() {
+        return -1;
+    }
+    hay[p..]
+        .windows(ndl.len())
+        .position(|w| w == ndl.as_slice())
+        .map(|i| (p + i) as i64)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_last_index_of(a: i64, b: i64, pos: i64) -> i64 {
+    let hay = unsafe { str_bytes(a) };
+    let ndl = unsafe { str_bytes(b) };
+    let p = pos.clamp(0, hay.len() as i64) as usize;
+    if ndl.is_empty() {
+        return p as i64;
+    }
+    if hay.len() < ndl.len() {
+        return -1;
+    }
+    let max_start = p.min(hay.len() - ndl.len());
+    (0..=max_start)
+        .rev()
+        .find(|&i| &hay[i..i + ndl.len()] == ndl.as_slice())
+        .map(|i| i as i64)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_starts_with(a: i64, b: i64, pos: i64) -> i64 {
+    let hay = unsafe { str_bytes(a) };
+    let ndl = unsafe { str_bytes(b) };
+    let p = pos.clamp(0, hay.len() as i64) as usize;
+    hay[p..].starts_with(ndl.as_slice()) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
+    let hay = unsafe { str_bytes(a) };
+    let ndl = unsafe { str_bytes(b) };
+    let p = pos.clamp(0, hay.len() as i64) as usize;
+    hay[..p].ends_with(ndl.as_slice()) as i64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_bool_to_str(n: i64) -> i64 {
     alloc_str_bytes(if n != 0 { b"true" } else { b"false" })

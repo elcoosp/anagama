@@ -287,6 +287,22 @@ fn real_main() -> ExitCode {
                             anagama_cg_clif::host::anagama_str_slice as *const () as usize,
                         );
                         anagama_cg_patch::register_host(
+                            "anagama_str_index_of",
+                            anagama_cg_clif::host::anagama_str_index_of as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_str_last_index_of",
+                            anagama_cg_clif::host::anagama_str_last_index_of as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_str_starts_with",
+                            anagama_cg_clif::host::anagama_str_starts_with as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_str_ends_with",
+                            anagama_cg_clif::host::anagama_str_ends_with as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
                             "anagama_int_to_str",
                             anagama_cg_clif::host::anagama_int_to_str as *const () as usize,
                         );

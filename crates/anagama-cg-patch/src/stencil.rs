@@ -212,6 +212,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::NUM_TO_STR => 6,
         op::BOOL_TO_STR => 6,
         op::STR_SLICE => 8,
+        op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => 8,
         op::HOST_CALL => {
             let kind = anagama_std::IntrinsicKind::from_code(inst.aux as u8)
                 .ok_or("bad intrinsic kind")?;
@@ -358,6 +359,10 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_str_trim",
         "anagama_str_includes",
         "anagama_str_slice",
+        "anagama_str_index_of",
+        "anagama_str_last_index_of",
+        "anagama_str_starts_with",
+        "anagama_str_ends_with",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -481,6 +486,18 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_SLICE => {
                 needed.insert("anagama_str_slice");
+            }
+            op::STR_INDEX_OF => {
+                needed.insert("anagama_str_index_of");
+            }
+            op::STR_LAST_INDEX_OF => {
+                needed.insert("anagama_str_last_index_of");
+            }
+            op::STR_STARTS_WITH => {
+                needed.insert("anagama_str_starts_with");
+            }
+            op::STR_ENDS_WITH => {
+                needed.insert("anagama_str_ends_with");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -1056,6 +1073,24 @@ fn emit_inst(
             load_val(words, cur, LTy::I64, 1, inst.b);
             load_val(words, cur, LTy::I64, 2, inst.c);
             let addr = base + host_pool_off + host_offsets["anagama_str_slice"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            load_val(words, cur, LTy::I64, 2, inst.c);
+            let host = match inst.op {
+                op::STR_INDEX_OF => "anagama_str_index_of",
+                op::STR_LAST_INDEX_OF => "anagama_str_last_index_of",
+                op::STR_STARTS_WITH => "anagama_str_starts_with",
+                _ => "anagama_str_ends_with",
+            };
+            let addr = base + host_pool_off + host_offsets[host];
             let pc = at(cur);
             push(words, cur, adrp(16, pc, addr));
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
