@@ -3615,6 +3615,12 @@
       "value": "Reflect builtin global (sentinel FF07) with ownKeys (FF04), getOwnPropertyDescriptor (FF05, also Object.getOwnPropertyDescriptor), defineProperty (FF06, data descriptors); function ownKeys include length/name/prototype",
       "unit": "bool",
       "source": "CLI q2/q4/q5 probes vs Node byte-identical; corpus mimic-fn entry"
+    },
+    {
+      "name": "continuation_closeout_counts_hl",
+      "value": "Close-out at Batch HL: 597 claims (0 dupes), 25 crates kiln-*, 129 D0 + 47 typed skeleton cases vs Node, 45 pristine corpus libs (43 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (8.6s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch HL row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
