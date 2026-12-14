@@ -971,6 +971,63 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Dep-only is-extglob vendored alongside."
+    },
+    {
+      "name": "is-plain-object",
+      "version": "3.0.1",
+      "integrity_sha512": "sha512-Xnpx182SBMrr/aBik8y+GuR4U1L9FqMSojwDQwPMmxyC6bvEqly9UBCxhauBF5vNh2gwWJNX6oDV7O+OM4z34g==",
+      "entry": "vendor/is-plain-object/index.cjs.js",
+      "entry_bytes": 1090,
+      "entry_sha256": "35c9ae8710f339c0081429975f7fb2c89d5256ca9031be1437b11e47ccea4369",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({}));\nconsole.log(module.exports([]));\nconsole.log(module.exports(null));\nfunction F() {}\nconsole.log(module.exports(new F()));\nconsole.log(module.exports(Object.create(null)));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "CJS bundle entry (index.cjs.js is package main). Needs constructor/isPrototypeOf prototype semantics (Batch HZ)."
+    },
+    {
+      "name": "lodash.isarray",
+      "version": "3.0.4",
+      "integrity_sha512": "sha512-JwObCrNJuT0Nnbuecmqr5DgtuBppuCvGD9lxjFpAzwnVtdGoDQ1zig+5W8k5/6Gcn0gZ3936HDAlGd28i7sOGQ==",
+      "entry": "vendor/lodash.isarray/index.js",
+      "entry_bytes": 5164,
+      "entry_sha256": "c1af42177097c495701a5c7585f44a734a0fce93a5aa63616f5fc4c1cb3d4b54",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1]));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Builds a lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.isstring",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-0wJxfxH1wgO3GrbuP+dTTk7op+6L41QCXbGINEmD+ny/G/eCqGzxyCsh7159S+mgDDcoarnBw6PC1PS5+wUGgw==",
+      "entry": "vendor/lodash.isstring/index.js",
+      "entry_bytes": 2302,
+      "entry_sha256": "d974a8434ce40a084b20268fd2b5a40161597961de3cc9679b68b407f5cb10b2",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(1));\nconsole.log(module.exports(new String(\"y\")));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs String-wrapper toString tag (Batch HZ)."
     }
   ]
 }

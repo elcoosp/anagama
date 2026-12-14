@@ -3735,6 +3735,24 @@
       "value": "get/set accessors in object literals merge into one tagged accessor field (hidden __kiln_accessor builtin); reads invoke getters (own and inherited, this = receiver, throws unwind to same-frame handlers), writes walk the [[Set]] chain to setters (get-only sets silently ignored, CJS sloppy parity); Object.defineProperty and Reflect.defineProperty register get/set descriptors as accessors; mixed accessor/data properties are explicit Errs; setter throws through dyn_field_set paths bypass same-frame try/catch (recorded)",
       "unit": "bool",
       "source": "CLI acc1-acc4 probes vs Node byte-identical; D0_CASE d0-accessors (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xix",
+      "value": "Corpus expanded to 58 pristine libs; is-plain-object/lodash.isstring run in kiln D0 with Node-identical probe output (55/58 pinned-run; lodash.isarray pinned Err on load-time lookahead regex, plus lodash.pickby/lodash.uniq pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_prototype_constructor_isprototypeof",
+      "value": "F.prototype.constructor is set at prototype creation (ensure_proto); plain literals/Arr/Str read constructor (Object/Array/String) with null-prototype chains excluded via an Object.create(null) marker; Object.prototype.isPrototypeOf (FF0D) walks proto chains with anchor-aware implicit Object.prototype termination and recv-prefixed dispatch",
+      "unit": "bool",
+      "source": "CLI v4/v5 probes vs Node byte-identical; corpus is-plain-object entry"
+    },
+    {
+      "name": "d0_string_wrapper_tostring_tag",
+      "value": "Object.prototype.toString returns [object String] for String wrapper objects (sequential index fields + length shape pattern), dispatched at builtin_dispatch level with shape access",
+      "unit": "bool",
+      "source": "CLI v3 probe vs Node byte-identical; corpus lodash.isstring entry"
     }
   ],
   "perf": {

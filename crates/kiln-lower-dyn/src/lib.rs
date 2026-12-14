@@ -2817,6 +2817,10 @@ pub struct DynVm<'m> {
     set_states: std::collections::HashMap<usize, Vec<Value>>,
     next_map_id: usize,
     next_set_id: usize,
+    /// Null-prototype marker (Batch HZ): Object.create(null)
+    /// instances link here so implicit Object.prototype
+    /// fallbacks (constructor/hasOwnProperty) do not apply.
+    null_proto: Option<Value>,
     /// Shared Object.prototype anchor (Batch FP): every
     /// constructor prototype created via ensure_proto chains here.
     object_proto: Option<Value>,
@@ -4299,6 +4303,7 @@ impl<'m> DynVm<'m> {
             proto_links: std::collections::HashMap::new(),
             closure_cache0: std::collections::HashMap::new(),
             object_proto: None,
+            null_proto: None,
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
@@ -4794,12 +4799,14 @@ impl<'m> DynVm<'m> {
     }
 
     /// The closure's prototype object, created on first access.
-    fn ensure_proto(&mut self, cl: &kiln_interp::ClosureVal) -> Value {
+    fn ensure_proto(&mut self, cl: &Rc<kiln_interp::ClosureVal>) -> Value {
         if let Some(v) = cl.proto.borrow().as_ref() {
             return v.clone();
         }
         let v = self.empty_obj();
         *cl.proto.borrow_mut() = Some(v.clone());
+        // Batch HZ: F.prototype.constructor === F from creation.
+        let _ = self.dyn_field_set(&v, "constructor", Value::Fn(cl.clone()));
         // Chain to the shared Object.prototype anchor (Batch FP).
         if self.object_proto.is_none() {
             let q = self.empty_obj();
@@ -4810,6 +4817,40 @@ impl<'m> DynVm<'m> {
             self.proto_links.insert(key, anchor);
         }
         v
+    }
+
+    /// The null-prototype marker object (created on demand).
+    fn null_proto(&mut self) -> Value {
+        if let Some(v) = &self.null_proto {
+            return v.clone();
+        }
+        let v = self.empty_obj();
+        self.null_proto = Some(v.clone());
+        v
+    }
+
+    /// True when obj's proto chain reaches the null marker.
+    fn chain_reaches_null_proto(&self, obj: &Value) -> bool {
+        let Some(marker) = self.null_proto.as_ref() else {
+            return false;
+        };
+        let Some(mk) = Self::obj_key(marker) else {
+            return false;
+        };
+        let mut cur = obj.clone();
+        for _ in 0..16 {
+            let Some(k) = Self::obj_key(&cur) else {
+                return false;
+            };
+            let Some(p) = self.proto_links.get(&k) else {
+                return false;
+            };
+            if Self::obj_key(p) == Some(mk) {
+                return true;
+            }
+            cur = p.clone();
+        }
+        false
     }
 
     /// Compile a JS regex (subset) via the regex crate (Batch FT).
@@ -5068,6 +5109,46 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FFC3 => {
+                // Object.prototype.toString with shape access
+                // (Batch HZ String-wrapper detection; mirrors the
+                // builtin_call fallthrough for other receivers).
+                let tag = match argv.first() {
+                    Some(Value::Obj { shape, fields }) => {
+                        let names = self.shape_names(shape.get());
+                        let n = names.len();
+                        let is_str_wrapper = n >= 1
+                            && names.last().map(|s| s == "length").unwrap_or(false)
+                            && (0..n - 1).all(|i| names[i] == i.to_string())
+                            && matches!(
+                                fields.borrow().get(n - 1),
+                                Some(Value::Num(v)) if *v == (n - 1) as f64
+                            );
+                        if is_str_wrapper {
+                            "[object String]"
+                        } else {
+                            "[object Object]"
+                        }
+                    }
+                    Some(Value::Arr(a)) => {
+                        if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
+                            "[object Uint8Array]"
+                        } else if matches!(a.borrow().prop("__kiln_regex"), Some(Value::Bool(true)))
+                        {
+                            "[object RegExp]"
+                        } else {
+                            "[object Array]"
+                        }
+                    }
+                    Some(Value::Fn(_)) => "[object Function]",
+                    Some(Value::Str(_)) => "[object String]",
+                    Some(Value::Num(_)) => "[object Number]",
+                    Some(Value::Bool(_)) => "[object Boolean]",
+                    Some(Value::Null) => "[object Null]",
+                    _ => "[object Undefined]",
+                };
+                return Ok(Value::Str(tag.to_string()));
+            }
             0xFFFF_FF4E => {
                 // f.bind(thisArg, ...preset) via CallValueThis
                 // (Batch HF): argv = [target, thisArg, ...preset];
@@ -5091,6 +5172,53 @@ impl<'m> DynVm<'m> {
                 };
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
+            }
+            0xFFFF_FF0D => {
+                // Object.prototype.isPrototypeOf(other) (Batch HZ):
+                // walk arg's proto chain for the receiver; the
+                // Object.prototype anchors terminate every ordinary
+                // chain, and plain literals implicitly chain there.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let arg = argv.get(1).cloned().unwrap_or(Value::Void);
+                let mut anchor_keys: Vec<usize> = Vec::new();
+                if let Some(ap) = &self.object_proto
+                    && let Some(k) = Self::obj_key(ap)
+                {
+                    anchor_keys.push(k);
+                }
+                let obj_ctor = self.builtin_object();
+                if let Value::Fn(cl) = &obj_ctor {
+                    let p = self.ensure_proto(cl);
+                    if let Some(k) = Self::obj_key(&p) {
+                        anchor_keys.push(k);
+                    }
+                }
+                let rkey = Self::obj_key(&recv);
+                let recv_is_anchor = rkey.map(|k| anchor_keys.contains(&k)).unwrap_or(false);
+                let mut cur = arg.clone();
+                let mut any_link = false;
+                for _ in 0..32 {
+                    let Some(k) = Self::obj_key(&cur) else {
+                        break;
+                    };
+                    let Some(p) = self.proto_links.get(&k).cloned() else {
+                        break;
+                    };
+                    any_link = true;
+                    let pk = Self::obj_key(&p);
+                    if pk.is_some() && pk == rkey {
+                        return Ok(Value::Bool(true));
+                    }
+                    if recv_is_anchor && pk.map(|k| anchor_keys.contains(&k)).unwrap_or(false) {
+                        return Ok(Value::Bool(true));
+                    }
+                    cur = p;
+                }
+                let implicit = recv_is_anchor
+                    && !any_link
+                    && matches!(arg, Value::Obj { .. })
+                    && !self.chain_reaches_null_proto(&arg);
+                return Ok(Value::Bool(implicit));
             }
             0xFFFF_FF0C => {
                 // Accessor field tagger (Batch HY): [get, set] ->
@@ -6082,9 +6210,12 @@ impl<'m> DynVm<'m> {
                 // Object.create(proto[, props]) subset: value fields.
                 let proto = argv.first().cloned().unwrap_or(Value::Null);
                 let obj = self.empty_obj();
-                if !matches!(proto, Value::Null)
-                    && let Some(k) = Self::obj_key(&obj)
-                {
+                if matches!(proto, Value::Null) {
+                    let marker = self.null_proto();
+                    if let Some(k) = Self::obj_key(&obj) {
+                        self.proto_links.insert(k, marker);
+                    }
+                } else if let Some(k) = Self::obj_key(&obj) {
                     self.proto_links.insert(k, proto);
                 }
                 if let Some(Value::Obj { shape, fields }) = argv.get(1) {
@@ -6149,7 +6280,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -6185,7 +6316,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7633,6 +7764,7 @@ impl<'m> DynVm<'m> {
         let anchor = self.ensure_proto(&cl);
         let _ = self.dyn_field_set(&anchor, "toString", Self::sentinel_fn(0xFFFF_FFC3));
         let _ = self.dyn_field_set(&anchor, "hasOwnProperty", Self::sentinel_fn(0xFFFF_FF8C));
+        let _ = self.dyn_field_set(&anchor, "isPrototypeOf", Self::sentinel_fn(0xFFFF_FF0D));
         self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
@@ -9739,6 +9871,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
+                            || cl.func == 0xFFFF_FF0D
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -9818,6 +9951,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
+                            || cl.func == 0xFFFF_FF0D
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
@@ -10754,6 +10888,18 @@ impl<'m> DynVm<'m> {
                         } else {
                             Value::Void
                         };
+                        // Batch HZ: [].constructor === Array,
+                        // "x".constructor === String (after own/proto
+                        // lookup so tagged protos like Buffer win).
+                        let v = if matches!(v, Value::Void) && name == "constructor" {
+                            match &obj {
+                                Value::Arr(_) => self.builtin_array(),
+                                Value::Str(_) => self.string_ctor(),
+                                _ => v,
+                            }
+                        } else {
+                            v
+                        };
                         stack.push(v);
                         continue;
                     }
@@ -10913,10 +11059,15 @@ impl<'m> DynVm<'m> {
                             // hasOwnProperty/toString still read
                             // through (`{}.hasOwnProperty` idiom).
                             let v = self.proto_lookup(&obj, &name, 0);
-                            let v = if matches!(v, Value::Void) {
+                            let v = if matches!(v, Value::Void)
+                                && !self.chain_reaches_null_proto(&obj)
+                            {
                                 match name.as_str() {
                                     "hasOwnProperty" => Self::sentinel_fn(0xFFFF_FF8C),
                                     "toString" => Self::sentinel_fn(0xFFFF_FFC3),
+                                    "isPrototypeOf" => Self::sentinel_fn(0xFFFF_FF0D),
+                                    // Batch HZ: {}.constructor === Object.
+                                    "constructor" => self.builtin_object(),
                                     _ => v,
                                 }
                             } else {
