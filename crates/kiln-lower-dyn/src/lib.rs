@@ -1160,6 +1160,8 @@ impl Lower {
                             | "concat"
                             | "flat"
                             | "flatMap"
+                            | "find"
+                            | "findIndex"
                             | "findLast"
                             | "findLastIndex"
                             | "map"
@@ -10861,8 +10863,12 @@ impl<'m> DynVm<'m> {
                         )))));
                         continue;
                     }
-                    // Batch IK: Array.findLast/findLastIndex.
-                    if method == "findLast" || method == "findLastIndex" {
+                    // Batch IK/IN: Array.find/findIndex and
+                    // findLast/findLastIndex (direction by name).
+                    if matches!(
+                        method.as_str(),
+                        "find" | "findIndex" | "findLast" | "findLastIndex"
+                    ) {
                         let mut argv0 = Vec::new();
                         for _ in 0..argc {
                             argv0.push(stack.pop().ok_or("D0 stack underflow")?);
@@ -10874,8 +10880,15 @@ impl<'m> DynVm<'m> {
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
                         let elems = a.borrow().elems.clone();
+                        let backwards = method.ends_with("Last") || method.ends_with("LastIndex");
+                        let order: Vec<usize> = if backwards {
+                            (0..elems.len()).rev().collect()
+                        } else {
+                            (0..elems.len()).collect()
+                        };
                         let mut found: Option<(usize, Value)> = None;
-                        for (i, el) in elems.iter().enumerate().rev() {
+                        for i in order {
+                            let el = &elems[i];
                             let r = self.call_fn_value(
                                 &cb,
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
@@ -10885,11 +10898,12 @@ impl<'m> DynVm<'m> {
                                 break;
                             }
                         }
-                        let out = match (method.as_str(), found) {
-                            ("findLast", Some((_, el))) => el,
-                            ("findLast", None) => Value::Void,
-                            (_, Some((i, _))) => Value::Num(i as f64),
-                            (_, None) => Value::Num(-1.0),
+                        let out = if method.ends_with("Index") {
+                            found
+                                .map(|(i, _)| Value::Num(i as f64))
+                                .unwrap_or(Value::Num(-1.0))
+                        } else {
+                            found.map(|(_, el)| el).unwrap_or(Value::Void)
                         };
                         stack.push(out);
                         continue;

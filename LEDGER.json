@@ -3849,6 +3849,12 @@
       "value": "Close-out at Batch IM: 635 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 66 pristine corpus libs (61 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase pinned Errs), cold-target check green (8.0s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch IM row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_array_find_family",
+      "value": "Array.prototype.find/findIndex join findLast/findLastIndex in D0 (forward vs reverse callback search sharing one branch; not-found reads undefined / -1; thisArg ignored recorded)",
+      "unit": "bool",
+      "source": "CLI fd1/at1 probes vs Node byte-identical"
     }
   ],
   "perf": {
