@@ -4155,6 +4155,12 @@
       "value": "Symbol.prototype surface in D0: .description (undefined for no-arg symbols), .toString() -> 'Symbol(desc)', .valueOf() -> self; String(symbol) and console printing render Symbol(desc) (template interpolation of symbols remains a TypeError divergence in Node only \u2014 kiln display-coerces, recorded by probe omission)",
       "unit": "bool",
       "source": "CLI sym4 probe vs Node byte-identical (template-literal line excluded: Node throws, kiln coerces \u2014 recorded)"
+    },
+    {
+      "name": "corpus_expansion_xxxviii",
+      "value": "Corpus expanded to 94 pristine libs; lodash.trim/lodash.trimstart pinned Err on bundled unicode-words lookahead regex (78/94 pinned-run; Err classes: regex lookahead/backreferences, array holes)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {

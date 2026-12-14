@@ -1664,6 +1664,44 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). WeakMap construction itself is also an explicit Err in kiln."
+    },
+    {
+      "name": "lodash.trim",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-z1FqSakAAyNHGG8VaAaHyaHHCpAFmuoTwK3EPpEwsNRTmJjykQKyat0JdR/CSqaJATQqYzjpL03lUXxlPrhRng==",
+      "entry": "vendor/lodash.trim/index.js",
+      "entry_bytes": 10054,
+      "entry_sha256": "2c68b3015d2f1b3dd6430fcfdb2269042df3b4b1d3d008e646d7580fa5f80094",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(\"[\" + module.exports(\"  abc  \") + \"]\");\nconsole.log(\"[\" + module.exports(\"xabx\", \"x\") + \"]\");\n",
+      "expected_node_output": [
+        "[abc]",
+        "[ab]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase/capitalize/upperfirst."
+    },
+    {
+      "name": "lodash.trimstart",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-hrgm/38+0dVUMhZy1jwEs5ryufPrKS3ZU7XP3BE9PSIC/VMzR59q/AtX2KwttuDsW2GknYIdxOd2q030qE95CA==",
+      "entry": "vendor/lodash.trimstart/index.js",
+      "entry_bytes": 9388,
+      "entry_sha256": "271e499a8ebf463d86d7a5c4b869a7d5e00a458611a93f68aea14479276af7a8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(\"[\" + module.exports(\"  abc  \") + \"]\");\nconsole.log(\"[\" + module.exports(\"xabc\", \"x\") + \"]\");\n",
+      "expected_node_output": [
+        "[abc  ]",
+        "[abc]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.trim."
     }
   ]
 }
