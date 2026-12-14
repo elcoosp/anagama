@@ -3819,6 +3819,12 @@
       "value": "Corpus expanded to 64 pristine libs; lodash.isfunction/lodash.isobject run in kiln D0 with Node-identical probe output (59/64 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase)",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "continuation_closeout_counts_ij",
+      "value": "Close-out at Batch IJ: 631 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 64 pristine corpus libs (59 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase pinned Errs), cold-target check green (7.1s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch IJ row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
