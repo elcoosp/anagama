@@ -1167,6 +1167,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() { try { const v = await Promise.reject(41); console.log(v); } catch (e) { const w = await Promise.resolve(9); console.log(w); console.log(e); } console.log(\"after\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
     (
+        "d0-regexp-lastindex",
+        "const re = /[0-9]+/g;\nconsole.log(re.lastIndex);\nlet m = re.exec(\"a1bb22\");\nconsole.log(m[0] + \":\" + m.index + \":\" + re.lastIndex);\nm = re.exec(\"a1bb22\");\nconsole.log(m[0] + \":\" + m.index + \":\" + re.lastIndex);\nm = re.exec(\"a1bb22\");\nconsole.log(m === null);\nconsole.log(re.lastIndex);\n",
+    ),
+    (
         "d0-codepoint",
         "console.log(\"A\".codePointAt(0));\nconsole.log(\"\\u{1F600}\".codePointAt(0));\nconsole.log(\"\\u{1F600}\".codePointAt(1));\nconsole.log(\"\\u{1F600}\".codePointAt(2));\nconsole.log(String.fromCodePoint(65));\nconsole.log(String.fromCodePoint(0x1F600));\nconsole.log(String.fromCodePoint(72, 105));\n",
     ),

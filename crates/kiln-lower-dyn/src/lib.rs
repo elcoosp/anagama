@@ -5188,6 +5188,7 @@ impl<'m> DynVm<'m> {
             Value::Str(flags.to_string()),
         ]);
         av.set_prop("__kiln_regex", Value::Bool(true));
+        av.set_prop("lastIndex", Value::Num(0.0));
         Value::Arr(Rc::new(RefCell::new(av)))
     }
 

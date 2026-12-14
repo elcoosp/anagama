@@ -3963,6 +3963,12 @@
       "value": "Close-out at Batch JC: 654 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 77 pristine corpus libs (70 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate + lodash.isnative pinned Errs), cold-target check green (7.4s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch JC row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_regexp_lastindex_init",
+      "value": "RegExp values initialize lastIndex to 0 at construction (exec/test already maintained and honored it, including reset to 0 on failure and manual assignment)",
+      "unit": "bool",
+      "source": "CLI re1/re2 probes vs Node byte-identical; D0_CASE d0-regexp-lastindex (kiln-driver test262)"
     }
   ],
   "perf": {
