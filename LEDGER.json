@@ -3663,6 +3663,12 @@
       "value": "builtin Array is now a sentinel Fn (FF11) with isArray in props and slice/splice on its prototype (was an Obj, breaking Array.prototype value access); plain Array(...) call dispatch added (single numeric arg -> length array); typeof Array is function",
       "unit": "bool",
       "source": "CLI s1/s3/s4 probes vs Node byte-identical; corpus object-keys entry"
+    },
+    {
+      "name": "continuation_closeout_counts_hr",
+      "value": "Close-out at Batch HR: 605 claims (0 dupes), 25 crates kiln-*, 131 D0 + 47 typed skeleton cases vs Node, 49 pristine corpus libs (47 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (8.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch HR row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
