@@ -3765,6 +3765,18 @@
       "value": "FieldSet/FieldSetDup/FieldSetKeep bytecodes route accessor setters through handler-aware invocation (shared find_accessor_setter [[Set]] walk): a throwing setter unwinds to the same-frame try/catch; internal dyn_field_set paths keep the transparent propagation (recorded)",
       "unit": "bool",
       "source": "CLI acc5 probe vs Node byte-identical; D0_CASE d0-accessors extended (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xx",
+      "value": "Corpus expanded to 60 pristine libs; lodash.isundefined runs (56/60 pinned-run); lodash.isequal pinned Err on its load-time lookahead regex (with lodash.isarray); has-symbols/is-date-object dropped pre-vendor (call-bound/has-tostringtag tree)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_bare_module_ident_loads_exports",
+      "value": "Bare `module` identifier loads the CJS exports value (LoadExports) instead of a TDZ local slot, unblocking freeModule detection chains in loaded modules; recorded divergence: bare module is the exports value, not a {exports} wrapper object",
+      "unit": "bool",
+      "source": "CLI x4 probe (isequal load reaches its regex Err instead of TDZ); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

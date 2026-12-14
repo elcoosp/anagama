@@ -679,6 +679,14 @@ impl Lower {
                     // CJS `exports` alias for module.exports
                     // (Batch GB; user decls renamed in converter).
                     self.emit(ByteInst::LoadExports);
+                } else if n == "module" {
+                    // Batch IC: bare `module` ident (freeModule
+                    // detection idiom) loads the exports value
+                    // instead of a TDZ local slot; `module.exports`
+                    // member paths keep their special-casing.
+                    // Recorded divergence: bare `module` is the
+                    // exports value, not a {exports} wrapper.
+                    self.emit(ByteInst::LoadExports);
                 } else if n == "Infinity" {
                     self.emit(ByteInst::ConstNum(f64::INFINITY));
                 } else if n == "NaN" {

@@ -1028,6 +1028,42 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs String-wrapper toString tag (Batch HZ)."
+    },
+    {
+      "name": "lodash.isundefined",
+      "version": "3.0.1",
+      "integrity_sha512": "sha512-MXB1is3s899/cD8jheYYE2V9qTHwKvt+npCwpD+1Sxm3Q3cECXCiYHjeHWXNwr6Q0SOBPrYUDxendrO6goVTEA==",
+      "entry": "vendor/lodash.isundefined/index.js",
+      "entry_bytes": 809,
+      "entry_sha256": "405eeb8ebf957d324687d627063ae5232057b7dab59d701d37706862c7f98721",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(undefined));\nconsole.log(module.exports(null));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.isequal",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-pDo3lu8Jhfjqls6GkMgpahsF9kCyayhgykjyLMNFTKWrpVdAQtYyB4muAMWozBB4ig/dtWAmsMxLEI8wuz+DYQ==",
+      "entry": "vendor/lodash.isequal/index.js",
+      "entry_bytes": 49598,
+      "entry_sha256": "e552928a511748303101cfd03826a777cfa359eade6a4a60f92c923edbf9184c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({a: 1, b: [2, 3]}, {a: 1, b: [2, 3]}));\nconsole.log(module.exports({a: 1}, {a: 2}));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Builds a lookahead regex at load time (host-constructor detection); regex crate rejects look-around (explicit SyntaxError). Same loss class as lodash.isarray."
     }
   ]
 }
