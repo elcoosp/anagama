@@ -4677,6 +4677,12 @@
       "value": "Tier-parity criticals from agent6 audit (Batch OB): shared JS Number::toString formatting on lir/clif/patch/wasm tiers (kiln_lir::fmt_num and NUM_TO_STR + clif host kiln_num_to_str now delegate to kiln_interp::js_num_to_string \u2014 1e21/1e-7/Infinity/5e-324 correct, no invalid-JSON inf leak; kiln-lir promotes kiln-interp to a regular dependency); Cranelift TO_INT_F uses saturating conversion (NaN bitwise/index operands no longer SIGILL, JS ToInt32 NaN->0 semantics); D1 Bool object fields load/store consistently as I64 slots (JSON.parse bool fields print true/false correctly, in-fn and ObjLit-created); mixed thrown-kind call dispatches in D1 are loud Errs instead of Num-fallback garbage loads (effective throw sets now threaded into FnLower); D1 probe pass no longer aborts on JSON.stringify of Num-placeholder globals (top-level bound-object stringify works). Recorded follow-ups: unchecked indexing on lir/clif/patch/wasm (garbage/trap), D1 fractional-index truncation, toplevel temp global-kind pollution (L1), ArrIdx return-kind print/typeof.",
       "unit": "bool",
       "source": "CLI probes fmt1 (d1), ob1 mixed-throw (loud Err), ob3 bool fields/print, s4a/s4b stringify \u2014 all matching Node/d0 expectations on fixed sites; full gate green"
+    },
+    {
+      "name": "continuation_closeout_counts_oc",
+      "value": "Close-out at Batch OC: 774 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 225 pristine corpus libs (142 pinned-run, 83 pinned Errs), cold-target check green (8.7s fresh dev check). Swarm round 6: corpus scout 6 (OA), D1 sealed-tier audit + tier-parity audit (OB fixes: number formatting unity, NaN SIGILL, D1 bool fields, mixed throws, stringify probe escape).",
+      "unit": "bool",
+      "source": "STATUS.md Batch OC row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
