@@ -4667,6 +4667,34 @@ impl<'m> DynVm<'m> {
         b.elems[i] = val;
         Ok(())
     }
+    /// [[Set]] accessor lookup (Batch IB): walks own field then
+    /// the prototype chain; returns the setter value (Fn, or
+    /// Void for get-only) when an accessor owns the property.
+    fn find_accessor_setter(&self, obj: &Value, name: &str) -> Option<Value> {
+        let mut cur = obj.clone();
+        for _ in 0..16 {
+            let Value::Obj {
+                shape: cshape,
+                fields: cfields,
+            } = &cur
+            else {
+                return None;
+            };
+            let cnames = self.shape_names(cshape.get());
+            match cnames.iter().position(|n| n == name) {
+                Some(i) => {
+                    let fv = cfields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                    return accessor_parts(&fv).map(|(_, s)| s);
+                }
+                None => {
+                    let k = Self::obj_key(&cur)?;
+                    cur = self.proto_links.get(&k).cloned()?;
+                }
+            }
+        }
+        None
+    }
+
     fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
         if let Value::Arr(a) = obj {
             if name == "length" {
@@ -4695,45 +4723,14 @@ impl<'m> DynVm<'m> {
         let Value::Obj { shape, fields } = obj else {
             return Err("D0 field set on non-object".into());
         };
-        // Batch HY: accessor [[Set]] walk (own field, then
-        // prototype chain; receiver stays `obj`). Get-only sets
-        // are silently ignored (CJS sloppy parity; strict-mode
-        // TypeError divergence recorded).
-        {
-            let mut cur = obj.clone();
-            let mut found: Option<(Value, Value)> = None;
-            for _ in 0..16 {
-                let Value::Obj {
-                    shape: cshape,
-                    fields: cfields,
-                } = &cur
-                else {
-                    break;
-                };
-                let cnames = self.shape_names(cshape.get());
-                match cnames.iter().position(|n| n == name) {
-                    Some(i) => {
-                        let fv = cfields.borrow().get(i).cloned().unwrap_or(Value::Void);
-                        found = accessor_parts(&fv);
-                        break;
-                    }
-                    None => {
-                        let Some(k) = Self::obj_key(&cur) else {
-                            break;
-                        };
-                        let Some(proto) = self.proto_links.get(&k).cloned() else {
-                            break;
-                        };
-                        cur = proto;
-                    }
-                }
+        // Batch HY/IB: accessor [[Set]] via shared lookup.
+        // (Bytecode field-set arms intercept earlier for
+        // handler-aware throws; this path serves internal sets.)
+        if let Some(setter) = self.find_accessor_setter(obj, name) {
+            if matches!(setter, Value::Fn(_)) {
+                self.call_accessor(&setter, obj, std::slice::from_ref(&val))?;
             }
-            if let Some((_, setter)) = found {
-                if matches!(setter, Value::Fn(_)) {
-                    self.call_accessor(&setter, obj, std::slice::from_ref(&val))?;
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         let idx = {
             let mut shapes = self.shapes.borrow_mut();
@@ -11093,7 +11090,21 @@ impl<'m> DynVm<'m> {
                 ByteInst::FieldSetDup(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_field_set(&obj, &name, val.clone())?;
+                    // Batch IB: handler-aware accessor setter.
+                    match self.find_accessor_setter(&obj, &name) {
+                        Some(Value::Fn(_)) => {
+                            let setter = self.find_accessor_setter(&obj, &name).unwrap();
+                            match self.call_accessor(&setter, &obj, std::slice::from_ref(&val)) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(v)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Some(_) => {}
+                        None => self.dyn_field_set(&obj, &name, val.clone())?,
+                    }
                     stack.push(val);
                 }
                 ByteInst::ArraySetDup => {
@@ -11106,7 +11117,21 @@ impl<'m> DynVm<'m> {
                 ByteInst::FieldSet(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_field_set(&obj, &name, val)?;
+                    // Batch IB: handler-aware accessor setter.
+                    match self.find_accessor_setter(&obj, &name) {
+                        Some(Value::Fn(_)) => {
+                            let setter = self.find_accessor_setter(&obj, &name).unwrap();
+                            match self.call_accessor(&setter, &obj, std::slice::from_ref(&val)) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(v)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Some(_) => {}
+                        None => self.dyn_field_set(&obj, &name, val)?,
+                    }
                 }
                 ByteInst::DeleteField(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
@@ -11123,7 +11148,21 @@ impl<'m> DynVm<'m> {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let old = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_field_set(&obj, &name, val)?;
+                    // Batch IB: handler-aware accessor setter.
+                    match self.find_accessor_setter(&obj, &name) {
+                        Some(Value::Fn(_)) => {
+                            let setter = self.find_accessor_setter(&obj, &name).unwrap();
+                            match self.call_accessor(&setter, &obj, std::slice::from_ref(&val)) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(v)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Some(_) => {}
+                        None => self.dyn_field_set(&obj, &name, val)?,
+                    }
                     stack.push(old);
                 }
             }

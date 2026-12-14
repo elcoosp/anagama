@@ -1168,7 +1168,7 @@ const D0_CASES: &[(&str, &str)] = &[
     ),
     (
         "d0-accessors",
-        "const o = { _x: 21, get x() { return this._x; }, set x(v) { this._x = v * 2; }, get dbl() { return this.x * 2; }, get only() { return 7; } };\nconsole.log(o.x);\no.x = 10;\nconsole.log(o.x);\nconsole.log(o.dbl);\nconsole.log(o.only);\nconst base = { get v() { return this._v; }, set v(x) { this._v = x; } };\nconst child = Object.create(base);\nchild.v = 33;\nconsole.log(child.v);\nconsole.log(Object.prototype.hasOwnProperty.call(child, \"_v\"));\n",
+        "const o = { _x: 21, get x() { return this._x; }, set x(v) { this._x = v * 2; }, get dbl() { return this.x * 2; }, get only() { return 7; } };\nconsole.log(o.x);\no.x = 10;\nconsole.log(o.x);\nconsole.log(o.dbl);\nconsole.log(o.only);\nconst base = { get v() { return this._v; }, set v(x) { this._v = x; } };\nconst child = Object.create(base);\nchild.v = 33;\nconsole.log(child.v);\nconsole.log(Object.prototype.hasOwnProperty.call(child, \"_v\"));\nconst guarded = { _x: 0, get x() { return this._x; }, set x(v) { if (v < 0) { throw new Error(\"neg\"); } this._x = v; } };\ntry { guarded.x = -1; console.log(\"no\"); } catch (e) { console.log(\"caught \" + e.message); }\nguarded.x = 5;\nconsole.log(guarded.x);\n",
     ),
     (
         "d0-switch-if-break",
