@@ -4725,6 +4725,12 @@
       "value": "Sealed Math fixes (Batch OJ, agent8-sealed recipes): kiln-std gains Exp/Sin/Cos/Tan (codes 13-16) with clif/stencil/wasm/driver registrations; sealed infer returns Num for Math-intrinsic calls (nested Math floor(abs(x)) now passes the Num gate); variadic Math.min/max/hypot fold pairwise over 2-arg intrinsics (0-arg seeds +inf/-inf/0, 1-arg hypot=abs); Math/Number numeric constants + global NaN/Infinity intercepted in sealed infer/lower_expr (env-shadowed names win); D0 Math gains exp/sin/cos/tan members (sentinel codes FF09/FFAE/FFB3/FFDE reused from cache-key-only space) plus LN10/LOG2E/LOG10E/SQRT1_2/SQRT2 fields. D1 member-read constants (Math.PI via LoadBuiltin) remain Err (pre-existing subset).",
       "unit": "bool",
       "source": "typed math3 probe identical on clif/patch vs Node (nested, variadic, constants); math4 cjs identical on d0 (tan last-ulp libm variance)"
+    },
+    {
+      "name": "x86_stencil_repair_bounds",
+      "value": "x86_64 stencil repaired + bounds guards (Batch OK, agent8 recipe): fixed 27 pre-existing compile errors that the arm64 host cfg masked (stray put!/host_call! emit fragments in inst_bytes and the compile() pre-scan, duplicate ARR_LEN arm, 4-byte xmm helper arrays, &disp site types, host_pool_off/at() name errors, Box<dyn CompiledFn>._buf test access via new compile_inner); added the missing ARR_LEN emit arm; LOAD_ARR/STORE_ARR gain the unsigned cmp rcx,[rax] guard (jae to NaN movabs+movq sentinel for F64 loads, xor-eax sentinel otherwise, skip-store) with inst_bytes updated (59/44/40B); 7 warnings + 4 clippy lints fixed so x86_64-target clippy -D warnings is clean. Verified by x86_64-unknown-linux-gnu check+clippy (toolchain 1.99.1, target installed there); execution tests run on x86_64 CI only (host is arm64). Structural bounds_guard_bytes_present test added.",
+      "unit": "bool",
+      "source": "cargo check/clippy --target x86_64-unknown-linux-gnu -D warnings exit 0; host kiln-cg-patch suites green"
     }
   ],
   "perf": {

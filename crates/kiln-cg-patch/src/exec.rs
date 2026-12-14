@@ -14,11 +14,13 @@ unsafe extern "C" {
         off: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    #[cfg(target_arch = "aarch64")]
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
 }
 
 const PROT_READ: c_int = 0x1;
 const PROT_WRITE: c_int = 0x2;
+#[cfg(target_arch = "aarch64")]
 const PROT_EXEC: c_int = 0x4;
 const MAP_PRIVATE: c_int = 0x02;
 #[cfg(target_os = "macos")]

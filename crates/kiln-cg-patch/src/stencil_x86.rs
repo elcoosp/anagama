@@ -19,12 +19,12 @@ fn modrm(reg: u8) -> u8 {
     0x80 | ((reg & 7) << 3) | 5
 }
 fn load_xmm(dst: u8, id: u32) -> [u8; 8] {
-    let mut b = [0xF2, 0x0F, 0x10, modrm(dst)];
+    let mut b = [0xF2, 0x0F, 0x10, modrm(dst), 0, 0, 0, 0];
     b[4..].copy_from_slice(&d32(disp(id)));
     b
 }
 fn store_xmm(src: u8, id: u32) -> [u8; 8] {
-    let mut b = [0xF2, 0x0F, 0x11, modrm(src)];
+    let mut b = [0xF2, 0x0F, 0x11, modrm(src), 0, 0, 0, 0];
     b[4..].copy_from_slice(&d32(disp(id)));
     b
 }
@@ -59,15 +59,7 @@ fn cc_of(aux: u32) -> u8 {
     }
 }
 
-struct Emit {
-    buf: Vec<u8>,
-    patches: Vec<(usize, Patch)>,
-}
-enum Patch {
-    Rel32(usize), // absolute byte target - (field_pos+4)
-    Abs64,        // already absolute imm64 (movabs) - no patch needed
-    BranchTo(usize),
-}
+// (Emit/Patch vestiges removed Batch OK: never constructed.)
 
 struct FnLayout {
     start: usize,
@@ -75,7 +67,7 @@ struct FnLayout {
     frame: u32,
 }
 
-fn arg_loads(f: &LirFunction, callee_params: &[LTy], arg_ids: &[u32], out: &mut Vec<u8>) {
+fn arg_loads(_f: &LirFunction, callee_params: &[LTy], arg_ids: &[u32], out: &mut Vec<u8>) {
     let int_regs = [7u8, 6, 2, 1, 8, 9]; // rdi rsi rdx rcx r8 r9 (field numbers; r8/r9 need REX.B handled below via reg numbers >7)
     let mut ii = 0usize;
     let mut di = 0usize;
@@ -198,16 +190,16 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::BOOL_TO_STR => 7 + 10 + 3 + 2 + 7,
         op::STR_SLICE => 7 + 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
-        op::ARR_LEN => {
-            put!(&load_reg(0, inst.a)); // rax = array ptr
-            put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax] (header len slot)
-            put!(&store_reg(0, dst));
-        }
+        // (ARR_LEN sized at its arm below; a stray emit fragment
+        // here broke the x86_64 build — removed Batch OK.)
+        // Batch OK: LOAD_ARR/STORE_ARR bounds guards
+        // (cmp rcx,[rax]; jae) add 3+2 prefix bytes; loads add
+        // jmp+sentinel before the shared slot store.
         op::LOAD_ARR => match inst.ty() {
-            LTy::F64 => 7 + 7 + 4 + 3 + 4 + 4 + 8,
-            _ => 7 + 7 + 4 + 3 + 4 + 3 + 7,
+            LTy::F64 => 7 + 7 + 3 + 2 + 4 + 3 + 4 + 4 + 2 + 10 + 5 + 8,
+            _ => 7 + 7 + 3 + 2 + 4 + 3 + 4 + 3 + 2 + 2 + 7,
         },
-        op::STORE_ARR => 7 + 7 + 7 + 4 + 3 + 4 + 3,
+        op::STORE_ARR => 7 + 7 + 7 + 3 + 2 + 4 + 3 + 4 + 3,
         op::LOAD_SLOT => match inst.ty() {
             LTy::F64 => 7 + 8 + 8,
             _ => 7 + 7 + 7,
@@ -225,10 +217,16 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
 
 fn frame_size(value_count: u32) -> u32 {
     let need = value_count * 8 + 16;
-    ((need + 15) / 16) * 16
+    need.div_ceil(16) * 16
 }
 
 pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
+    Ok(Box::new(compile_inner(module)?))
+}
+
+/// Concrete compile (Batch OK): the structural prologue test
+/// needs the byte buffer, which the trait object hides.
+fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
     kiln_cg::validate_safety(module).map_err(|e| format!("{e:?}"))?;
     // JSON shape hosts read field names/types from the registry.
     kiln_cg_clif::register_json_registry(module);
@@ -239,9 +237,8 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     let mut pool_index: HashMap<u64, usize> = HashMap::new();
     for f in &module.functions {
         let frame = frame_size(f.value_count);
-        let mut size = 1 + 3 + 7 + f.params.len() * 8; // push rbp, mov rbp/rsp, sub rsp imm32, param stores (max 8B ea; exact below)
         // exact prologue size:
-        size = 1 + 3 + 7;
+        let mut size = 1 + 3 + 7;
         for p in &f.params {
             size += match p {
                 LTy::F64 => 8,
@@ -263,8 +260,8 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         });
         total += size;
         for c in &f.consts {
-            if !pool_index.contains_key(&c.to_bits()) {
-                pool_index.insert(c.to_bits(), pool.len());
+            if let std::collections::hash_map::Entry::Vacant(e) = pool_index.entry(c.to_bits()) {
+                e.insert(pool.len());
                 pool.push(*c);
             }
         }
@@ -275,11 +272,11 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
     for f in &module.functions {
         for (i, s) in f.strings.iter().enumerate() {
             let key = (f.name.clone(), i as u32);
-            if !str_offsets.contains_key(&key) {
-                str_offsets.insert(key, str_pool.len());
+            if let std::collections::hash_map::Entry::Vacant(e) = str_offsets.entry(key) {
+                e.insert(str_pool.len());
                 str_pool.extend_from_slice(&(s.len() as i64).to_le_bytes());
                 str_pool.extend_from_slice(s.as_bytes());
-                while str_pool.len() % 8 != 0 {
+                while !str_pool.len().is_multiple_of(8) {
                     str_pool.push(0);
                 }
             }
@@ -436,27 +433,10 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             op::STR_INCLUDES => {
                 needed.insert("kiln_str_includes");
             }
-            op::BOOL_TO_STR => {
-                put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
-                host_call!("kiln_bool_to_str");
-                put!(&store_reg(0, dst));
-            }
-            op::NUM_TO_STR => {
-                put!(&load_xmm(0, inst.a)); // xmm0 = arg0 (SysV FP)
-                host_call!("kiln_num_to_str");
-                put!(&store_reg(0, dst));
-            }
-            op::TYPEOF_ARRIDX => {
-                put!(&load_reg(7, inst.a));
-                put!(&load_reg(6, inst.b));
-                host_call!("kiln_typeof_arridx");
-                put!(&store_reg(0, dst));
-            }
-            op::INT_TO_STR => {
-                put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
-                host_call!("kiln_int_to_str");
-                put!(&store_reg(0, dst));
-            }
+            // (Stray emit fragments for BOOL_TO_STR/NUM_TO_STR/
+            // INT_TO_STR/TYPEOF_ARRIDX lived here and broke the
+            // x86_64 build; the needed.insert arms for these ops
+            // are below / above — removed Batch OK.)
             op::STR_SLICE => {
                 needed.insert("kiln_str_slice");
             }
@@ -492,7 +472,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         host_pool.extend_from_slice(&(addr as i64).to_le_bytes());
     }
     let buf_len = host_pool_off + host_pool.len() + 16;
-    let mut buf = ExecBuf::alloc(buf_len)?;
+    let buf = ExecBuf::alloc(buf_len)?;
     let base = buf.addr();
     let pool_addr = base + total;
     let str_pool_addr = pool_addr + pool.len() * 8;
@@ -537,11 +517,11 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         .iter()
         .map(|(n, o)| (n.clone(), base + o))
         .collect();
-    Ok(Box::new(X86Compiled {
+    Ok(X86Compiled {
         _buf: buf,
         sigs,
         fn_addrs,
-    }))
+    })
 }
 
 fn term_bytes(term: &LTerm, f: &LirFunction) -> usize {
@@ -624,7 +604,7 @@ fn emit_function(
                 if r > 7 {
                     // mov [rbp+disp], r8/r9: 4C 89 ModRM disp32 (REX.W+B)
                     let mut b = [0x4C, 0x89, modrm(r & 7), 0, 0, 0, 0];
-                    b[3..].copy_from_slice(&disp(i as u32));
+                    b[3..].copy_from_slice(&d32(disp(i as u32)));
                     put!(&b);
                 } else {
                     put!(&store_reg(r, i as u32));
@@ -800,7 +780,7 @@ fn emit_inst(
         op::CMP_I => {
             put!(&load_reg(0, inst.a));
             let mut b = [0x48, 0x3B, modrm(0), 0, 0, 0, 0];
-            b[3..].copy_from_slice(&disp(inst.b));
+            b[3..].copy_from_slice(&d32(disp(inst.b)));
             put!(&b); // cmp rax,[slot b]
             put!(&[0x0F, 0x90 + cc_of(inst.aux), 0xC0]);
             put!(&[0x0F, 0xB6, 0xC0]);
@@ -821,7 +801,7 @@ fn emit_inst(
             put!(&load_reg(0, inst.a));
             if inst.op == op::MUL_I {
                 let mut b = [0x48, 0x0F, 0xAF, modrm(0), 0, 0, 0, 0];
-                b[4..].copy_from_slice(&disp(inst.b));
+                b[4..].copy_from_slice(&d32(disp(inst.b)));
                 put!(&b);
             } else {
                 let opcode = match inst.op {
@@ -832,7 +812,7 @@ fn emit_inst(
                     _ => 0x03,
                 };
                 let mut b = [0x48, opcode, modrm(0), 0, 0, 0, 0];
-                b[3..].copy_from_slice(&disp(inst.b));
+                b[3..].copy_from_slice(&d32(disp(inst.b)));
                 put!(&b);
             }
             put!(&store_reg(0, dst));
@@ -887,7 +867,7 @@ fn emit_inst(
             if inst.aux as u8 == kiln_host::HOST_READ_FILE {
                 put!(&load_reg(7, f.arg_pool[inst.imm as usize]));
             }
-            let addr = base + host_pool_off + host_offsets[name];
+            let addr = host_pool_addr + host_offsets[name];
             put!(&movabs_rax(addr as u64));
             put!(&[0x48, 0x8B, 0x00]);
             put!(&CALL_RAX);
@@ -906,8 +886,7 @@ fn emit_inst(
             {
                 put!(&load_xmm(i as u8, *a));
             }
-            let addr = base + host_pool_off + host_offsets[kind.host_name()];
-            let pc = at(cur);
+            let addr = host_pool_addr + host_offsets[kind.host_name()];
             put!(&movabs_rax(addr as u64));
             put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
             put!(&CALL_RAX);
@@ -1024,25 +1003,52 @@ fn emit_inst(
             host_call!(host);
             put!(&store_reg(0, dst));
         }
+        op::ARR_LEN => {
+            // Batch OK: was missing (Err fallthrough); sized
+            // 17B in inst_bytes all along.
+            put!(&load_reg(0, inst.a));
+            put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax] (header len)
+            put!(&store_reg(0, dst));
+        }
         op::LOAD_ARR => {
+            // Batch OK (agent8 recipe): unsigned bounds guard —
+            // cmp rcx,[rax] vs header len; jae to the sentinel
+            // (NaN bits for F64 via movabs+movq, else xor eax,eax).
             put!(&load_reg(0, inst.a));
             put!(&load_reg(1, inst.b));
-            put!(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx,3
-            put!(&[0x48, 0x01, 0xC8]); // add rax,rcx
-            put!(&[0x48, 0x83, 0xC0, 0x08]); // add rax,8
+            put!(&[0x48, 0x3B, 0x08]); // cmp rcx,[rax]
             match inst.ty() {
-                LTy::F64 => put!(&[0xF2, 0x0F, 0x10, 0x00]),
-                _ => put!(&[0x48, 0x8B, 0x00]),
-            }
-            match inst.ty() {
-                LTy::F64 => put!(&store_xmm(0, dst)),
-                _ => put!(&store_reg(0, dst)),
+                LTy::F64 => {
+                    put!(&[0x73, 0x11]); // jae +17 -> sentinel
+                    put!(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx,3
+                    put!(&[0x48, 0x01, 0xC8]); // add rax,rcx
+                    put!(&[0x48, 0x83, 0xC0, 0x08]); // add rax,8
+                    put!(&[0xF2, 0x0F, 0x10, 0x00]); // movsd xmm0,[rax]
+                    put!(&[0xEB, 0x0F]); // jmp +15 -> store
+                    put!(&movabs_rax(0x7FF8_0000_0000_0000));
+                    put!(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0,rax
+                    put!(&store_xmm(0, dst));
+                }
+                _ => {
+                    put!(&[0x73, 0x10]); // jae +16 -> sentinel
+                    put!(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx,3
+                    put!(&[0x48, 0x01, 0xC8]); // add rax,rcx
+                    put!(&[0x48, 0x83, 0xC0, 0x08]); // add rax,8
+                    put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
+                    put!(&[0xEB, 0x02]); // jmp +2 -> store
+                    put!(&[0x31, 0xC0]); // xor eax,eax
+                    put!(&store_reg(0, dst));
+                }
             }
         }
         op::STORE_ARR => {
+            // Batch OK: unsigned bounds guard — jae skips the
+            // store entirely on OOB.
             put!(&load_reg(0, inst.a));
             put!(&load_reg(1, inst.b));
             put!(&load_reg(2, inst.c));
+            put!(&[0x48, 0x3B, 0x08]); // cmp rcx,[rax]
+            put!(&[0x73, 0x0E]); // jae +14 -> end (skip store)
             put!(&[0x48, 0xC1, 0xE1, 0x03]);
             put!(&[0x48, 0x01, 0xC8]);
             put!(&[0x48, 0x83, 0xC0, 0x08]);
@@ -1137,7 +1143,7 @@ fn emit_term(f: &LirFunction, term: &LTerm, layout: &FnLayout, out: &mut [u8], c
             else_args,
         } => {
             let mut b = [0x48, 0x83, modrm(0), 0, 0, 0, 0, 0x00];
-            b[3..7].copy_from_slice(&disp(*cond));
+            b[3..7].copy_from_slice(&d32(disp(*cond)));
             // cmp qword [rbp+disp], 0  (48 83 /7 ib : reg field = 7 for CMP)
             b[2] = 0x80 | (7 << 3) | 5;
             put!(&b);
@@ -1262,7 +1268,7 @@ mod tests {
         let m = lir(
             "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\n",
         );
-        let c = compile(&m).unwrap();
+        let c = compile_inner(&m).unwrap();
         let bytes = c._buf.as_slice();
         assert_eq!(
             &bytes[0..5],
@@ -1288,6 +1294,27 @@ mod tests {
             bytes.windows(3).any(|w| w == [0xFF, 0xD0, 0xF2])
                 || bytes.windows(2).any(|w| w == [0xFF, 0xD0]),
             "call rax present"
+        );
+    }
+
+    #[test]
+    fn bounds_guard_bytes_present() {
+        // Batch OK: array indexing emits the unsigned bounds
+        // guard (cmp rcx,[rax] = 48 3B 08; jae 73 ..) before the
+        // element load. Structural: runs on any host.
+        let m = lir("export function f(a: number[]): number { return a[9]; }\n");
+        let c = compile_inner(&m).unwrap();
+        let bytes = c._buf.as_slice();
+        assert!(
+            bytes.windows(3).any(|w| w == [0x48, 0x3B, 0x08]),
+            "cmp rcx,[rax] guard present: {:x?}",
+            &bytes[..bytes.len().min(64)]
+        );
+        assert!(
+            bytes
+                .windows(2)
+                .any(|w| w == [0x73, 0x11] || w == [0x73, 0x10]),
+            "jae sentinel branch present"
         );
     }
 
