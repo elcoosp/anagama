@@ -423,6 +423,8 @@ impl Ctx {
             || name == "Set"
             || name == "WeakMap"
             || name == "WeakSet"
+            || name == "WeakRef"
+            || name == "FinalizationRegistry"
             || name == "Function"
             || name == "Date"
             || name == "Reflect"
@@ -2992,6 +2994,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "Set",
                         "WeakMap",
                         "WeakSet",
+                        "WeakRef",
+                        "FinalizationRegistry",
                         "Function",
                         "Date",
                         "Reflect",

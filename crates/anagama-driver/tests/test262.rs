@@ -1215,6 +1215,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { console.log(\"seg0\"); await 1; console.log(\"seg1\"); }\nf();\nconsole.log(\"after\");\nqueueMicrotask(() => console.log(\"qm\"));\n",
     ),
     (
+        "d0-weakref-fr-live",
+        // Batch OS: live-entry WeakRef/FinalizationRegistry
+        // surface (deterministic in both engines). Death-timing
+        // cases are NOT pinned: anagama collects deterministically
+        // at the drain checkpoint, Node lazily.
+        "const live = { x: 1 };\nconst wr = new WeakRef(live);\nconsole.log(typeof WeakRef);\nconsole.log(wr.deref() === live);\nconsole.log(Object.prototype.toString.call(wr));\nconst fin = [];\nconst fr = new FinalizationRegistry((h) => fin.push(h));\nfr.register(live, \"held\");\nconsole.log(fr.unregister(live));\nconsole.log(fr.unregister(live));\nconsole.log(Object.prototype.toString.call(fr));\nsetTimeout(() => { console.log(wr.deref() === live); console.log(fin.length); }, 0);\n",
+    ),
+    (
         "d0-promise-executor-sync",
         "new Promise((r) => { console.log(\"exec\"); r(1); }).then((v) => console.log(\"then\" + v));\nconsole.log(\"after\");\nasync function bad() { await 1; throw new Error(\"boom\"); }\nbad().finally(() => console.log(\"fin\")).then(() => console.log(\"then2\"), (e) => console.log(\"caught:\" + e.message));\n",
     ),

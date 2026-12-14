@@ -705,6 +705,8 @@ impl Lower {
                     || n == "Set"
                     || n == "WeakMap"
                     || n == "WeakSet"
+                    || n == "WeakRef"
+                    || n == "FinalizationRegistry"
                     || n == "Function"
                     || n == "Date"
                     || n == "Reflect"
@@ -754,6 +756,8 @@ impl Lower {
                             "crypto" => 43,
                             "structuredClone" => 44,
                             "Uint8Array" => 45,
+                            "WeakRef" => 46,
+                            "FinalizationRegistry" => 47,
                             "setTimeout" => 36,
                             "setImmediate" => 40,
                             "clearImmediate" => 41,
@@ -1584,6 +1588,8 @@ impl Lower {
                             | "Set"
                             | "WeakMap"
                             | "WeakSet"
+                            | "WeakRef"
+                            | "FinalizationRegistry"
                             | "queueMicrotask"
                             | "crypto"
                             | "structuredClone"
@@ -2385,6 +2391,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "Set",
             "WeakMap",
             "WeakSet",
+            "WeakRef",
+            "FinalizationRegistry",
             "Function",
             "Date",
             "Reflect",
@@ -2991,13 +2999,44 @@ pub const MAX_CALL_DEPTH: usize = 128;
 /// Identity is upgrade + ptr_eq (never raw addresses).
 #[derive(Debug, Clone)]
 enum WeakKey {
-    Obj(std::rc::Weak<std::cell::RefCell<Vec<Value>>>),
+    // Batch OS: shape rides along so WeakRef.deref() can
+    // reconstruct an Obj with its ORIGINAL shape allocation
+    // (identity via fields ptr_eq needs the same shape Rc for
+    // dyn_eq to hold).
+    Obj {
+        fields: std::rc::Weak<std::cell::RefCell<Vec<Value>>>,
+        shape: std::rc::Weak<std::cell::Cell<u32>>,
+    },
     Arr(std::rc::Weak<std::cell::RefCell<anagama_interp::ArrVal>>),
     Fn(std::rc::Weak<anagama_interp::ClosureVal>),
     ObjRt {
         heap: std::rc::Weak<std::cell::RefCell<anagama_rt::RtHeap>>,
         rref: anagama_rt::CageRef,
+        // Strong shape cell: metadata only, keeps no object alive.
+        shape: Rc<std::cell::Cell<u32>>,
     },
+}
+
+/// Batch OS: WeakRef state (holder hidden id -> record).
+#[derive(Debug, Clone)]
+struct WeakRefState {
+    token: WeakKey,
+    created_seq: u64,
+}
+
+/// Batch OS: one FinalizationRegistry registration.
+#[derive(Debug, Clone)]
+struct FrReg {
+    target: WeakKey,
+    held: Value,
+    token: Value,
+}
+
+/// Batch OS: FinalizationRegistry state.
+#[derive(Debug, Clone)]
+struct FrState {
+    cb: Value,
+    regs: Vec<FrReg>,
 }
 
 /// Identity for the Batch OR mark pass: allocation identity
@@ -3110,6 +3149,14 @@ pub struct DynVm<'m> {
     /// Batch OR: weak ops since the last quiescent mark-prune
     /// (amortization counter for the drain checkpoint).
     weak_ops_since_prune: usize,
+    /// Batch OS: WeakRef / FinalizationRegistry states.
+    weakrefs: std::collections::HashMap<usize, WeakRefState>,
+    fr_states: std::collections::HashMap<usize, FrState>,
+    next_weakref_id: usize,
+    next_fr_id: usize,
+    /// Batch OS: prune sequence + last marked set (deref basis).
+    prune_seq: u64,
+    last_marked: std::collections::HashSet<MarkId>,
     /// Symbol.for global registry (Batch LH): key -> symbol value.
     symbol_registry: std::collections::HashMap<String, Value>,
     /// Shared Object.prototype anchor (Batch FP): every
@@ -5055,6 +5102,11 @@ enum Job {
     StreamPump {
         key: usize,
     },
+    /// Batch OS: FinalizationRegistry callback (microtask tail).
+    Finalize {
+        cb: Value,
+        held: Value,
+    },
     /// Deferred Promise executor (Batch NO seg0 trampoline).
     PromiseExecutor {
         key: usize,
@@ -5195,6 +5247,12 @@ impl<'m> DynVm<'m> {
             next_weakmap_id: 1,
             next_weakset_id: 1,
             weak_ops_since_prune: 0,
+            weakrefs: std::collections::HashMap::new(),
+            fr_states: std::collections::HashMap::new(),
+            next_weakref_id: 1,
+            next_fr_id: 1,
+            prune_seq: 0,
+            last_marked: std::collections::HashSet::new(),
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
@@ -5743,6 +5801,11 @@ impl<'m> DynVm<'m> {
                 {
                     return Err(self.data_clone_err("weak collection"));
                 }
+                if self.coll_key(v, "__anagama_weakref_id").is_some()
+                    || self.coll_key(v, "__anagama_fr_id").is_some()
+                {
+                    return Err(self.data_clone_err("weak reference"));
+                }
                 if let Some(ms) = self.date_time_of(v) {
                     let cloned = self.make_date(ms);
                     seen.insert(key, cloned.clone());
@@ -5908,7 +5971,7 @@ impl<'m> DynVm<'m> {
             for (name, val) in &fields {
                 if name == "constructor"
                     || name.starts_with("__anagama_")
-                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FF00)
+                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FE00)
                 {
                     continue;
                 }
@@ -6590,6 +6653,8 @@ impl<'m> DynVm<'m> {
                         let n = names.len();
                         let is_bool_wrapper = n == 1 && names[0] == "__anagama_bool";
                         let is_weakmap_wrapper = n == 1 && names[0] == "__anagama_weakmap_id";
+                        let is_weakref_wrapper = n == 1 && names[0] == "__anagama_weakref_id";
+                        let is_fr_wrapper = n == 1 && names[0] == "__anagama_fr_id";
                         let is_weakset_wrapper = n == 1 && names[0] == "__anagama_weakset_id";
                         let is_map_wrapper = n == 1 && names[0] == "__anagama_map_id";
                         let is_set_wrapper = n == 1 && names[0] == "__anagama_set_id";
@@ -6604,6 +6669,10 @@ impl<'m> DynVm<'m> {
                             );
                         if is_date_wrapper {
                             "[object Date]"
+                        } else if is_weakref_wrapper {
+                            "[object WeakRef]"
+                        } else if is_fr_wrapper {
+                            "[object FinalizationRegistry]"
                         } else if is_weakmap_wrapper {
                             "[object WeakMap]"
                         } else if is_weakset_wrapper {
@@ -7425,11 +7494,85 @@ impl<'m> DynVm<'m> {
                 )
                 .into());
             }
-            0xFFFF_FFFD | 0xFFFF_FFFE => {
-                let name = if code == 0xFFFF_FFFD {
-                    "WeakMap"
-                } else {
-                    "WeakSet"
+            // Batch OS: WeakRef.deref / FinalizationRegistry
+            // register+unregister (recv-prefixed).
+            0xFFFF_FE11 | 0xFFFF_FE13 | 0xFFFF_FE14 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if code == 0xFFFF_FE11 {
+                    let Some(id) = self.coll_key(&recv, "__anagama_weakref_id") else {
+                        return Err(
+                            "TypeError: WeakRef.prototype.deref called on incompatible receiver"
+                                .into(),
+                        );
+                    };
+                    let Some(st) = self.weakrefs.get(&id) else {
+                        return Err(
+                            "TypeError: WeakRef.prototype.deref called on incompatible receiver"
+                                .into(),
+                        );
+                    };
+                    return Ok(self.weakref_deref(st));
+                }
+                if code == 0xFFFF_FE13 {
+                    let Some(id) = self.coll_key(&recv, "__anagama_fr_id") else {
+                        return Err(
+                            "TypeError: FinalizationRegistry.prototype.register called on incompatible receiver"
+                                .into(),
+                        );
+                    };
+                    let target = argv.get(1).cloned().unwrap_or(Value::Void);
+                    let held = argv.get(2).cloned().unwrap_or(Value::Void);
+                    // Batch OS (Node-verified): an omitted token
+                    // gets a FRESH internal object — unregistering
+                    // by the target identity then finds nothing.
+                    let token = match argv.get(3) {
+                        Some(v) if !matches!(v, Value::Void) => v.clone(),
+                        _ => self.empty_obj(),
+                    };
+                    let Some(tkey) = Self::weak_key_of(&target) else {
+                        return Err(
+                            "TypeError: FinalizationRegistry target must be an object".into()
+                        );
+                    };
+                    if Self::weak_key_of(&token).is_none() {
+                        return Err(
+                            "TypeError: FinalizationRegistry token must be an object".into()
+                        );
+                    }
+                    if let Some(st) = self.fr_states.get_mut(&id) {
+                        st.regs.push(FrReg {
+                            target: tkey,
+                            held,
+                            token,
+                        });
+                    }
+                    return Ok(Value::Void);
+                }
+                // 0xFFFF_FE14 unregister
+                let Some(id) = self.coll_key(&recv, "__anagama_fr_id") else {
+                    return Err(
+                        "TypeError: FinalizationRegistry.prototype.unregister called on incompatible receiver"
+                            .into(),
+                    );
+                };
+                let token = argv.get(1).cloned().unwrap_or(Value::Void);
+                if matches!(token, Value::Void) {
+                    return Err("TypeError: Invalid unregisterToken ('undefined')".into());
+                }
+                let mut found = false;
+                if let Some(st) = self.fr_states.get_mut(&id) {
+                    let before = st.regs.len();
+                    st.regs.retain(|r| !dyn_eq(&r.token, &token));
+                    found = st.regs.len() != before;
+                }
+                return Ok(Value::Bool(found));
+            }
+            0xFFFF_FFFD | 0xFFFF_FFFE | 0xFFFF_FE10 | 0xFFFF_FE12 => {
+                let name = match code {
+                    0xFFFF_FFFD => "WeakMap",
+                    0xFFFF_FFFE => "WeakSet",
+                    0xFFFF_FE10 => "WeakRef",
+                    _ => "FinalizationRegistry",
                 };
                 return Err(format!("TypeError: {name} constructor requires 'new'").into());
             }
@@ -8988,7 +9131,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || cl.func == 0xFFFF_FFDF
+                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -9032,7 +9175,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || cl.func == 0xFFFF_FFDF
+                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -10490,12 +10633,18 @@ impl<'m> DynVm<'m> {
     /// Allocate a WeakMap holder (Batch LK).
     fn weak_key_of(v: &Value) -> Option<WeakKey> {
         match v {
-            Value::Obj { fields, .. } => Some(WeakKey::Obj(Rc::downgrade(fields))),
+            Value::Obj { fields, shape, .. } => Some(WeakKey::Obj {
+                fields: Rc::downgrade(fields),
+                shape: Rc::downgrade(shape),
+            }),
             Value::Arr(a) => Some(WeakKey::Arr(Rc::downgrade(a))),
             Value::Fn(cl) => Some(WeakKey::Fn(Rc::downgrade(cl))),
-            Value::ObjRt { heap, rref, .. } => Some(WeakKey::ObjRt {
+            Value::ObjRt {
+                heap, rref, shape, ..
+            } => Some(WeakKey::ObjRt {
                 heap: Rc::downgrade(heap),
                 rref: *rref,
+                shape: shape.clone(),
             }),
             Value::Cell(c) => {
                 let inner = c.borrow().clone();
@@ -10507,10 +10656,10 @@ impl<'m> DynVm<'m> {
 
     fn weak_key_alive(k: &WeakKey) -> bool {
         match k {
-            WeakKey::Obj(w) => w.upgrade().is_some(),
+            WeakKey::Obj { fields: w, .. } => w.upgrade().is_some(),
             WeakKey::Arr(w) => w.upgrade().is_some(),
             WeakKey::Fn(w) => w.upgrade().is_some(),
-            WeakKey::ObjRt { heap, rref } => heap
+            WeakKey::ObjRt { heap, rref, .. } => heap
                 .upgrade()
                 .map(|h| !h.borrow().is_dead(*rref))
                 .unwrap_or(false),
@@ -10519,7 +10668,7 @@ impl<'m> DynVm<'m> {
 
     fn weak_key_matches(k: &WeakKey, v: &Value) -> bool {
         match (k, v) {
-            (WeakKey::Obj(w), Value::Obj { fields, .. }) => w
+            (WeakKey::Obj { fields: w, .. }, Value::Obj { fields, .. }) => w
                 .upgrade()
                 .map(|rc| Rc::ptr_eq(&rc, fields))
                 .unwrap_or(false),
@@ -10530,7 +10679,7 @@ impl<'m> DynVm<'m> {
                 w.upgrade().map(|rc| Rc::ptr_eq(&rc, cl)).unwrap_or(false)
             }
             (
-                WeakKey::ObjRt { heap, rref },
+                WeakKey::ObjRt { heap, rref, .. },
                 Value::ObjRt {
                     heap: h2, rref: r2, ..
                 },
@@ -10572,10 +10721,12 @@ impl<'m> DynVm<'m> {
 
     fn weak_key_mark_id(k: &WeakKey) -> Option<MarkId> {
         match k {
-            WeakKey::Obj(w) => w.upgrade().map(|rc| MarkId::Obj(Rc::as_ptr(&rc) as usize)),
+            WeakKey::Obj { fields: w, .. } => {
+                w.upgrade().map(|rc| MarkId::Obj(Rc::as_ptr(&rc) as usize))
+            }
             WeakKey::Arr(w) => w.upgrade().map(|rc| MarkId::Arr(Rc::as_ptr(&rc) as usize)),
             WeakKey::Fn(w) => w.upgrade().map(|rc| MarkId::Fn(Rc::as_ptr(&rc) as usize)),
-            WeakKey::ObjRt { heap, rref } => heap
+            WeakKey::ObjRt { heap, rref, .. } => heap
                 .upgrade()
                 .map(|h| MarkId::ObjRt(Rc::as_ptr(&h) as usize, *rref)),
         }
@@ -10585,13 +10736,16 @@ impl<'m> DynVm<'m> {
     /// WeakMap entry values are NOT traversed here — they are
     /// ephemeron edges collected into `pending` and only marked
     /// if their key turns out marked (fixpoint in the caller).
+    #[allow(clippy::too_many_arguments)]
     fn mark_traverse(
         &self,
         v: &Value,
         work: &mut Vec<Value>,
         pending: &mut Vec<(MarkId, Value)>,
+        pending_fr: &mut Vec<(MarkId, Value, Value)>,
         wm_holders: &mut std::collections::HashMap<usize, MarkId>,
         ws_holders: &mut std::collections::HashMap<usize, MarkId>,
+        fr_holders: &mut std::collections::HashMap<usize, MarkId>,
     ) {
         match v {
             Value::Obj { fields, .. } => {
@@ -10654,6 +10808,18 @@ impl<'m> DynVm<'m> {
         {
             ws_holders.insert(id, mid);
         }
+        if let Some(id) = self.coll_key(v, "__anagama_fr_id") {
+            if let Some(mid) = Self::mark_id_of(v) {
+                fr_holders.insert(id, mid);
+            }
+            if let Some(st) = self.fr_states.get(&id) {
+                for reg in &st.regs {
+                    if let Some(kid) = Self::weak_key_mark_id(&reg.target) {
+                        pending_fr.push((kid, reg.held.clone(), reg.token.clone()));
+                    }
+                }
+            }
+        }
         if let Some(id) = self.coll_key(v, "__anagama_map_id")
             && let Some(es) = self.map_states.get(&id)
         {
@@ -10694,6 +10860,8 @@ impl<'m> DynVm<'m> {
         let mut wm_holders: HashMap<usize, MarkId> = HashMap::new();
         let mut ws_holders: HashMap<usize, MarkId> = HashMap::new();
         let mut pending: Vec<(MarkId, Value)> = Vec::new();
+        let mut pending_fr: Vec<(MarkId, Value, Value)> = Vec::new();
+        let mut fr_holders: HashMap<usize, MarkId> = HashMap::new();
         let mut work: Vec<Value> = Vec::new();
         for v in &self.globals {
             work.push(v.clone());
@@ -10730,6 +10898,10 @@ impl<'m> DynVm<'m> {
                     work.push(value.clone())
                 }
                 Job::StreamPump { .. } => {}
+                Job::Finalize { cb, held } => {
+                    work.push(cb.clone());
+                    work.push(held.clone());
+                }
                 Job::PromiseExecutor {
                     exec,
                     resolve,
@@ -10765,8 +10937,10 @@ impl<'m> DynVm<'m> {
                     &v,
                     &mut work,
                     &mut pending,
+                    &mut pending_fr,
                     &mut wm_holders,
                     &mut ws_holders,
+                    &mut fr_holders,
                 );
             }
             if aborted || work.is_empty() {
@@ -10783,7 +10957,20 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 pending = still;
-                if aborted || !progress {
+                // FR ephemeron sweep (same round structure).
+                let mut still_fr: Vec<(MarkId, Value, Value)> = Vec::new();
+                let mut fr_progress = false;
+                for (kid, held, token) in pending_fr.drain(..) {
+                    if marked.contains(&kid) {
+                        work.push(held);
+                        work.push(token);
+                        fr_progress = true;
+                    } else {
+                        still_fr.push((kid, held, token));
+                    }
+                }
+                pending_fr = still_fr;
+                if aborted || !(progress || fr_progress) {
                     break;
                 }
             }
@@ -10808,6 +10995,33 @@ impl<'m> DynVm<'m> {
             ks.retain(|k| matches!(Self::weak_key_mark_id(k), Some(kid) if marked.contains(&kid)));
             true
         });
+        // Batch OS: FinalizationRegistry — regs whose target is
+        // unmarked enqueue Finalize jobs on the microtask tail
+        // (drained before the next timer at this checkpoint).
+        let mut fin_jobs: Vec<Job> = Vec::new();
+        self.fr_states.retain(|id, st| {
+            if !fr_holders.contains_key(id) {
+                return false;
+            }
+            let cb = st.cb.clone();
+            st.regs.retain(|reg| {
+                let alive =
+                    matches!(Self::weak_key_mark_id(&reg.target), Some(kid) if marked.contains(&kid));
+                if !alive {
+                    fin_jobs.push(Job::Finalize {
+                        cb: cb.clone(),
+                        held: reg.held.clone(),
+                    });
+                }
+                alive
+            });
+            true
+        });
+        for j in fin_jobs {
+            self.microtasks.push_back(j);
+        }
+        self.last_marked = marked;
+        self.prune_seq += 1;
     }
 
     fn is_registered_symbol(&self, v: &Value) -> bool {
@@ -10869,6 +11083,158 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&obj, "__anagama_weakset_id", Value::Num(id as f64));
         self.weakset_states.insert(id, Vec::new());
         obj
+    }
+
+    /// WeakRef constructor sentinel (memoized, Batch OS).
+    /// FE-range codes: FF00-FFFF is exhausted; the sentinel
+    /// threshold widened to >= 0xFFFF_FE00 (8 sites).
+    fn weakref_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE10) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FE10);
+        self.closure_cache0.insert(0xFFFF_FE10, v.clone());
+        v
+    }
+
+    /// FinalizationRegistry constructor sentinel (memoized, Batch OS).
+    fn fr_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE12) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FE12);
+        self.closure_cache0.insert(0xFFFF_FE12, v.clone());
+        v
+    }
+
+    /// WeakRef.prototype (Batch OS); cache key FE15.
+    fn weakref_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE15) {
+            return v.clone();
+        }
+        let ctor = self.weakref_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&proto, "deref", Self::sentinel_fn(0xFFFF_FE11));
+        self.closure_cache0.insert(0xFFFF_FE15, proto.clone());
+        proto
+    }
+
+    /// FinalizationRegistry.prototype (Batch OS); cache key FE16.
+    fn fr_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE16) {
+            return v.clone();
+        }
+        let ctor = self.fr_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&proto, "register", Self::sentinel_fn(0xFFFF_FE13));
+        let _ = self.dyn_field_set(&proto, "unregister", Self::sentinel_fn(0xFFFF_FE14));
+        self.closure_cache0.insert(0xFFFF_FE16, proto.clone());
+        proto
+    }
+
+    /// Allocate a WeakRef holder (Batch OS).
+    fn new_weakref(&mut self, target: &Value) -> Result<Value, String> {
+        let Some(token) = Self::weak_key_of(target) else {
+            return Err("TypeError: WeakRef target must be an object".into());
+        };
+        let proto = self.weakref_proto();
+        let obj = self.empty_obj();
+        let id = self.next_weakref_id;
+        self.next_weakref_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__anagama_weakref_id", Value::Num(id as f64));
+        self.weakrefs.insert(
+            id,
+            WeakRefState {
+                token,
+                created_seq: self.prune_seq,
+            },
+        );
+        Ok(obj)
+    }
+
+    /// Allocate a FinalizationRegistry holder (Batch OS).
+    fn new_fr(&mut self, cb: &Value) -> Result<Value, String> {
+        if !matches!(cb, Value::Fn(_)) {
+            return Err("TypeError: FinalizationRegistry callback must be a function".into());
+        }
+        let proto = self.fr_proto();
+        let obj = self.empty_obj();
+        let id = self.next_fr_id;
+        self.next_fr_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__anagama_fr_id", Value::Num(id as f64));
+        self.fr_states.insert(
+            id,
+            FrState {
+                cb: cb.clone(),
+                regs: Vec::new(),
+            },
+        );
+        Ok(obj)
+    }
+
+    /// WeakRef.deref() (Batch OS): after a prune newer than the
+    /// WeakRef's creation, liveness answers from the marked set
+    /// (cyclically-dead targets read undefined); before that, a
+    /// plain token upgrade (documented deviation: mid-job deref
+    /// of a cyclically-dead target may still return it).
+    fn weakref_deref(&self, st: &WeakRefState) -> Value {
+        let live = |mid: Option<MarkId>| -> bool {
+            match mid {
+                None => false,
+                Some(m) => self.prune_seq <= st.created_seq || self.last_marked.contains(&m),
+            }
+        };
+        match &st.token {
+            WeakKey::Obj { fields, shape } => {
+                let Some(f) = fields.upgrade() else {
+                    return Value::Void;
+                };
+                if !live(Some(MarkId::Obj(Rc::as_ptr(&f) as usize))) {
+                    return Value::Void;
+                }
+                match shape.upgrade() {
+                    Some(s) => Value::Obj {
+                        shape: s,
+                        fields: f,
+                    },
+                    None => Value::Void,
+                }
+            }
+            WeakKey::Arr(w) => match w.upgrade() {
+                Some(a) if live(Some(MarkId::Arr(Rc::as_ptr(&a) as usize))) => Value::Arr(a),
+                _ => Value::Void,
+            },
+            WeakKey::Fn(w) => match w.upgrade() {
+                Some(cl) if live(Some(MarkId::Fn(Rc::as_ptr(&cl) as usize))) => Value::Fn(cl),
+                _ => Value::Void,
+            },
+            WeakKey::ObjRt { heap, rref, shape } => {
+                let Some(h) = heap.upgrade() else {
+                    return Value::Void;
+                };
+                let mid = MarkId::ObjRt(Rc::as_ptr(&h) as usize, *rref);
+                if !live(Some(mid)) || h.borrow().is_dead(*rref) {
+                    return Value::Void;
+                }
+                Value::ObjRt {
+                    heap: h,
+                    rref: *rref,
+                    shape: shape.clone(),
+                }
+            }
+        }
     }
 
     /// Symbol constructor sentinel (memoized, Batch LB) with
@@ -11564,7 +11930,7 @@ impl<'m> DynVm<'m> {
             let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
             return self.bound_call(&target, &this_arg, &preset, argv);
         }
-        if cl.func >= 0xFFFF_FF00 {
+        if cl.func >= 0xFFFF_FE00 {
             let r = self.builtin_dispatch(cl.func, argv)?;
             return Ok(r);
         }
@@ -12541,7 +12907,7 @@ impl<'m> DynVm<'m> {
         let Value::Fn(cl) = f else {
             return Err("D0 accessor is not a function".into());
         };
-        if cl.func >= 0xFFFF_FF00 {
+        if cl.func >= 0xFFFF_FE00 {
             return self.call_fn_value(f, args);
         }
         let tmpl = self
@@ -12790,10 +13156,21 @@ impl<'m> DynVm<'m> {
                 // the drain checkpoint; mid-execution marking
                 // would miss caller-frame locals).
                 if self.depth == 0
-                    && (self.weak_ops_since_prune >= 64 || self.timers.is_empty())
-                    && (!self.weakmap_states.is_empty() || !self.weakset_states.is_empty())
+                    && (self.weak_ops_since_prune >= 64
+                        || self.timers.is_empty()
+                        || !self.weakrefs.is_empty()
+                        || !self.fr_states.is_empty())
+                    && (!self.weakmap_states.is_empty()
+                        || !self.weakset_states.is_empty()
+                        || !self.weakrefs.is_empty()
+                        || !self.fr_states.is_empty())
                 {
                     self.weak_mark_prune();
+                }
+                if !self.microtasks.is_empty() || !self.next_ticks.is_empty() {
+                    // Batch OS: prune enqueued Finalize jobs —
+                    // drain them before the next timer fires.
+                    continue;
                 }
                 if self.timers.is_empty() {
                     return Ok(());
@@ -12844,6 +13221,7 @@ impl<'m> DynVm<'m> {
 
     fn run_job(&mut self, job: Job) -> Result<(), DynFlow> {
         match job {
+            Job::Finalize { cb, held } => self.call_fn_value(&cb, &[held]).map(|_| ()),
             Job::PromiseExecutor {
                 key,
                 exec,
@@ -13444,7 +13822,7 @@ impl<'m> DynVm<'m> {
                 let Value::Fn(cl) = &fv else {
                     return Err("D0 method field is not a function".into());
                 };
-                if cl.func >= 0xFFFF_FF00 {
+                if cl.func >= 0xFFFF_FE00 {
                     // Batch NR: sentinel JS-throws unwind to
                     // handlers like user-function throws.
                     match $slf.dispatch_sentinel(cl, &$argv) {
@@ -13982,6 +14360,8 @@ impl<'m> DynVm<'m> {
                         43 => self.builtin_crypto(),
                         44 => Self::sentinel_fn(0xFFFF_FFA8),
                         45 => self.uint8_ctor(),
+                        46 => self.weakref_ctor(),
+                        47 => self.fr_ctor(),
                         37 => Self::sentinel_fn(0xFFFF_FFB5),
                         38 => Self::sentinel_fn(0xFFFF_FFB6),
                         39 => Self::sentinel_fn(0xFFFF_FFB7),
@@ -14221,6 +14601,26 @@ impl<'m> DynVm<'m> {
                         let inst = self.new_set(argv.first())?;
                         stack.push(inst);
                         continue;
+                    }
+                    if cl.func == 0xFFFF_FE10 {
+                        let target = argv.first().cloned().unwrap_or(Value::Void);
+                        match self.new_weakref(&target) {
+                            Ok(inst) => {
+                                stack.push(inst);
+                                continue;
+                            }
+                            Err(e) => return Err(DynFlow::Error(e)),
+                        }
+                    }
+                    if cl.func == 0xFFFF_FE12 {
+                        let cb = argv.first().cloned().unwrap_or(Value::Void);
+                        match self.new_fr(&cb) {
+                            Ok(inst) => {
+                                stack.push(inst);
+                                continue;
+                            }
+                            Err(e) => return Err(DynFlow::Error(e)),
+                        }
                     }
                     if cl.func == 0xFFFF_FFFD {
                         let inst = self.new_weakmap();
@@ -14514,7 +14914,7 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
-                    if cl.func >= 0xFFFF_FF00 {
+                    if cl.func >= 0xFFFF_FE00 {
                         // Batch HF: bind invocation (empty
                         // captures, recv = target, argv =
                         // [thisArg, ...preset]) vs bound-fn
@@ -14540,6 +14940,9 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
+                            || cl.func == 0xFFFF_FE11
+                            || cl.func == 0xFFFF_FE13
+                            || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
@@ -14625,7 +15028,7 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
-                    if cl.func >= 0xFFFF_FF00 {
+                    if cl.func >= 0xFFFF_FE00 {
                         // Batch HF: bind special-case (see
                         // CallValueThis).
                         if cl.func == 0xFFFF_FF4E {
@@ -14649,6 +15052,9 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
+                            || cl.func == 0xFFFF_FE11
+                            || cl.func == 0xFFFF_FE13
+                            || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
@@ -14730,7 +15136,7 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
-                    if cl.func >= 0xFFFF_FF00 {
+                    if cl.func >= 0xFFFF_FE00 {
                         // Batch NR: sentinel JS-throws unwind.
                         match self.dispatch_sentinel(cl, &argv) {
                             Ok(r) => stack.push(r),
@@ -14780,7 +15186,7 @@ impl<'m> DynVm<'m> {
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
                     };
-                    if cl.func >= 0xFFFF_FF00 {
+                    if cl.func >= 0xFFFF_FE00 {
                         // Batch NR: sentinel JS-throws unwind.
                         match self.dispatch_sentinel(cl, &argv) {
                             Ok(r) => stack.push(r),
@@ -16162,6 +16568,8 @@ impl<'m> DynVm<'m> {
                                 0xFFFF_FFC8 => Some("Promise"),
                                 0xFFFF_FFEB => Some("Map"),
                                 0xFFFF_FFEC => Some("Set"),
+                                0xFFFF_FE10 => Some("WeakRef"),
+                                0xFFFF_FE12 => Some("FinalizationRegistry"),
                                 0xFFFF_FFFD => Some("WeakMap"),
                                 0xFFFF_FFFE => Some("WeakSet"),
                                 0xFFFF_FF4F => Some("Date"),

@@ -4773,6 +4773,12 @@
       "value": "WeakMap Stage 2a quiescent mark-prune (Batch OR, agent9-weak recipe): at the drain_jobs empty-checkpoint only (depth==0, no exec frame live), an ephemeron-aware traversal marks from unconditional roots (globals, closure cache, exports cells, require cache, symbol registry, shared protos, scheduler queues, timers) with holder-conditional edges (proto links, emitter/stream/Map/Set/promise tables via hidden ids); WeakMap values traverse only when their key is marked (fixpoint), so cyclic keys and value->key chains die. Tables whose holder is unmarked drop whole; entries with unmarked keys drop. Amortized: runs at checkpoint when 64+ weak ops accumulated or at final quiescence (timers empty); 1M-visit budget abort-retain-all. Stage-2b (WeakRef/FinalizationRegistry + FE-range sentinel widening) follows separately. JS-invisible by design (memory only).",
       "unit": "bool",
       "source": "white-box d0_weakmap_stage2_mark_prune (cyclic + value->key entries die, live entry retained); weaklive.cjs cross-timer probe byte-identical vs Node; lower-dyn lib 154 green"
+    },
+    {
+      "name": "weakref_finalization_registry_surface",
+      "value": "WeakRef + FinalizationRegistry surface (Batch OS, agent9-weak Stage 2b): sentinel space widened FF00->FE00 threshold at 8 sites (FF byte space exhausted); FE10 WeakRef ctor, FE11 deref, FE12 FR ctor, FE13 register, FE14 unregister, proto cache keys FE15/FE16; LoadBuiltin kinds 46/47 + all ident/call/rename/syntax/name-map registrations mirroring WeakMap. WeakKey::Obj now carries the shape Weak so deref() reconstructs identity-true objects. deref answers from the last mark-prune marked set when a prune postdates creation (cyclically-dead targets read undefined deterministically at the checkpoint \u2014 divergence from Node's lazy GC timing, recorded; mid-job deref still upgrade-based). FR regs are ephemeron edges in the marker; dead targets enqueue Finalize jobs on the microtask tail (drained before the next timer). Node-verified token semantics: omitted register token gets a fresh internal object (unregister(target) finds nothing); unregister() without a token is a TypeError. Symbol targets accepted (tagged-Arr subset, recorded). d0-weakref-fr-live pinned deterministic-live case.",
+      "unit": "bool",
+      "source": "weakref1/weakref2/fr1 probes (live parity vs Node; death timing deterministic-divergent by design); d0_subset_vs_node green with new case (142 D0 cases); unregister token semantics verified vs Node directly"
     }
   ],
   "perf": {
