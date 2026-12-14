@@ -4599,6 +4599,12 @@
       "value": "Surface residuals (Batch NP, agent3 recipes): String.replace string-needle expands $`/$' per match; regex replace/replaceAll string replacements use per-match JS $-expansion (expand_regex_repl: $$, $&, $n/$nn with fallthrough, $`, $', $<name>) in both StrCall sites instead of the regex-crate template; Object.fromEntries preserves symbol keys via synthesized field names; Map.groupBy sentinel (FFA7, FieldGet gated on the Map ctor so Object.groupBy is unaffected) builds a real Map with raw SameValueZero keys in first-seen order.",
       "unit": "bool",
       "source": "CLI np1 probe byte-identical to Node (replace prefix/suffix patterns string+regex, fromEntries symbol key, Map.groupBy vs Object.groupBy); kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_nq",
+      "value": "Close-out at Batch NQ: 761 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 195 pristine corpus libs (135 pinned-run, 60 pinned Errs), cold-target check green (fresh dev check). Swarm round 3: corpus scout (NN), seg0 design study + trampoline (NO), surface round 2 + residuals (NM/NP).",
+      "unit": "bool",
+      "source": "STATUS.md Batch NQ row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
