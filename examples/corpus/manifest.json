@@ -1064,6 +1064,43 @@
         "look-around"
       ],
       "losses": "Builds a lookahead regex at load time (host-constructor detection); regex crate rejects look-around (explicit SyntaxError). Same loss class as lodash.isarray."
+    },
+    {
+      "name": "lodash.isboolean",
+      "version": "3.0.3",
+      "integrity_sha512": "sha512-Bz5mupy2SVbPHURB98VAcw+aHh4vRV5IPNhILUCsOzRmsTmSQ17jIuqopAentWoehktxGd9e/hbIXq980/1QJg==",
+      "entry": "vendor/lodash.isboolean/index.js",
+      "entry_bytes": 1819,
+      "entry_sha256": "8fee48fd5bafd252cf16ceccc6fe0d3de14f91bdb99ea17287c5fd2af886b0d1",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(true));\nconsole.log(module.exports(1));\nconsole.log(module.exports(new Boolean(true)));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs new Boolean() wrapper (Batch IF)."
+    },
+    {
+      "name": "lodash.camelcase",
+      "version": "4.3.0",
+      "integrity_sha512": "sha512-TwuEnCnxbc3rAvhf/LbG7tJUDzhqXyFnv3dtzLOPgCG/hODL7WFnsbwktkD7yUV0RrreP/l1PALq/YSg6VvjlA==",
+      "entry": "vendor/lodash.camelcase/index.js",
+      "entry_bytes": 18757,
+      "entry_sha256": "6b743e2e9e76749f9774b238203640280a030d03dd6874104b2e225b1a3eb7c3",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('foo bar'));\nconsole.log(module.exports('--foo-bar--'));\n",
+      "expected_node_output": [
+        "fooBar",
+        "fooBar"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Unicode words regex uses lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
     }
   ]
 }

@@ -3789,6 +3789,18 @@
       "value": "String.prototype.codePointAt (UTF-16 code-unit indexing with surrogate-pair combination, out-of-range reads undefined) and String.fromCodePoint (variadic, truncates, NaN -> U+0000, invalid points are RangeErrors) in D0",
       "unit": "bool",
       "source": "CLI cp1 probe vs Node byte-identical, cp2 RangeError; D0_CASE d0-codepoint (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xxi",
+      "value": "Corpus expanded to 62 pristine libs; lodash.isboolean runs (57/62 pinned-run); lodash.camelcase pinned Err on load-time lookahead regex; has-symbols/is-date-object dropped pre-vendor (call-bound/has-tostringtag tree)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_new_boolean_wrapper",
+      "value": "new Boolean(x) creates a tagged wrapper object ([object Boolean] via __kiln_bool field shape); plain Boolean(x) still returns the primitive",
+      "unit": "bool",
+      "source": "CLI y2/y3 probes vs Node byte-identical; corpus lodash.isboolean entry"
     }
   ],
   "perf": {

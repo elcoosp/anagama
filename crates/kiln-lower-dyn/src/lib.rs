@@ -5147,6 +5147,7 @@ impl<'m> DynVm<'m> {
                     Some(Value::Obj { shape, fields }) => {
                         let names = self.shape_names(shape.get());
                         let n = names.len();
+                        let is_bool_wrapper = n == 1 && names[0] == "__kiln_bool";
                         let is_str_wrapper = n >= 1
                             && names.last().map(|s| s == "length").unwrap_or(false)
                             && (0..n - 1).all(|i| names[i] == i.to_string())
@@ -5154,7 +5155,9 @@ impl<'m> DynVm<'m> {
                                 fields.borrow().get(n - 1),
                                 Some(Value::Num(v)) if *v == (n - 1) as f64
                             );
-                        if is_str_wrapper {
+                        if is_bool_wrapper {
+                            "[object Boolean]"
+                        } else if is_str_wrapper {
                             "[object String]"
                         } else {
                             "[object Object]"
@@ -9789,6 +9792,16 @@ impl<'m> DynVm<'m> {
                         let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
                         Self::compile_js_regex(&pattern, &flags)?;
                         stack.push(Self::make_regex_value(&pattern, &flags));
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FFC6 {
+                        // Batch IF: new Boolean(x) wrapper object
+                        // (tagged __kiln_bool field; toString tag
+                        // reads [object Boolean]).
+                        let b = truthy(&argv.first().cloned().unwrap_or(Value::Void));
+                        let obj = self.empty_obj();
+                        let _ = self.dyn_field_set(&obj, "__kiln_bool", Value::Bool(b));
+                        stack.push(obj);
                         continue;
                     }
                     if cl.func == 0xFFFF_FF48 {
