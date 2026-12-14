@@ -627,6 +627,7 @@ impl Lower {
                     || n == "WeakMap"
                     || n == "WeakSet"
                     || n == "Function"
+                    || n == "Date"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -659,6 +660,7 @@ impl Lower {
                             "WeakMap" => 27,
                             "WeakSet" => 28,
                             "Function" => 29,
+                            "Date" => 30,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -4961,6 +4963,9 @@ impl<'m> DynVm<'m> {
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
             }
+            0xFFFF_FF4F => {
+                return Err("TypeError: Date constructor not supported in subset".into());
+            }
             0xFFFF_FFEB | 0xFFFF_FFEC => {
                 let name = if code == 0xFFFF_FFEB { "Map" } else { "Set" };
                 return Err(format!(
@@ -5635,6 +5640,14 @@ impl<'m> DynVm<'m> {
                                 .map(|i| i < b.elems.len())
                                 .unwrap_or(false)
                             || name == "length"
+                    }
+                    // Batch HH: string indices + length are own.
+                    Value::Str(s) => {
+                        name == "length"
+                            || name
+                                .parse::<usize>()
+                                .map(|i| i < s.chars().count())
+                                .unwrap_or(false)
                     }
                     _ => false,
                 };
@@ -8913,6 +8926,7 @@ impl<'m> DynVm<'m> {
                         27 => Self::sentinel_fn(0xFFFF_FFFD),
                         28 => Self::sentinel_fn(0xFFFF_FFFE),
                         29 => self.function_ctor(),
+                        30 => Self::sentinel_fn(0xFFFF_FF4F),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -9102,6 +9116,9 @@ impl<'m> DynVm<'m> {
                         let e = self.make_error(cl.func, &argv);
                         stack.push(e);
                         continue;
+                    }
+                    if cl.func == 0xFFFF_FF4F {
+                        return Err("TypeError: Date constructor not supported in subset".into());
                     }
                     if cl.func == 0xFFFF_FFEB {
                         let inst = self.new_map(argv.first())?;
@@ -9572,12 +9589,27 @@ impl<'m> DynVm<'m> {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
                     if let Value::Str(s) = &arr {
-                        let i = as_num(&idx)? as usize;
-                        let ch = s
-                            .chars()
-                            .nth(i)
-                            .map(|c| Value::Str(c.to_string()))
-                            .unwrap_or(Value::Void);
+                        // Batch HH: string keys from for-in
+                        // (`b[key]`) parse as indices; "length"
+                        // reads the char count; other keys Void.
+                        let ch = match &idx {
+                            Value::Str(k) if k == "length" => Value::Num(s.chars().count() as f64),
+                            Value::Str(k) => match k.trim().parse::<f64>() {
+                                Ok(n) if n >= 0.0 => s
+                                    .chars()
+                                    .nth(n as usize)
+                                    .map(|c| Value::Str(c.to_string()))
+                                    .unwrap_or(Value::Void),
+                                _ => Value::Void,
+                            },
+                            _ => {
+                                let i = as_num(&idx)? as usize;
+                                s.chars()
+                                    .nth(i)
+                                    .map(|c| Value::Str(c.to_string()))
+                                    .unwrap_or(Value::Void)
+                            }
+                        };
                         stack.push(ch);
                         continue;
                     }
@@ -9731,6 +9763,10 @@ impl<'m> DynVm<'m> {
                         Value::ObjRt { shape, .. } => self.shape_names(shape.get()).len() as f64,
                         // Batch GL: for-in over functions enumerates own props.
                         Value::Fn(cl) => cl.props.borrow().len() as f64,
+                        // Batch HH: for-in over primitives/null/
+                        // undefined enumerates zero keys (wrapper
+                        // objects carry no enumerable own props).
+                        Value::Num(_) | Value::Bool(_) | Value::Void | Value::Null => 0.0,
                         _ => return Err("D0 for-in length on non-collection".into()),
                     };
                     stack.push(Value::Num(n));
@@ -10265,6 +10301,14 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FFC5));
                             continue;
                         }
+                        // Batch HH: hasOwnProperty sentinel on
+                        // Str/Arr receivers (own Arr props win via
+                        // the prop check below for splice etc.).
+                        if name == "hasOwnProperty" && matches!(obj, Value::Str(_) | Value::Arr(_))
+                        {
+                            stack.push(Self::sentinel_fn(0xFFFF_FF8C));
+                            continue;
+                        }
                         // Batch HF: splice/slice/shift/unshift/
                         // reverse sentinels (own props win).
                         if let Value::Arr(aa) = &obj
@@ -10339,6 +10383,7 @@ impl<'m> DynVm<'m> {
                                 0xFFFF_FFEC => Some("Set"),
                                 0xFFFF_FFFD => Some("WeakMap"),
                                 0xFFFF_FFFE => Some("WeakSet"),
+                                0xFFFF_FF4F => Some("Date"),
                                 _ => None,
                             };
                             if let Some(sn) = sentinel_name {

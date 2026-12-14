@@ -424,6 +424,7 @@ impl Ctx {
             || name == "WeakMap"
             || name == "WeakSet"
             || name == "Function"
+            || name == "Date"
             || name == "queueMicrotask"
             || name == "exports";
         let unique = if forced && !collides_unique {
@@ -2522,6 +2523,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             UnaryOperator::LogicalNot => {
                 Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
             }
+            // Batch HH: `void expr` evaluates expr for effect and
+            // yields undefined — the Sequence desugar carries both.
+            UnaryOperator::Void => Some(Expr::Sequence(vec![
+                convert_expr(ctx, &u.argument)?,
+                Expr::Ident("undefined".to_string()),
+            ])),
             _ => {
                 ctx.err("unsupported unary operator");
                 None

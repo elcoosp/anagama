@@ -700,6 +700,63 @@
         "array holes unsupported"
       ],
       "losses": "Array holes in source literals unsupported in converter (explicit SyntaxError)."
+    },
+    {
+      "name": "kind-of",
+      "version": "6.0.3",
+      "integrity_sha512": "sha512-dcS1ul+9tmeD95T+x28/ehLgd9mENa3LsvDTtzm3vyBEO7RPptvAD+t44WVXaUjTBRcrpFeFlC8WCruUR456hw==",
+      "entry": "vendor/kind-of/index.js",
+      "entry_bytes": 3562,
+      "entry_sha256": "079761672ed7c14fa192482c087978040ffc7d77295503a02c594642d40fb299",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([]));\nconsole.log(module.exports({}));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(42));\nconsole.log(module.exports(null));\nconsole.log(module.exports(undefined));\nconsole.log(module.exports(Buffer.from(\"a\")));\n",
+      "expected_node_output": [
+        "array",
+        "object",
+        "string",
+        "number",
+        "null",
+        "undefined",
+        "buffer"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Date is a sentinel global for instanceof only; Date construction explicit Err. Needs void operator desugar (Batch HH)."
+    },
+    {
+      "name": "is-equal-shallow",
+      "version": "0.1.3",
+      "integrity_sha512": "sha512-0EygVC5qPvIyb+gSz7zdD5/AAoS6Qrx1e//6N4yv4oNm30kqvdmG66oZFWVlQHUWe5OjP08FuTw2IdT0EOTcYA==",
+      "entry": "vendor/is-equal-shallow/index.js",
+      "entry_bytes": 596,
+      "entry_sha256": "94c3caf07f72f7f6bf765d143fe987a3f4865b9f4207e343a8add9e1259b3448",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({a: 1}, {a: 1}));\nconsole.log(module.exports({a: 1}, {a: 2}));\nconsole.log(module.exports([1, 2], [1, 2]));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Dep-only is-primitive vendored alongside. Needs for-in over primitives as zero iterations."
+    },
+    {
+      "name": "lodash.negate",
+      "version": "3.0.2",
+      "integrity_sha512": "sha512-JGJYYVslKYC0tRMm/7igfdHulCjoXjoganRNWM8AgS+RXfOvFnPkOveDhPI65F9aAypCX9QEEQoBqWf7Q6uAeA==",
+      "entry": "vendor/lodash.negate/index.js",
+      "entry_bytes": 1500,
+      "entry_sha256": "150804712c6b4547ddcda5261946a796ac2ed88b53f68fc21ef182b2ecf3c9b1",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst gt2 = (x) => x > 2;\nconsole.log(module.exports(gt2)(3));\nconsole.log(module.exports(gt2)(1));\n",
+      "expected_node_output": [
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
     }
   ]
 }
