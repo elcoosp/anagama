@@ -4287,6 +4287,12 @@
       "value": "Unary bitwise-not converts to `x ^ -1` in the converter (ToInt32 semantics via the BitXor binop), unblocking sources that use ~ (lodash.bind's own file uses it four times)",
       "unit": "bool",
       "source": "CLI z65 probe vs Node byte-identical; kiln-syntax lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_lw",
+      "value": "Close-out at Batch LW: 709 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 108 pristine corpus libs (89 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind pinned Errs), cold-target check green (7.9s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch LW row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
