@@ -4767,6 +4767,12 @@
       "value": "Number predicates (Batch OQ, agent9-d1 slice 1): Number.isNaN/isFinite/isInteger/isSafeInteger + global isNaN/isFinite via a NumPred decomposition (CMP_F/TO_INT_F/AND_I \u2014 no new LIR op, no backend changes): TIR Op::NumPred + anagama-tir codes, LIR conversion arm, sealed infer/lower gates (Num args only, explicit no-coercion Errs), T0 arm, dyn ByteInst::NumPred (strict 0-3 + coercing globals 4/5 delegating to existing sentinels in D0), D1 arm (ArrIdx materialization, Bool coercion for globals, strict non-number args are JS false, Str args to coercing globals Err until parse support). Includes the probe-dummy fix: D1 StrCall/ArrCall probe pass pushes per-method result kinds (Num/Bool/Str) instead of always Str, unlocking typed string-param shapes. Recorded pre-existing subset: Bool-returning D1 functions print 1/0 at toplevel (verified identical on pre-OQ tree).",
       "unit": "bool",
       "source": "numpred.cjs byte-identical on d0+d1 vs Node; typed numpred2 correct on clif/lir/patch/t0; strparam typed shapes run on d1 (bool print subset noted)"
+    },
+    {
+      "name": "weakmap_stage2_mark_prune",
+      "value": "WeakMap Stage 2a quiescent mark-prune (Batch OR, agent9-weak recipe): at the drain_jobs empty-checkpoint only (depth==0, no exec frame live), an ephemeron-aware traversal marks from unconditional roots (globals, closure cache, exports cells, require cache, symbol registry, shared protos, scheduler queues, timers) with holder-conditional edges (proto links, emitter/stream/Map/Set/promise tables via hidden ids); WeakMap values traverse only when their key is marked (fixpoint), so cyclic keys and value->key chains die. Tables whose holder is unmarked drop whole; entries with unmarked keys drop. Amortized: runs at checkpoint when 64+ weak ops accumulated or at final quiescence (timers empty); 1M-visit budget abort-retain-all. Stage-2b (WeakRef/FinalizationRegistry + FE-range sentinel widening) follows separately. JS-invisible by design (memory only).",
+      "unit": "bool",
+      "source": "white-box d0_weakmap_stage2_mark_prune (cyclic + value->key entries die, live entry retained); weaklive.cjs cross-timer probe byte-identical vs Node; lower-dyn lib 154 green"
     }
   ],
   "perf": {

@@ -3000,6 +3000,17 @@ enum WeakKey {
     },
 }
 
+/// Identity for the Batch OR mark pass: allocation identity
+/// (Rc ptr) per value kind; ObjRt adds the cage reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, std::hash::Hash)]
+enum MarkId {
+    Obj(usize),
+    Arr(usize),
+    Fn(usize),
+    Cell(usize),
+    ObjRt(usize, anagama_rt::CageRef),
+}
+
 #[derive(Debug, Clone)]
 struct WeakEntry {
     key: WeakKey,
@@ -3096,6 +3107,9 @@ pub struct DynVm<'m> {
     weakset_states: std::collections::HashMap<usize, Vec<WeakKey>>,
     next_weakmap_id: usize,
     next_weakset_id: usize,
+    /// Batch OR: weak ops since the last quiescent mark-prune
+    /// (amortization counter for the drain checkpoint).
+    weak_ops_since_prune: usize,
     /// Symbol.for global registry (Batch LH): key -> symbol value.
     symbol_registry: std::collections::HashMap<String, Value>,
     /// Shared Object.prototype anchor (Batch FP): every
@@ -5180,6 +5194,7 @@ impl<'m> DynVm<'m> {
             weakset_states: std::collections::HashMap::new(),
             next_weakmap_id: 1,
             next_weakset_id: 1,
+            weak_ops_since_prune: 0,
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
@@ -7419,6 +7434,7 @@ impl<'m> DynVm<'m> {
                 return Err(format!("TypeError: {name} constructor requires 'new'").into());
             }
             0xFFFF_FF2A..=0xFFFF_FF2F => {
+                self.weak_ops_since_prune += 1;
                 // WeakMap/WeakSet methods (Batch LK): recv-prefixed.
                 // get/set are WeakMap-only codes; add is WeakSet-only;
                 // has/delete dispatch by holder kind via hidden id.
@@ -10541,6 +10557,259 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    fn mark_id_of(v: &Value) -> Option<MarkId> {
+        match v {
+            Value::Obj { fields, .. } => Some(MarkId::Obj(Rc::as_ptr(fields) as usize)),
+            Value::Arr(a) => Some(MarkId::Arr(Rc::as_ptr(a) as usize)),
+            Value::Fn(cl) => Some(MarkId::Fn(Rc::as_ptr(cl) as usize)),
+            Value::Cell(c) => Some(MarkId::Cell(Rc::as_ptr(c) as usize)),
+            Value::ObjRt { heap, rref, .. } => {
+                Some(MarkId::ObjRt(Rc::as_ptr(heap) as usize, *rref))
+            }
+            _ => None,
+        }
+    }
+
+    fn weak_key_mark_id(k: &WeakKey) -> Option<MarkId> {
+        match k {
+            WeakKey::Obj(w) => w.upgrade().map(|rc| MarkId::Obj(Rc::as_ptr(&rc) as usize)),
+            WeakKey::Arr(w) => w.upgrade().map(|rc| MarkId::Arr(Rc::as_ptr(&rc) as usize)),
+            WeakKey::Fn(w) => w.upgrade().map(|rc| MarkId::Fn(Rc::as_ptr(&rc) as usize)),
+            WeakKey::ObjRt { heap, rref } => heap
+                .upgrade()
+                .map(|h| MarkId::ObjRt(Rc::as_ptr(&h) as usize, *rref)),
+        }
+    }
+
+    /// Traverse one freshly-marked value's edges (Batch OR).
+    /// WeakMap entry values are NOT traversed here — they are
+    /// ephemeron edges collected into `pending` and only marked
+    /// if their key turns out marked (fixpoint in the caller).
+    fn mark_traverse(
+        &self,
+        v: &Value,
+        work: &mut Vec<Value>,
+        pending: &mut Vec<(MarkId, Value)>,
+        wm_holders: &mut std::collections::HashMap<usize, MarkId>,
+        ws_holders: &mut std::collections::HashMap<usize, MarkId>,
+    ) {
+        match v {
+            Value::Obj { fields, .. } => {
+                let snap = fields.borrow().clone();
+                work.extend(snap);
+            }
+            Value::Arr(a) => {
+                let (elems, props) = {
+                    let b = a.borrow();
+                    (b.elems.clone(), b.props.clone())
+                };
+                work.extend(elems);
+                work.extend(props.into_iter().map(|(_, val)| val));
+            }
+            Value::Fn(cl) => {
+                let caps = cl.captures.borrow().clone();
+                work.extend(caps);
+                let pr = cl.props.borrow().clone();
+                work.extend(pr.into_iter().map(|(_, val)| val));
+                if let Some(pv) = cl.proto.borrow().clone() {
+                    work.push(pv);
+                }
+            }
+            Value::Cell(c) => work.push(c.borrow().clone()),
+            Value::ObjRt { .. } => {}
+            _ => {}
+        }
+        if let Some(key) = Self::obj_key(v) {
+            if let Some(pv) = self.proto_links.get(&key) {
+                work.push(pv.clone());
+            }
+            if let Some(list) = self.emitter_listeners.get(&key) {
+                for (_, orig, cb, _) in list {
+                    work.push(orig.clone());
+                    work.push(cb.clone());
+                }
+            }
+            if let Some(st) = self.stream_states.get(&key) {
+                work.push(st.obj.clone());
+                work.extend(st.chunks.iter().cloned());
+                if let Some(d) = &st.dest {
+                    work.push(d.clone());
+                }
+            }
+        }
+        if let Some(id) = self.coll_key(v, "__anagama_weakmap_id") {
+            if let Some(mid) = Self::mark_id_of(v) {
+                wm_holders.insert(id, mid);
+            }
+            if let Some(entries) = self.weakmap_states.get(&id) {
+                for e in entries {
+                    if let Some(kid) = Self::weak_key_mark_id(&e.key) {
+                        pending.push((kid, e.value.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(id) = self.coll_key(v, "__anagama_weakset_id")
+            && let Some(mid) = Self::mark_id_of(v)
+        {
+            ws_holders.insert(id, mid);
+        }
+        if let Some(id) = self.coll_key(v, "__anagama_map_id")
+            && let Some(es) = self.map_states.get(&id)
+        {
+            for (k, val) in es {
+                work.push(k.clone());
+                work.push(val.clone());
+            }
+        }
+        if let Some(id) = self.coll_key(v, "__anagama_set_id")
+            && let Some(es) = self.set_states.get(&id)
+        {
+            work.extend(es.iter().cloned());
+        }
+        if let Some(pid) = self.promise_key(v) {
+            if let Some(st) = self.promises.get(&pid) {
+                work.push(st.value.clone());
+                for r in &st.reactions {
+                    work.push(r.on_fulfilled.clone());
+                    work.push(r.on_rejected.clone());
+                }
+            }
+            if let Some((_, results)) = self.promise_all.get(&pid) {
+                work.extend(results.iter().cloned());
+            }
+        }
+    }
+
+    /// Batch OR (agent9-weak Stage 2a): quiescent mark-prune.
+    /// Marks from unconditional roots; WeakMap values traverse
+    /// only when their key is marked (ephemeron fixpoint), so
+    /// cyclic keys and value->key chains die. Applies by
+    /// dropping tables whose holder is unmarked and entries
+    /// whose key is unmarked. Abort-retain-all past the visit
+    /// budget (safe: retaining is never incorrect).
+    fn weak_mark_prune(&mut self) {
+        use std::collections::{HashMap, HashSet};
+        let mut marked: HashSet<MarkId> = HashSet::new();
+        let mut wm_holders: HashMap<usize, MarkId> = HashMap::new();
+        let mut ws_holders: HashMap<usize, MarkId> = HashMap::new();
+        let mut pending: Vec<(MarkId, Value)> = Vec::new();
+        let mut work: Vec<Value> = Vec::new();
+        for v in &self.globals {
+            work.push(v.clone());
+        }
+        for v in self.closure_cache0.values() {
+            work.push(v.clone());
+        }
+        for c in &self.exports_cells {
+            work.push(c.borrow().clone());
+        }
+        for v in self.require_cache.values() {
+            work.push(v.clone());
+        }
+        for v in self.symbol_registry.values() {
+            work.push(v.clone());
+        }
+        if let Some(v) = &self.object_proto {
+            work.push(v.clone());
+        }
+        if let Some(v) = &self.null_proto {
+            work.push(v.clone());
+        }
+        for job in self.microtasks.iter().chain(self.next_ticks.iter()) {
+            match job {
+                Job::Call(f, args) => {
+                    work.push(f.clone());
+                    work.extend(args.iter().cloned());
+                }
+                Job::Reaction { cb, arg, .. } => {
+                    work.push(cb.clone());
+                    work.push(arg.clone());
+                }
+                Job::AllStep { value, .. } | Job::RaceStep { value, .. } => {
+                    work.push(value.clone())
+                }
+                Job::StreamPump { .. } => {}
+                Job::PromiseExecutor {
+                    exec,
+                    resolve,
+                    reject,
+                    ..
+                } => {
+                    work.push(exec.clone());
+                    work.push(resolve.clone());
+                    work.push(reject.clone());
+                }
+            }
+        }
+        for t in &self.timers {
+            work.push(t.cb.clone());
+            work.extend(t.args.iter().cloned());
+        }
+        let mut budget: usize = 1_000_000;
+        let mut aborted = false;
+        loop {
+            while let Some(v) = work.pop() {
+                if budget == 0 {
+                    aborted = true;
+                    break;
+                }
+                budget -= 1;
+                let Some(id) = Self::mark_id_of(&v) else {
+                    continue;
+                };
+                if !marked.insert(id) {
+                    continue;
+                }
+                self.mark_traverse(
+                    &v,
+                    &mut work,
+                    &mut pending,
+                    &mut wm_holders,
+                    &mut ws_holders,
+                );
+            }
+            if aborted || work.is_empty() {
+                // Ephemeron fixpoint sweep: values whose keys are
+                // now marked join the worklist; repeat until stable.
+                let mut progress = false;
+                let mut still: Vec<(MarkId, Value)> = Vec::new();
+                for (kid, val) in pending.drain(..) {
+                    if marked.contains(&kid) {
+                        work.push(val);
+                        progress = true;
+                    } else {
+                        still.push((kid, val));
+                    }
+                }
+                pending = still;
+                if aborted || !progress {
+                    break;
+                }
+            }
+        }
+        self.weak_ops_since_prune = 0;
+        if aborted {
+            return;
+        }
+        self.weakmap_states.retain(|id, es| {
+            if !wm_holders.contains_key(id) {
+                return false;
+            }
+            es.retain(
+                |e| matches!(Self::weak_key_mark_id(&e.key), Some(kid) if marked.contains(&kid)),
+            );
+            true
+        });
+        self.weakset_states.retain(|id, ks| {
+            if !ws_holders.contains_key(id) {
+                return false;
+            }
+            ks.retain(|k| matches!(Self::weak_key_mark_id(k), Some(kid) if marked.contains(&kid)));
+            true
+        });
+    }
+
     fn is_registered_symbol(&self, v: &Value) -> bool {
         let Some(k) = Self::obj_key(v) else {
             return false;
@@ -12516,6 +12785,16 @@ impl<'m> DynVm<'m> {
                 self.run_job(job)?;
             }
             if self.next_ticks.is_empty() && self.microtasks.is_empty() {
+                // Batch OR (agent9-weak Stage 2a): quiescent
+                // mark-prune ONLY here (no exec frame is live at
+                // the drain checkpoint; mid-execution marking
+                // would miss caller-frame locals).
+                if self.depth == 0
+                    && (self.weak_ops_since_prune >= 64 || self.timers.is_empty())
+                    && (!self.weakmap_states.is_empty() || !self.weakset_states.is_empty())
+                {
+                    self.weak_mark_prune();
+                }
                 if self.timers.is_empty() {
                     return Ok(());
                 }
@@ -16176,6 +16455,28 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+    #[test]
+    fn d0_weakmap_stage2_mark_prune() {
+        // Batch OR: at quiescence, a cyclic key (k.self = k) and a
+        // value->key chain die even though Stage-1 Rc::Weak tokens
+        // stay alive through the self-cycle / the stored value.
+        // The live (global-rooted) key's entry is retained.
+        let out = anagama_syntax::parse_source(
+            "const wm = new WeakMap();\nconst live = {};\nwm.set(live, 1);\n(function() { const k = {}; k.self = k; wm.set(k, 2); })();\n(function() { const k2 = {}; wm.set(k2, { ref: k2 }); })();\n",
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        vm.call("main", &[]).unwrap();
+        let total: usize = vm.weakmap_states.values().map(|es| es.len()).sum();
+        assert_eq!(total, 1, "only the live-key entry survives mark-prune");
+    }
+
     #[test]
     fn d0_eval_function_prototype_wedge() {
         // Batch FO: eval / Function / prototype constructs run in
