@@ -4365,6 +4365,12 @@
       "value": "Corpus expanded to 118 pristine libs; lodash.iselement runs in kiln D0 with Node-identical probe output (94/118 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.capitalize, lodash.upperfirst, lodash.trim, lodash.trimstart, lodash.difference, lodash.shuffle, lodash.bind, lodash.partial, lodash.get, lodash.omit, lodash.mapvalues, lodash.curry)",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "continuation_closeout_counts_mi",
+      "value": "Close-out at Batch MI: 722 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 118 pristine corpus libs (94 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind + lodash.partial + lodash.get + lodash.omit + lodash.mapvalues + lodash.curry pinned Errs), cold-target check green (fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch MI row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
