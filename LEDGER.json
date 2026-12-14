@@ -4173,6 +4173,12 @@
       "value": "Symbol.for(key) global registry singletons (stringified key, symbol keys TypeError, plain-call and extracted-reference forms) and Symbol.keyFor reverse lookup (undefined for non-registry/non-symbol inputs) in D0",
       "unit": "bool",
       "source": "CLI sym5/sym6 probes vs Node byte-identical"
+    },
+    {
+      "name": "corpus_expansion_xxxix",
+      "value": "Corpus expanded to 96 pristine libs; lodash.chunk/lodash.compact run in kiln D0 with Node-identical probe output (80/96 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.capitalize, lodash.upperfirst, lodash.trim, lodash.trimstart)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {

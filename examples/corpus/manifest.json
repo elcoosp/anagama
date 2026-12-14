@@ -1702,6 +1702,39 @@
         "look-around"
       ],
       "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.trim."
+    },
+    {
+      "name": "lodash.chunk",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-ZzydJKfUHJwHa+hF5X66zLFCBrWn5GeF28OHEr4WVWtNDXlQ/IjWKPBiikqKo2ne0+v6JgCgJ0GzJp8k8bHC7w==",
+      "entry": "vendor/lodash.chunk/index.js",
+      "entry_bytes": 11608,
+      "entry_sha256": "e123b94d40be87a212eb4e0fad4bad224bb3768199f49eda029916770ab39654",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3, 4, 5], 2).map((a) => a.join(\"-\")).join(\"|\"));\nconsole.log(module.exports([], 2).length);\n",
+      "expected_node_output": [
+        "1-2|3-4|5",
+        "0"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.compact",
+      "version": "3.0.1",
+      "integrity_sha512": "sha512-2ozeiPi+5eBXW1CLtzjk8XQFhQOEMwwfxblqeq6EGyTxZJ1bPATqilY0e6g2SLQpP4KuMeuioBhEnWz5Pr7ICQ==",
+      "entry": "vendor/lodash.compact/index.js",
+      "entry_bytes": 1059,
+      "entry_sha256": "a841926b4c774b98fd79e42a1e328c4020b66aa2e2608934630edc02547a160f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([0, 1, false, 2, \"\", 3]).join(\",\"));\n",
+      "expected_node_output": [
+        "1,2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
     }
   ]
 }
