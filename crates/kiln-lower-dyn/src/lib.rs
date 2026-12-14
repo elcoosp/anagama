@@ -5739,7 +5739,7 @@ impl<'m> DynVm<'m> {
                     other => other,
                 };
                 let n = match arg0 {
-                    Some(Value::Str(s)) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
+                    Some(Value::Str(s)) => Self::parse_date_string(s),
                     Some(v) => to_number_js(v),
                     None => f64::NAN,
                 };
@@ -8558,7 +8558,7 @@ impl<'m> DynVm<'m> {
                     t
                 } else {
                     match a {
-                        Value::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
+                        Value::Str(s) => Self::parse_date_string(s),
                         v => to_number_js(v),
                     }
                 }
@@ -8616,6 +8616,132 @@ impl<'m> DynVm<'m> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(f64::NAN)
+    }
+
+    /// ISO date-string subset parser (Batch JM): year, year-month,
+    /// date, and date-time with optional Z/offset. Bare >=4-digit
+    /// years read as Jan 1 UTC (JS ISO); no-zone date-times are
+    /// read as UTC (local-time divergence recorded). NaN else.
+    fn parse_date_string(s: &str) -> f64 {
+        fn days_in_month(y: i64, m: u32) -> u32 {
+            match m {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 => {
+                    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                        29
+                    } else {
+                        28
+                    }
+                }
+                _ => 0,
+            }
+        }
+        fn digits(s: &str, lo: usize, hi: usize) -> Option<i64> {
+            if s.len() < lo || s.len() > hi || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
+        let s = s.trim();
+        if s.is_empty() {
+            return f64::NAN;
+        }
+        // Split date / time at 'T' or a single space separator.
+        let (date_part, time_part) = match s.find(['T', ' ']) {
+            Some(i) => (&s[..i], Some(s[i + 1..].trim())),
+            None => (s, None),
+        };
+        let dsegs: Vec<&str> = date_part.split('-').collect();
+        let (year, month, day): (i64, i64, i64) = match dsegs.len() {
+            1 => match digits(dsegs[0], 4, 6) {
+                Some(y) => (y, 1, 1),
+                None => return f64::NAN,
+            },
+            2 => {
+                let (Some(y), Some(m)) = (digits(dsegs[0], 4, 6), digits(dsegs[1], 1, 2)) else {
+                    return f64::NAN;
+                };
+                (y, m, 1)
+            }
+            3 => {
+                let (Some(y), Some(m), Some(d)) = (
+                    digits(dsegs[0], 4, 6),
+                    digits(dsegs[1], 1, 2),
+                    digits(dsegs[2], 1, 2),
+                ) else {
+                    return f64::NAN;
+                };
+                (y, m, d)
+            }
+            _ => return f64::NAN,
+        };
+        if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month as u32) as i64 {
+            return f64::NAN;
+        }
+        let mut ms = Self::days_from_civil(year, month, day) as f64 * 86_400_000.0;
+        if let Some(tp) = time_part {
+            if tp.is_empty() {
+                return f64::NAN;
+            }
+            // Zone suffix split.
+            let (clock, offset_ms): (&str, f64) = if let Some(stripped) = tp.strip_suffix('Z') {
+                (stripped, 0.0)
+            } else if let Some(pos) = tp.rfind(['+', '-'])
+                && pos > 0
+            {
+                let z = &tp[pos..];
+                let zdig = z[1..].replace(':', "");
+                match digits(&zdig, 3, 4) {
+                    Some(v) => {
+                        let sign = if z.starts_with('-') { -1.0 } else { 1.0 };
+                        let zh = v / 100;
+                        let zm = v % 100;
+                        if zh > 23 || zm > 59 {
+                            return f64::NAN;
+                        }
+                        (&tp[..pos], sign * ((zh * 60 + zm) as f64) * 60_000.0)
+                    }
+                    None => return f64::NAN,
+                }
+            } else {
+                (tp, 0.0)
+            };
+            let tsegs: Vec<&str> = clock.split(':').collect();
+            if tsegs.len() > 3 {
+                return f64::NAN;
+            }
+            let hh = digits(tsegs[0], 1, 2).unwrap_or(-1);
+            let mm = if tsegs.len() > 1 {
+                digits(tsegs[1], 2, 2).unwrap_or(-1)
+            } else {
+                0
+            };
+            let (ss, frac_ms) = if tsegs.len() > 2 {
+                let sec = tsegs[2];
+                let (whole, frac) = match sec.split_once('.') {
+                    Some((w, f)) => (w, f),
+                    None => (sec, ""),
+                };
+                let sv = digits(whole, 1, 2).unwrap_or(-1);
+                let fv: f64 = if frac.is_empty() {
+                    0.0
+                } else if frac.bytes().all(|b| b.is_ascii_digit()) {
+                    let padded = format!("{:0<3}", &frac[..frac.len().min(3)]);
+                    padded.parse().unwrap_or(f64::NAN)
+                } else {
+                    f64::NAN
+                };
+                (sv, fv)
+            } else {
+                (0, 0.0)
+            };
+            if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) || frac_ms.is_nan() {
+                return f64::NAN;
+            }
+            ms += (hh * 3600 + mm * 60 + ss) as f64 * 1000.0 + frac_ms - offset_ms;
+        }
+        ms
     }
 
     /// Decompose epoch ms (UTC): (year, month0, day, weekday0Sun,

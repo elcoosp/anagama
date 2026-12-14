@@ -4023,6 +4023,12 @@
       "value": "Close-out at Batch JL: 664 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 81 pristine corpus libs (75 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative pinned Errs), cold-target check green (7.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch JL row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_date_iso_string_parsing",
+      "value": "ISO date-string subset parsing for new Date(str) and Date.parse: bare >=4-digit years, year-month, date, and date-time with optional fractional seconds and Z/\u00b1HH:mm offsets (validated ranges, NaN otherwise); no-zone date-times read as UTC and legacy formats (e.g. 'Jan 2 2020', 1-3 digit years) fall to NaN \u2014 recorded divergences",
+      "unit": "bool",
+      "source": "CLI dt4 probe vs Node (TZ=UTC) byte-identical"
     }
   ],
   "perf": {
