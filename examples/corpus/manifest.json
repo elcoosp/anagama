@@ -1947,6 +1947,38 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Bitwise-not in its sources now converts (Batch LV) but load still hits the regex."
+    },
+    {
+      "name": "lodash.values",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-jGxMpl2nOd+McGySDhvw7fi7w7owYBuOw1/gIa2cKwMuNQ/SjpUFcc3qZfYKSOdnXHB6Suwq2NV8AMKf/YoEpQ==",
+      "entry": "vendor/lodash.values/index.js",
+      "entry_bytes": 2031,
+      "entry_sha256": "4c9580ca93e15515448155a19e3168166132ed7802bc6bc706c04e353489251e",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({b: 1, a: 2}).join(\",\"));\n",
+      "expected_node_output": [
+        "1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Depends on lodash.keys (vendored)."
+    },
+    {
+      "name": "lodash.pick",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-hXt6Ul/5yWjfklSGvLQl8vM//l3FtyHZeuelpzK6mm99pNvN9yTDruNZPEJZD1oWrqo+izBmB7oUfWgcCX7s4Q==",
+      "entry": "vendor/lodash.pick/index.js",
+      "entry_bytes": 13202,
+      "entry_sha256": "ac99c9f9f18432426e8b3f580fa514e8c767bd2f74ceef300aa9a72df4e061fe",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = module.exports({a: 1, b: 2, c: 3}, [\"a\", \"c\"]);\nconsole.log(o.a + \",\" + o.c + \",\" + o.b);\n",
+      "expected_node_output": [
+        "1,3,undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs fn.length arity (Batch LX)."
     }
   ]
 }

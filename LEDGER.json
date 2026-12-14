@@ -4293,6 +4293,18 @@
       "value": "Close-out at Batch LW: 709 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 108 pristine corpus libs (89 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind pinned Errs), cold-target check green (7.9s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LW row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xlvi",
+      "value": "Corpus expanded to 110 pristine libs; lodash.values/lodash.pick run in kiln D0 with Node-identical probe output (91/110 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.capitalize, lodash.upperfirst, lodash.trim, lodash.trimstart, lodash.difference, lodash.shuffle, lodash.bind)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_fn_length_memberlength",
+      "value": "MemberLength bytecode handles function receivers (arity = params minus this slot, mirroring FieldGet; sentinel fns read undefined) instead of erroring, unblocking baseRest-style func.length reads",
+      "unit": "bool",
+      "source": "CLI z67/z70 probes vs Node byte-identical; kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

@@ -12361,6 +12361,18 @@ impl<'m> DynVm<'m> {
                                 None => stack.push(Value::Void),
                             }
                         }
+                        Value::Fn(cl) => {
+                            // Batch LX: function arity (mirrors the
+                            // FieldGet Fn length rule; sentinel fns
+                            // have no template and read undefined).
+                            let n = self
+                                .tmpl_by_idx(cl.func)
+                                .map(|t| t.params.len().saturating_sub(t.this_offset));
+                            match n {
+                                Some(n) => stack.push(Value::Num(n as f64)),
+                                None => stack.push(Value::Void),
+                            }
+                        }
                         _ => return Err("D0 .length on unsupported value".into()),
                     }
                 }
