@@ -1167,6 +1167,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() { try { const v = await Promise.reject(41); console.log(v); } catch (e) { const w = await Promise.resolve(9); console.log(w); console.log(e); } console.log(\"after\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
     (
+        "d0-async-loop-break",
+        "async function main2() { let i = 0; while (i < 10) { await Promise.resolve(i); i = i + 1; if (i === 2) { continue; } if (i === 4) { break; } console.log(i); } console.log(i); for (let j = 0; j < 5; j++) { if (j === 1) { await Promise.resolve(0); continue; } if (j === 3) { break; } console.log(j); } console.log(\"done\"); }\nmain2();\n",
+    ),
+    (
         "d0-async-forof",
         "async function main2() { let s = 0; for (const v of [10, 20, 30]) { s = s + v; await Promise.resolve(v); console.log(v); } console.log(s); console.log(\"done\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
