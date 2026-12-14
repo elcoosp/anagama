@@ -10162,6 +10162,14 @@ impl<'m> DynVm<'m> {
             };
             locals[ri] = Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(tail))));
         }
+        // Batch KQ2: missing-argument params read as undefined
+        // (slots initialized Tdz by exec()/resize must not leak
+        // into cell boxing or direct param reads).
+        for i in f.this_offset..f.params.len().min(locals.len()) {
+            if matches!(locals[i], Value::Tdz) {
+                locals[i] = Value::Void;
+            }
+        }
         // Box cell locals (skip slots that already carry a shared cell).
         for (i, is_cell) in f.cell_locals.iter().enumerate() {
             if *is_cell && i < locals.len() && !matches!(locals[i], Value::Cell(_)) {

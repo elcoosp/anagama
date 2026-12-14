@@ -1511,6 +1511,43 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs RegExp source copying (Batch KQ)."
+    },
+    {
+      "name": "lodash.range",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-Fgkb7SinmuzqgIhNhAElo0BL/R1rHCnhwSZf78omqSwvWqD0kD2ssOAutQonDKH/ldS8BxA72ORYI09qAY9CYg==",
+      "entry": "vendor/lodash.range/index.js",
+      "entry_bytes": 11547,
+      "entry_sha256": "3f74e40ac59ebaf9469057ab12cb74878e52921ec8fa6b00370f137bb21f9813",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(4).join(\",\"));\nconsole.log(module.exports(1, 5).join(\",\"));\nconsole.log(module.exports(0, 10, 3).join(\",\"));\n",
+      "expected_node_output": [
+        "0,1,2,3",
+        "1,2,3,4",
+        "0,3,6,9"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line). Needs missing-arg params to read undefined (Batch KT)."
+    },
+    {
+      "name": "lodash.memoize",
+      "version": "4.1.2",
+      "integrity_sha512": "sha512-t7j+NzmgnQzTAYXcsHYLgimltOV1MXHtlOWf6GjL9Kj8GK5FInw5JotxvbOs+IvV1/Dzo04/fCGfLVs7aXb4Ag==",
+      "entry": "vendor/lodash.memoize/index.js",
+      "entry_bytes": 16969,
+      "entry_sha256": "486e2c8259371963a40f7e7e27e5ed6ea0ffc8b9e924ea34982ef480a5f4591a",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst f = module.exports((x) => x * 2);\nconsole.log(f(3));\nconsole.log(f(3));\n",
+      "expected_node_output": [
+        "6",
+        "6"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty."
     }
   ]
 }

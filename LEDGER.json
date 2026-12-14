@@ -4071,6 +4071,18 @@
       "value": "Date local getters (getFullYear/getMonth/getDate/getDay/getHours/getMinutes/getSeconds/getMilliseconds) and getTimezoneOffset compute via a std-only TZif parser over the host zone (TZ env, zoneinfo dirs, /etc/localtime; POSIX TZ std-offset subset), cached transitions; UTC getters renamed getUTC* keep UTC codes; local setters remain UTC-aliased (recorded subset)",
       "unit": "bool",
       "source": "CLI lt1 probe vs Node byte-identical on Europe/Paris host (CET/CEST offsets)"
+    },
+    {
+      "name": "corpus_expansion_xxxiv",
+      "value": "Corpus expanded to 86 pristine libs; lodash.range runs in kiln D0 with Node-identical probe output (78/86 pinned-run); lodash.memoize pinned Err on load-time lookahead regex (with pickby/uniq/isarray/isequal/camelcase/isnative/isempty)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_missing_params_read_undefined",
+      "value": "Missing-argument parameters initialize to undefined at frame entry instead of leaking TDZ sentinel values into cell boxing (createRange() with no arg captured Cell(Tdz) before); let/const TDZ semantics for declared locals unchanged",
+      "unit": "bool",
+      "source": "CLI z30/z32 probes vs Node byte-identical; kiln-lower-dyn lib tests green (TDZ pins intact)"
     }
   ],
   "perf": {
