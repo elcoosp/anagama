@@ -3813,6 +3813,12 @@
       "value": "Array.prototype.flatMap (map + one-level flatten, non-array results kept) via ArrCall; Array.prototype.includes and String.prototype.includes accept fromIndex (Array counts negative from the end, String clamps negative to 0)",
       "unit": "bool",
       "source": "CLI fm1/fm2 probes vs Node byte-identical"
+    },
+    {
+      "name": "corpus_expansion_xxii",
+      "value": "Corpus expanded to 64 pristine libs; lodash.isfunction/lodash.isobject run in kiln D0 with Node-identical probe output (59/64 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
