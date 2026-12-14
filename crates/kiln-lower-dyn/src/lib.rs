@@ -8987,11 +8987,164 @@ impl<'m> DynVm<'m> {
             .unwrap_or(f64::NAN)
     }
 
+    /// Legacy date-string subset (Batch KY): slash dates,
+    /// month-name forms, optional weekday prefix and GMT/UTC
+    /// suffix. Local-zone readings use UTC (recorded subset).
+    fn parse_date_legacy(s: &str) -> f64 {
+        fn month_num(tok: &str) -> Option<i64> {
+            let t = tok.trim_end_matches(',');
+            if t.len() < 3 {
+                return None;
+            }
+            let head = t[..3].to_ascii_lowercase();
+            const NAMES: [&str; 12] = [
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ];
+            NAMES.iter().position(|n| *n == head).map(|i| i as i64 + 1)
+        }
+        fn num(tok: &str) -> Option<i64> {
+            let t = tok.trim_end_matches(',');
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            t.parse().ok()
+        }
+        fn year_of(tok: &str) -> Option<i64> {
+            let y = num(tok)?;
+            if tok.trim_end_matches(',').len() == 2 {
+                Some(2000 + y)
+            } else {
+                Some(y)
+            }
+        }
+        let mut rest = s.trim();
+        // Optional weekday prefix "Wed, ".
+        if let Some(pos) = rest.find(", ") {
+            let head = &rest[..pos].trim();
+            const WDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+            if head.len() == 3 && WDAYS.contains(&head.to_ascii_lowercase().as_str()) {
+                rest = rest[pos + 2..].trim();
+            }
+        }
+        // Optional trailing GMT/UTC zone token.
+        for z in [" GMT", " UTC"] {
+            if let Some(stripped) = rest.strip_suffix(z) {
+                rest = stripped.trim_end();
+            }
+        }
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if toks.is_empty() {
+            return f64::NAN;
+        }
+        // Optional trailing time token HH:mm(:ss(.fff)?)?.
+        let (date_toks, tod_ms): (&[&str], f64) = match toks.last() {
+            Some(t) if t.contains(':') => {
+                let segs: Vec<&str> = t.split(':').collect();
+                if segs.len() > 3 {
+                    return f64::NAN;
+                }
+                let hh = num(segs[0]).unwrap_or(-1);
+                let mm = if segs.len() > 1 {
+                    num(segs[1]).unwrap_or(-1)
+                } else {
+                    0
+                };
+                let (ss, frac) = if segs.len() > 2 {
+                    match segs[2].split_once('.') {
+                        Some((w, f)) => {
+                            let fv: f64 = if f.bytes().all(|b| b.is_ascii_digit()) && !f.is_empty()
+                            {
+                                format!("{:0<3}", &f[..f.len().min(3)])
+                                    .parse()
+                                    .unwrap_or(f64::NAN)
+                            } else {
+                                f64::NAN
+                            };
+                            (num(w).unwrap_or(-1), fv)
+                        }
+                        None => (num(segs[2]).unwrap_or(-1), 0.0),
+                    }
+                } else {
+                    (0, 0.0)
+                };
+                if !(0..=23).contains(&hh)
+                    || !(0..=59).contains(&mm)
+                    || !(0..=59).contains(&ss)
+                    || frac.is_nan()
+                {
+                    return f64::NAN;
+                }
+                (
+                    &toks[..toks.len() - 1],
+                    (hh * 3600 + mm * 60 + ss) as f64 * 1000.0 + frac,
+                )
+            }
+            _ => (&toks[..], 0.0),
+        };
+        let (year, month, day): (i64, i64, i64) =
+            if date_toks.len() == 1 && date_toks[0].contains('/') {
+                // YYYY/MM/DD or MM/DD/YYYY slash forms.
+                let segs: Vec<&str> = date_toks[0].split('/').collect();
+                if segs.len() != 3 {
+                    return f64::NAN;
+                }
+                let (Some(a), Some(b), Some(c)) = (num(segs[0]), num(segs[1]), num(segs[2])) else {
+                    return f64::NAN;
+                };
+                if segs[0].len() >= 4 {
+                    (a, b, c)
+                } else {
+                    (c, a, b)
+                }
+            } else if date_toks.len() == 3 {
+                match (
+                    month_num(date_toks[0]),
+                    num(date_toks[1]),
+                    year_of(date_toks[2]),
+                ) {
+                    (Some(m), Some(d), Some(y)) => (y, m, d),
+                    _ => match (
+                        num(date_toks[0]),
+                        month_num(date_toks[1]),
+                        year_of(date_toks[2]),
+                    ) {
+                        (Some(d), Some(m), Some(y)) => (y, m, d),
+                        _ => return f64::NAN,
+                    },
+                }
+            } else {
+                return f64::NAN;
+            };
+        if !(1..=12).contains(&month) || day < 1 {
+            return f64::NAN;
+        }
+        // Validate day against month length via civil roundtrip:
+        // days_from_civil normalizes; reject overflow by
+        // recomputing the date from the day count.
+        let days = Self::days_from_civil(year, month, 1) + (day - 1);
+        let (ry, rm, rd) = Self::civil_from_days(days);
+        if ry != year || rm as i64 != month || rd as i64 != day {
+            return f64::NAN;
+        }
+        days as f64 * 86_400_000.0 + tod_ms
+    }
+
+    /// Date-string entry (Batch KY): ISO subset first, legacy
+    /// subset as fallback.
+    fn parse_date_string(s: &str) -> f64 {
+        let iso = Self::parse_date_iso(s);
+        if iso.is_nan() {
+            Self::parse_date_legacy(s)
+        } else {
+            iso
+        }
+    }
+
     /// ISO date-string subset parser (Batch JM): year, year-month,
     /// date, and date-time with optional Z/offset. Bare >=4-digit
     /// years read as Jan 1 UTC (JS ISO); no-zone date-times are
     /// read as UTC (local-time divergence recorded). NaN else.
-    fn parse_date_string(s: &str) -> f64 {
+    fn parse_date_iso(s: &str) -> f64 {
         fn days_in_month(y: i64, m: u32) -> u32 {
             match m {
                 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
