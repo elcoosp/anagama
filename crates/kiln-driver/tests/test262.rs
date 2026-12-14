@@ -1167,6 +1167,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() { try { const v = await Promise.reject(41); console.log(v); } catch (e) { const w = await Promise.resolve(9); console.log(w); console.log(e); } console.log(\"after\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
     (
+        "d0-async-forof",
+        "async function main2() { let s = 0; for (const v of [10, 20, 30]) { s = s + v; await Promise.resolve(v); console.log(v); } console.log(s); console.log(\"done\"); }\nmain2();\nconsole.log(\"sync\");\n",
+    ),
+    (
         "d0-map-set",
         "const m = new Map([[\"a\", 1], [\"b\", 2]]);\nconsole.log(m.get(\"b\"));\nconsole.log(m.size);\nm.set(\"a\", 9);\nconsole.log(m.get(\"a\"));\nconsole.log(m.delete(\"b\"));\nconsole.log(m.has(\"b\"));\nconst s = new Set([1, 1, 2, 3]);\nconsole.log(s.size);\nconsole.log(s.has(2));\ns.add(4);\nconsole.log(s.size);\nfor (const v of s) { console.log(v); }\nm.forEach((v, k) => { console.log(k + \"=\" + v); });\nconsole.log(m instanceof Map);\nconsole.log(s instanceof Set);\n",
     ),
