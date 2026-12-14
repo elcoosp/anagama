@@ -4383,6 +4383,12 @@
       "value": "fs.statSync/fs.stat via a Host::stat trait method (RealHost metadata + caps, SimHost in-memory files, default explicit Err) returning Stats values with mode/uid/gid/size and isFile/isDirectory sentinels; process.getuid/getgid via libc FFI on unix (0 elsewhere). Async stat callbacks queue as microtasks with a string error arg (Error-object subset, recorded).",
       "unit": "bool",
       "source": "CLI fs1/z79 probes vs Node byte-identical; kiln-host + kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_mk",
+      "value": "Close-out at Batch MK: 725 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 119 pristine corpus libs (95 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind + lodash.partial + lodash.get + lodash.omit + lodash.mapvalues + lodash.curry pinned Errs), cold-target check green (8.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch MK row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
