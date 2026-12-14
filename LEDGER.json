@@ -4689,6 +4689,12 @@
       "value": "Compiled-tier array bounds guards (Batch OD, agent6 S1 partial): RefVm LOAD_ARR returns undefined bits (NaN for F64/I64, null for Ptr) on out-of-range/negative indices instead of panicking or wrapping; STORE_ARR skips out-of-range writes. Clif LOAD_ARR clamps the address computation and selects undefined bits on OOB (uniform unsigned compare catches negatives); STORE_ARR is branchless-guarded via pointer/value selects (scalar stores rewrite the length header with its own bits, Ptr stores land in a scratch slot). Recorded follow-ups: stencil/wasm guards (agent7 design ready), NaN/undefined print divergence on compiled tiers (NaN bits print as NaN, D1 flag channel prints undefined), fractional-index truncation at LIR lowering, OOB store does not extend (matches D1 B3 skip divergence).",
       "unit": "bool",
       "source": "CLI bounds2/bounds3 probes: lir/clif print NaN for OOB reads (was panic/garbage/SIGBUS), stores skip safely; d1 undefined via flag channel; kiln-lir/kiln-cg-clif suites green"
+    },
+    {
+      "name": "corpus_expansion_round7_arithmetic_replace",
+      "value": "Corpus expanded to 235 pristine libs (scout round 7, Batch OE); lodash.divide/lodash.multiply/lodash.subtract/lodash.ceil/lodash.floor/lodash.round/lodash.replace run in kiln D0 with Node-identical probe output (149/235 pinned-run); lodash.maxby/lodash.minby/lodash.split pinned Err on bundled lookahead regexes (86 pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
