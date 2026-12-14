@@ -5884,6 +5884,30 @@ impl<'m> DynVm<'m> {
                 let _ = self.dyn_field_set(&recv, "__kiln_time", Value::Num(new_ms));
                 return Ok(Value::Num(new_ms));
             }
+            0xFFFF_FF73..=0xFFFF_FF7B => {
+                // Local getters (Batch KS): shift by host offset.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(ms) = self.date_time_of(&recv) else {
+                    return Err("TypeError: Date method called on non-Date".into());
+                };
+                if code == 0xFFFF_FF73 {
+                    return Ok(Value::Num(-(Self::local_offset_ms(ms) as f64) / 60_000.0));
+                }
+                let parts = Self::date_parts(ms + Self::local_offset_ms(ms) as f64);
+                return Ok(match parts {
+                    None => Value::Num(f64::NAN),
+                    Some((y, mo, d, wd, h, mi, s, milli)) => Value::Num(match code {
+                        0xFFFF_FF74 => y as f64,
+                        0xFFFF_FF75 => mo as f64,
+                        0xFFFF_FF76 => d as f64,
+                        0xFFFF_FF77 => wd as f64,
+                        0xFFFF_FF78 => h as f64,
+                        0xFFFF_FF79 => mi as f64,
+                        0xFFFF_FF7A => s as f64,
+                        _ => milli as f64,
+                    }),
+                });
+            }
             0xFFFF_FF31..=0xFFFF_FF3D => {
                 // Date.prototype methods (Batch JJ): recv-prefixed,
                 // UTC getters (local-time getters recorded subset).
@@ -6870,7 +6894,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -6906,7 +6930,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -8694,6 +8718,144 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// TZif transition table (Batch KS): (start_epoch_sec, gmtoff_sec)
+    /// pairs covering all instants; empty means UTC fallback.
+    fn tz_transitions() -> &'static Vec<(i64, i32)> {
+        static CACHE: std::sync::OnceLock<Vec<(i64, i32)>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| {
+            fn be32(d: &[u8], o: usize) -> Option<u32> {
+                d.get(o..o + 4)
+                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            }
+            fn be64(d: &[u8], o: usize) -> Option<i64> {
+                d.get(o..o + 8)
+                    .map(|b| i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+            }
+            fn parse_block(d: &[u8], hdr: usize, wide: bool) -> Option<(Vec<(i64, i32)>, usize)> {
+                if d.len() < hdr + 44 {
+                    return None;
+                }
+                let timecnt = be32(d, hdr + 32)? as usize;
+                let typecnt = be32(d, hdr + 36)? as usize;
+                let charcnt = be32(d, hdr + 40)? as usize;
+                let leapcnt = be32(d, hdr + 28)? as usize;
+                let isstdcnt = be32(d, hdr + 24)? as usize;
+                let isutcnt = be32(d, hdr + 20)? as usize;
+                let tsz = if wide { 8 } else { 4 };
+                let mut off = hdr + 44;
+                let mut times: Vec<i64> = Vec::new();
+                for _ in 0..timecnt {
+                    times.push(if wide {
+                        be64(d, off)?
+                    } else {
+                        be32(d, off)? as i32 as i64
+                    });
+                    off += tsz;
+                }
+                let idxs: Vec<u8> = d.get(off..off + timecnt)?.to_vec();
+                off += timecnt;
+                let mut types: Vec<(i32, u8)> = Vec::new();
+                for _ in 0..typecnt {
+                    let g = be32(d, off)? as i32;
+                    let dst = *d.get(off + 4)?;
+                    types.push((g, dst));
+                    off += 6;
+                }
+                let total = types
+                    .iter()
+                    .find(|(_, dst)| *dst == 0)
+                    .or_else(|| types.first())
+                    .map(|t| t.0)
+                    .unwrap_or(0);
+                let mut out: Vec<(i64, i32)> = vec![(i64::MIN, total)];
+                for (i, t) in times.iter().enumerate() {
+                    let ty = types.get(idxs[i] as usize).copied().unwrap_or((0, 0));
+                    out.push((*t, ty.0));
+                }
+                let consumed = off + charcnt + leapcnt * (tsz + 4) + isstdcnt + isutcnt;
+                Some((out, consumed))
+            }
+            fn load(path: &std::path::Path) -> Option<Vec<(i64, i32)>> {
+                let d = std::fs::read(path).ok()?;
+                if d.len() < 44 || &d[0..4] != b"TZif" {
+                    return None;
+                }
+                let (v1, used) = parse_block(&d, 0, false)?;
+                if d[4] == 0 {
+                    return Some(v1);
+                }
+                // v2+: second header at `used`, 64-bit transitions.
+                parse_block(&d, used, true).map(|(v, _)| v).or(Some(v1))
+            }
+            // POSIX TZ string std-offset subset: letters then signed
+            // hh[:mm]; POSIX sign is west-positive (EST5 = UTC-5).
+            fn posix_offset(tz: &str) -> Option<Vec<(i64, i32)>> {
+                let tz = tz.strip_prefix(':').unwrap_or(tz);
+                let pos_sign_end = tz.find(|c: char| c.is_ascii_digit() || c == '-' || c == '+')?;
+                let rest = &tz[pos_sign_end..];
+                let (sign, rest) = if let Some(r) = rest.strip_prefix('-') {
+                    (1i32, r)
+                } else if let Some(r) = rest.strip_prefix('+') {
+                    (-1i32, r)
+                } else {
+                    (-1i32, rest)
+                };
+                let mut segs = rest.split([',', ';']);
+                let hms = segs.next()?;
+                let parts: Vec<&str> = hms.split(':').collect();
+                let h: i32 = parts.first()?.parse().ok()?;
+                let m: i32 = if parts.len() > 1 {
+                    parts[1].parse().ok()?
+                } else {
+                    0
+                };
+                Some(vec![(i64::MIN, sign * (h * 3600 + m * 60))])
+            }
+            if let Ok(tz) = std::env::var("TZ") {
+                let tz = tz.trim();
+                if !tz.is_empty() {
+                    let name = tz.strip_prefix(':').unwrap_or(tz);
+                    let candidates: Vec<std::path::PathBuf> = if name.starts_with('/') {
+                        vec![name.into()]
+                    } else {
+                        vec![
+                            format!("/usr/share/zoneinfo/{name}").into(),
+                            format!("/var/db/timezone/zoneinfo/{name}").into(),
+                        ]
+                    };
+                    for c in &candidates {
+                        if let Some(v) = load(c) {
+                            return v;
+                        }
+                    }
+                    if let Some(v) = posix_offset(name) {
+                        return v;
+                    }
+                    return Vec::new();
+                }
+            }
+            load(std::path::Path::new("/etc/localtime")).unwrap_or_default()
+        })
+    }
+
+    /// Local UTC offset in ms at an epoch-ms instant (Batch KS).
+    fn local_offset_ms(ms: f64) -> i64 {
+        let tr = Self::tz_transitions();
+        if tr.is_empty() {
+            return 0;
+        }
+        let t = (ms / 1000.0) as i64;
+        let mut off = tr[0].1 as i64;
+        for &(start, o) in tr.iter() {
+            if t >= start {
+                off = o as i64;
+            } else {
+                break;
+            }
+        }
+        off * 1000
+    }
+
     /// Days-from-civil (Hinnant), m in 1..=12 (Batch JJ Date math).
     fn days_from_civil(mut y: i64, m: i64, d: i64) -> i64 {
         if m <= 2 {
@@ -8936,14 +9098,24 @@ impl<'m> DynVm<'m> {
             ("getTime", 0xFFFF_FF31u32),
             ("valueOf", 0xFFFF_FF32),
             ("toISOString", 0xFFFF_FF33),
-            ("getFullYear", 0xFFFF_FF34),
-            ("getMonth", 0xFFFF_FF35),
-            ("getDate", 0xFFFF_FF36),
-            ("getDay", 0xFFFF_FF37),
-            ("getHours", 0xFFFF_FF38),
-            ("getMinutes", 0xFFFF_FF39),
-            ("getSeconds", 0xFFFF_FF3A),
-            ("getMilliseconds", 0xFFFF_FF3B),
+            ("getUTCFullYear", 0xFFFF_FF34),
+            ("getUTCMonth", 0xFFFF_FF35),
+            ("getUTCDate", 0xFFFF_FF36),
+            ("getUTCDay", 0xFFFF_FF37),
+            ("getUTCHours", 0xFFFF_FF38),
+            ("getUTCMinutes", 0xFFFF_FF39),
+            ("getUTCSeconds", 0xFFFF_FF3A),
+            ("getUTCMilliseconds", 0xFFFF_FF3B),
+            // Batch KS: local getters via host TZif offset.
+            ("getTimezoneOffset", 0xFFFF_FF73),
+            ("getFullYear", 0xFFFF_FF74),
+            ("getMonth", 0xFFFF_FF75),
+            ("getDate", 0xFFFF_FF76),
+            ("getDay", 0xFFFF_FF77),
+            ("getHours", 0xFFFF_FF78),
+            ("getMinutes", 0xFFFF_FF79),
+            ("getSeconds", 0xFFFF_FF7A),
+            ("getMilliseconds", 0xFFFF_FF7B),
             ("toString", 0xFFFF_FF3C),
             ("toJSON", 0xFFFF_FF3D),
             // Batch JP: setters (local names alias UTC codes;
@@ -10978,6 +11150,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
+                            || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
@@ -11063,6 +11236,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
+                            || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)

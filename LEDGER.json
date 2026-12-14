@@ -4065,6 +4065,12 @@
       "value": "Close-out at Batch KR: 671 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 84 pristine corpus libs (77 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty pinned Errs), cold-target check green (fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch KR row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_date_local_getters_tzif",
+      "value": "Date local getters (getFullYear/getMonth/getDate/getDay/getHours/getMinutes/getSeconds/getMilliseconds) and getTimezoneOffset compute via a std-only TZif parser over the host zone (TZ env, zoneinfo dirs, /etc/localtime; POSIX TZ std-offset subset), cached transitions; UTC getters renamed getUTC* keep UTC codes; local setters remain UTC-aliased (recorded subset)",
+      "unit": "bool",
+      "source": "CLI lt1 probe vs Node byte-identical on Europe/Paris host (CET/CEST offsets)"
     }
   ],
   "perf": {
