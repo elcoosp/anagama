@@ -2102,6 +2102,24 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart/difference/shuffle/bind/partial/get/omit/mapvalues."
+    },
+    {
+      "name": "lodash.iselement",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-b2vAEi6hKbTgIk2KPZ83XG2ofmjyqEwBnRtEJOOuboMl5IqmLf39LujPKQaob322UwJx6kCLSKV5gW3h7I4xAA==",
+      "entry": "vendor/lodash.iselement/index.js",
+      "entry_bytes": 4131,
+      "entry_sha256": "981f5940f206266cabecb5a0680cd79f4ec3266ec574db4a39b9a8624070e98c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({}));\nconsole.log(module.exports(null));\nconsole.log(module.exports({nodeType: 1}));\n",
+      "expected_node_output": [
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. No standalone lodash.iswindow package exists on npm (checked this batch)."
     }
   ]
 }
