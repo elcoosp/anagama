@@ -4593,6 +4593,12 @@
       "value": "Async seg0 cascade bounded by a depth-sub-budget trampoline (agent3 design option b): desugared executors (marker: first param __await_res_*) run synchronously within 32 nested executors and not within 16 frames of depth_limit; past the budget they defer to a PromiseExecutor microtask job (budget re-arms per chunk), so first-await delegation chains complete at O(1) depth per chunk instead of Err-ing call-depth-exceeded. User-written Promise executors are never deferred (spec-sync). Recorded divergence: past budget, remaining seg0 side effects run after the sync caller (settlement order preserved). Straight-line awaits were already constant-depth (peak 3).",
       "unit": "bool",
       "source": "test:d0_async_delegation_depth_trampoline (300-deep delegation completes at default limit 128) + test262 d0-async-syncprefix/d0-promise-executor-sync vs Node; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "surface_residuals_replace_groupby_fromentries",
+      "value": "Surface residuals (Batch NP, agent3 recipes): String.replace string-needle expands $`/$' per match; regex replace/replaceAll string replacements use per-match JS $-expansion (expand_regex_repl: $$, $&, $n/$nn with fallthrough, $`, $', $<name>) in both StrCall sites instead of the regex-crate template; Object.fromEntries preserves symbol keys via synthesized field names; Map.groupBy sentinel (FFA7, FieldGet gated on the Map ctor so Object.groupBy is unaffected) builds a real Map with raw SameValueZero keys in first-seen order.",
+      "unit": "bool",
+      "source": "CLI np1 probe byte-identical to Node (replace prefix/suffix patterns string+regex, fromEntries symbol key, Map.groupBy vs Object.groupBy); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

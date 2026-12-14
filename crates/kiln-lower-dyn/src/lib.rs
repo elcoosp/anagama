@@ -3088,6 +3088,82 @@ fn expand_spread_counts(
     Ok(parts_rev.concat())
 }
 
+/// JS replacement $-expansion for one regex match
+/// (Batch NP): $$, $&, $n/$nn, $`, $', $<name>.
+/// Unknown $-sequences stay literal, as in JS.
+fn expand_regex_repl(
+    tmpl: &str,
+    caps: &regex::Captures<'_>,
+    s: &str,
+    m_start: usize,
+    m_end: usize,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut it = tmpl.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('$') => out.push('$'),
+            Some('&') => out.push_str(caps.get(0).map(|m| m.as_str()).unwrap_or("")),
+            Some('`') => out.push_str(&s[..m_start]),
+            Some('\'') => out.push_str(&s[m_end..]),
+            Some(d) if d.is_ascii_digit() => {
+                // Batch NP fix: $n with n <= group count expands
+                // to the group (empty when unmatched); only
+                // out-of-range references stay literal.
+                let ngroups = caps.len() - 1;
+                let mut idx = (d as u32 - '0' as u32) as usize;
+                if let Some(&n2) = it.peek()
+                    && n2.is_ascii_digit()
+                {
+                    let two = idx * 10 + (n2 as u32 - '0' as u32) as usize;
+                    if two >= 1 && two <= ngroups {
+                        idx = two;
+                        it.next();
+                    }
+                }
+                if idx == 0 {
+                    out.push_str(caps.get(0).map(|m| m.as_str()).unwrap_or(""));
+                } else if idx <= ngroups {
+                    out.push_str(caps.get(idx).map(|g| g.as_str()).unwrap_or(""));
+                } else {
+                    out.push('$');
+                    out.push(d);
+                }
+            }
+            Some('<') => {
+                let mut name = String::new();
+                let mut closed = false;
+                for c2 in it.by_ref() {
+                    if c2 == '>' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c2);
+                }
+                if closed {
+                    match caps.name(&name) {
+                        Some(g) => out.push_str(g.as_str()),
+                        None => return Err("D0 string replace: unsupported $-pattern".into()),
+                    }
+                } else {
+                    out.push_str("$<");
+                    out.push_str(&name);
+                }
+            }
+            Some(other) => {
+                out.push('$');
+                out.push(other);
+            }
+            None => out.push('$'),
+        }
+    }
+    Ok(out)
+}
+
 /// Canonical array-index key partition (Batch NK):
 /// integer-like field names first (ascending numeric),
 /// then the rest in insertion order (stable sort).
@@ -4431,28 +4507,32 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             arity(2..=2)?;
             let needle = arg_str(0)?;
             let repl_raw = arg_str(1)?;
-            // Replacement $-patterns: only $$ and $& are interpreted;
-            // capture-group patterns are an explicit Err in this slice.
-            let mut repl = String::new();
-            let mut it = repl_raw.chars().peekable();
-            while let Some(c) = it.next() {
-                if c != '$' {
-                    repl.push(c);
-                    continue;
-                }
-                match it.next() {
-                    Some('$') => repl.push('$'),
-                    Some('&') => repl.push_str(&needle),
-                    _ => return Err("D0 string replace: unsupported $-pattern".into()),
-                }
-            }
+            // Batch NP: $$/$&/$`/$' expand per match; capture
+            // patterns remain an explicit Err in this slice.
             match s.find(&needle) {
                 None => Value::Str(s.to_string()),
                 Some(byte) => {
+                    let prefix = &s[..byte];
+                    let suffix = &s[byte + needle.len()..];
+                    let mut repl = String::new();
+                    let mut it = repl_raw.chars().peekable();
+                    while let Some(c) = it.next() {
+                        if c != '$' {
+                            repl.push(c);
+                            continue;
+                        }
+                        match it.next() {
+                            Some('$') => repl.push('$'),
+                            Some('&') => repl.push_str(&needle),
+                            Some('`') => repl.push_str(prefix),
+                            Some('\'') => repl.push_str(suffix),
+                            _ => return Err("D0 string replace: unsupported $-pattern".into()),
+                        }
+                    }
                     let mut out = String::with_capacity(s.len());
-                    out.push_str(&s[..byte]);
+                    out.push_str(prefix);
                     out.push_str(&repl);
-                    out.push_str(&s[byte + needle.len()..]);
+                    out.push_str(suffix);
                     Value::Str(out)
                 }
             }
@@ -7677,6 +7757,35 @@ impl<'m> DynVm<'m> {
                 let elems = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
                 return Ok(Self::arr_value(elems));
             }
+            0xFFFF_FFA7 => {
+                // Map.groupBy(items, cb) subset (Batch NP):
+                // raw Value keys (SameValueZero), insertion
+                // order = first-seen key order.
+                let items = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                if !matches!(cb, Value::Fn(_)) {
+                    return Err("TypeError: Map.groupBy callback must be a function".into());
+                }
+                let map_obj = self.new_map(None)?;
+                let Some(id) = self.coll_key(&map_obj, "__kiln_map_id") else {
+                    return Err("TypeError: Map.groupBy internal".into());
+                };
+                for (i, item) in items.into_iter().enumerate() {
+                    let key = self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?;
+                    let entries = self.map_states.get_mut(&id).unwrap();
+                    match entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                        Some((_, v)) => {
+                            if let Value::Arr(a) = v {
+                                a.borrow_mut().elems.push(item);
+                            }
+                        }
+                        None => {
+                            entries.push((key, Self::arr_value(vec![item])));
+                        }
+                    }
+                }
+                return Ok(map_obj);
+            }
             0xFFFF_FFA5 => {
                 // Object.groupBy(items, cb) subset (Batch NM):
                 // null-prototype result, string keys via host
@@ -7739,7 +7848,12 @@ impl<'m> DynVm<'m> {
                         Value::Str(s) => s.clone(),
                         Value::Num(n) => kiln_interp::js_num_to_string(*n),
                         Value::Bool(b) => b.to_string(),
-                        other => other.to_display(),
+                        // Batch NP: symbol keys keep their
+                        // synthesized field name (as hasOwn).
+                        other => match symbol_key(other) {
+                            Some(k) => k,
+                            None => other.to_display(),
+                        },
                     };
                     let _ = self.dyn_field_set(&o, &key, pe[1].clone());
                 }
@@ -13580,12 +13694,30 @@ impl<'m> DynVm<'m> {
                             out.push_str(&s[last..]);
                             out
                         } else if let Value::Str(tmpl) = &repl {
-                            let rust_tmpl = tmpl.replace("$&", "$0");
-                            if global {
-                                re.replace_all(&s, rust_tmpl.as_str()).to_string()
+                            // Batch NP: per-match JS $-expansion
+                            // ($$, $&, $n, $`, $', $<name>) instead
+                            // of the regex-crate template.
+                            let mut out = String::new();
+                            let mut last = 0usize;
+                            let caps_list: Vec<regex::Captures> = if global {
+                                re.captures_iter(&s).collect()
                             } else {
-                                re.replace(&s, rust_tmpl.as_str()).to_string()
+                                re.captures(&s).into_iter().collect()
+                            };
+                            for caps in &caps_list {
+                                let m = caps.get(0).unwrap();
+                                out.push_str(&s[last..m.start()]);
+                                out.push_str(&expand_regex_repl(
+                                    tmpl,
+                                    caps,
+                                    &s,
+                                    m.start(),
+                                    m.end(),
+                                )?);
+                                last = m.end();
                             }
+                            out.push_str(&s[last..]);
+                            out
                         } else {
                             return Err(
                                 "TypeError: replace replacement must be string or function".into(),
@@ -13707,12 +13839,30 @@ impl<'m> DynVm<'m> {
                             out.push_str(&s[last..]);
                             out
                         } else if let Value::Str(tmpl) = &repl {
-                            let rust_tmpl = tmpl.replace("$&", "$0");
-                            if global {
-                                re.replace_all(&s, rust_tmpl.as_str()).to_string()
+                            // Batch NP: per-match JS $-expansion
+                            // ($$, $&, $n, $`, $', $<name>) instead
+                            // of the regex-crate template.
+                            let mut out = String::new();
+                            let mut last = 0usize;
+                            let caps_list: Vec<regex::Captures> = if global {
+                                re.captures_iter(&s).collect()
                             } else {
-                                re.replace(&s, rust_tmpl.as_str()).to_string()
+                                re.captures(&s).into_iter().collect()
+                            };
+                            for caps in &caps_list {
+                                let m = caps.get(0).unwrap();
+                                out.push_str(&s[last..m.start()]);
+                                out.push_str(&expand_regex_repl(
+                                    tmpl,
+                                    caps,
+                                    &s,
+                                    m.start(),
+                                    m.end(),
+                                )?);
+                                last = m.end();
                             }
+                            out.push_str(&s[last..]);
+                            out
                         } else {
                             return Err(
                                 "TypeError: replace replacement must be string or function".into(),
@@ -14375,6 +14525,11 @@ impl<'m> DynVm<'m> {
                                 stack.push(Value::Str(sn.to_string()));
                                 continue;
                             }
+                        }
+                        if name == "groupBy" && cl.func == 0xFFFF_FFEB {
+                            // Batch NP: Map.groupBy static.
+                            stack.push(Self::sentinel_fn(0xFFFF_FFA7));
+                            continue;
                         }
                         if matches!(
                             name.as_str(),
