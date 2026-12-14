@@ -6025,11 +6025,18 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF11 => {
                 // Array(...) plain call (Batch HQ): single
                 // numeric arg -> length array, else the args.
+                // Batch NH: invalid lengths are RangeErrors
+                // (never a saturating cast); >1e6 subset cap.
                 if argv.len() == 1
                     && let Value::Num(n) = &argv[0]
                 {
-                    let len = (*n as usize).min(1_000_000);
-                    return Ok(Self::arr_value(vec![Value::Void; len]));
+                    if !(*n >= 0.0 && *n == n.trunc() && *n <= 4_294_967_295.0) {
+                        return Err("RangeError: Invalid array length".into());
+                    }
+                    if *n > 1_000_000.0 {
+                        return Err("RangeError: Invalid array length (subset cap 1000000)".into());
+                    }
+                    return Ok(Self::arr_value(vec![Value::Void; *n as usize]));
                 }
                 return Ok(Self::arr_value(argv.to_vec()));
             }
@@ -6207,12 +6214,28 @@ impl<'m> DynVm<'m> {
                 let g = |i: usize, def: f64| argv.get(i).map(to_number_js).unwrap_or(def);
                 let y = g(0, f64::NAN);
                 let mo = g(1, f64::NAN);
-                if y.is_nan() || mo.is_nan() {
+                if y.is_nan()
+                    || mo.is_nan()
+                    || argv
+                        .iter()
+                        .skip(2)
+                        .take(5)
+                        .any(|v| to_number_js(v).is_nan())
+                {
                     return Ok(Value::Num(f64::NAN));
                 }
+                // Batch NH: 0..=99 years map to 1900+; month
+                // overflow carries into the year.
+                let y0 = y.trunc() as i64;
+                let y0 = if (0..=99).contains(&y0) {
+                    y0 + 1900
+                } else {
+                    y0
+                };
+                let mo0 = mo.trunc() as i64;
                 let ms = Self::days_from_civil(
-                    y.trunc() as i64,
-                    (mo.trunc() as i64).rem_euclid(12) + 1,
+                    y0 + mo0.div_euclid(12),
+                    mo0.rem_euclid(12) + 1,
                     g(2, 1.0).trunc() as i64,
                 ) as f64
                     * 86_400_000.0
@@ -7935,8 +7958,10 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FFC5 => {
                 // Number/String/Boolean.prototype.toString (Batch GJ).
+                // Batch NH: numeric radix validated like JS
+                // (undefined -> 10; NaN truncates to 0, which is
+                // out of range unless no radix was given).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                let radix = argv.get(1).map(to_number_js).unwrap_or(10.0) as u32;
                 let s = match &recv {
                     Value::Str(s) => s.clone(),
                     Value::Bool(b) => {
@@ -7946,7 +7971,14 @@ impl<'m> DynVm<'m> {
                             "false".to_string()
                         }
                     }
-                    Value::Num(n) => num_to_string_radix(*n, radix),
+                    Value::Num(n) => {
+                        let radix_f = argv.get(1).map(to_number_js).unwrap_or(10.0);
+                        let r = radix_f.trunc();
+                        if r != 10.0 && !(2.0..=36.0).contains(&r) {
+                            return Err("RangeError: radix must be between 2 and 36".into());
+                        }
+                        num_to_string_radix(*n, r as u32)
+                    }
                     _ => return Err("TypeError: toString on unsupported receiver".into()),
                 };
                 return Ok(Value::Str(s));
@@ -9734,12 +9766,29 @@ impl<'m> DynVm<'m> {
                 let g = |i: usize, def: f64| argv.get(i).map(to_number_js).unwrap_or(def);
                 let y = g(0, f64::NAN);
                 let mo = g(1, f64::NAN);
-                if y.is_nan() || mo.is_nan() {
+                // Batch NH: any provided NaN field -> NaN time.
+                if y.is_nan()
+                    || mo.is_nan()
+                    || argv
+                        .iter()
+                        .skip(2)
+                        .take(5)
+                        .any(|v| to_number_js(v).is_nan())
+                {
                     return f64::NAN;
                 }
+                // Batch NH: years 0..=99 map to 1900+, and
+                // month overflow carries into the year.
+                let y0 = y.trunc() as i64;
+                let y0 = if (0..=99).contains(&y0) {
+                    y0 + 1900
+                } else {
+                    y0
+                };
+                let mo0 = mo.trunc() as i64;
                 Self::days_from_civil(
-                    y.trunc() as i64,
-                    (mo.trunc() as i64).rem_euclid(12) + 1,
+                    y0 + mo0.div_euclid(12),
+                    mo0.rem_euclid(12) + 1,
                     g(2, 1.0).trunc() as i64,
                 ) as f64
                     * 86_400_000.0
@@ -12118,14 +12167,20 @@ impl<'m> DynVm<'m> {
                     if let Some(arr_obj) = self.closure_cache0.get(&0xFFFF_FF11).cloned()
                         && dyn_eq(&fv, &arr_obj)
                     {
-                        let n = if argv.is_empty() {
-                            0
-                        } else {
-                            to_number_js(&argv[0]) as usize
-                        };
                         let validated = argv.iter().all(|a| matches!(a, Value::Num(_)));
                         let elems: Vec<Value> = if argv.len() == 1 && validated {
-                            vec![Value::Void; n]
+                            // Batch NH: invalid lengths are
+                            // RangeErrors; >1e6 subset cap.
+                            let nf = to_number_js(&argv[0]);
+                            if !(nf >= 0.0 && nf == nf.trunc() && nf <= 4_294_967_295.0) {
+                                return Err("RangeError: Invalid array length".into());
+                            }
+                            if nf > 1_000_000.0 {
+                                return Err(
+                                    "RangeError: Invalid array length (subset cap 1000000)".into(),
+                                );
+                            }
+                            vec![Value::Void; nf as usize]
                         } else {
                             argv.clone()
                         };

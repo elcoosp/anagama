@@ -4539,6 +4539,12 @@
       "value": "Close-out at Batch NG: 750 claims (0 dupes), 25 crates kiln-*, 139 D0 + 47 typed skeleton cases vs Node, 175 pristine corpus libs (129 pinned-run, 46 pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.capitalize, lodash.upperfirst, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.trim, lodash.trimstart, lodash.difference, lodash.shuffle, lodash.bind, lodash.partial, lodash.get, lodash.omit, lodash.mapvalues, lodash.curry, lodash.padstart, lodash.cond, lodash.iteratee, lodash.property, lodash.kebabcase, lodash.snakecase, lodash.lowercase, lodash.uppercase, lodash.has, lodash.flip, lodash.ary, lodash.unary, lodash.rearg, lodash.wrap, lodash.without, lodash.findindex, lodash.reduce, lodash.map, lodash.filter, lodash.every, lodash.some, lodash.find), cold-target check green (fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch NG row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "date_utc_overflow_and_ctor_rangeerrors",
+      "value": "Date.UTC/new Date multi-arg month overflow carries into the year (div_euclid), years 0..=99 map to 1900+, any provided NaN field yields NaN time (both date_ctor_ms and the FF0B Date.UTC arm); Array(n)/new Array(n) invalid lengths (negative/fractional/NaN/>2^32-1) are RangeErrors instead of saturating casts, with a 1e6 subset cap; Number.prototype.toString radix validated (undefined->10, NaN->0 truncates out of range, 2..36 only) with RangeError. Errors use the existing internal-Err style (uncatchable, recorded subset).",
+      "unit": "bool",
+      "source": "CLI date1/arrctor probes byte-identical (values) / matching RangeError lines vs Node; kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {
