@@ -4713,6 +4713,12 @@
       "value": "Math intrinsics extended (Batch OH, agent7 recipe): kiln-std IntrinsicKind gains Pow/Round/Trunc/Sign/Hypot/Log (codes 7-12, JS-exact eval incl. half-toward-+inf round with -0 preservation, sign NaN propagation, scaled hypot) with registrations on every backend (clif HOSTS+host_ptr+host fns delegating to kiln_std::eval, stencil/stencil_x86 host name lists, wasm positional name lists x4 in code order, driver stencil register_host block). D0 Math.sign corrected to JS semantics (NaN propagates, \u00b10 preserved \u2014 was 0) and Math.trunc sentinel added (FFE4). Sealed tier auto-gains the new methods via from_math_name (typed probe verified on --tier clif); Pow duplicates POW_F op by design (sealed TIR channel).",
       "unit": "bool",
       "source": "CLI math1 probe byte-identical on d0/d1 (sealed lir/clif/patch reject Any-typed JS as before); typed math2 probe runs on clif+d1; kiln-std unit tests green"
+    },
+    {
+      "name": "corpus_expansion_round8",
+      "value": "Corpus round 8 (agent8 scout): 9 vendored to 244 libs, 152 pinned-run: lodash.assignwith/endswith/startswith run; lodash.findlast/lowerfirst/at/ismatchwith pinned Err (load-time lookahead regexes); has-flag pinned Err (bare process import); color-name pinned Err (D0 call of non-function value). lodash.slicewith does not exist on npm (404).",
+      "unit": "bool",
+      "source": "pristine corpus harness green (244 libs); integrity verified vs npm view at integration"
     }
   ],
   "perf": {

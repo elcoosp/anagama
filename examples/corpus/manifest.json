@@ -4190,6 +4190,195 @@
         "look-around"
       ],
       "losses": "Bundles unicode whitespace regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.assignwith",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-ZznplvbvtjK2gMvnQ1BR/zqPFZmS6jbK4p+6Up4xcRYA7yMIwxHCfbTcrYxXKzzqLsQ05eJPVznEW3tuwV7k1g==",
+      "entry": "vendor/lodash.assignwith/index.js",
+      "entry_bytes": 16526,
+      "entry_sha256": "4e32b6d1a1e00e8c89558162b21e5183573b9b0a8e7e3acf5732948c89e4acef",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction customizer(objValue, srcValue, key) { if (key === 'a') return objValue + srcValue; return undefined; }\nconsole.log(JSON.stringify(module.exports({a:1,b:2},{a:10,b:20,c:30}, customizer)));\nconsole.log(String(module.exports({x:1},{x:2}).x));\n",
+      "expected_node_output": [
+        "{\"a\":11,\"b\":20,\"c\":30}",
+        "2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 8). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.endswith",
+      "version": "4.2.1",
+      "integrity_sha512": "sha512-pegckn1D2ohyUKt7OHrp7GpJVNnndjE+FpzULQ0pjQvbjdktdWGmKVth5wdSYWHzQSZA7OSGbIo0/AuwTeX1pA==",
+      "entry": "vendor/lodash.endswith/index.js",
+      "entry_bytes": 8563,
+      "entry_sha256": "d20a8d0b8be851f118e741892c9130cc6f36ec35f11f777405e3cea4355ec106",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(String(module.exports('abc','c')));\nconsole.log(String(module.exports('abc','b')));\nconsole.log(String(module.exports('abc','bc',2)));\nconsole.log(String(module.exports('abc','',2)));\nconsole.log(String(module.exports('abc','a',1)));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "true",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted round 8). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.startswith",
+      "version": "4.2.1",
+      "integrity_sha512": "sha512-XClYR1h4/fJ7H+mmCKppbiBmljN/nGs73iq2SjCT9SF4CBPoUHzLvWmH1GtZMhMBZSiRkHXfeA2RY1eIlJ75ww==",
+      "entry": "vendor/lodash.startswith/index.js",
+      "entry_bytes": 8450,
+      "entry_sha256": "b90494885e24067fa2b39789fa392869b2e2513551f1c1b7f1a7d307e004586f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(String(module.exports('abc','a')));\nconsole.log(String(module.exports('abc','b')));\nconsole.log(String(module.exports('abc','bc',1)));\nconsole.log(String(module.exports('abc','',2)));\nconsole.log(String(module.exports('abc','a',1)));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true",
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted round 8). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.findlast",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-+OGwb1FVKjhc2aIEQ9vKqNDW1a0/HaCLr0iCIK10jfVif3dBE0nhQD0jOZNZLh7zOlmFUTrk+vt85eXoH4vKuA==",
+      "entry": "vendor/lodash.findlast/index.js",
+      "entry_bytes": 65303,
+      "entry_sha256": "2a017bdda9c7f13795eed03dc59a25ced7346842ebebb59999a99cd75d5d7b29",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst users = [{user:'barney',active:true},{user:'fred',active:false},{user:'pebbles',active:false}];\nconsole.log(JSON.stringify(module.exports(users, u => !u.active)));\nconsole.log(String(module.exports([1,2,3,4], n => n % 2 === 0)));\nconsole.log(String(module.exports([1,3,5], n => n % 2 === 0)));\n",
+      "expected_node_output": [
+        "{\"user\":\"pebbles\",\"active\":false}",
+        "4",
+        "undefined"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Load-time Err: internal string-path regex uses lookahead rejected by the regex crate (scouted round 8)."
+    },
+    {
+      "name": "lodash.lowerfirst",
+      "version": "4.3.1",
+      "integrity_sha512": "sha512-UUKX7VhP1/JL54NXg2aq/E1Sfnjjes8fNYTNkPU8ZmsaVeBvPHKdbNaN79Re5XRL01u6wbq3j0cbYZj71Fcu5w==",
+      "entry": "vendor/lodash.lowerfirst/index.js",
+      "entry_bytes": 8262,
+      "entry_sha256": "7ff0a97f459426363804f428af786bec7f0bb4782cbd50e9470c9b61df86e135",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('Fred'));\nconsole.log(module.exports('FRED'));\nconsole.log(module.exports('fred'));\nconsole.log(module.exports(''));\nconsole.log(module.exports('_Fred'));\n",
+      "expected_node_output": [
+        "fred",
+        "fRED",
+        "fred",
+        "",
+        "_Fred"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Load-time Err: unicode-words regex uses lookahead (scouted round 8)."
+    },
+    {
+      "name": "lodash.at",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-GOTh0SEp+Yosnlpjic+8cl2WM9MykorogkGA9xyIFkkObQ3H3kNZqZ+ohuq4K3FrSVo7hMcZBMataJemrxC3BA==",
+      "entry": "vendor/lodash.at/index.js",
+      "entry_bytes": 30845,
+      "entry_sha256": "96fd72aee48f586c0f1c69e1194222d941dbfcb3e0717698571ff307d60b0c3b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst obj = {a:[{b:{c:3}},4]};\nconsole.log(JSON.stringify(module.exports(obj, ['a[0].b.c', 'a[1]'])));\nconsole.log(JSON.stringify(module.exports({a:1,b:2}, 'a', 'b', 'missing')));\nconsole.log(JSON.stringify(module.exports([10,20,30], '0', '2')));\n",
+      "expected_node_output": [
+        "[3,4]",
+        "[1,2,null]",
+        "[10,30]"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Load-time Err: string-path regex uses lookahead (scouted round 8)."
+    },
+    {
+      "name": "lodash.ismatchwith",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-7zwnr3GGXNY11+nqqH7pql3Oo5nJLiF9pLeJPhsj2DPoEvyW69S3bwZCSA0wGCpSEeqpWPcVFJ77uXlq6Lz0+Q==",
+      "entry": "vendor/lodash.ismatchwith/index.js",
+      "entry_bytes": 47025,
+      "entry_sha256": "ad5cdee09b7e8ea7a97716d1861c15a90e0688c5c29c8dcaeb05e0799952ce49",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst object = {a:1, b:2, c:{d:3}};\nconsole.log(String(module.exports(object, {a:1}, (objValue, srcValue) => objValue === srcValue)));\nconsole.log(String(module.exports(object, {a:9}, () => true)));\nconsole.log(String(module.exports(object, {c:{d:3}}, (o,s) => { if (typeof o === 'object') return undefined; return o === s; })));\nconsole.log(String(module.exports({a:1}, {a:2})));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "true",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Load-time Err: function-decomp regex uses lookahead (scouted round 8)."
+    },
+    {
+      "name": "has-flag",
+      "version": "5.0.1",
+      "integrity_sha512": "sha512-CsNUt5x9LUdx6hnk/E2SZLsDyvfqANZSUq4+D3D8RzDJ2M+HDTIkF60ibS1vHaK55vzgiZw1bEPFG9yH7l33wA==",
+      "entry": "vendor/has-flag/index.js",
+      "entry_bytes": 407,
+      "entry_sha256": "f65a2bece10c08dba55f52fbb551ddee3d3727405fff94c78985e0e2f666f85b",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(typeof hasFlag);\nconsole.log(String(hasFlag('foo', ['node','x','--foo'])));\nconsole.log(String(hasFlag('foo', ['node','x','--bar'])));\nconsole.log(String(hasFlag('f', ['node','x','-f'])));\nconsole.log(String(hasFlag('f', ['node','x','--f'])));\nconsole.log(String(hasFlag('--foo', ['node','x','--foo'])));\nconsole.log(String(hasFlag('foo', ['node','x','--','--foo'])));\nconsole.log(String(hasFlag('foo', ['node','x','--foo','--'])));\n",
+      "expected_node_output": [
+        "function",
+        "true",
+        "false",
+        "true",
+        "false",
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "Cannot find module 'process'"
+      ],
+      "losses": "Err: bare 'process' import unresolved by the D0 loader in harness context (scouted round 8)."
+    },
+    {
+      "name": "color-name",
+      "version": "2.1.1",
+      "integrity_sha512": "sha512-p2FdgwVx1a9yWBHP2wI0VgShkDpgN4kZISkxdNipGBJWpa5G6b04OINlVWCyJj0JmfvcPrgqt95E9k8yvaOJFg==",
+      "entry": "vendor/color-name/index.js",
+      "entry_bytes": 4245,
+      "entry_sha256": "8567ef2590b5e8a2fa23262a5d3a963e538d91faf0f87365aa74e6eb86f02e97",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(typeof colors);\nconsole.log(JSON.stringify(colors.aliceblue));\nconsole.log(JSON.stringify(colors.blue));\nconsole.log(JSON.stringify(colors.crimson));\nconsole.log(JSON.stringify(colors.darkslateblue));\nconsole.log(String(colors.notacolor));\nconsole.log(String(Object.keys(colors).length));\n",
+      "expected_node_output": [
+        "object",
+        "[240,248,255]",
+        "[0,0,255]",
+        "[220,20,60]",
+        "[72,61,139]",
+        "undefined",
+        "148"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "D0 call of non-function value"
+      ],
+      "losses": "Err: D0 call of non-function value on the ESM data module probe (scouted round 8)."
     }
   ]
 }
