@@ -2170,6 +2170,56 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.unescape",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-DhhGRshNS1aX6s5YdBE3njCCouPgnG29ebyHvImlZzXZf2SHgt+J08DHgytTPnpywNbO1Y8mNUFyQuIDBq2JZg==",
+      "entry": "vendor/lodash.unescape/index.js",
+      "entry_bytes": 5288,
+      "entry_sha256": "ebefd0f355536970aebee35f09e30f84bfacae64f068c58b7988527e1e5b230b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('&lt;a &amp; &quot;'));\n",
+      "expected_node_output": [
+        "<a & \""
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.repeat",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-eWsgQW89IewS95ZOcr15HHCX6FVDxq3f2PNUIng3fyzsPev9imFQxIYdFZ6crl8L56UR6ZlGDLcEb3RZsCSSqw==",
+      "entry": "vendor/lodash.repeat/index.js",
+      "entry_bytes": 12834,
+      "entry_sha256": "be1619fec9c0c3159ae0cdebd8d63bb7352771ff00ebabbfb8871dd7a7341d7b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('ab', 3));\n",
+      "expected_node_output": [
+        "ababab"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.padstart",
+      "version": "4.6.1",
+      "integrity_sha512": "sha512-sW73O6S8+Tg66eY56DBk85aQzzUJDtpoXFBgELMd5P/SotAguo+1kYO6RuYgXxA4HJH3LFTFPASX6ET6bjfriw==",
+      "entry": "vendor/lodash.padstart/index.js",
+      "entry_bytes": 14343,
+      "entry_sha256": "16d6e806c6ff77cd3a3f89f71c440cf2c3c23fafb5f25b053b1678932566041d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('7', 3, '0'));\n",
+      "expected_node_output": [
+        "007"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
     }
   ]
 }
