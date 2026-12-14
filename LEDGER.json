@@ -4413,6 +4413,18 @@
       "value": "Close-out at Batch MO: 729 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 124 pristine corpus libs (99 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.capitalize + lodash.upperfirst + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind + lodash.partial + lodash.get + lodash.omit + lodash.mapvalues + lodash.curry + lodash.padstart pinned Errs), cold-target check green (fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch MO row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_timers_virtual_clock",
+      "value": "setTimeout/clearTimeout/setInterval/clearInterval globals (sentinels FFB4-FFB7, LoadBuiltin kinds 36-39) backed by a virtual-clock macrotask timer list drained after microtasks/nextTick in drain_jobs: (due,seq) ordering, extra args forwarded, numeric ids (Node Timeout objects are the recorded subset), string callbacks explicit TypeError, delays virtualized (no wall-clock wait; Date.now inside callbacks sees real elapsed time)",
+      "unit": "bool",
+      "source": "CLI timer1/timer2 probes byte-identical to Node (ordering, args, clear, interval self-clear); kiln-syntax typeof-builtins list + kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_cond_iteratee_property_debounce_throttle",
+      "value": "Corpus expanded to 129 pristine libs; lodash.debounce/lodash.throttle run in kiln D0 with Node-identical probe output (101/129 pinned-run); lodash.cond/lodash.iteratee/lodash.property pinned Err on bundled stringToPath lookahead regex (global object also gained Date/Promise/queueMicrotask fields, unblocking root.Date.now() detection)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {

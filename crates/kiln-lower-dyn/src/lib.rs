@@ -683,6 +683,10 @@ impl Lower {
                     || n == "process"
                     || n == "Promise"
                     || n == "queueMicrotask"
+                    || n == "setTimeout"
+                    || n == "clearTimeout"
+                    || n == "setInterval"
+                    || n == "clearInterval"
                     || n == "RegExp"
                     || n == "Buffer"
                     || n == "Map"
@@ -735,6 +739,10 @@ impl Lower {
                             "ArrayBuffer" => 35,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
+                            "setTimeout" => 36,
+                            "clearTimeout" => 37,
+                            "setInterval" => 38,
+                            "clearInterval" => 39,
                             "Boolean" => 21,
                             _ => 4,
                         },
@@ -1529,6 +1537,10 @@ impl Lower {
                             | "WeakMap"
                             | "WeakSet"
                             | "queueMicrotask"
+                            | "setTimeout"
+                            | "clearTimeout"
+                            | "setInterval"
+                            | "clearInterval"
                             | "RegExp"
                             | "Symbol"
                             | "ArrayBuffer"
@@ -2324,6 +2336,10 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "global",
             "globalThis",
             "queueMicrotask",
+            "setTimeout",
+            "clearTimeout",
+            "setInterval",
+            "clearInterval",
             "exports",
         ];
         if FORCED.contains(&f.name.as_str()) {
@@ -2943,6 +2959,12 @@ pub struct DynVm<'m> {
     /// Microtask + nextTick queues (Batch GQ scheduler).
     microtasks: std::collections::VecDeque<Job>,
     next_ticks: std::collections::VecDeque<Job>,
+    /// Pending timers (Batch MP): virtual-clock macrotasks
+    /// fired by drain_jobs after microtasks drain.
+    timers: Vec<TimerState>,
+    next_timer_id: u64,
+    next_timer_seq: u64,
+    timer_clock: i64,
     /// Promise states by monotonic promise id (Batch GQ;
     /// address keys collide after temporary promises die).
     promises: std::collections::HashMap<usize, PromiseState>,
@@ -4579,6 +4601,16 @@ enum Job {
 }
 
 #[derive(Debug, Clone)]
+struct TimerState {
+    id: u64,
+    due: i64,
+    seq: u64,
+    interval: Option<i64>,
+    cb: Value,
+    args: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
 struct StreamState {
     obj: Value,
     chunks: std::collections::VecDeque<Value>,
@@ -4706,6 +4738,10 @@ impl<'m> DynVm<'m> {
             stream_states: std::collections::HashMap::new(),
             microtasks: std::collections::VecDeque::new(),
             next_ticks: std::collections::VecDeque::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
+            next_timer_seq: 1,
+            timer_clock: 0,
             promises: std::collections::HashMap::new(),
             next_promise_id: 1,
             promise_all: std::collections::HashMap::new(),
@@ -6744,6 +6780,50 @@ impl<'m> DynVm<'m> {
                 let f = argv.first().cloned().unwrap_or(Value::Void);
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 self.next_ticks.push_back(Job::Call(f, rest));
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFB4 | 0xFFFF_FFB6 => {
+                // setTimeout/setInterval (Batch MP): virtual-clock
+                // macrotasks; string callbacks unsupported.
+                let cb = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(cb, Value::Fn(_)) {
+                    return Err(DynFlow::Error(
+                        "TypeError: timer callback must be a function (string form unsupported)"
+                            .into(),
+                    ));
+                }
+                let delay = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                let mut delay_ms: i64 = if delay.is_nan() || delay < 0.0 {
+                    0
+                } else {
+                    delay as i64
+                };
+                let interval = if code == 0xFFFF_FFB6 {
+                    delay_ms = delay_ms.max(1);
+                    Some(delay_ms)
+                } else {
+                    None
+                };
+                let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
+                let id = self.next_timer_id;
+                self.next_timer_id += 1;
+                let seq = self.next_timer_seq;
+                self.next_timer_seq += 1;
+                self.timers.push(TimerState {
+                    id,
+                    due: self.timer_clock + delay_ms,
+                    seq,
+                    interval,
+                    cb,
+                    args: rest,
+                });
+                return Ok(Value::Num(id as f64));
+            }
+            0xFFFF_FFB5 | 0xFFFF_FFB7 => {
+                // clearTimeout/clearInterval (Batch MP).
+                if let Some(id) = argv.first().map(to_number_js) {
+                    self.timers.retain(|t| t.id != id as u64);
+                }
                 return Ok(Value::Void);
             }
             0xFFFF_FFD5 => {
@@ -9341,6 +9421,15 @@ impl<'m> DynVm<'m> {
         let buf = self.buffer_ctor();
         let _ = self.dyn_field_set(&o, "Buffer", buf);
         let _ = self.dyn_field_set(&o, "isNaN", Self::sentinel_fn(0xFFFF_FF41));
+        let _ = self.dyn_field_set(&o, "setTimeout", Self::sentinel_fn(0xFFFF_FFB4));
+        let _ = self.dyn_field_set(&o, "clearTimeout", Self::sentinel_fn(0xFFFF_FFB5));
+        let _ = self.dyn_field_set(&o, "setInterval", Self::sentinel_fn(0xFFFF_FFB6));
+        let _ = self.dyn_field_set(&o, "clearInterval", Self::sentinel_fn(0xFFFF_FFB7));
+        let date_ctor_v = self.date_ctor();
+        let _ = self.dyn_field_set(&o, "Date", date_ctor_v);
+        let promise_ctor_v = self.promise_ctor();
+        let _ = self.dyn_field_set(&o, "Promise", promise_ctor_v);
+        let _ = self.dyn_field_set(&o, "queueMicrotask", Self::sentinel_fn(0xFFFF_FFD0));
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
@@ -10458,7 +10547,32 @@ impl<'m> DynVm<'m> {
                 self.run_job(job)?;
             }
             if self.next_ticks.is_empty() && self.microtasks.is_empty() {
-                return Ok(());
+                if self.timers.is_empty() {
+                    return Ok(());
+                }
+                fuel -= 1;
+                if fuel == 0 {
+                    return Err("D0 microtask fuel exceeded".into());
+                }
+                let idx = self
+                    .timers
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, t)| (t.due, t.seq))
+                    .map(|(i, _)| i)
+                    .unwrap();
+                let t = self.timers.remove(idx);
+                self.timer_clock = self.timer_clock.max(t.due);
+                if let Some(iv) = t.interval {
+                    let seq = self.next_timer_seq;
+                    self.next_timer_seq += 1;
+                    self.timers.push(TimerState {
+                        due: t.due + iv,
+                        seq,
+                        ..t.clone()
+                    });
+                }
+                self.run_job(Job::Call(t.cb.clone(), t.args.clone()))?;
             }
         }
     }
@@ -11534,6 +11648,10 @@ impl<'m> DynVm<'m> {
                         21 => self.boolean_ctor(),
                         22 => self.promise_ctor(),
                         23 => Self::sentinel_fn(0xFFFF_FFD0),
+                        36 => Self::sentinel_fn(0xFFFF_FFB4),
+                        37 => Self::sentinel_fn(0xFFFF_FFB5),
+                        38 => Self::sentinel_fn(0xFFFF_FFB6),
+                        39 => Self::sentinel_fn(0xFFFF_FFB7),
                         20 => self.buffer_ctor(),
                         24 => Self::sentinel_fn(0xFFFF_FF87),
                         25 => self.map_ctor(),

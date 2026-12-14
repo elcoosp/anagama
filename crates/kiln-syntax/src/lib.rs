@@ -432,6 +432,10 @@ impl Ctx {
             || name == "ArrayBuffer"
             || name == "ArrayBuffer"
             || name == "queueMicrotask"
+            || name == "setTimeout"
+            || name == "clearTimeout"
+            || name == "setInterval"
+            || name == "clearInterval"
             || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
@@ -2864,6 +2868,10 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "globalThis",
                         "Symbol",
                         "ArrayBuffer",
+                        "setTimeout",
+                        "clearTimeout",
+                        "setInterval",
+                        "clearInterval",
                     ];
                     if !ctx.is_declared(raw) && !builtins.contains(&raw) {
                         return Some(Expr::Str("undefined".to_string()));

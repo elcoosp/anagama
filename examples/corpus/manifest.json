@@ -2220,6 +2220,94 @@
         "look-around"
       ],
       "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.cond",
+      "version": "4.5.2",
+      "integrity_sha512": "sha512-RWjUhzGbzG/KfDwk+onqdXvrsNv47G9UCMJgSKalPTSqJQyxZhQophG9jgqLf+15TIbZ5a/yG2YKOWsH3dVy9A==",
+      "entry": "vendor/lodash.cond/index.js",
+      "entry_bytes": 62360,
+      "entry_sha256": "b393e6ce9c6f379c090136f33e372ecdd11b07a237a2289ba2860296cf438925",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([[(x) => x > 0, (x) => 'pos'], [(x) => true, (x) => 'neg']])(5));\n",
+      "expected_node_output": [
+        "pos"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.iteratee",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-7gutwBNbMnupALMpDCfMM/wcq77vf+aIlldHzfVeUum6xBdkpcyQebNKRdZxLSmP5wMYBeytCOuajTclxFBiXQ==",
+      "entry": "vendor/lodash.iteratee/index.js",
+      "entry_bytes": 77785,
+      "entry_sha256": "9bdb468f7cde0919c849bbe38e3f4133be3246f9810d6968cd1059b4a037cc31",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('a')({a: 1}));\nconsole.log(module.exports({a: 1})({a: 1, b: 2}));\n",
+      "expected_node_output": [
+        "1",
+        "true"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.property",
+      "version": "4.4.2",
+      "integrity_sha512": "sha512-WVnsHSCea5NFrsWGdZilCFJWhHFtb/nqVrDXzR1bIXmOxIykrsAKOpRaYu9rCYoHYuq1SnG6G4A0inMwShV4dg==",
+      "entry": "vendor/lodash.property/index.js",
+      "entry_bytes": 23823,
+      "entry_sha256": "861283f0cd017e7d25cf1cff11dafb8219b5cf49864f8d1ac2465b89139c05e8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('a.b')({a: {b: 3}}));\n",
+      "expected_node_output": [
+        "3"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.debounce",
+      "version": "4.0.8",
+      "integrity_sha512": "sha512-FT1yDzDYEoYWhnSGnpE/4Kj1fLZkDFyqRb7fNt6FdYOSxlUWAtp42Eh6Wb0rGIv/m9Bgo7x4GhQbm5Ys4SG5ow==",
+      "entry": "vendor/lodash.debounce/index.js",
+      "entry_bytes": 10784,
+      "entry_sha256": "78bba4c545cab8e50a6a1fd2570f853a59aacf960f0e5d264c12bb46f9aaa302",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst d = module.exports((x) => x + 1, 0, {leading: true});\nconsole.log(d(1));\n",
+      "expected_node_output": [
+        "2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Needs Batch MP timers. Delay ordering is virtual-clock (recorded in the timers claim)."
+    },
+    {
+      "name": "lodash.throttle",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-wIkUCfVKpVsWo3JSZlc+8MB5it+2AN5W8J7YVMST30UrvcQNZ1Okbj+rbVniijTWE6FGYy4XJq/rHkas8qJMLQ==",
+      "entry": "vendor/lodash.throttle/index.js",
+      "entry_bytes": 13311,
+      "entry_sha256": "9b5dc6b0a7061704cfd74704aa8dd85a8d0c816bada28cf1cb493531fd254712",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst d = module.exports((x) => x + 1, 1000, {leading: true});\nconsole.log(d(1));\nconsole.log(d(2));\n",
+      "expected_node_output": [
+        "2",
+        "2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Needs Batch MP timers. Delay ordering is virtual-clock (recorded in the timers claim)."
     }
   ]
 }
