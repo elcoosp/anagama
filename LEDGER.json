@@ -4653,6 +4653,12 @@
       "value": "Silent-divergence fixes from agent5 async audit (Batch NX): S3 \u2014 synthetic toplevel entry renamed __kiln_toplevel__ (fn_index, template name, required-module detection, driver entry; DynVm::call falls back main->__kiln_toplevel__ only when no user main exists) so user function main() no longer collides (sync after-call statements were silently dropped; async main recursed to depth-exceeded). S1 (cheap loud form) \u2014 async_desugar rejects Return-containing statements before the last await-bearing statement (they were overridden by later segments: dead code ran, wrong values, recursion fuel blowups); proper return-sentinel plumbing recorded as follow-up. S2 (cheap loud form) \u2014 awaits under ternary consequent/alternate (logical ops desugar to ternaries) are explicit Errs instead of evaluating eagerly regardless of branch taken; proper fix via awaited-If nested chains recorded.",
       "unit": "bool",
       "source": "CLI probes: sync+async user main byte-identical to Node; guard-return and untaken-branch-await now explicit Errs; corpus/test262/differential green"
+    },
+    {
+      "name": "continuation_closeout_counts_ny",
+      "value": "Close-out at Batch NY: 770 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 215 pristine corpus libs (138 pinned-run, 77 pinned Errs), cold-target check green (fresh dev check). Swarm round 5: corpus scout 5 (NW), WeakMap ephemeron design (Stage 1 Rc::Weak + Stage 2 quiescent mark-prune, no JS-observable change today), async audit with S1/S2/S3 fixes landed (NX).",
+      "unit": "bool",
+      "source": "STATUS.md Batch NY row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
