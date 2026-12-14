@@ -4701,6 +4701,12 @@
       "value": "Stencil (aarch64) and wasm bounds guards (Batch OF, agent7 design): LOAD_ARR compares idx unsigned against the header length and branches/selects to the NaN sentinel on OOB (13 words F64 / 12 otherwise on stencil with inst_words updated; wasm If(Result) with F64Const NaN); STORE_ARR skips entirely on OOB (stencil b.hs past the store; wasm If(Empty)). Sentinel choice (b) NaN bits for F64 matches the RefVm/Clif guards from Batch OD. Recorded follow-ups: x86_64 stencil same bug (untouched), wasm TO_INT_F still traps on NaN indices (I64TruncF64S), fractional indices truncate at LIR conversion on all compiled tiers, chained deref of an OOB sentinel can still fault on stencil, table-region LOAD/STORE untouched (arithmetic-only / trap-contained).",
       "unit": "bool",
       "source": "CLI patch bounds2/bounds3 probes (NaN on OOB reads, skip on OOB stores, in-range exact); wasm bounds3/bounds4 via build --wasm + Node harness (no traps, NaN/skip); kiln-cg-patch suites green (19 lib + 33 wasm-e2e)"
+    },
+    {
+      "name": "continuation_closeout_counts_og",
+      "value": "Close-out at Batch OG: 778 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 235 pristine corpus libs (149 pinned-run, 86 pinned Errs), cold-target check green (9.2s fresh dev check). Swarm round 7: corpus scout 7 (OE), D1 coverage design + stencil/wasm bounds design (recipes recorded for D1 string/Math/Number coverage), checked indexing completed on RefVm/Clif/stencil/wasm (OD/OF).",
+      "unit": "bool",
+      "source": "STATUS.md Batch OG row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
