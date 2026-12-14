@@ -4521,6 +4521,12 @@
       "value": "setImmediate/clearImmediate globals (sentinels FFB8/FFB9, LoadBuiltin kinds 40/41) on the virtual-clock timer list: immediates sort before timers at equal due (Node check-phase ordering), extra args forwarded, string callbacks explicit TypeError. setTimeout/setInterval/setImmediate now return tagged timer objects ({__kiln_timer_id}) so typeof is 'object' as in Node; clearTimeout/clearInterval/clearImmediate accept the object or a bare numeric id. Timeout object methods (unref/ref/hasRef, [object Timeout] display) remain the recorded subset.",
       "unit": "bool",
       "source": "CLI imm1/timer2 probes byte-identical to Node; kiln-syntax typeof-builtins + forced renames; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_foreach_includes_zip_unzip_iteratees",
+      "value": "Corpus expanded to 175 pristine libs (scouted by a parallel agent, integrated Batch NE); lodash.foreach/lodash.includes/lodash.zip/lodash.unzip run in kiln D0 with Node-identical probe output (129/175 pinned-run); lodash.reduce/lodash.map/lodash.filter/lodash.every/lodash.some/lodash.find pinned Err on bundled stringToPath lookahead regex (46 pinned Errs remain)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
