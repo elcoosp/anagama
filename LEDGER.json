@@ -4125,6 +4125,12 @@
       "value": "Object.prototype.toString returns [object Map]/[object Set] for hidden-id Map/Set holders (dispatch-level shape detection like the other wrapper tags)",
       "unit": "bool",
       "source": "CLI z35 probe vs Node byte-identical"
+    },
+    {
+      "name": "continuation_closeout_counts_la",
+      "value": "Close-out at Batch LA: 682 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 90 pristine corpus libs (78 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset pinned Errs), cold-target check green (7.8s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch LA row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
