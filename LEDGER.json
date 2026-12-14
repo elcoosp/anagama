@@ -4095,6 +4095,12 @@
       "value": "Date local setters (setFullYear/setMonth/setDate/setHours/setMinutes/setSeconds/setMilliseconds) compute in the host local timeline via the TZif offset (two-pass guess; DST gap/overlap handling approximate, recorded) with the same overflow normalization and invalid-date rules as UTC setters; local names no longer alias UTC codes",
       "unit": "bool",
       "source": "CLI ds3 probe vs Node byte-identical on Europe/Paris host"
+    },
+    {
+      "name": "corpus_expansion_xxxv",
+      "value": "Corpus expanded to 88 pristine libs; lodash.capitalize/lodash.upperfirst pinned Err on bundled load-time lookahead regex (78/88 pinned-run; Err classes: regex lookahead/backreferences, array holes)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {

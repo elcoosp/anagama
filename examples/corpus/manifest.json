@@ -1548,6 +1548,44 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty."
+    },
+    {
+      "name": "lodash.capitalize",
+      "version": "4.2.1",
+      "integrity_sha512": "sha512-kZzYOKspf8XVX5AvmQF94gQW0lejFVgb80G85bU4ZWzoJ6C03PQg3coYAUpSTpQWelrZELd3XWgHzw4Ck5kaIw==",
+      "entry": "vendor/lodash.capitalize/index.js",
+      "entry_bytes": 8681,
+      "entry_sha256": "dfae9f29316d758cbd80c1984317ef3c25ce89128650576a3c74f28102cf4ff5",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"FRED\"));\nconsole.log(module.exports(\"fred\"));\n",
+      "expected_node_output": [
+        "Fred",
+        "Fred"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase."
+    },
+    {
+      "name": "lodash.upperfirst",
+      "version": "4.3.1",
+      "integrity_sha512": "sha512-sReKOYJIJf74dhJONhU4e0/shzi1trVbSWDOhKYE5XV2O+H7Sb2Dihwuc7xWxVl+DgFPyTqIN3zMfT9cq5iWDg==",
+      "entry": "vendor/lodash.upperfirst/index.js",
+      "entry_bytes": 8262,
+      "entry_sha256": "d534396ce7e77f2a9f48d5409e68c045e3c542347946376d223940349aaaf8be",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"fred\"));\nconsole.log(module.exports(\"\"));\n",
+      "expected_node_output": [
+        "Fred",
+        ""
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase."
     }
   ]
 }
