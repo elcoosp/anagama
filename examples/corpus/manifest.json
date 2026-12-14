@@ -1402,6 +1402,43 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Single-file package; probe exercises flag values and positionals."
+    },
+    {
+      "name": "lodash.islength",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-FlJtdcHNU8YEXbzZXYWMEHLkQOpvmlnGr5o2N1iQKB7hNyr6qPkWAe+Ceczz6JYlIzD4AlTD2igvt/2/0Pb3Zw==",
+      "entry": "vendor/lodash.islength/index.js",
+      "entry_bytes": 1187,
+      "entry_sha256": "77c3121bc3abed9d609780ae64170b4346c44dbf0249e841dd151f08c2cab653",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(3));\nconsole.log(module.exports(-1));\nconsole.log(module.exports(1.5));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.isarraybuffer",
+      "version": "4.4.1",
+      "integrity_sha512": "sha512-S8SRLB1IytrHTCMwleLuNb1BFWH7PQaYY1OWAZLXXlUfEPZfVLniYh+MpUb4R7+11kend9knX0/LuSYCj49bTA==",
+      "entry": "vendor/lodash.isarraybuffer/index.js",
+      "entry_bytes": 3330,
+      "entry_sha256": "d1a2bb70d61a2947069d27aa68acf48aeb9173ec07e2d0b377b75b4a1724268f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(new ArrayBuffer(8)));\nconsole.log(module.exports([1, 2]));\nconsole.log(module.exports(null));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Minimal ArrayBuffer subset (Batch JH): byteLength-tagged holders; DataView/typed-array views unsupported (explicit)."
     }
   ]
 }

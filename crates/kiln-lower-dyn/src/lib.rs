@@ -635,6 +635,7 @@ impl Lower {
                     || n == "global"
                     || n == "globalThis"
                     || n == "Symbol"
+                    || n == "ArrayBuffer"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -671,6 +672,7 @@ impl Lower {
                             "Reflect" => 31,
                             "global" | "globalThis" => 32,
                             "Symbol" => 34,
+                            "ArrayBuffer" => 35,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -1459,6 +1461,7 @@ impl Lower {
                             | "queueMicrotask"
                             | "RegExp"
                             | "Symbol"
+                            | "ArrayBuffer"
                     ) || name.starts_with("__kiln_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -5383,6 +5386,11 @@ impl<'m> DynVm<'m> {
                     Some(Value::Arr(a)) => {
                         if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
                             "[object Uint8Array]"
+                        } else if matches!(
+                            a.borrow().prop("__kiln_arraybuffer"),
+                            Some(Value::Bool(true))
+                        ) {
+                            "[object ArrayBuffer]"
                         } else if matches!(a.borrow().prop("__kiln_regex"), Some(Value::Bool(true)))
                         {
                             "[object RegExp]"
@@ -5484,6 +5492,9 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFF => {
                 // Object(x) plain call (Batch IY).
                 return Ok(self.object_call(argv));
+            }
+            0xFFFF_FF0A => {
+                return Err("TypeError: Constructor ArrayBuffer requires 'new'".into());
             }
             0xFFFF_FF10 => {
                 // Symbol(desc) (Batch IY): unique tagged Arr
@@ -8025,6 +8036,11 @@ impl<'m> DynVm<'m> {
                     Some(Value::Arr(a)) => {
                         if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
                             "[object Uint8Array]"
+                        } else if matches!(
+                            a.borrow().prop("__kiln_arraybuffer"),
+                            Some(Value::Bool(true))
+                        ) {
+                            "[object ArrayBuffer]"
                         } else if matches!(a.borrow().prop("__kiln_regex"), Some(Value::Bool(true)))
                         {
                             // Batch HW: RegExp values are tagged Arrs.
@@ -9973,6 +9989,7 @@ impl<'m> DynVm<'m> {
                         32 => self.global_object(),
                         33 => Self::sentinel_fn(0xFFFF_FF0C),
                         34 => Self::sentinel_fn(0xFFFF_FF10),
+                        35 => Self::sentinel_fn(0xFFFF_FF0A),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -10250,6 +10267,21 @@ impl<'m> DynVm<'m> {
                     if cl.func == u32::MAX {
                         let o = self.object_call(&argv);
                         stack.push(o);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FF0A {
+                        // Batch JH: minimal ArrayBuffer holder
+                        // (byteLength-tagged Arr; DataView/typed
+                        // array views remain unsupported, recorded).
+                        let n = to_number_js(&argv.first().cloned().unwrap_or(Value::Num(0.0)));
+                        let len = if n.is_nan() { 0.0 } else { n.trunc() };
+                        if len < 0.0 || len > 16_000_000.0 {
+                            return Err("RangeError: Invalid array buffer length".into());
+                        }
+                        let mut av = kiln_interp::ArrVal::new(vec![Value::Void; len as usize]);
+                        av.set_prop("__kiln_arraybuffer", Value::Bool(true));
+                        av.set_prop("byteLength", Value::Num(len));
+                        stack.push(Value::Arr(Rc::new(RefCell::new(av))));
                         continue;
                     }
                     if cl.func == 0xFFFF_FF10 {

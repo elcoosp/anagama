@@ -3987,6 +3987,18 @@
       "value": "String.prototype.search in D0: RegExp or pattern-string argument (JS RegExp coercion subset), returns first match index or -1 via regex_exec_value (byte-index subset for astral text, recorded)",
       "unit": "bool",
       "source": "CLI se2/se3 probes vs Node byte-identical"
+    },
+    {
+      "name": "corpus_expansion_xxx",
+      "value": "Corpus expanded to 80 pristine libs; lodash.islength/lodash.isarraybuffer run in kiln D0 with Node-identical probe output (73/80 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isdate, lodash.isnative)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_arraybuffer_minimal",
+      "value": "Minimal ArrayBuffer in D0: new ArrayBuffer(n) creates byteLength-tagged holders reading [object ArrayBuffer] (plain call without new is explicit TypeError; DataView/typed-array views remain unsupported, recorded); typeof ArrayBuffer is function",
+      "unit": "bool",
+      "source": "CLI z19/z22 probes vs Node byte-identical; corpus lodash.isarraybuffer entry"
     }
   ],
   "perf": {
