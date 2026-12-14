@@ -432,6 +432,7 @@ impl Ctx {
             || name == "ArrayBuffer"
             || name == "ArrayBuffer"
             || name == "queueMicrotask"
+            || name == "crypto"
             || name == "setTimeout"
             || name == "setImmediate"
             || name == "clearImmediate"
@@ -2916,6 +2917,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "Boolean",
                         "RegExp",
                         "queueMicrotask",
+                        "crypto",
                     ];
                     if !ctx.is_declared(raw) && !builtins.contains(&raw) {
                         return Some(Expr::Str("undefined".to_string()));

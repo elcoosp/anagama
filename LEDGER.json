@@ -4575,6 +4575,12 @@
       "value": "Close-out at Batch NL: 756 claims (0 dupes), 25 crates kiln-*, 139 D0 + 47 typed skeleton cases vs Node, 185 pristine corpus libs (133 pinned-run, 52 pinned Errs), cold-target check green (fresh dev check). Agent2 stretch: root-cause investigation (spread/JSON recipes, sequential-await depth constants), corpus scout round 2, modern-surface probe \u2014 findings landed as NH/NJ/NI/NK.",
       "unit": "bool",
       "source": "STATUS.md Batch NL row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "groupby_replaceall_crypto_randomuuid",
+      "value": "Object.groupBy sentinel (FFA5, null-prototype result via null_proto marker, string-coerced keys, callback (item,index)); String.prototype.replaceAll for string patterns (per-match $$/$&/$`/$' expansion, empty-needle char-boundary inserts, $n patterns explicit Err mirroring replace) and regex patterns in both StrCall sites (non-global regex TypeError, function replacers via existing callback path); crypto global (LoadBuiltin kind 43 + globalThis field + require('crypto')) with randomUUID (FFA6, v4 UUIDs from the Math.random splitmix source). Recorded subsets: Map.groupBy not done; groupBy symbol keys coerce via display; replaceAll $n capture patterns Err in string form.",
+      "unit": "bool",
+      "source": "CLI nm1/nm3 probes byte-identical to Node (UUID checked by shape: length/version nibble/distinctness); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

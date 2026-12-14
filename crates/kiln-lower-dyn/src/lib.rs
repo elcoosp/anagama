@@ -686,6 +686,7 @@ impl Lower {
                     || n == "process"
                     || n == "Promise"
                     || n == "queueMicrotask"
+                    || n == "crypto"
                     || n == "setTimeout"
                     || n == "setImmediate"
                     || n == "clearImmediate"
@@ -744,6 +745,7 @@ impl Lower {
                             "ArrayBuffer" => 35,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
+                            "crypto" => 43,
                             "setTimeout" => 36,
                             "setImmediate" => 40,
                             "clearImmediate" => 41,
@@ -1302,6 +1304,7 @@ impl Lower {
                             | "charAt"
                             | "substring"
                             | "replace"
+                            | "replaceAll"
                             | "match"
                             | "matchAll"
                             | "search"
@@ -1553,6 +1556,7 @@ impl Lower {
                             | "WeakMap"
                             | "WeakSet"
                             | "queueMicrotask"
+                            | "crypto"
                             | "__kiln_iter_array__"
                             | "setTimeout"
                             | "setImmediate"
@@ -2355,6 +2359,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "global",
             "globalThis",
             "queueMicrotask",
+            "crypto",
             "setTimeout",
             "setImmediate",
             "clearImmediate",
@@ -4440,6 +4445,69 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                     Value::Str(out)
                 }
             }
+        }
+        "replaceAll" => {
+            // Batch NM: string-pattern replaceAll with
+            // per-match $$/$&/$`/$' expansion ($n patterns are
+            // an explicit Err here, mirroring replace).
+            arity(2..=2)?;
+            let needle = arg_str(0)?;
+            let repl_raw = arg_str(1)?;
+            let mut out = String::new();
+            let mut cursor = 0usize;
+            let mut search_from = 0usize;
+            loop {
+                let (mstart, mend) = if needle.is_empty() {
+                    if search_from > s.len() {
+                        break;
+                    }
+                    (search_from, search_from)
+                } else {
+                    match s[search_from..].find(&needle) {
+                        Some(b) => (search_from + b, search_from + b + needle.len()),
+                        None => break,
+                    }
+                };
+                out.push_str(&s[cursor..mstart]);
+                let whole = &s[mstart..mend];
+                let prefix = &s[..mstart];
+                let suffix = &s[mend..];
+                let mut it = repl_raw.chars().peekable();
+                while let Some(c) = it.next() {
+                    if c != '$' {
+                        out.push(c);
+                        continue;
+                    }
+                    match it.next() {
+                        Some('$') => out.push('$'),
+                        Some('&') => out.push_str(whole),
+                        Some('`') => out.push_str(prefix),
+                        Some('\'') => out.push_str(suffix),
+                        _ => return Err("D0 string replaceAll: unsupported $-pattern".into()),
+                    }
+                }
+                cursor = mend;
+                if needle.is_empty() {
+                    if mend >= s.len() {
+                        break;
+                    }
+                    let next = s[mend..]
+                        .chars()
+                        .next()
+                        .map(|c| mend + c.len_utf8())
+                        .unwrap_or(s.len());
+                    out.push_str(&s[mend..next]);
+                    cursor = next;
+                    search_from = next;
+                } else {
+                    search_from = mend;
+                }
+                if search_from > s.len() {
+                    break;
+                }
+            }
+            out.push_str(&s[cursor..]);
+            Value::Str(out)
         }
         other => return Err(format!("D0 unsupported string method {other}")),
     })
@@ -7590,6 +7658,39 @@ impl<'m> DynVm<'m> {
                 let elems = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
                 return Ok(Self::arr_value(elems));
             }
+            0xFFFF_FFA5 => {
+                // Object.groupBy(items, cb) subset (Batch NM):
+                // null-prototype result, string keys via host
+                // display coercion (symbol keys recorded subset).
+                let items = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                if !matches!(cb, Value::Fn(_)) {
+                    return Err("TypeError: Object.groupBy callback must be a function".into());
+                }
+                let o = self.empty_obj();
+                let marker = self.null_proto();
+                if let Some(k) = Self::obj_key(&o) {
+                    self.proto_links.insert(k, marker);
+                }
+                for (i, item) in items.into_iter().enumerate() {
+                    let key_v = self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?;
+                    let key = match &key_v {
+                        Value::Str(s) => s.clone(),
+                        Value::Num(n) => kiln_interp::js_num_to_string(*n),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Null => "null".to_string(),
+                        Value::Void | Value::Tdz => "undefined".to_string(),
+                        other => other.to_display(),
+                    };
+                    match self.field_get_value(&o, &key) {
+                        Value::Arr(a) => a.borrow_mut().elems.push(item),
+                        _ => {
+                            let _ = self.dyn_field_set(&o, &key, Self::arr_value(vec![item]));
+                        }
+                    }
+                }
+                return Ok(o);
+            }
             0xFFFF_FFC4 => {
                 // Object.fromEntries(entries) subset (Batch NJ).
                 let src = argv.first().cloned().unwrap_or(Value::Void);
@@ -7647,6 +7748,26 @@ impl<'m> DynVm<'m> {
                     Err(e) => return Err(e),
                 }
                 return Ok(p);
+            }
+            0xFFFF_FFA6 => {
+                // crypto.randomUUID (Batch NM): v4 UUID from
+                // the Math.random splitmix source (subset).
+                let mut b = [0u8; 16];
+                for x in b.iter_mut() {
+                    *x = (Self::math_random() * 256.0) as u8;
+                }
+                b[6] = (b[6] & 0x0f) | 0x40;
+                b[8] = (b[8] & 0x3f) | 0x80;
+                let hex: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
+                let s = format!(
+                    "{}-{}-{}-{}-{}",
+                    hex[0..4].join(""),
+                    hex[4..6].join(""),
+                    hex[6..8].join(""),
+                    hex[8..10].join(""),
+                    hex[10..16].join("")
+                );
+                return Ok(Value::Str(s));
             }
             0xFFFF_FFBA => {
                 // Object.hasOwn(obj, key) (Batch NF).
@@ -8965,6 +9086,7 @@ impl<'m> DynVm<'m> {
         }
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "createHash", Self::sentinel_fn(0xFFFF_FFB0));
+        let _ = self.dyn_field_set(&m, "randomUUID", Self::sentinel_fn(0xFFFF_FFA6));
         self.closure_cache0.insert(0xFFFF_FF18, m.clone());
         m
     }
@@ -10017,6 +10139,8 @@ impl<'m> DynVm<'m> {
         let promise_ctor_v = self.promise_ctor();
         let _ = self.dyn_field_set(&o, "Promise", promise_ctor_v);
         let _ = self.dyn_field_set(&o, "queueMicrotask", Self::sentinel_fn(0xFFFF_FFD0));
+        let crypto_v = self.builtin_crypto();
+        let _ = self.dyn_field_set(&o, "crypto", crypto_v);
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
@@ -12264,6 +12388,7 @@ impl<'m> DynVm<'m> {
                         40 => Self::sentinel_fn(0xFFFF_FFB8),
                         41 => Self::sentinel_fn(0xFFFF_FFB9),
                         42 => Self::sentinel_fn(0xFFFF_FFBF),
+                        43 => self.builtin_crypto(),
                         37 => Self::sentinel_fn(0xFFFF_FFB5),
                         38 => Self::sentinel_fn(0xFFFF_FFB6),
                         39 => Self::sentinel_fn(0xFFFF_FFB7),
@@ -13297,7 +13422,7 @@ impl<'m> DynVm<'m> {
                     argv.reverse();
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     // Batch FX: replace(regex, string|callback).
-                    if method == "replace"
+                    if (method == "replace" || method == "replaceAll")
                         && matches!(&recv, Value::Str(_))
                         && argv
                             .first()
@@ -13307,7 +13432,15 @@ impl<'m> DynVm<'m> {
                         let Value::Str(s) = &recv else { unreachable!() };
                         let s = s.clone();
                         let (pattern, flags) = Self::regex_of(&argv[0]).unwrap();
-                        let global = flags.contains('g');
+                        // Batch NM: replaceAll requires a
+                        // global regex and acts global.
+                        if method == "replaceAll" && !flags.contains('g') {
+                            return Err(
+                                "TypeError: String.prototype.replaceAll called with a non-global RegExp argument"
+                                    .into(),
+                            );
+                        }
+                        let global = flags.contains('g') || method == "replaceAll";
                         let repl = argv.get(1).cloned().unwrap_or(Value::Void);
                         let re = Self::compile_js_regex(&pattern, &flags)?;
                         if pattern == r"\B(?=(\d{3})+(?!\d))"
@@ -13416,7 +13549,7 @@ impl<'m> DynVm<'m> {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     // Batch FX: replace(regex, string|callback).
-                    if method == "replace"
+                    if (method == "replace" || method == "replaceAll")
                         && matches!(&recv, Value::Str(_))
                         && argv
                             .first()
@@ -13426,7 +13559,15 @@ impl<'m> DynVm<'m> {
                         let Value::Str(s) = &recv else { unreachable!() };
                         let s = s.clone();
                         let (pattern, flags) = Self::regex_of(&argv[0]).unwrap();
-                        let global = flags.contains('g');
+                        // Batch NM: replaceAll requires a
+                        // global regex and acts global.
+                        if method == "replaceAll" && !flags.contains('g') {
+                            return Err(
+                                "TypeError: String.prototype.replaceAll called with a non-global RegExp argument"
+                                    .into(),
+                            );
+                        }
+                        let global = flags.contains('g') || method == "replaceAll";
                         let repl = argv.get(1).cloned().unwrap_or(Value::Void);
                         let re = Self::compile_js_regex(&pattern, &flags)?;
                         if pattern == r"\B(?=(\d{3})+(?!\d))"
@@ -14168,6 +14309,7 @@ impl<'m> DynVm<'m> {
                                 | "setPrototypeOf"
                                 | "hasOwn"
                                 | "fromEntries"
+                                | "groupBy"
                         ) {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
@@ -14181,6 +14323,7 @@ impl<'m> DynVm<'m> {
                                 "setPrototypeOf" => 0xFFFF_FF8A,
                                 "hasOwn" => 0xFFFF_FFBA,
                                 "fromEntries" => 0xFFFF_FFC4,
+                                "groupBy" => 0xFFFF_FFA5,
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));
