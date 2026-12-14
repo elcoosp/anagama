@@ -1437,6 +1437,25 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Minimal ArrayBuffer subset (Batch JH): byteLength-tagged holders; DataView/typed-array views unsupported (explicit)."
+    },
+    {
+      "name": "lodash.isnan",
+      "version": "3.0.2",
+      "integrity_sha512": "sha512-zduioV6njyRsie8qtuS85u7B8xJWi3HjUc1klVoRdeghA5prG13xbUNNcCJ1Cxwa4FyjJVnkL5hDopCVh2ng4g==",
+      "entry": "vendor/lodash.isnan/index.js",
+      "entry_bytes": 2787,
+      "entry_sha256": "3ba08eb59de5b746a5b427294c75bc5498925fbb9e2cc01992c8ad0803d8b09f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(NaN));\nconsole.log(module.exports(5));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(undefined));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line). No standalone lodash.isinfinity package exists on npm (checked in this batch)."
     }
   ]
 }
