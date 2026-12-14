@@ -4275,6 +4275,18 @@
       "value": "Close-out at Batch LU: 706 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 106 pristine corpus libs (88 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle pinned Errs), cold-target check green (6.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LU row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xlv",
+      "value": "Corpus expanded to 106 pristine libs; lodash.keys runs in kiln D0 with Node-identical probe output (87/106 pinned-run); lodash.bind pinned Err on bundled load-time lookahead regex",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_bitwise_not_desugar",
+      "value": "Unary bitwise-not converts to `x ^ -1` in the converter (ToInt32 semantics via the BitXor binop), unblocking sources that use ~ (lodash.bind's own file uses it four times)",
+      "unit": "bool",
+      "source": "CLI z65 probe vs Node byte-identical; kiln-syntax lib tests green"
     }
   ],
   "perf": {

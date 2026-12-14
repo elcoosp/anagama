@@ -2880,16 +2880,19 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             UnaryOperator::LogicalNot => {
                 Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
             }
+            // Batch LV: `~x` desugars to `x ^ -1` (ToInt32 both
+            // sides in the BitXor binop, matching JS ~ semantics).
+            UnaryOperator::BitwiseNot => Some(Expr::BinOp(
+                BinOpKind::BitXor,
+                Box::new(convert_expr(ctx, &u.argument)?),
+                Box::new(Expr::Num(-1.0)),
+            )),
             // Batch HH: `void expr` evaluates expr for effect and
             // yields undefined — the Sequence desugar carries both.
             UnaryOperator::Void => Some(Expr::Sequence(vec![
                 convert_expr(ctx, &u.argument)?,
                 Expr::Ident("undefined".to_string()),
             ])),
-            _ => {
-                ctx.err("unsupported unary operator");
-                None
-            }
         },
         Expression::UpdateExpression(u) => {
             let delta = match u.operator {
