@@ -2084,6 +2084,24 @@
         "look-around"
       ],
       "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.curry",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-/u14pXGviLaweY5JI0IUzgzF2J6Ne8INyzAZjImcryjgkZ+ebruBxy2/JaOOkTqScddcYtakjhSaeemV8lR0tA==",
+      "entry": "vendor/lodash.curry/index.js",
+      "entry_bytes": 35875,
+      "entry_sha256": "75ef9190ebc9c3f9933ac174e37c1007d071ef3f626faf2806c7ced0f354b7ad",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction add(a, b) { return a + b; }\nconsole.log(module.exports(add)(40)(2));\n",
+      "expected_node_output": [
+        "42"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart/difference/shuffle/bind/partial/get/omit/mapvalues."
     }
   ]
 }
