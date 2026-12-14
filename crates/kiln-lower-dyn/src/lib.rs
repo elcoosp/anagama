@@ -3526,7 +3526,10 @@ fn num_to_string_radix(n: f64, radix: u32) -> String {
 fn arg_display(argv: &[Value]) -> String {
     match argv.first() {
         None | Some(Value::Void) => String::new(),
-        Some(v) => v.to_display(),
+        Some(v) => match symbol_desc(v) {
+            Some(desc) => format!("Symbol({desc})"),
+            None => v.to_display(),
+        },
     }
 }
 
@@ -4245,6 +4248,35 @@ fn same_value_zero(a: &Value, b: &Value) -> bool {
 
 /// Symbol value constructor (Batch LB): tagged Arr with
 /// [description, unique-id] elems; identity via Rc.
+/// Symbol value with optional description (Batch LE): None
+/// creates the no-description form (description reads undefined).
+fn make_symbol_value_opt(desc: Option<&str>) -> Value {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let first = match desc {
+        Some(d) => Value::Str(d.to_string()),
+        None => Value::Void,
+    };
+    let mut av = kiln_interp::ArrVal::new(vec![first, Value::Num(id as f64)]);
+    av.set_prop("__kiln_symbol", Value::Bool(true));
+    Value::Arr(Rc::new(RefCell::new(av)))
+}
+
+/// Symbol description text (Batch LE) for display/toString.
+fn symbol_desc(v: &Value) -> Option<String> {
+    let Value::Arr(a) = v else {
+        return None;
+    };
+    let b = a.borrow();
+    if !matches!(b.prop("__kiln_symbol"), Some(Value::Bool(true))) {
+        return None;
+    }
+    match b.elems.first() {
+        Some(Value::Str(s)) => Some(s.clone()),
+        _ => Some(String::new()),
+    }
+}
+
 fn make_symbol_value(desc: &str) -> Value {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5558,10 +5590,33 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF0A => {
                 return Err("TypeError: Constructor ArrayBuffer requires 'new'".into());
             }
+            0xFFFF_FF1D => {
+                // Symbol.prototype.toString (Batch LE).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(match symbol_desc(&recv) {
+                    Some(desc) => Value::Str(format!("Symbol({desc})")),
+                    None => {
+                        return Err(
+                            "TypeError: Symbol.prototype.toString called on non-Symbol".into()
+                        );
+                    }
+                });
+            }
+            0xFFFF_FF1E => {
+                // Symbol.prototype.valueOf (Batch LE).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if symbol_desc(&recv).is_none() {
+                    return Err("TypeError: Symbol.prototype.valueOf called on non-Symbol".into());
+                }
+                return Ok(recv);
+            }
             0xFFFF_FF10 => {
                 // Symbol(desc) (Batch IY): unique tagged Arr
                 // (typeof/toString identity subset; Symbol.for
                 // and well-known symbols are not modeled).
+                if matches!(argv.first(), None | Some(Value::Void)) {
+                    return Ok(make_symbol_value_opt(None));
+                }
                 let desc = match argv.first() {
                     Some(v) => v.to_display(),
                     None => String::new(),
@@ -7037,7 +7092,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7073,7 +7128,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -8556,6 +8611,9 @@ impl<'m> DynVm<'m> {
     /// Console-print display (Batch IY2): Number/Boolean
     /// wrappers inspect as `[Number: 5]` / `[Boolean: true]`.
     fn print_display(&self, v: &Value) -> String {
+        if let Some(desc) = symbol_desc(v) {
+            return format!("Symbol({desc})");
+        }
         if let Value::Obj { shape, fields } = v {
             let names = self.shape_names(shape.get());
             if names.len() == 1
@@ -11491,6 +11549,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
+                            || cl.func == 0xFFFF_FF1D
+                            || cl.func == 0xFFFF_FF1E
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
@@ -11579,6 +11639,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC5
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
+                            || cl.func == 0xFFFF_FF1D
+                            || cl.func == 0xFFFF_FF1E
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
@@ -11940,7 +12002,12 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::ToString => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(Value::Str(v.to_display()));
+                    // Batch LE: String(symbol) -> "Symbol(desc)".
+                    let s = match symbol_desc(&v) {
+                        Some(desc) => format!("Symbol({desc})"),
+                        None => v.to_display(),
+                    };
+                    stack.push(Value::Str(s));
                 }
                 ByteInst::IntToStr => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -12656,6 +12723,33 @@ impl<'m> DynVm<'m> {
                         {
                             stack.push(Self::sentinel_fn(0xFFFF_FF8C));
                             continue;
+                        }
+                        // Batch LE: Symbol.prototype surface
+                        // (description/toString/valueOf on tagged
+                        // symbol values).
+                        if symbol_key(&obj).is_some() {
+                            match name.as_str() {
+                                "description" => {
+                                    let d = match &obj {
+                                        Value::Arr(a) => match a.borrow().elems.first() {
+                                            Some(Value::Str(s)) => Value::Str(s.clone()),
+                                            _ => Value::Void,
+                                        },
+                                        _ => Value::Void,
+                                    };
+                                    stack.push(d);
+                                    continue;
+                                }
+                                "toString" => {
+                                    stack.push(Self::sentinel_fn(0xFFFF_FF1D));
+                                    continue;
+                                }
+                                "valueOf" => {
+                                    stack.push(Self::sentinel_fn(0xFFFF_FF1E));
+                                    continue;
+                                }
+                                _ => {}
+                            }
                         }
                         // Batch HF: splice/slice/shift/unshift/
                         // reverse sentinels (own props win).

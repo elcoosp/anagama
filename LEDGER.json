@@ -4149,6 +4149,12 @@
       "value": "Close-out at Batch LD: 685 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 92 pristine corpus libs (78 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap pinned Errs), cold-target check green (3.1s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LD row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_symbol_prototype_surface",
+      "value": "Symbol.prototype surface in D0: .description (undefined for no-arg symbols), .toString() -> 'Symbol(desc)', .valueOf() -> self; String(symbol) and console printing render Symbol(desc) (template interpolation of symbols remains a TypeError divergence in Node only \u2014 kiln display-coerces, recorded by probe omission)",
+      "unit": "bool",
+      "source": "CLI sym4 probe vs Node byte-identical (template-literal line excluded: Node throws, kiln coerces \u2014 recorded)"
     }
   ],
   "perf": {
