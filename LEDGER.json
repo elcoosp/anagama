@@ -4167,6 +4167,12 @@
       "value": "Close-out at Batch LG: 688 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 94 pristine corpus libs (78 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart pinned Errs), cold-target check green (8.0s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LG row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_symbol_for_keyfor_registry",
+      "value": "Symbol.for(key) global registry singletons (stringified key, symbol keys TypeError, plain-call and extracted-reference forms) and Symbol.keyFor reverse lookup (undefined for non-registry/non-symbol inputs) in D0",
+      "unit": "bool",
+      "source": "CLI sym5/sym6 probes vs Node byte-identical"
     }
   ],
   "perf": {

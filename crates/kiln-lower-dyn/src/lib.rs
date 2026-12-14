@@ -2899,6 +2899,8 @@ pub struct DynVm<'m> {
     /// instances link here so implicit Object.prototype
     /// fallbacks (constructor/hasOwnProperty) do not apply.
     null_proto: Option<Value>,
+    /// Symbol.for global registry (Batch LH): key -> symbol value.
+    symbol_registry: std::collections::HashMap<String, Value>,
     /// Shared Object.prototype anchor (Batch FP): every
     /// constructor prototype created via ensure_proto chains here.
     object_proto: Option<Value>,
@@ -4607,6 +4609,7 @@ impl<'m> DynVm<'m> {
             closure_cache0: std::collections::HashMap::new(),
             object_proto: None,
             null_proto: None,
+            symbol_registry: std::collections::HashMap::new(),
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
@@ -5589,6 +5592,44 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF0A => {
                 return Err("TypeError: Constructor ArrayBuffer requires 'new'".into());
+            }
+            0xFFFF_FF9E => {
+                // Symbol.for(key) (Batch LH): global registry
+                // singleton per stringified key.
+                let key_val = match argv.first() {
+                    Some(Value::Fn(cl)) if cl.func == 0xFFFF_FF10 => argv.get(1),
+                    other => other,
+                };
+                let Some(kv) = key_val else {
+                    return Ok(Value::Void);
+                };
+                if symbol_desc(kv).is_some() {
+                    return Err("TypeError: Cannot convert a Symbol value to a string".into());
+                }
+                let key = kv.to_display();
+                if let Some(v) = self.symbol_registry.get(&key) {
+                    return Ok(v.clone());
+                }
+                let sym = make_symbol_value(&key);
+                self.symbol_registry.insert(key, sym.clone());
+                return Ok(sym);
+            }
+            0xFFFF_FF9F => {
+                // Symbol.keyFor(sym) (Batch LH): registry key or
+                // undefined for non-registry/non-symbol inputs.
+                let arg = match argv.first() {
+                    Some(Value::Fn(cl)) if cl.func == 0xFFFF_FF10 => argv.get(1),
+                    other => other,
+                };
+                let Some(av) = arg else {
+                    return Ok(Value::Void);
+                };
+                for (k, v) in self.symbol_registry.iter() {
+                    if dyn_eq(v, av) {
+                        return Ok(Value::Str(k.clone()));
+                    }
+                }
+                return Ok(Value::Void);
             }
             0xFFFF_FF1D => {
                 // Symbol.prototype.toString (Batch LE).
@@ -7092,7 +7133,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7128,7 +7169,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -11555,6 +11596,8 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF9E
+                            || cl.func == 0xFFFF_FF9F
                             || (0xFFFF_FF7C..=0xFFFF_FF7F).contains(&cl.func)
                             || (0xFFFF_FF8D..=0xFFFF_FF8F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF72
@@ -11645,6 +11688,8 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF9E
+                            || cl.func == 0xFFFF_FF9F
                             || (0xFFFF_FF7C..=0xFFFF_FF7F).contains(&cl.func)
                             || (0xFFFF_FF8D..=0xFFFF_FF8F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF72
@@ -12916,6 +12961,18 @@ impl<'m> DynVm<'m> {
                                 "now" => Some(0xFFFF_FF3Eu32),
                                 "parse" => Some(0xFFFF_FF3F),
                                 "UTC" => Some(0xFFFF_FF0B),
+                                _ => None,
+                            };
+                            if let Some(code) = code {
+                                stack.push(Self::sentinel_fn(code));
+                                continue;
+                            }
+                        }
+                        // Batch LH: Symbol.for/keyFor statics.
+                        if cl.func == 0xFFFF_FF10 {
+                            let code = match name.as_str() {
+                                "for" => Some(0xFFFF_FF9Eu32),
+                                "keyFor" => Some(0xFFFF_FF9F),
                                 _ => None,
                             };
                             if let Some(code) = code {
