@@ -1189,6 +1189,7 @@ impl Lower {
                             | "charCodeAt"
                             | "lastIndexOf"
                             | "substr"
+                            | "repeat"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -3825,6 +3826,16 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             } else {
                 Value::Str(chars[start..end].iter().collect())
             }
+        }
+        "repeat" => {
+            // Batch HT: String.prototype.repeat(count).
+            arity(1..=1)?;
+            let n = arg_num(0)?;
+            let count = if n.is_nan() { 0.0 } else { n.trunc() };
+            if count < 0.0 || !count.is_finite() || count > 1_000_000.0 {
+                return Err("RangeError: Invalid count value".into());
+            }
+            Value::Str(s.repeat(count as usize))
         }
         "charAt" => {
             arity(1..=1)?;

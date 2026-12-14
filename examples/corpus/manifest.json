@@ -862,6 +862,60 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.gte",
+      "version": "3.9.2",
+      "integrity_sha512": "sha512-mUQ9MjaXz6yrD4d8tJ8UzSQUEpnaswS1pJld/+xtyAHbhFX/mveYiXiV7O2BOPvJ/om4Zv0yLvRqogPhSlX71A==",
+      "entry": "vendor/lodash.gte/index.js",
+      "entry_bytes": 5028,
+      "entry_sha256": "3e83f5b6d268e430c32e63e41538a85d898cb9481f31dadba373cd9c9c95f43c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(3, 2));\nconsole.log(module.exports(2, 3));\nconsole.log(module.exports(3, 3));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.lte",
+      "version": "3.9.2",
+      "integrity_sha512": "sha512-+aUD4QzTflQGmE3C/wKCDtIhgoi9NLhElWDEYjoqF95YYZ0TGM2SzP87a6qrwIqcL/GQT7ogxwc505GIc4HyZg==",
+      "entry": "vendor/lodash.lte/index.js",
+      "entry_bytes": 5022,
+      "entry_sha256": "916c8f4cf0eff124dbb805efbd4feb2559e47d755a7c5338ba40df1169dc9298",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(2, 3));\nconsole.log(module.exports(3, 3));\nconsole.log(module.exports(4, 3));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "sisteransi",
+      "version": "1.0.5",
+      "integrity_sha512": "sha512-bLGGlR1QxBcynn2d5YmDX4MGjlZvy2MRBDRNHLJ8VI6l6+9FUiyTFNJ0IveOSP0bcXgVDPRcfGqA0pjaqUpfVg==",
+      "entry": "vendor/sisteransi/src/index.js",
+      "entry_bytes": 1361,
+      "entry_sha256": "279f11bfe5f11e91eb935786d2251bcc55d4d61339177f3c5fe1fec18a4ca51f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.cursor.up(2));\nconsole.log(module.exports.cursor.forward());\nconsole.log(module.exports.scroll.down(3));\n",
+      "expected_node_output": [
+        "\u001b[2A",
+        "\u001b[1C",
+        "\u001b[T\u001b[T\u001b[T"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "package.json main points at src/index.js. Needs object-literal methods, concise template arrows, String.repeat (Batch HT)."
     }
   ]
 }

@@ -3675,6 +3675,30 @@
       "value": "Await in switch case bodies (including braced Block case bodies and fallthrough into awaited cases) desugars via the converter switch if/else chain feeding the async segment builders; switch suffix truncation now recurses into Block bodies so a top-level break inside a braced case truncates correctly (also fixes non-async braced cases)",
       "unit": "bool",
       "source": "CLI sw1-sw6 probes vs Node byte-identical; D0_CASE d0-async-switch (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xvii",
+      "value": "Corpus expanded to 52 pristine libs; lodash.gte/lodash.lte/sisteransi run in kiln D0 with Node-identical probe output (50/52 pinned-run; lodash.pickby + lodash.uniq pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_object_literal_methods",
+      "value": "Converter supports method shorthand in object literals (non-arrow FnExpr, this binds at method-call sites, async methods desugar); accessors and generator methods remain explicit Errs",
+      "unit": "bool",
+      "source": "CLI t1/t3 probes vs Node byte-identical; corpus sisteransi entry"
+    },
+    {
+      "name": "d0_concise_arrow_general_delegation",
+      "value": "Concise arrow bodies delegate entirely to the general expression converter via ArrowFunctionBody::as_expression (templates, arrays, unary, new, tagged templates in concise position now convert)",
+      "unit": "bool",
+      "source": "CLI t4 probe vs Node byte-identical"
+    },
+    {
+      "name": "d0_string_repeat",
+      "value": "String.prototype.repeat in D0 (StrCall route; negative/NaN/>1e6 counts are explicit RangeErrors)",
+      "unit": "bool",
+      "source": "CLI t2 probe vs Node byte-identical"
     }
   ],
   "perf": {

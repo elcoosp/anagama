@@ -3005,9 +3005,56 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         ctx.err("spread in object literal unsupported");
                         return None;
                     }
-                    ObjectPropertyKind::MethodProperty(_) => {
-                        ctx.err("method in object literal unsupported");
-                        return None;
+                    // Batch HT: method shorthand `m() { ... }`
+                    // converts like a function expression
+                    // (non-arrow, so `this` binds at call sites);
+                    // accessors remain explicit Errs.
+                    ObjectPropertyKind::MethodProperty(prop) => {
+                        if prop.kind != oxc_ast::ast::ObjectMethodKind::Method {
+                            ctx.err("accessor in object literal unsupported");
+                            return None;
+                        }
+                        let key = match &prop.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StaticStringLiteral(s) => {
+                                s.value.as_str().unwrap_or("").to_string()
+                            }
+                            _ => {
+                                ctx.err("unsupported object literal method key");
+                                return None;
+                            }
+                        };
+                        let f = &prop.value;
+                        if f.generator {
+                            ctx.err("generator method in object literal unsupported");
+                            return None;
+                        }
+                        ctx.push_scope();
+                        let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+                        let mut body = match &f.body {
+                            Some(b) => {
+                                predeclare_fn_decls(ctx, &b.statements);
+                                b.statements
+                                    .iter()
+                                    .filter_map(|s| convert_stmt(ctx, s))
+                                    .collect()
+                            }
+                            None => Vec::new(),
+                        };
+                        if f.r#async {
+                            body = async_desugar(ctx, "<method>", body)?;
+                        }
+                        ctx.pop_scope();
+                        fields.push((
+                            key,
+                            Expr::FnExpr {
+                                params,
+                                body,
+                                rest,
+                                defaults,
+                                arrow: false,
+                            },
+                        ));
                     }
                 }
             }
@@ -3212,47 +3259,12 @@ pub(crate) fn fn_param_names(
 }
 
 pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Option<Expr> {
-    match body {
-        ArrowFunctionBody::FunctionBody(_) => None,
-        ArrowFunctionBody::NumericLiteral(n) => Some(Expr::Num(n.value)),
-        ArrowFunctionBody::StringLiteral(s) => {
-            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
-        }
-        ArrowFunctionBody::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        ArrowFunctionBody::Identifier(i) => Some(Expr::Ident(ctx.resolve(&i.name))),
-        ArrowFunctionBody::BinaryExpression(b) => {
-            let op = match binop_kind(b.operator) {
-                Some(o) => o,
-                None => {
-                    ctx.err(format!("unsupported binary operator {:?}", b.operator));
-                    return None;
-                }
-            };
-            Some(Expr::BinOp(
-                op,
-                Box::new(convert_expr(ctx, &b.left)?),
-                Box::new(convert_expr(ctx, &b.right)?),
-            ))
-        }
-        ArrowFunctionBody::CallExpression(c) => {
-            let callee = convert_expr(ctx, &c.callee)?;
-            let args = convert_call_args(ctx, &c.arguments)?;
-            Some(Expr::Call(Box::new(callee), args))
-        }
-        ArrowFunctionBody::StaticMemberExpression(m) => Some(Expr::Member(
-            Box::new(convert_expr(ctx, &m.object)?),
-            m.property.name.to_string(),
-        )),
-        ArrowFunctionBody::ConditionalExpression(c) => Some(Expr::Ternary(
-            Box::new(convert_expr(ctx, &c.test)?),
-            Box::new(convert_expr(ctx, &c.consequent)?),
-            Box::new(convert_expr(ctx, &c.alternate)?),
-        )),
-        ArrowFunctionBody::ParenthesizedExpression(pp) => convert_expr(ctx, &pp.expression),
-        other => {
-            ctx.err(format!("unsupported concise arrow body {other:?}"));
-            None
-        }
+    // Batch HT: delegate every concise form to the general
+    // expression converter (templates, arrays, unary, new, ...);
+    // block bodies are handled by the caller and yield None here.
+    match body.as_expression() {
+        Some(e) => convert_expr(ctx, e),
+        None => None,
     }
 }
 
