@@ -1456,6 +1456,27 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line). No standalone lodash.isinfinity package exists on npm (checked in this batch)."
+    },
+    {
+      "name": "lodash.isempty",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-oKMuF3xEeqDltrGMfDxAPGIVMSSRv8tbRSODbrs4KGsRRLEhrW8N8Rd4DRgB2+621hY8A8XwwrTVhXWpxFvMzg==",
+      "entry": "vendor/lodash.isempty/index.js",
+      "entry_bytes": 15270,
+      "entry_sha256": "e92e7e200620ed9d8735e71c8539cc1977b9119f78ab3c2fa71436d6b8d6049c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(null));\nconsole.log(module.exports([]));\nconsole.log(module.exports({a: 1}));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative."
     }
   ]
 }

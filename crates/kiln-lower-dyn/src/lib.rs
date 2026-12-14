@@ -8736,7 +8736,11 @@ impl<'m> DynVm<'m> {
             } else {
                 (0, 0.0)
             };
-            if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) || frac_ms.is_nan() {
+            if !(0..=23).contains(&hh)
+                || !(0..=59).contains(&mm)
+                || !(0..=59).contains(&ss)
+                || frac_ms.is_nan()
+            {
                 return f64::NAN;
             }
             ms += (hh * 3600 + mm * 60 + ss) as f64 * 1000.0 + frac_ms - offset_ms;
