@@ -597,6 +597,9 @@ impl Lower {
                     self.emit(ByteInst::ConstNull);
                 } else if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
+                } else if n.starts_with("__kiln_accessor") {
+                    // Batch HY: generated accessor-field tagger.
+                    self.emit(ByteInst::LoadBuiltin { kind: 33 });
                 } else if n == "Number"
                     || n == "Math"
                     || n == "Array"
@@ -1430,7 +1433,8 @@ impl Lower {
                             | "WeakSet"
                             | "queueMicrotask"
                             | "RegExp"
-                    ) || self.global_slot(name).is_some()
+                    ) || name.starts_with("__kiln_accessor")
+                        || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
                         match &spread_counts {
@@ -3990,6 +3994,22 @@ fn same_value_zero(a: &Value, b: &Value) -> bool {
     dyn_eq(a, b)
 }
 
+/// Accessor field parts (Batch HY): (getter, setter) when the
+/// value is an Arr tagged __kiln_accessor.
+fn accessor_parts(v: &Value) -> Option<(Value, Value)> {
+    let Value::Arr(a) = v else {
+        return None;
+    };
+    let b = a.borrow();
+    if !matches!(b.prop("__kiln_accessor"), Some(Value::Bool(true))) {
+        return None;
+    }
+    Some((
+        b.elems.first().cloned().unwrap_or(Value::Void),
+        b.elems.get(1).cloned().unwrap_or(Value::Void),
+    ))
+}
+
 fn dyn_eq(a: &Value, b: &Value) -> bool {
     // Strict equality incl. reference identity for aggregates (indexOf).
     match (a, b) {
@@ -4668,9 +4688,48 @@ impl<'m> DynVm<'m> {
             return Ok(());
         }
         let Value::Obj { shape, fields } = obj else {
-            eprintln!("DEBUG fieldset name={name} obj={obj:?}");
             return Err("D0 field set on non-object".into());
         };
+        // Batch HY: accessor [[Set]] walk (own field, then
+        // prototype chain; receiver stays `obj`). Get-only sets
+        // are silently ignored (CJS sloppy parity; strict-mode
+        // TypeError divergence recorded).
+        {
+            let mut cur = obj.clone();
+            let mut found: Option<(Value, Value)> = None;
+            for _ in 0..16 {
+                let Value::Obj {
+                    shape: cshape,
+                    fields: cfields,
+                } = &cur
+                else {
+                    break;
+                };
+                let cnames = self.shape_names(cshape.get());
+                match cnames.iter().position(|n| n == name) {
+                    Some(i) => {
+                        let fv = cfields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                        found = accessor_parts(&fv);
+                        break;
+                    }
+                    None => {
+                        let Some(k) = Self::obj_key(&cur) else {
+                            break;
+                        };
+                        let Some(proto) = self.proto_links.get(&k).cloned() else {
+                            break;
+                        };
+                        cur = proto;
+                    }
+                }
+            }
+            if let Some((_, setter)) = found {
+                if matches!(setter, Value::Fn(_)) {
+                    self.call_accessor(&setter, obj, std::slice::from_ref(&val))?;
+                }
+                return Ok(());
+            }
+        }
         let idx = {
             let mut shapes = self.shapes.borrow_mut();
             let cur = shape.get() as usize;
@@ -5033,6 +5092,13 @@ impl<'m> DynVm<'m> {
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
             }
+            0xFFFF_FF0C => {
+                // Accessor field tagger (Batch HY): [get, set] ->
+                // Arr tagged __kiln_accessor.
+                let mut av = kiln_interp::ArrVal::new(argv.to_vec());
+                av.set_prop("__kiln_accessor", Value::Bool(true));
+                return Ok(Value::Arr(Rc::new(RefCell::new(av))));
+            }
             0xFFFF_FF11 => {
                 // Array(...) plain call (Batch HQ): single
                 // numeric arg -> length array, else the args.
@@ -5167,6 +5233,22 @@ impl<'m> DynVm<'m> {
                     return Err("TypeError: property key must be a string".into());
                 };
                 let desc = argv.get(2).cloned().unwrap_or(Value::Void);
+                // Batch HY: accessor descriptors register too.
+                let has_acc = match &desc {
+                    Value::Obj { shape, .. } => {
+                        let ns = self.shape_names(shape.get());
+                        ns.iter().any(|n| n == "get") || ns.iter().any(|n| n == "set")
+                    }
+                    _ => false,
+                };
+                if has_acc {
+                    let getv = self.field_get_value(&desc, "get");
+                    let setv = self.field_get_value(&desc, "set");
+                    let mut av = kiln_interp::ArrVal::new(vec![getv, setv]);
+                    av.set_prop("__kiln_accessor", Value::Bool(true));
+                    self.dyn_field_set(&target, k, Value::Arr(Rc::new(RefCell::new(av))))?;
+                    return Ok(Value::Bool(true));
+                }
                 let val = self.field_get_value(&desc, "value");
                 self.dyn_field_set(&target, k, val)?;
                 return Ok(Value::Bool(true));
@@ -5870,15 +5952,35 @@ impl<'m> DynVm<'m> {
                     _ => return Err("TypeError: property name must be a string".into()),
                 };
                 if let Some(desc) = argv.get(2) {
-                    let v = self.field_get_value(desc, "value");
-                    let has_value = match desc {
+                    let has_acc = match desc {
                         Value::Obj { shape, .. } => {
-                            self.shape_names(shape.get()).iter().any(|n| n == "value")
+                            let ns = self.shape_names(shape.get());
+                            ns.iter().any(|n| n == "get") || ns.iter().any(|n| n == "set")
                         }
                         _ => false,
                     };
-                    if has_value {
-                        let _ = self.dyn_field_set(&target, &name, v);
+                    if has_acc {
+                        // Batch HY: accessor descriptor -> tagged pair.
+                        let getv = self.field_get_value(desc, "get");
+                        let setv = self.field_get_value(desc, "set");
+                        let mut av = kiln_interp::ArrVal::new(vec![getv, setv]);
+                        av.set_prop("__kiln_accessor", Value::Bool(true));
+                        let _ = self.dyn_field_set(
+                            &target,
+                            &name,
+                            Value::Arr(Rc::new(RefCell::new(av))),
+                        );
+                    } else {
+                        let v = self.field_get_value(desc, "value");
+                        let has_value = match desc {
+                            Value::Obj { shape, .. } => {
+                                self.shape_names(shape.get()).iter().any(|n| n == "value")
+                            }
+                            _ => false,
+                        };
+                        if has_value {
+                            let _ = self.dyn_field_set(&target, &name, v);
+                        }
                     }
                 }
                 return Ok(target);
@@ -7950,6 +8052,49 @@ impl<'m> DynVm<'m> {
         Ok(obj)
     }
 
+    /// Accessor invocation (Batch HY): like a method call with
+    /// `this` = receiver (setter throws propagate as DynFlow
+    /// through field-set paths — recorded subset divergence for
+    /// same-frame try/catch around sets).
+    fn call_accessor(&mut self, f: &Value, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
+        let Value::Fn(cl) = f else {
+            return Err("D0 accessor is not a function".into());
+        };
+        if cl.func >= 0xFFFF_FF00 {
+            return self.call_fn_value(f, args);
+        }
+        let tmpl = self
+            .tmpl_by_idx(cl.func)
+            .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+            .clone();
+        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        if tmpl.this_offset == 1 && !locals2.is_empty() {
+            locals2[0] = recv.clone();
+        }
+        let ncopy = args
+            .len()
+            .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+        for i in 0..ncopy {
+            locals2[tmpl.this_offset + i] = args[i].clone();
+        }
+        for (k, c) in cl.captures.borrow().iter().enumerate() {
+            if tmpl.params.len() + k < locals2.len() {
+                locals2[tmpl.params.len() + k] = c.clone();
+            }
+        }
+        if self.depth > self.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&tmpl, locals2, args);
+        self.depth -= 1;
+        match r {
+            Ok(v) => Ok(v),
+            Err(DynFlow::Throw(v)) => Err(DynFlow::Throw(v)),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Promise constructor sentinel value (memoized, Batch GQ).
     fn promise_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC8) {
@@ -9193,6 +9338,7 @@ impl<'m> DynVm<'m> {
                         30 => Self::sentinel_fn(0xFFFF_FF4F),
                         31 => self.builtin_reflect(),
                         32 => self.global_object(),
+                        33 => Self::sentinel_fn(0xFFFF_FF0C),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -10744,7 +10890,20 @@ impl<'m> DynVm<'m> {
                     let names = self.shape_names(shape.get());
                     match names.iter().position(|n| n.as_str() == name) {
                         Some(idx) => {
-                            stack.push(fields.borrow().get(idx).cloned().unwrap_or(Value::Void))
+                            let fv = fields.borrow().get(idx).cloned().unwrap_or(Value::Void);
+                            match accessor_parts(&fv) {
+                                Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                    let recv = obj.clone();
+                                    match self.call_accessor(&getter, &recv, &[]) {
+                                        Ok(v) => stack.push(v),
+                                        Err(DynFlow::Throw(v)) => {
+                                            unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                _ => stack.push(fv),
+                            }
                         }
                         None => {
                             // JS: inherited prototype property, else
@@ -10763,7 +10922,20 @@ impl<'m> DynVm<'m> {
                             } else {
                                 v
                             };
-                            stack.push(v);
+                            // Batch HY: inherited accessor getter.
+                            match accessor_parts(&v) {
+                                Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                    let recv = obj.clone();
+                                    match self.call_accessor(&getter, &recv, &[]) {
+                                        Ok(out) => stack.push(out),
+                                        Err(DynFlow::Throw(tv)) => {
+                                            unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                _ => stack.push(v),
+                            }
                         }
                     }
                 }

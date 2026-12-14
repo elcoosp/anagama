@@ -3012,6 +3012,10 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::ObjectExpression(o) => {
             let mut fields = Vec::new();
+            // Batch HY: accessor (get/set) field positions for
+            // merging get+set pairs into one tagged field.
+            let mut accessor_idx: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for p in &o.properties {
                 match p {
                     ObjectPropertyKind::ObjectProperty(prop) => {
@@ -3025,21 +3029,23 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                                 return None;
                             }
                         };
+                        if accessor_idx.contains_key(&key) {
+                            ctx.err("mixed accessor/data property unsupported");
+                            return None;
+                        }
                         fields.push((key, convert_expr(ctx, &prop.value)?));
                     }
                     ObjectPropertyKind::SpreadProperty(_) => {
                         ctx.err("spread in object literal unsupported");
                         return None;
                     }
-                    // Batch HT: method shorthand `m() { ... }`
+                    // Batch HT/HY: method shorthand `m() { ... }`
                     // converts like a function expression
                     // (non-arrow, so `this` binds at call sites);
-                    // accessors remain explicit Errs.
+                    // get/set pairs merge into one tagged accessor
+                    // field (runtime: `__kiln_accessor_` builtin).
                     ObjectPropertyKind::MethodProperty(prop) => {
-                        if prop.kind != oxc_ast::ast::ObjectMethodKind::Method {
-                            ctx.err("accessor in object literal unsupported");
-                            return None;
-                        }
+                        let acc_kind = prop.kind;
                         let key = match &prop.key {
                             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                             PropertyKey::StaticStringLiteral(s) => {
@@ -3071,16 +3077,44 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             body = async_desugar(ctx, "<method>", body)?;
                         }
                         ctx.pop_scope();
-                        fields.push((
-                            key,
-                            Expr::FnExpr {
-                                params,
-                                body,
-                                rest,
-                                defaults,
-                                arrow: false,
-                            },
-                        ));
+                        let fn_expr = Expr::FnExpr {
+                            params,
+                            body,
+                            rest,
+                            defaults,
+                            arrow: false,
+                        };
+                        match acc_kind {
+                            oxc_ast::ast::ObjectMethodKind::Method => {
+                                fields.push((key, fn_expr));
+                            }
+                            oxc_ast::ast::ObjectMethodKind::Get
+                            | oxc_ast::ast::ObjectMethodKind::Set => {
+                                let is_get = acc_kind == oxc_ast::ast::ObjectMethodKind::Get;
+                                if let Some(&idx) = accessor_idx.get(&key) {
+                                    if let Expr::Call(_, args) = &mut fields[idx].1 {
+                                        args[if is_get { 0 } else { 1 }] = fn_expr;
+                                    }
+                                } else {
+                                    if fields.iter().any(|(k, _)| k == &key) {
+                                        ctx.err("mixed accessor/data property unsupported");
+                                        return None;
+                                    }
+                                    accessor_idx.insert(key.clone(), fields.len());
+                                    let tag = format!("__kiln_accessor_{}", ctx.id());
+                                    let undef = Expr::Ident("undefined".to_string());
+                                    let (get_e, set_e) = if is_get {
+                                        (fn_expr, undef)
+                                    } else {
+                                        (undef, fn_expr)
+                                    };
+                                    fields.push((
+                                        key,
+                                        Expr::Call(Box::new(Expr::Ident(tag)), vec![get_e, set_e]),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }

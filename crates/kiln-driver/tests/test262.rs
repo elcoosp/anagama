@@ -1167,6 +1167,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() { try { const v = await Promise.reject(41); console.log(v); } catch (e) { const w = await Promise.resolve(9); console.log(w); console.log(e); } console.log(\"after\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
     (
+        "d0-accessors",
+        "const o = { _x: 21, get x() { return this._x; }, set x(v) { this._x = v * 2; }, get dbl() { return this.x * 2; }, get only() { return 7; } };\nconsole.log(o.x);\no.x = 10;\nconsole.log(o.x);\nconsole.log(o.dbl);\nconsole.log(o.only);\nconst base = { get v() { return this._v; }, set v(x) { this._v = x; } };\nconst child = Object.create(base);\nchild.v = 33;\nconsole.log(child.v);\nconsole.log(Object.prototype.hasOwnProperty.call(child, \"_v\"));\n",
+    ),
+    (
         "d0-switch-if-break",
         "let x = 2;\nswitch (x) { case 1: console.log(\"one\"); break; case 2: if (x === 2) { console.log(\"two\"); break; } console.log(\"unreachable\"); case 3: console.log(\"three\"); break; default: console.log(\"other\"); }\nconsole.log(\"done\");\nlet y = 5;\nswitch (y) { case 5: if (y === 9) { break; } console.log(\"five\"); case 6: console.log(\"six\"); break; default: console.log(\"bad\"); }\n",
     ),

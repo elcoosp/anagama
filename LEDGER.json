@@ -3729,6 +3729,12 @@
       "value": "Close-out at Batch HX: 615 claims (0 dupes), 25 crates kiln-*, 133 D0 + 47 typed skeleton cases vs Node, 55 pristine corpus libs (53 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (12.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch HX row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_object_literal_accessors",
+      "value": "get/set accessors in object literals merge into one tagged accessor field (hidden __kiln_accessor builtin); reads invoke getters (own and inherited, this = receiver, throws unwind to same-frame handlers), writes walk the [[Set]] chain to setters (get-only sets silently ignored, CJS sloppy parity); Object.defineProperty and Reflect.defineProperty register get/set descriptors as accessors; mixed accessor/data properties are explicit Errs; setter throws through dyn_field_set paths bypass same-frame try/catch (recorded)",
+      "unit": "bool",
+      "source": "CLI acc1-acc4 probes vs Node byte-identical; D0_CASE d0-accessors (kiln-driver test262)"
     }
   ],
   "perf": {
