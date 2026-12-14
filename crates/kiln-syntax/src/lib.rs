@@ -3197,7 +3197,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             let seg_arr = Expr::ArrayLit(std::mem::take(&mut seg));
                             acc = Some(Expr::Call(
                                 Box::new(Expr::Member(Box::new(base), "concat".to_string())),
-                                vec![dyn_e, seg_arr],
+                                vec![
+                                    Expr::Call(
+                                        Box::new(Expr::Ident("__kiln_iter_array__".to_string())),
+                                        vec![dyn_e],
+                                    ),
+                                    seg_arr,
+                                ],
                             ));
                         }
                     }

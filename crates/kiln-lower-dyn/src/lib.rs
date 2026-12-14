@@ -657,6 +657,9 @@ impl Lower {
                     self.emit(ByteInst::ConstNull);
                 } else if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
+                } else if n == "__kiln_iter_array__" {
+                    // Batch NK: array-literal spread conversion.
+                    self.emit(ByteInst::LoadBuiltin { kind: 42 });
                 } else if n.starts_with("__kiln_accessor") {
                     // Batch HY: generated accessor-field tagger.
                     self.emit(ByteInst::LoadBuiltin { kind: 33 });
@@ -1550,6 +1553,7 @@ impl Lower {
                             | "WeakMap"
                             | "WeakSet"
                             | "queueMicrotask"
+                            | "__kiln_iter_array__"
                             | "setTimeout"
                             | "setImmediate"
                             | "clearImmediate"
@@ -3040,7 +3044,11 @@ fn truthy(v: &Value) -> bool {
 
 /// Pop after-args, the spread array/string, and before-args;
 /// return the flattened argv in order.
-fn expand_spread_counts(stack: &mut Vec<Value>, counts: &[u32]) -> Result<Vec<Value>, String> {
+fn expand_spread_counts(
+    vm: &DynVm,
+    stack: &mut Vec<Value>,
+    counts: &[u32],
+) -> Result<Vec<Value>, String> {
     // Pop segments/arrays from the top in reverse order.
     let mut parts_rev: Vec<Vec<Value>> = Vec::new();
     for (idx, seg_n) in counts.iter().enumerate().rev() {
@@ -3052,16 +3060,45 @@ fn expand_spread_counts(stack: &mut Vec<Value>, counts: &[u32]) -> Result<Vec<Va
         parts_rev.push(seg);
         if idx > 0 {
             let arr = stack.pop().ok_or("D0 stack underflow")?;
-            let elems: Vec<Value> = match &arr {
-                Value::Arr(a) => a.borrow().elems.clone(),
-                Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
-                _ => return Err("D0 spread of non-iterable".into()),
+            let elems: Vec<Value> = match vm.iterable_elems(&arr) {
+                Ok(es) => es,
+                Err(DynFlow::Error(s)) => return Err(s),
+                Err(DynFlow::Throw(tv)) => return Err(tv.to_display()),
             };
             parts_rev.push(elems);
         }
     }
     parts_rev.reverse();
     Ok(parts_rev.concat())
+}
+
+/// Canonical array-index key partition (Batch NK):
+/// integer-like field names first (ascending numeric),
+/// then the rest in insertion order (stable sort).
+fn ordered_field_indices(names: &[String]) -> Vec<usize> {
+    fn canon(s: &str) -> Option<u64> {
+        if s.is_empty()
+            || (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        s.parse::<u64>().ok().filter(|n| *n < 4_294_967_295)
+    }
+    let mut idx: Vec<usize> = (0..names.len()).collect();
+    idx.sort_by_key(|&i| canon(&names[i]).map(|n| (0, n)).unwrap_or((1, 0)));
+    idx
+}
+
+/// Identity key for JSON cycle detection (Batch NK).
+fn json_value_identity(v: &Value) -> Option<usize> {
+    match v {
+        Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
+        Value::Arr(a) => Some(Rc::as_ptr(a) as usize),
+        Value::Fn(cl) => Some(Rc::as_ptr(cl) as usize),
+        Value::Cell(c) => json_value_identity(&c.borrow().clone()),
+        _ => None,
+    }
 }
 
 fn json_quote(s: &str) -> String {
@@ -4901,12 +4938,22 @@ impl<'m> DynVm<'m> {
             shape: Rc::new(std::cell::Cell::new(shape_id)),
             fields: Rc::new(RefCell::new(vec![v.clone()])),
         };
-        match self.json_ser_prop(&holder, "", v, replacer, 0, indent) {
+        let mut ancestors: Vec<usize> = Vec::new();
+        match self.json_ser_prop(&holder, "", v, replacer, 0, indent, &mut ancestors) {
             Ok(Some(s)) => Ok(Value::Str(s)),
             Ok(None) => Ok(Value::Void),
-            Err(e) => Err(DynFlow::Error(e)),
+            Err(e) => Err(e),
         }
     }
+    fn circular_json_err(&mut self) -> DynFlow {
+        DynFlow::Throw(self.make_error(
+            0xFFFF_FF91,
+            &[Value::Str(
+                "Converting circular structure to JSON".to_string(),
+            )],
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
     fn json_ser_prop(
         &mut self,
         holder: &Value,
@@ -4915,13 +4962,23 @@ impl<'m> DynVm<'m> {
         replacer: &Value,
         depth: usize,
         indent: &str,
-    ) -> Result<Option<String>, String> {
+        ancestors: &mut Vec<usize>,
+    ) -> Result<Option<String>, DynFlow> {
+        // Batch NK: toJSON hook first (spec order), then the
+        // function replacer, then serialize.
+        let mut val = val.clone();
+        if matches!(val, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+            let tj = self.field_get_value(&val, "toJSON");
+            if matches!(tj, Value::Fn(_)) {
+                val = self.call_json_hook(&tj, &val, vec![Value::Str(key.to_string())])?;
+            }
+        }
         let val = if let Value::Fn(_) = replacer {
-            self.call_json_replacer(replacer, holder, key, val)?
+            self.call_json_replacer(replacer, holder, key, &val)?
         } else {
-            val.clone()
+            val
         };
-        self.json_ser(&val, replacer, depth, indent)
+        self.json_ser(&val, replacer, depth, indent, ancestors)
     }
     fn call_json_replacer(
         &mut self,
@@ -4929,18 +4986,35 @@ impl<'m> DynVm<'m> {
         holder: &Value,
         key: &str,
         val: &Value,
-    ) -> Result<Value, String> {
-        let Value::Fn(cl) = replacer else {
-            return Ok(val.clone());
+    ) -> Result<Value, DynFlow> {
+        self.call_json_hook(
+            replacer,
+            holder,
+            vec![Value::Str(key.to_string()), val.clone()],
+        )
+    }
+    /// Shared JSON hook caller (Batch NK): user functions run
+    /// through the template locals path with `this` bound;
+    /// sentinel hooks (e.g. Date.prototype.toJSON) dispatch
+    /// recv-prefixed as [this, ...args].
+    fn call_json_hook(
+        &mut self,
+        f: &Value,
+        this_arg: &Value,
+        argv: Vec<Value>,
+    ) -> Result<Value, DynFlow> {
+        let Value::Fn(cl) = f else {
+            return Ok(this_arg.clone());
         };
-        let tmpl = self
-            .tmpl_by_idx(cl.func)
-            .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
-            .clone();
-        let argv = vec![Value::Str(key.to_string()), val.clone()];
+        let Some(tmpl) = self.tmpl_by_idx(cl.func) else {
+            let mut a2 = vec![this_arg.clone()];
+            a2.extend(argv);
+            return self.call_fn_value(f, &a2);
+        };
+        let tmpl = tmpl.clone();
         let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
         if tmpl.this_offset == 1 && !locals2.is_empty() {
-            locals2[0] = holder.clone();
+            locals2[0] = this_arg.clone();
         }
         let ncopy = argv
             .len()
@@ -4953,19 +5027,13 @@ impl<'m> DynVm<'m> {
                 locals2[tmpl.params.len() + k] = c.clone();
             }
         }
-        // Replacer runs on THIS vm (shared globals/output/shapes):
-        // depth is bounded by the caller's json_ser depth guard.
         if self.depth > self.depth_limit {
-            return Err("D0 call depth exceeded".into());
+            return Err(DynFlow::Error("D0 call depth exceeded".into()));
         }
         self.depth += 1;
         let r = self.exec_prepared(&tmpl, locals2, &argv);
         self.depth -= 1;
-        match r {
-            Ok(v) => Ok(v),
-            Err(DynFlow::Throw(v)) => Err(format!("replacer threw: {}", v.to_display())),
-            Err(DynFlow::Error(e)) => Err(e),
-        }
+        r
     }
     fn json_ser(
         &mut self,
@@ -4973,9 +5041,15 @@ impl<'m> DynVm<'m> {
         replacer: &Value,
         depth: usize,
         indent: &str,
-    ) -> Result<Option<String>, String> {
-        if depth > 100 {
-            return Err("TypeError: converting circular structure to JSON".into());
+        ancestors: &mut Vec<usize>,
+    ) -> Result<Option<String>, DynFlow> {
+        // Batch NK: real cycle detection via ancestors (below);
+        // this is only a recursion fuel bound.
+        if depth > 10_000 {
+            return Err(DynFlow::Throw(self.make_error(
+                0xFFFF_FF92,
+                &[Value::Str("Maximum call stack size exceeded".to_string())],
+            )));
         }
         Ok(match v {
             Value::Null => Some("null".to_string()),
@@ -4990,14 +5064,31 @@ impl<'m> DynVm<'m> {
             Value::Bool(b) => Some(b.to_string()),
             Value::Str(s) => Some(json_quote(s)),
             Value::Arr(a) => {
+                let id = json_value_identity(v);
+                if let Some(id) = id {
+                    if ancestors.contains(&id) {
+                        return Err(self.circular_json_err());
+                    }
+                    ancestors.push(id);
+                }
                 let elems: Vec<Value> = a.borrow().elems.clone();
                 let mut parts = Vec::new();
+                let mut ser_err: Option<DynFlow> = None;
                 for (i, e) in elems.iter().enumerate() {
                     let key = i.to_string();
-                    let sv = self
-                        .json_ser_prop(v, &key, e, replacer, depth + 1, indent)?
-                        .unwrap_or_else(|| "null".to_string());
-                    parts.push(sv);
+                    match self.json_ser_prop(v, &key, e, replacer, depth + 1, indent, ancestors) {
+                        Ok(sv) => parts.push(sv.unwrap_or_else(|| "null".to_string())),
+                        Err(e) => {
+                            ser_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if id.is_some() {
+                    ancestors.pop();
+                }
+                if let Some(e) = ser_err {
+                    return Err(e);
                 }
                 if indent.is_empty() || parts.is_empty() {
                     Some(format!("[{}]", parts.join(",")))
@@ -5013,10 +5104,25 @@ impl<'m> DynVm<'m> {
                 }
             }
             Value::Obj { shape, fields } => {
+                let id = json_value_identity(v);
+                if let Some(id) = id {
+                    if ancestors.contains(&id) {
+                        return Err(self.circular_json_err());
+                    }
+                    ancestors.push(id);
+                }
                 let names = self.shape_names(shape.get());
+                // Batch NK: integer-like keys first (ascending),
+                // symbol-keyed fields excluded.
+                let order = ordered_field_indices(&names);
                 let b = fields.borrow();
                 let mut parts = Vec::new();
-                for (i, name) in names.iter().enumerate() {
+                let mut ser_err: Option<DynFlow> = None;
+                for &i in &order {
+                    let name = &names[i];
+                    if name.starts_with("__sym_") {
+                        continue;
+                    }
                     if let Value::Arr(wl) = replacer {
                         let allowed = wl
                             .borrow()
@@ -5028,12 +5134,23 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     let fv = b.get(i).cloned().unwrap_or(Value::Void);
-                    if let Some(sv) =
-                        self.json_ser_prop(v, name, &fv, replacer, depth + 1, indent)?
-                    {
-                        let sep = if indent.is_empty() { ":" } else { ": " };
-                        parts.push(format!("{}{}{}", json_quote(name), sep, sv));
+                    match self.json_ser_prop(v, name, &fv, replacer, depth + 1, indent, ancestors) {
+                        Ok(Some(sv)) => {
+                            let sep = if indent.is_empty() { ":" } else { ": " };
+                            parts.push(format!("{}{}{}", json_quote(name), sep, sv));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            ser_err = Some(e);
+                            break;
+                        }
                     }
+                }
+                if id.is_some() {
+                    ancestors.pop();
+                }
+                if let Some(e) = ser_err {
+                    return Err(e);
                 }
                 if indent.is_empty() || parts.is_empty() {
                     Some(format!("{{{}}}", parts.join(",")))
@@ -5140,6 +5257,37 @@ impl<'m> DynVm<'m> {
             _ => Err("D0 delete index on unsupported value".into()),
         }
     }
+    /// Iterable elements for spread (Batch NK): arrays,
+    /// strings (chars), Map entries, Set values.
+    fn iterable_elems(&self, v: &Value) -> Result<Vec<Value>, DynFlow> {
+        match v {
+            Value::Arr(a) => Ok(a.borrow().elems.clone()),
+            Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                self.iterable_elems(&inner)
+            }
+            _ => {
+                if let Some(id) = self.coll_key(v, "__kiln_map_id") {
+                    return Ok(self
+                        .map_states
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(k, val)| Self::arr_value(vec![k, val]))
+                        .collect());
+                }
+                if let Some(id) = self.coll_key(v, "__kiln_set_id") {
+                    return Ok(self.set_states.get(&id).cloned().unwrap_or_default());
+                }
+                Err(DynFlow::Error(
+                    "TypeError: value is not iterable".to_string(),
+                ))
+            }
+        }
+    }
+
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
         // Batch LB: computed symbol keys use synthesized names.
         if let Some(k) = symbol_key(idx) {
@@ -7437,6 +7585,11 @@ impl<'m> DynVm<'m> {
                     .collect();
                 return Ok(Value::Str(s));
             }
+            0xFFFF_FFBF => {
+                // __kiln_iter_array__ spread conversion (Batch NK).
+                let elems = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
+                return Ok(Self::arr_value(elems));
+            }
             0xFFFF_FFC4 => {
                 // Object.fromEntries(entries) subset (Batch NJ).
                 let src = argv.first().cloned().unwrap_or(Value::Void);
@@ -7680,7 +7833,10 @@ impl<'m> DynVm<'m> {
                     }
                     Value::Obj { shape, fields } => {
                         let names = self.shape_names(shape.get());
-                        for (i, n) in names.iter().enumerate() {
+                        // Batch NK: integer-like keys enumerate
+                        // first in ascending numeric order.
+                        for i in ordered_field_indices(&names) {
+                            let n = &names[i];
                             // Batch LB: symbol-keyed fields are not
                             // string keys (JS Object.keys excludes them).
                             if n.starts_with("__sym_") {
@@ -11928,7 +12084,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::IntrinsicSpread { code, counts } => {
                     let kind =
                         kiln_std::IntrinsicKind::from_code(code).ok_or("D0 bad intrinsic kind")?;
-                    let raw = expand_spread_counts(&mut stack, &counts)?;
+                    let raw = expand_spread_counts(self, &mut stack, &counts)?;
                     let mut argv = Vec::new();
                     for v in &raw {
                         argv.push(as_num(v)?);
@@ -11945,7 +12101,13 @@ impl<'m> DynVm<'m> {
                         Value::Void
                     };
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(self.json_stringify_top(&v, &indent, &replacer)?);
+                    // Batch NK: JS-level throws (circular, replacer
+                    // throws) unwind to handlers instead of aborting.
+                    match self.json_stringify_top(&v, &indent, &replacer) {
+                        Ok(sv) => stack.push(sv),
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::ObjectIs => {
                     let b = stack.pop().ok_or("D0 stack underflow")?;
@@ -11962,7 +12124,7 @@ impl<'m> DynVm<'m> {
                     stack.push(self.dyn_json_to_value(&parsed));
                 }
                 ByteInst::HostIoSpread { kind, counts } => {
-                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let host = self
                         .host
                         .as_mut()
@@ -12101,6 +12263,7 @@ impl<'m> DynVm<'m> {
                         36 => Self::sentinel_fn(0xFFFF_FFB4),
                         40 => Self::sentinel_fn(0xFFFF_FFB8),
                         41 => Self::sentinel_fn(0xFFFF_FFB9),
+                        42 => Self::sentinel_fn(0xFFFF_FFBF),
                         37 => Self::sentinel_fn(0xFFFF_FFB5),
                         38 => Self::sentinel_fn(0xFFFF_FFB6),
                         39 => Self::sentinel_fn(0xFFFF_FFB7),
@@ -12261,7 +12424,7 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::CallSpread { func, counts } => {
-                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let callee = self
                         .tmpl_by_idx(func)
                         .ok_or_else(|| format!("D0 call func index {func} out of range"))?;
@@ -12627,7 +12790,7 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::CallValueThisSpread { counts } => {
-                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
@@ -12719,7 +12882,7 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::CallValueSpread { counts } => {
-                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
                         return Err("D0 call of non-function value".into());
@@ -12827,7 +12990,7 @@ impl<'m> DynVm<'m> {
                     return Ok(stack.pop().unwrap_or(Value::Void));
                 }
                 ByteInst::PrintSpread { counts } => {
-                    let vals = expand_spread_counts(&mut stack, &counts)?;
+                    let vals = expand_spread_counts(self, &mut stack, &counts)?;
                     self.output.push(
                         vals.iter()
                             .map(|v| self.print_display(v))
@@ -13108,8 +13271,10 @@ impl<'m> DynVm<'m> {
                         Value::Arr(_) | Value::Str(_) => idx.to_string(),
                         Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
                             let names = self.shape_names(shape.get());
-                            match names.get(idx as usize) {
-                                Some(n) => n.clone(),
+                            // Batch NK: integer-like keys first.
+                            let order = ordered_field_indices(&names);
+                            match order.get(idx as usize) {
+                                Some(&fi) => names[fi].clone(),
                                 None => return Err("D0 for-in key index out of range".into()),
                             }
                         }
@@ -13248,7 +13413,7 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::StrCallSpread { method, counts } => {
-                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     // Batch FX: replace(regex, string|callback).
                     if method == "replace"
@@ -13764,7 +13929,7 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCallSpread { method, counts } => {
-                    let argv = expand_spread_counts(&mut stack, &counts)?;
+                    let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     match &recv {
                         Value::Arr(a) => {

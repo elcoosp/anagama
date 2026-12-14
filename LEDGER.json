@@ -4563,6 +4563,12 @@
       "value": "Converter predeclares direct top-level (and block-level) variable declarator names before converting statements, mirroring fn-decl predeclare: inner locals shadowing later globals (catch params, params, vars in earlier functions) now rename consistently. Fixes catch-param references resolving to the TDZ global slot in dyn lowering (found via inlined lodash.attempt probe where const e = attempt(...) TDZ'd inside attempt's own catch).",
       "unit": "bool",
       "source": "att12/att14/att15 minimal reproducers byte-identical to Node; corpus + differential + test262 green"
+    },
+    {
+      "name": "spread_iterables_and_json_semantics",
+      "value": "Spread semantics (Batch NK, agent2 root-cause recipes): DynVm::iterable_elems (Arr/Str chars/Map entries/Set values) used by expand_spread_counts for call spreads and by the new __kiln_iter_array__ sentinel (LoadBuiltin kind 42, FFBF) that the syntax array-literal spread desugar now wraps dynamic spreads with (concat itself unchanged, JS-correct). JSON: toJSON hooks honored in json_ser_prop before the replacer (user templates via locals path, sentinel hooks like Date's via recv-prefixed dispatch); integer-like keys enumerate first ascending in JSON.stringify, Object.keys/values/entries, and for-in (ordered_field_indices); symbol-keyed fields excluded from stringify; real ancestor-identity cycle detection replaces the depth>100 pseudo-check (150-deep acyclic values serialize; 10000 depth fuel bound remains as RangeError); circular and replacer-throw errors are catchable JS Throws (unwind) instead of fatal internal errors.",
+      "unit": "bool",
+      "source": "CLI nk1 probe byte-identical to Node (spread Set/Map/string, call spread, toJSON, Date toJSON, key order in stringify/keys/for-in, caught circular TypeError, 150-deep acyclic); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {
