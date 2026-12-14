@@ -3981,6 +3981,12 @@
       "value": "Close-out at Batch JF: 657 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 78 pristine corpus libs (71 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate + lodash.isnative pinned Errs), cold-target check green (4.3s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch JF row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_string_search",
+      "value": "String.prototype.search in D0: RegExp or pattern-string argument (JS RegExp coercion subset), returns first match index or -1 via regex_exec_value (byte-index subset for astral text, recorded)",
+      "unit": "bool",
+      "source": "CLI se2/se3 probes vs Node byte-identical"
     }
   ],
   "perf": {

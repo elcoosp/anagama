@@ -1208,6 +1208,7 @@ impl Lower {
                             | "replace"
                             | "match"
                             | "matchAll"
+                            | "search"
                             | "split"
                             | "charCodeAt"
                             | "lastIndexOf"
@@ -3902,7 +3903,23 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             kiln_interp::ArrVal::new(out),
         ))));
     }
-    if matches!(method, "replace" | "search")
+    // Batch JG: String.search(regexp|pattern-string) -> index.
+    if method == "search" {
+        let (pattern, flags) = match args.first() {
+            Some(v) => match DynVm::regex_of(v) {
+                Some(rf) => rf,
+                None => (v.to_display(), String::new()),
+            },
+            None => (String::new(), String::new()),
+        };
+        let (m, _) = DynVm::regex_exec_value(&pattern, &flags, s, false, 0, true)?;
+        return Ok(match &m {
+            Value::Null => Value::Num(-1.0),
+            Value::Arr(a) => a.borrow().prop("index").unwrap_or(Value::Num(0.0)),
+            _ => Value::Num(-1.0),
+        });
+    }
+    if matches!(method, "replace")
         && args
             .first()
             .map(|a| DynVm::regex_of(a).is_some())
