@@ -1613,20 +1613,43 @@ impl<'m> RefVm<'m> {
                 set(vals, inst, id);
             }
             op::LOAD_ARR => {
+                // Batch OD (agent6 S1): bounds-checked load —
+                // out-of-range reads yield undefined bits (NaN
+                // for F64/I64, null for Ptr) instead of panics
+                // or wrapped garbage.
                 let o = get(vals, inst.a);
-                let i = get(vals, inst.b) as usize;
+                let i = get(vals, inst.b);
+                let undef = if inst.ty() == LTy::Ptr {
+                    0
+                } else {
+                    f64::NAN.to_bits() as i64
+                };
                 let r = match self.heap.get(&o) {
-                    Some(HeapObj::Arr(a)) => a.get(i + 1).copied().unwrap_or(0),
-                    _ => 0,
+                    Some(HeapObj::Arr(a)) => {
+                        let len = (a[0] as usize).min(a.len().saturating_sub(1));
+                        if i >= 0 && (i as usize) < len {
+                            a[(i as usize) + 1]
+                        } else {
+                            undef
+                        }
+                    }
+                    _ => undef,
                 };
                 set(vals, inst, r);
             }
             op::STORE_ARR => {
+                // Batch OD: out-of-range stores are skipped
+                // (never panic / wrap).
                 let o = get(vals, inst.a);
-                let i = get(vals, inst.b) as usize;
+                let i = get(vals, inst.b);
                 let v = get(vals, inst.c);
-                if let Some(HeapObj::Arr(a)) = self.heap.get_mut(&o) {
-                    a[i + 1] = v;
+                if i >= 0
+                    && let Some(HeapObj::Arr(a)) = self.heap.get_mut(&o)
+                {
+                    let len = (a[0] as usize).min(a.len().saturating_sub(1));
+                    if (i as usize) < len {
+                        a[(i as usize) + 1] = v;
+                    }
                 }
             }
             op::ARR_LEN => {

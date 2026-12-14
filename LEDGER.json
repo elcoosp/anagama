@@ -4683,6 +4683,12 @@
       "value": "Close-out at Batch OC: 774 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 225 pristine corpus libs (142 pinned-run, 83 pinned Errs), cold-target check green (8.7s fresh dev check). Swarm round 6: corpus scout 6 (OA), D1 sealed-tier audit + tier-parity audit (OB fixes: number formatting unity, NaN SIGILL, D1 bool fields, mixed throws, stringify probe escape).",
       "unit": "bool",
       "source": "STATUS.md Batch OC row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "checked_indexing_refvm_clif",
+      "value": "Compiled-tier array bounds guards (Batch OD, agent6 S1 partial): RefVm LOAD_ARR returns undefined bits (NaN for F64/I64, null for Ptr) on out-of-range/negative indices instead of panicking or wrapping; STORE_ARR skips out-of-range writes. Clif LOAD_ARR clamps the address computation and selects undefined bits on OOB (uniform unsigned compare catches negatives); STORE_ARR is branchless-guarded via pointer/value selects (scalar stores rewrite the length header with its own bits, Ptr stores land in a scratch slot). Recorded follow-ups: stencil/wasm guards (agent7 design ready), NaN/undefined print divergence on compiled tiers (NaN bits print as NaN, D1 flag channel prints undefined), fractional-index truncation at LIR lowering, OOB store does not extend (matches D1 B3 skip divergence).",
+      "unit": "bool",
+      "source": "CLI bounds2/bounds3 probes: lir/clif print NaN for OOB reads (was panic/garbage/SIGBUS), stores skip safely; d1 undefined via flag channel; kiln-lir/kiln-cg-clif suites green"
     }
   ],
   "perf": {

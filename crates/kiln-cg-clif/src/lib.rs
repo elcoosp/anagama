@@ -545,24 +545,94 @@ fn emit_inst<M: ClifModule>(
             def!(v, i64t);
         }
         op::LOAD_ARR => {
-            let off = builder.ins().imul_imm_s(vb.unwrap(), 8);
+            // Batch OD (agent6 S1): bounds-checked load —
+            // clamp the index for a safe memory access, then
+            // select the undefined bits when out of range
+            // (unsigned compare catches negative indices).
+            let len = builder.ins().load(
+                i64t,
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                va.unwrap(),
+                0,
+            );
+            let idx = vb.unwrap();
+            let inb = builder.ins().icmp(
+                cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+                idx,
+                len,
+            );
+            let one = builder.ins().iconst(i64t, 1);
+            let last = builder.ins().isub(len, one);
+            let clamped = builder.ins().select(inb, idx, last);
+            let off = builder.ins().imul_imm_s(clamped, 8);
             let off = builder.ins().iadd_imm_s(off, 8);
             let ptr = builder.ins().iadd(va.unwrap(), off);
-            let v = builder.ins().load(
+            let loaded = builder.ins().load(
                 cty(inst.ty()),
                 cranelift_codegen::ir::MemFlagsData::trusted(),
                 ptr,
                 0,
             );
+            let undef = match inst.ty() {
+                kiln_lir::LTy::Ptr => builder.ins().iconst(cty(inst.ty()), 0),
+                kiln_lir::LTy::I64 => builder
+                    .ins()
+                    .iconst(cty(inst.ty()), f64::NAN.to_bits() as i64),
+                _ => builder.ins().f64const(f64::NAN),
+            };
+            let v = builder.ins().select(inb, loaded, undef);
             def!(v, cty(inst.ty()));
         }
         op::STORE_ARR => {
-            let off = builder.ins().imul_imm_s(vb.unwrap(), 8);
+            // Batch OD (agent6 S1): branchless bounds guard —
+            // out-of-range stores rewrite the length header
+            // with its own bits (scalar types) or land in a
+            // scratch slot (Ptr type), never corrupting memory.
+            let len = builder.ins().load(
+                i64t,
+                cranelift_codegen::ir::MemFlagsData::trusted(),
+                va.unwrap(),
+                0,
+            );
+            let idx = vb.unwrap();
+            let inb = builder.ins().icmp(
+                cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+                idx,
+                len,
+            );
+            let off = builder.ins().imul_imm_s(idx, 8);
             let off = builder.ins().iadd_imm_s(off, 8);
-            let ptr = builder.ins().iadd(va.unwrap(), off);
+            let real_ptr = builder.ins().iadd(va.unwrap(), off);
+            // Batch OD: key the guard off the value operand's
+            // own Cranelift type (inst.ty() and the SSA type
+            // can disagree for tagged stores).
+            let vty = builder.func.dfg.value_type(vc.unwrap());
+            let (ptr, stored) = if vty == i64t {
+                (
+                    builder.ins().select(inb, real_ptr, va.unwrap()),
+                    builder.ins().select(inb, vc.unwrap(), len),
+                )
+            } else if vty == cranelift_codegen::ir::types::F64 {
+                let len_bits = builder.ins().bitcast(
+                    cranelift_codegen::ir::types::F64,
+                    cranelift_codegen::ir::MemFlagsData::new()
+                        .with_endianness(cranelift_codegen::ir::Endianness::Little),
+                    len,
+                );
+                (
+                    builder.ins().select(inb, real_ptr, va.unwrap()),
+                    builder.ins().select(inb, vc.unwrap(), len_bits),
+                )
+            } else {
+                let one = builder.ins().iconst(i64t, 1);
+                let scratch = host_call!("kiln_alloc_arr", &[one]);
+                let scratch = builder.inst_results(scratch)[0];
+                let sptr = builder.ins().iadd_imm_s(scratch, 8);
+                (builder.ins().select(inb, real_ptr, sptr), vc.unwrap())
+            };
             builder.ins().store(
                 cranelift_codegen::ir::MemFlagsData::trusted(),
-                vc.unwrap(),
+                stored,
                 ptr,
                 0,
             );
