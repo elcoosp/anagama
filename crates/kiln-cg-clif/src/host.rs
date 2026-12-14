@@ -694,6 +694,22 @@ pub extern "C" fn kiln_math_hypot(a: f64, b: f64) -> f64 {
 pub extern "C" fn kiln_math_log(a: f64) -> f64 {
     kiln_std::eval(kiln_std::IntrinsicKind::Log, &[a])
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_exp(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Exp, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_sin(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Sin, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_cos(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Cos, &[a])
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn kiln_math_tan(a: f64) -> f64 {
+    kiln_std::eval(kiln_std::IntrinsicKind::Tan, &[a])
+}
 
 fn real_host() -> &'static std::sync::Mutex<kiln_host::RealHost> {
     static H: std::sync::OnceLock<std::sync::Mutex<kiln_host::RealHost>> =

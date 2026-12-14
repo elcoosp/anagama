@@ -92,6 +92,10 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("kiln_math_sign", &[LTy::F64], LTy::F64),
     ("kiln_math_hypot", &[LTy::F64, LTy::F64], LTy::F64),
     ("kiln_math_log", &[LTy::F64], LTy::F64),
+    ("kiln_math_exp", &[LTy::F64], LTy::F64),
+    ("kiln_math_sin", &[LTy::F64], LTy::F64),
+    ("kiln_math_cos", &[LTy::F64], LTy::F64),
+    ("kiln_math_tan", &[LTy::F64], LTy::F64),
     (
         "kiln_json_decode_into",
         &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::I64],
@@ -154,6 +158,10 @@ fn host_ptr(name: &str) -> usize {
         "kiln_math_sign" => host::kiln_math_sign as *const () as usize,
         "kiln_math_hypot" => host::kiln_math_hypot as *const () as usize,
         "kiln_math_log" => host::kiln_math_log as *const () as usize,
+        "kiln_math_exp" => host::kiln_math_exp as *const () as usize,
+        "kiln_math_sin" => host::kiln_math_sin as *const () as usize,
+        "kiln_math_cos" => host::kiln_math_cos as *const () as usize,
+        "kiln_math_tan" => host::kiln_math_tan as *const () as usize,
         "kiln_json_decode_into_shape" => kiln_json_decode_into_shape as *const () as usize,
         _ => 0,
     }

@@ -18,6 +18,11 @@ pub enum IntrinsicKind {
     Sign = 10,
     Hypot = 11,
     Log = 12,
+    // Batch OJ (agent8-sealed recipe): appended codes.
+    Exp = 13,
+    Sin = 14,
+    Cos = 15,
+    Tan = 16,
 }
 
 impl IntrinsicKind {
@@ -36,6 +41,10 @@ impl IntrinsicKind {
             10 => IntrinsicKind::Sign,
             11 => IntrinsicKind::Hypot,
             12 => IntrinsicKind::Log,
+            13 => IntrinsicKind::Exp,
+            14 => IntrinsicKind::Sin,
+            15 => IntrinsicKind::Cos,
+            16 => IntrinsicKind::Tan,
             _ => return None,
         })
     }
@@ -57,6 +66,10 @@ impl IntrinsicKind {
             "sign" => IntrinsicKind::Sign,
             "hypot" => IntrinsicKind::Hypot,
             "log" => IntrinsicKind::Log,
+            "exp" => IntrinsicKind::Exp,
+            "sin" => IntrinsicKind::Sin,
+            "cos" => IntrinsicKind::Cos,
+            "tan" => IntrinsicKind::Tan,
             _ => return None,
         })
     }
@@ -75,6 +88,10 @@ impl IntrinsicKind {
             IntrinsicKind::Sign => "sign",
             IntrinsicKind::Hypot => "hypot",
             IntrinsicKind::Log => "log",
+            IntrinsicKind::Exp => "exp",
+            IntrinsicKind::Sin => "sin",
+            IntrinsicKind::Cos => "cos",
+            IntrinsicKind::Tan => "tan",
         }
     }
     pub fn host_name(&self) -> &'static str {
@@ -92,6 +109,10 @@ impl IntrinsicKind {
             IntrinsicKind::Sign => "kiln_math_sign",
             IntrinsicKind::Hypot => "kiln_math_hypot",
             IntrinsicKind::Log => "kiln_math_log",
+            IntrinsicKind::Exp => "kiln_math_exp",
+            IntrinsicKind::Sin => "kiln_math_sin",
+            IntrinsicKind::Cos => "kiln_math_cos",
+            IntrinsicKind::Tan => "kiln_math_tan",
         }
     }
     pub fn arity(&self) -> usize {
@@ -166,6 +187,10 @@ pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
             }
         }
         IntrinsicKind::Log => args[0].ln(),
+        IntrinsicKind::Exp => args[0].exp(),
+        IntrinsicKind::Sin => args[0].sin(),
+        IntrinsicKind::Cos => args[0].cos(),
+        IntrinsicKind::Tan => args[0].tan(),
     }
 }
 
@@ -196,5 +221,9 @@ mod tests {
         assert_eq!(eval(IntrinsicKind::Sign, &[-0.0]), -0.0);
         assert_eq!(eval(IntrinsicKind::Hypot, &[3.0, 4.0]), 5.0);
         assert_eq!(eval(IntrinsicKind::Log, &[std::f64::consts::E]), 1.0);
+        assert_eq!(eval(IntrinsicKind::Exp, &[0.0]), 1.0);
+        assert_eq!(eval(IntrinsicKind::Sin, &[0.0]), 0.0);
+        assert_eq!(eval(IntrinsicKind::Cos, &[0.0]), 1.0);
+        assert_eq!(eval(IntrinsicKind::Tan, &[0.0]), 0.0);
     }
 }

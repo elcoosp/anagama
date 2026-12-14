@@ -10641,12 +10641,29 @@ impl<'m> DynVm<'m> {
             // Batch NF: Math.hypot (scaled sum of squares).
             ("hypot", 0xFFFF_FFBC),
             ("trunc", 0xFFFF_FFE4),
+            // Batch OJ: exp/sin/cos/tan. Codes FF09/FFAE/FFB3/FFDE
+            // were cache-key-only (global object / Buffer proto /
+            // hash proto / uint8 proto memo keys, never assigned
+            // as func codes nor dispatched); reused as func codes.
+            // sentinel_fn values never enter closure_cache0, and
+            // the only generic cache0 lookup (MakeClosureMemo) is
+            // keyed by template indices, so no collision.
+            ("exp", 0xFFFF_FF09),
+            ("sin", 0xFFFF_FFAE),
+            ("cos", 0xFFFF_FFB3),
+            ("tan", 0xFFFF_FFDE),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
         let _ = self.dyn_field_set(&m, "LN2", Value::Num(std::f64::consts::LN_2));
         let _ = self.dyn_field_set(&m, "PI", Value::Num(std::f64::consts::PI));
         let _ = self.dyn_field_set(&m, "E", Value::Num(std::f64::consts::E));
+        // Batch OJ: remaining standard constants.
+        let _ = self.dyn_field_set(&m, "LN10", Value::Num(std::f64::consts::LN_10));
+        let _ = self.dyn_field_set(&m, "LOG2E", Value::Num(std::f64::consts::LOG2_E));
+        let _ = self.dyn_field_set(&m, "LOG10E", Value::Num(std::f64::consts::LOG10_E));
+        let _ = self.dyn_field_set(&m, "SQRT1_2", Value::Num(std::f64::consts::FRAC_1_SQRT_2));
+        let _ = self.dyn_field_set(&m, "SQRT2", Value::Num(std::f64::consts::SQRT_2));
         self.closure_cache0.insert(0xFFFF_FF10, m.clone());
         m
     }
@@ -10713,6 +10730,12 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
             0xFFFF_FF29 => Value::Num(n0.ln()),
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
+            // Batch OJ: exp/sin/cos/tan (codes reused from
+            // cache-key-only space; see builtin_math).
+            0xFFFF_FF09 => Value::Num(n0.exp()),
+            0xFFFF_FFAE => Value::Num(n0.sin()),
+            0xFFFF_FFB3 => Value::Num(n0.cos()),
+            0xFFFF_FFDE => Value::Num(n0.tan()),
             // Batch OH: JS-exact sign (NaN propagates, ±0 kept).
             0xFFFF_FF28 => Value::Num(if n0.is_nan() {
                 f64::NAN

@@ -192,6 +192,30 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
 
 type Env = Vec<(String, (Ty, u32))>;
 
+/// Batch OJ: numeric constants on the Math/Number builtin
+/// roots (sealed-tier intercepts in infer/lower_expr).
+fn builtin_const(root: &str, field: &str) -> Option<f64> {
+    match (root, field) {
+        ("Math", "PI") => Some(std::f64::consts::PI),
+        ("Math", "E") => Some(std::f64::consts::E),
+        ("Math", "LN2") => Some(std::f64::consts::LN_2),
+        ("Math", "LN10") => Some(std::f64::consts::LN_10),
+        ("Math", "LOG2E") => Some(std::f64::consts::LOG2_E),
+        ("Math", "LOG10E") => Some(std::f64::consts::LOG10_E),
+        ("Math", "SQRT1_2") => Some(std::f64::consts::FRAC_1_SQRT_2),
+        ("Math", "SQRT2") => Some(std::f64::consts::SQRT_2),
+        ("Number", "MAX_SAFE_INTEGER") => Some(9007199254740991.0),
+        ("Number", "MIN_SAFE_INTEGER") => Some(-9007199254740991.0),
+        ("Number", "MAX_VALUE") => Some(f64::MAX),
+        ("Number", "MIN_VALUE") => Some(f64::MIN_POSITIVE),
+        ("Number", "EPSILON") => Some(f64::EPSILON),
+        ("Number", "NaN") => Some(f64::NAN),
+        ("Number", "POSITIVE_INFINITY") => Some(f64::INFINITY),
+        ("Number", "NEGATIVE_INFINITY") => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
 fn env_get(env: &Env, name: &str) -> Option<(Ty, u32)> {
     env.iter()
         .rev()
@@ -289,6 +313,9 @@ impl<'a> FnLower<'a> {
             Expr::Ident(n) => {
                 if n == "null" {
                     Ty::Null
+                } else if matches!(n.as_str(), "NaN" | "Infinity") && env_get(env, n).is_none() {
+                    // Batch OJ: global numeric constants.
+                    Ty::Num
                 } else {
                     env_get(env, n).map(|(t, _)| t).unwrap_or(Ty::Any)
                 }
@@ -317,6 +344,14 @@ impl<'a> FnLower<'a> {
             Expr::UnaryNeg(_) | Expr::UnaryPlus(_) => Ty::Num,
             Expr::IncDec { name, .. } => env_get(env, name).map(|(t, _)| t).unwrap_or(Ty::Num),
             Expr::Member(o, f) => {
+                // Batch OJ: Math/Number numeric constants infer Num
+                // (when the root name is not a user variable).
+                if let Expr::Ident(root) = &**o
+                    && env_get(env, root).is_none()
+                    && builtin_const(root, f).is_some()
+                {
+                    return Ty::Num;
+                }
                 if f == "length" {
                     // Arrays/strings: number. Objects: their own length
                     // field type (or undefined). (Batch EL)
@@ -350,6 +385,15 @@ impl<'a> FnLower<'a> {
             )),
             Expr::Call(callee, _) => match &**callee {
                 Expr::Ident(n) => self.sigs.get(n).map(|(_, r)| r.clone()).unwrap_or(Ty::Any),
+                // Batch OJ: Math intrinsic calls return Num, so
+                // nested Math (floor(abs(x))) passes the outer
+                // gate's exact-Num check.
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(n) if n == "Math")
+                        && kiln_std::IntrinsicKind::from_math_name(m).is_some() =>
+                {
+                    Ty::Num
+                }
                 _ => Ty::Any,
             },
             Expr::TypeCast(_, t) => {
@@ -414,6 +458,11 @@ impl<'a> FnLower<'a> {
                 } else {
                     match env_get(env, name) {
                         Some((_, id)) => Ok(id),
+                        // Batch OJ: global numeric constants.
+                        None if name == "NaN" => Ok(self.emit(Op::ConstNum(f64::NAN), true)),
+                        None if name == "Infinity" => {
+                            Ok(self.emit(Op::ConstNum(f64::INFINITY), true))
+                        }
                         None => Err(format!("unknown identifier {name}")),
                     }
                 }
@@ -518,6 +567,13 @@ impl<'a> FnLower<'a> {
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
             Expr::Call(callee, args) => self.lower_call(env, callee, args),
             Expr::Member(obj, field) => {
+                // Batch OJ: Math/Number numeric constants.
+                if let Expr::Ident(root) = &**obj
+                    && env_get(env, root).is_none()
+                    && let Some(v) = builtin_const(root, field)
+                {
+                    return Ok(self.emit(Op::ConstNum(v), true));
+                }
                 if field == "length" {
                     // JS: arrays/strings have length; objects read their
                     // own length property (or undefined) — never the
@@ -947,6 +1003,54 @@ impl<'a> FnLower<'a> {
             if matches!(&**obj, Expr::Ident(n) if n == "Math")
                 && let Some(kind) = kiln_std::IntrinsicKind::from_math_name(m)
             {
+                // Batch OJ: variadic Min/Max/Hypot fold pairwise
+                // over 2-arg intrinsics (0 args: min=+inf,
+                // max=-inf, hypot=0; 1 arg hypot = abs).
+                if matches!(
+                    kind,
+                    kiln_std::IntrinsicKind::Min
+                        | kiln_std::IntrinsicKind::Max
+                        | kiln_std::IntrinsicKind::Hypot
+                ) {
+                    let mut vals = Vec::new();
+                    for a in args {
+                        let t = self.infer(env, a);
+                        if t != Ty::Num {
+                            return Err(format!("Math.{m} expects number args, got {t:?}"));
+                        }
+                        vals.push(self.lower_expr(env, a, Some(&Ty::Num))?);
+                    }
+                    return Ok(match vals.len() {
+                        0 => self.emit(
+                            Op::ConstNum(match kind {
+                                kiln_std::IntrinsicKind::Min => f64::INFINITY,
+                                kiln_std::IntrinsicKind::Max => f64::NEG_INFINITY,
+                                _ => 0.0,
+                            }),
+                            true,
+                        ),
+                        1 if kind == kiln_std::IntrinsicKind::Hypot => self.emit(
+                            Op::Intrinsic {
+                                kind: kiln_std::IntrinsicKind::Abs.code(),
+                                args: vals,
+                            },
+                            true,
+                        ),
+                        _ => {
+                            let mut acc = vals[0];
+                            for v in vals.into_iter().skip(1) {
+                                acc = self.emit(
+                                    Op::Intrinsic {
+                                        kind: kind.code(),
+                                        args: vec![acc, v],
+                                    },
+                                    true,
+                                );
+                            }
+                            acc
+                        }
+                    });
+                }
                 if args.len() != kind.arity() {
                     return Err(format!("Math.{} expects {} args", m, kind.arity()));
                 }

@@ -4719,6 +4719,12 @@
       "value": "Corpus round 8 (agent8 scout): 9 vendored to 244 libs, 152 pinned-run: lodash.assignwith/endswith/startswith run; lodash.findlast/lowerfirst/at/ismatchwith pinned Err (load-time lookahead regexes); has-flag pinned Err (bare process import); color-name pinned Err (D0 call of non-function value). lodash.slicewith does not exist on npm (404).",
       "unit": "bool",
       "source": "pristine corpus harness green (244 libs); integrity verified vs npm view at integration"
+    },
+    {
+      "name": "sealed_math_fixes",
+      "value": "Sealed Math fixes (Batch OJ, agent8-sealed recipes): kiln-std gains Exp/Sin/Cos/Tan (codes 13-16) with clif/stencil/wasm/driver registrations; sealed infer returns Num for Math-intrinsic calls (nested Math floor(abs(x)) now passes the Num gate); variadic Math.min/max/hypot fold pairwise over 2-arg intrinsics (0-arg seeds +inf/-inf/0, 1-arg hypot=abs); Math/Number numeric constants + global NaN/Infinity intercepted in sealed infer/lower_expr (env-shadowed names win); D0 Math gains exp/sin/cos/tan members (sentinel codes FF09/FFAE/FFB3/FFDE reused from cache-key-only space) plus LN10/LOG2E/LOG10E/SQRT1_2/SQRT2 fields. D1 member-read constants (Math.PI via LoadBuiltin) remain Err (pre-existing subset).",
+      "unit": "bool",
+      "source": "typed math3 probe identical on clif/patch vs Node (nested, variadic, constants); math4 cjs identical on d0 (tan last-ulp libm variance)"
     }
   ],
   "perf": {

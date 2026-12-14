@@ -376,6 +376,10 @@ impl<'m> Emitter<'m> {
                             "kiln_math_sign",
                             "kiln_math_hypot",
                             "kiln_math_log",
+                            "kiln_math_exp",
+                            "kiln_math_sin",
+                            "kiln_math_cos",
+                            "kiln_math_tan",
                         ]
                         .iter()
                         .position(|x| *x == n)
@@ -1483,6 +1487,10 @@ mod wasm_tests {
                             "kiln_math_sign",
                             "kiln_math_hypot",
                             "kiln_math_log",
+                            "kiln_math_exp",
+                            "kiln_math_sin",
+                            "kiln_math_cos",
+                            "kiln_math_tan",
                         ]
                         .iter()
                         .position(|x| *x == n)
@@ -1954,6 +1962,10 @@ mod wasm_e2e_tests {
                             "kiln_math_sign",
                             "kiln_math_hypot",
                             "kiln_math_log",
+                            "kiln_math_exp",
+                            "kiln_math_sin",
+                            "kiln_math_cos",
+                            "kiln_math_tan",
                         ]
                         .iter()
                         .position(|x| *x == n)
@@ -2250,6 +2262,10 @@ mod wasm_witness_tests {
                             "kiln_math_sign",
                             "kiln_math_hypot",
                             "kiln_math_log",
+                            "kiln_math_exp",
+                            "kiln_math_sin",
+                            "kiln_math_cos",
+                            "kiln_math_tan",
                         ]
                         .iter()
                         .position(|x| *x == n)
