@@ -5777,6 +5777,8 @@ impl<'m> DynVm<'m> {
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
+        let ctor = self.buffer_ctor();
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
         self.closure_cache0.insert(0xFFFF_FFAE, m.clone());
         m
     }

@@ -577,6 +577,59 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Transpiled inheritance via Object.create/setPrototypeOf/__proto__ reads; captureStackTrace absent (guarded upstream)."
+    },
+    {
+      "name": "lodash.identity",
+      "version": "3.0.0",
+      "integrity_sha512": "sha512-AupTIzdLQxJS5wIYUQlgGyk2XRTfGXA+MCghDHqZk0pzUNYvd3EESS6dkChNauNYVIutcb0dfHw1ri9Q1yPV8Q==",
+      "entry": "vendor/lodash.identity/index.js",
+      "entry_bytes": 761,
+      "entry_sha256": "49f2a37b6003e7c524516abdaafd36989c50b773a895567394ef72492e7a6cd7",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(42));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "42",
+        "x"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "is-buffer",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-wsnW8g48qGzmZRy7yregikay4LbHR4yKdiGIhNnZobvTlEEy9O8cOh7jmo7J83nYdJM+4Qi635zgq4YLQwSt/A==",
+      "entry": "vendor/is-buffer/index.js",
+      "entry_bytes": 301,
+      "entry_sha256": "ac6e4f458a75a01d177462b89912166e53c6adeb55d7ddbc25991c11501722fb",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(Buffer.from(\"a\")));\nconsole.log(module.exports([1]));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Buffer.prototype.constructor field provided by Buffer shim proto."
+    },
+    {
+      "name": "lodash.clamp",
+      "version": "4.0.3",
+      "integrity_sha512": "sha512-HvzRFWjtcguTW7yd8NJBshuNaCa8aqNFtnswdT7f/cMd/1YKy5Zzoq4W/Oxvnx9l7aeY258uSdDfM793+eLsVg==",
+      "entry": "vendor/lodash.clamp/index.js",
+      "entry_bytes": 5325,
+      "entry_sha256": "78da05bc993b474b98b980a70464a3672f1aa43b8683d5455a42fdfe23a4f01f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(5, 0, 10));\nconsole.log(module.exports(-5, 0, 10));\nconsole.log(module.exports(15, 0, 10));\n",
+      "expected_node_output": [
+        "5",
+        "0",
+        "10"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
     }
   ]
 }

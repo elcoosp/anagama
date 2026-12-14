@@ -3519,6 +3519,12 @@
       "value": "fn_free_vars walker now descends into TryCatch (binding catch param) and Throw \u2014 captures referenced only inside try bodies were previously missed (async executor wrapping exposed it)",
       "unit": "bool",
       "source": "test:d0_subset_vs_node (kiln-driver test262) green after fix"
+    },
+    {
+      "name": "corpus_expansion_xi",
+      "value": "Corpus expanded to 36 pristine libs; lodash.identity/is-buffer/lodash.clamp run in kiln D0 with Node-identical probe output (36/36 pinned-run); buffer-equal-constant-time dropped pre-vendor (broken on modern Node at load: SlowBuffer removed)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
