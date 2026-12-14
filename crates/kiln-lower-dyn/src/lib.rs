@@ -5148,7 +5148,23 @@ impl<'m> DynVm<'m> {
             }
             return Ok(());
         }
-        let i = as_num(idx)? as usize;
+        // Batch NB: only canonical array indices (integer,
+        // 0 <= n < 2^32-1) are element writes; other numeric
+        // keys (-1, 1.5, 2^32-1) are ordinary properties.
+        // (`-1.0 as usize` would saturate to 0 and silently
+        // overwrite element 0 — the lodash.concat bug.)
+        let i = match idx {
+            Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => *n as usize,
+            Value::Num(n) => {
+                a.borrow_mut().set_prop(&num_to_string_radix(*n, 10), val);
+                return Ok(());
+            }
+            _ => {
+                let name = prim_display(&prim_value(idx));
+                a.borrow_mut().set_prop(&name, val);
+                return Ok(());
+            }
+        };
         let mut b = a.borrow_mut();
         // Batch GL: JS arrays auto-extend on index assignment
         // (lookup-table building idiom); huge indices Err.
@@ -12576,8 +12592,25 @@ impl<'m> DynVm<'m> {
                         stack.push(v);
                         continue;
                     }
-                    let i = as_num(&idx)? as usize;
-                    stack.push(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void));
+                    // Batch NB: non-index numeric keys read the
+                    // named property, not a saturated usize cast.
+                    let v = match &idx {
+                        Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => a
+                            .borrow()
+                            .elems
+                            .get(*n as usize)
+                            .cloned()
+                            .unwrap_or(Value::Void),
+                        Value::Num(n) => a
+                            .borrow()
+                            .prop(&num_to_string_radix(*n, 10))
+                            .unwrap_or(Value::Void),
+                        other => a
+                            .borrow()
+                            .prop(&prim_display(&prim_value(other)))
+                            .unwrap_or(Value::Void),
+                    };
+                    stack.push(v);
                 }
                 ByteInst::ArraySet => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;

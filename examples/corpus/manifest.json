@@ -2821,6 +2821,106 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.sortedindex",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-z1keXSEPjlnMmK0cAYObKzc3xxQuheOQ7tH0q4MXoWQP1KEIKJfge8wvtjLl+jSE9NxKhkUNgnrjx9PuDf3tVQ==",
+      "entry": "vendor/lodash.sortedindex/index.js",
+      "entry_bytes": 6002,
+      "entry_sha256": "641da1ac2716e82d74b985d4caf959682bc9e70637f0dd7836def09a822ff998",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([30, 50], 40));\nconsole.log(module.exports([30, 50], 30));\n",
+      "expected_node_output": [
+        "1",
+        "0"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.sortedlastindex",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-s8xEQdsp2Tu5zUqVdFSe9C0kR8YlnAJYLqMdkh+pIRBRxF6/apWseLdHl3/+jv2I61dhPwtI/Ff+EqvCpc+N8w==",
+      "entry": "vendor/lodash.sortedlastindex/index.js",
+      "entry_bytes": 6055,
+      "entry_sha256": "acbac0fdabb7a0af198f9640e4d57a71bfb0dd5ddf7d43c78bdc52369965045c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([30, 50], 40));\nconsole.log(module.exports([30, 50], 50));\n",
+      "expected_node_output": [
+        "1",
+        "2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.slice",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-O8vEeMArbe0uoF9/RIs1FCmvC/Uz/VT4urFhuo+pnm5gu2Dx1lS+PKU6LkNokKjBUvDySPk+/iJ+hTH21ym+CQ==",
+      "entry": "vendor/lodash.slice/index.js",
+      "entry_bytes": 11229,
+      "entry_sha256": "7261b5473174efb4528a74084e6a175dccee8f03a04e340694d3b56caf9ac191",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3, 4], 1, 3).join(','));\n",
+      "expected_node_output": [
+        "2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.flatten",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-C5N2Z3DgnnKr0LOpv/hKCgKdb7ZZwafIrsesve6lmzvZIRZRGaZ/l6Q8+2W7NaT+ZwO3fFlSCzCzrDCFdJfZ4g==",
+      "entry": "vendor/lodash.flatten/index.js",
+      "entry_bytes": 8896,
+      "entry_sha256": "82fc3f422a9d0b46356a5f6b2dd71ee018b36b8bb0740e60344a457e09f96c43",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, [2, [3]]]).join(','));\n",
+      "expected_node_output": [
+        "1,2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.concat",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-US6b1Nqek3shg2qmv1IjTN5P7tPL1RKu77VpdGtVprxmnTI/HlsHGqI2Oa5Irznk0ZB5IXHwocMeMZK8vf4+CA==",
+      "entry": "vendor/lodash.concat/index.js",
+      "entry_bytes": 9729,
+      "entry_sha256": "8362a9a0cb32801a223a71bbb80b998c7cefc795342025271f3fb79de8d56a50",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1], 2, [3]).join(','));\n",
+      "expected_node_output": [
+        "1,2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs Batch NB non-index property semantics (args[-1] write in its reverse-copy loop)."
+    },
+    {
+      "name": "lodash.findindex",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-9er6Ccz6sEST3bHFtUrCFWk14nE8cdL/RoW1RRDV1BxqN3qsmsT56L14jhfctAqhVPVcdJw4MRxEaVoAK+JVvw==",
+      "entry": "vendor/lodash.findindex/index.js",
+      "entry_bytes": 63884,
+      "entry_sha256": "a071f9c7e5fe79e9f16c6f63446e101196c78d5b0a60eec91b6b6e848280a675",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([{a: 1}, {a: 2}], (o) => o.a === 2));\n",
+      "expected_node_output": [
+        "1"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
     }
   ]
 }

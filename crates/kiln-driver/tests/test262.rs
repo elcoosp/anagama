@@ -1206,6 +1206,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-array-prim",
         "console.log(1 + 2 + [3]);\nconsole.log([1, 2] + [3]);\nconsole.log([] + []);\nconsole.log([3] * 2);\nconsole.log([10] - 1);\nconsole.log([10] < [2]);\nconsole.log([3] == 3);\nconsole.log([1, 2] == \"1,2\");\nconsole.log([null] + \"x\");\nconsole.log(1 + {});\nconsole.log(typeof (1 + {}));\n",
     ),
+    (
+        "d0-neg-index",
+        "const a = [10, 20, 30];\na[-1] = 99;\nconsole.log(a[0] + \",\" + a[1] + \",\" + a.length);\nconsole.log(a[-1]);\nconsole.log(a[-2]);\na[1.5] = 7;\nconsole.log(a[1.5] + \",\" + a.length);\nconst b = [1, 2];\nb[true] = 5;\nconsole.log(b[1] + \",\" + b.length + \",\" + b[true]);\nconsole.log([1, 2, 3][-1]);\n",
+    ),
 ];
 
 #[test]
