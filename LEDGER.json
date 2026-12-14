@@ -3531,6 +3531,12 @@
       "value": "Close-out at Batch HC: 582 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 36 pristine corpus libs (35 pinned-run, lodash.pickby pinned Err), cold-target check green (8.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch HC row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "async_await_in_loops",
+      "value": "Await inside while/for loop bodies in async functions desugars to recursive loop-arrow Promise chains (conditions/init evaluated outside, update runs before recursion); await in conditions/init, return/break/continue in awaited loops remain explicit Errs; top-level var names of async fn are predeclared in the function frame so segment arrows share live cells",
+      "unit": "bool",
+      "source": "CLI aw1/aw2/aw4/aw5 probes vs Node byte-identical; D0_CASE d0-async-loops (kiln-driver test262)"
     }
   ],
   "perf": {

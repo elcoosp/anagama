@@ -1158,6 +1158,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-instanceof",
         "function F() {}\nconst o = new F();\nconsole.log(o instanceof F);\nconsole.log(o instanceof Object);\nconsole.log({} instanceof F);\nconsole.log(5 instanceof F);\n",
     ),
+    (
+        "d0-async-loops",
+        "async function main2() { let i = 0; while (i < 3) { await Promise.resolve(i); i = i + 1; } console.log(i); for (let j = 0; j < 2; j++) { await Promise.resolve(j); console.log(j); } console.log(\"done\"); }\nmain2();\nconsole.log(\"sync\");\n",
+    ),
 ];
 
 #[test]

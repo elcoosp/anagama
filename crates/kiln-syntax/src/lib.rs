@@ -938,7 +938,28 @@ fn stmt_contains_return(s: &Stmt) -> bool {
     }
 }
 
-/// Build the segment chain (Batch HA sync-start fix): segment 0
+/// Does this statement list contain a break/continue targeting
+/// the enclosing loop (not nested loops/fns)? (Batch HD)
+fn stmts_contain_break_continue(ss: &[Stmt]) -> bool {
+    fn one(s: &Stmt) -> bool {
+        match &s.kind {
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::LabeledBreak(_)
+            | StmtKind::LabeledContinue(_) => true,
+            StmtKind::If { then, els, .. } => then.iter().any(one) || els.iter().any(one),
+            StmtKind::Block(inner) => inner.iter().any(one),
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => body.iter().any(one) || catch_body.iter().any(one),
+            StmtKind::Labeled { body, .. } => one(body),
+            _ => false,
+        }
+    }
+    ss.iter().any(one)
+}
+
+/// Build Promise.resolve().then(...) chain from segments.
 /// runs synchronously inside a Promise executor (try/catch ->
 /// resolve/reject), later segments chain via .then.
 fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<String>) -> Expr {
@@ -999,7 +1020,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
 
 /// Chain expression executing a statement list (Batch HA).
 fn chain_from_stmts(ctx: &mut Ctx, name: &str, stmts: Vec<Stmt>) -> Option<Expr> {
-    let (segments, temps) = build_segments(ctx, name, stmts)?;
+    let (segments, temps) = build_segments(ctx, name, stmts, None)?;
     Some(chain_from_segments(ctx, segments, temps))
 }
 
@@ -1010,10 +1031,182 @@ fn build_segments(
     ctx: &mut Ctx,
     name: &str,
     body: Vec<Stmt>,
+    top_decls: Option<&Vec<String>>,
 ) -> Option<(Vec<Vec<Stmt>>, Vec<String>)> {
     let mut segments: Vec<Vec<Stmt>> = vec![Vec::new()];
     let mut temps: Vec<String> = Vec::new();
     for stmt in body {
+        // While/For with awaited body: recursive loop arrow
+        // (Batch HD). Conditions/returns/breaks stay Errs.
+        match &stmt.kind {
+            StmtKind::While { cond, body: wbody } if stmt_contains_await(&stmt) => {
+                if expr_contains_await(cond) {
+                    ctx.err(format!(
+                        "await in while condition unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                if wbody.iter().any(stmt_contains_return) {
+                    ctx.err(format!(
+                        "return in awaited loop unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                if stmts_contain_break_continue(wbody) {
+                    ctx.err(format!(
+                        "break/continue in awaited loop unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                let loop_name = format!("__loop_{}", ctx.id());
+                let body_chain = chain_from_stmts(ctx, name, wbody.clone())?;
+                let recurse = Expr::FnExpr {
+                    params: Vec::new(),
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Call(
+                            Box::new(Expr::Ident(loop_name.clone())),
+                            vec![],
+                        ))),
+                    }],
+                    rest: None,
+                    defaults: Vec::new(),
+                    arrow: true,
+                };
+                let arrow = Expr::FnExpr {
+                    params: Vec::new(),
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Ternary(
+                            Box::new(cond.clone()),
+                            Box::new(Expr::Call(
+                                Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
+                                vec![recurse],
+                            )),
+                            Box::new(Expr::Call(
+                                Box::new(Expr::Member(
+                                    Box::new(Expr::Ident("Promise".to_string())),
+                                    "resolve".to_string(),
+                                )),
+                                vec![],
+                            )),
+                        ))),
+                    }],
+                    rest: None,
+                    defaults: Vec::new(),
+                    arrow: true,
+                };
+                segments.last_mut().unwrap().push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        name: loop_name.clone(),
+                        ty: None,
+                        init: arrow,
+                        is_var: false,
+                    },
+                });
+                segments.last_mut().unwrap().push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Call(
+                        Box::new(Expr::Ident(loop_name)),
+                        vec![],
+                    ))),
+                });
+                temps.push(format!("__await_{}", ctx.id()));
+                segments.push(Vec::new());
+                continue;
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body: fbody,
+            } if stmt_contains_await(&stmt) => {
+                if expr_contains_await(cond) {
+                    ctx.err(format!(
+                        "await in for condition unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                if stmt_contains_await(init) {
+                    ctx.err(format!("await in for init unsupported in subset in {name}"));
+                    return None;
+                }
+                if fbody.iter().any(stmt_contains_return) {
+                    ctx.err(format!(
+                        "return in awaited loop unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                if stmts_contain_break_continue(fbody) {
+                    ctx.err(format!(
+                        "break/continue in awaited loop unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                let loop_name = format!("__loop_{}", ctx.id());
+                let body_chain = chain_from_stmts(ctx, name, fbody.clone())?;
+                let mut after_body: Vec<Stmt> = vec![(**update).clone()];
+                after_body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Call(
+                        Box::new(Expr::Ident(loop_name.clone())),
+                        vec![],
+                    ))),
+                });
+                let recurse = Expr::FnExpr {
+                    params: Vec::new(),
+                    body: after_body,
+                    rest: None,
+                    defaults: Vec::new(),
+                    arrow: true,
+                };
+                let arrow = Expr::FnExpr {
+                    params: Vec::new(),
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Ternary(
+                            Box::new(cond.clone()),
+                            Box::new(Expr::Call(
+                                Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
+                                vec![recurse],
+                            )),
+                            Box::new(Expr::Call(
+                                Box::new(Expr::Member(
+                                    Box::new(Expr::Ident("Promise".to_string())),
+                                    "resolve".to_string(),
+                                )),
+                                vec![],
+                            )),
+                        ))),
+                    }],
+                    rest: None,
+                    defaults: Vec::new(),
+                    arrow: true,
+                };
+                segments.last_mut().unwrap().push((**init).clone());
+                segments.last_mut().unwrap().push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        name: loop_name.clone(),
+                        ty: None,
+                        init: arrow,
+                        is_var: false,
+                    },
+                });
+                segments.last_mut().unwrap().push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Call(
+                        Box::new(Expr::Ident(loop_name)),
+                        vec![],
+                    ))),
+                });
+                temps.push(format!("__await_{}", ctx.id()));
+                segments.push(Vec::new());
+                continue;
+            }
+            _ => {}
+        }
         // If/Block with nested awaits: whole statement becomes
         // the segment's awaited expression (Batch HA).
         let nested_chain = match &stmt.kind {
@@ -1076,15 +1269,28 @@ fn build_segments(
                 ty,
                 init,
                 is_var,
-            } => Stmt {
-                id: stmt.id,
-                kind: StmtKind::VarDecl {
-                    name: n.clone(),
-                    ty: ty.clone(),
-                    init: replace_awaits_expr(init, &temp, &mut found),
-                    is_var: *is_var,
-                },
-            },
+            } => {
+                let new_init = replace_awaits_expr(init, &temp, &mut found);
+                if top_decls.map(|d| d.contains(n)).unwrap_or(false) {
+                    Stmt {
+                        id: stmt.id,
+                        kind: StmtKind::Assign {
+                            target: Expr::Ident(n.clone()),
+                            value: new_init,
+                        },
+                    }
+                } else {
+                    Stmt {
+                        id: stmt.id,
+                        kind: StmtKind::VarDecl {
+                            name: n.clone(),
+                            ty: ty.clone(),
+                            init: new_init,
+                            is_var: *is_var,
+                        },
+                    }
+                }
+            }
             StmtKind::Assign { target, value } => Stmt {
                 id: stmt.id,
                 kind: StmtKind::Assign {
@@ -1135,12 +1341,35 @@ fn build_segments(
 /// awaits supported; loops/try/conditions/returns-in-branches
 /// remain explicit Errs.
 fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>> {
-    let (segments, temps) = build_segments(ctx, name, body)?;
+    // Batch HA fix: top-level VarDecl names are predeclared in
+    // the function frame (shared cells across segments); segment
+    // VarDecls for those names become assignments.
+    let top_decls: Vec<String> = body
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::VarDecl { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let (segments, temps) = build_segments(ctx, name, body, Some(&top_decls))?;
     let acc = chain_from_segments(ctx, segments, temps);
-    Some(vec![Stmt {
+    let mut out: Vec<Stmt> = top_decls
+        .iter()
+        .map(|n| Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                name: n.clone(),
+                ty: None,
+                init: Expr::Ident("undefined".to_string()),
+                is_var: false,
+            },
+        })
+        .collect();
+    out.push(Stmt {
         id: ctx.id(),
         kind: StmtKind::Return(Some(acc)),
-    }])
+    });
+    Some(out)
 }
 
 fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
