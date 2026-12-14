@@ -7,7 +7,7 @@ Question: can we execute sealed-subset code under wasmtime today?
 
 - **Compile-check matrix (done):** 15/17 workspace crates pass
   `cargo check --target wasm32-wasip1` on rustc 1.100.1. Excluded by
-  design: kiln-cg-clif (JIT/mmap, native-only) and kiln-driver (depends
+  design: anagama-cg-clif (JIT/mmap, native-only) and anagama-driver (depends
   on it). Everything else — parser, oracle adapters, seal, TIR, LIR,
   interpreters, D0, store, npm, repr, std, host, gc, rt, link, opt —
   typechecks for wasm32-wasip1.
@@ -18,7 +18,7 @@ Question: can we execute sealed-subset code under wasmtime today?
     to Cranelift IR* — the wrong direction, and version-lagged.
   - There is no maintained CLIF→wasm encoder in the Cranelift project
     line we pin.
-- **Viable path:** a dedicated `kiln-cg-wasm` emitter over LIR using the
+- **Viable path:** a dedicated `anagama-cg-wasm` emitter over LIR using the
   `wasm-encoder` crate (0.264, verified present), structured-control-flow
   reconstruction from block params being the main work. wasmtime 51 is
   available as the execution harness (dev-dependency, feature-gated).
@@ -26,7 +26,7 @@ Question: can we execute sealed-subset code under wasmtime today?
 ## Decision
 
 NO-GO for wasm *execution* this row; compile-check coverage above is the
-delivered state. Revisit when kiln-cg-wasm is scheduled (after T0-rt
+delivered state. Revisit when anagama-cg-wasm is scheduled (after T0-rt
 migration and gc integration): emitter for the straight-line+diamond
 subset first (fib), wasmtime harness behind a `wasm-e2e` feature so the
 blocking gate never pays the wasmtime build.

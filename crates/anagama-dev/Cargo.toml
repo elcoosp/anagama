@@ -1,0 +1,12 @@
+[package]
+name = "anagama-dev"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anagama-cg = { path = "../anagama-cg" }
+anagama-cg-clif = { path = "../anagama-cg-clif" }
+anagama-lir = { path = "../anagama-lir" }
+
+[dev-dependencies]
+anagama-driver = { path = "../anagama-driver" }

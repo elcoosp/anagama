@@ -1,0 +1,12 @@
+[package]
+name = "anagama-link"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+object = "=0.40.0"
+
+[dev-dependencies]
+anagama-cg-clif = { path = "../anagama-cg-clif" }
+anagama-driver = { path = "../anagama-driver" }

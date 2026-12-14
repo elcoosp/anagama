@@ -1,0 +1,19 @@
+[package]
+name = "anagama-lower-dyn"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+regex = "=1.13.2"
+anagama-lir = { path = "../anagama-lir" }
+anagama-host = { path = "../anagama-host" }
+anagama-std = { path = "../anagama-std" }
+serde = { version = "=1.0.230", features = ["derive"] }
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-interp = { path = "../anagama-interp" }
+anagama-rt = { path = "../anagama-rt" }
+
+[dev-dependencies]
+anagama-cg = { path = "../anagama-cg" }
+anagama-cg-clif = { path = "../anagama-cg-clif" }
+anagama-cg-patch = { path = "../anagama-cg-patch" }

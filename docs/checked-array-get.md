@@ -22,7 +22,7 @@ indexing outright (Batch Q), while `ArrayLen` (header read) is sound.
 Evaluated in Batch R. `GUARD` is a *fatal type guard*, not a value
 producer:
 
-- Cranelift: `kiln_guard_check` calls `std::process::exit(3)` on failure
+- Cranelift: `anagama_guard_check` calls `std::process::exit(3)` on failure
   for Ptr kinds (1/3); identity otherwise — cannot yield `undefined`.
 - RefVm: returns `Err` on kind mismatch.
 - Stencil (aarch64): no GUARD arm at all (unsupported-op error).

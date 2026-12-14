@@ -1,0 +1,12 @@
+[package]
+name = "anagama-npm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-seal = { path = "../anagama-seal" }
+anagama-types = { path = "../anagama-types" }
+anagama-lower = { path = "../anagama-lower" }

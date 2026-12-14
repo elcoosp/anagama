@@ -13,8 +13,8 @@ sketch below remains the sanctioned path when prioritized.
 
 ## Where the F64 assumption lives (Batch EN audit)
 
-`kiln-repr::abi_of(Ty::Any | Ty::Union(_)) = Abi::Boxed`, and
-`kiln-lir::map_ty` maps `Boxed -> LTy::F64`. So every union value
+`anagama-repr::abi_of(Ty::Any | Ty::Union(_)) = Abi::Boxed`, and
+`anagama-lir::map_ty` maps `Boxed -> LTy::F64`. So every union value
 occupies an F64 LIR slot, while its members may be Ptr (Obj/Arr/
 Str/Null) or I64 (Bool). Joins that mix a Ptr branch with a
 Union-typed slot are verifier-invalid (Clif) or silently
@@ -42,7 +42,7 @@ two-word struct. Changes needed:
    member access (existing FieldGet/ArrayGet paths already know
    the expected member via type-directed lowering).
 2. LIR: tag+payload as two SSA values threaded through idmap —
-   the conversion layer (`kiln-lir` TIR->LIR) must widen its
+   the conversion layer (`anagama-lir` TIR->LIR) must widen its
    idmap to pairs for Union-typed ids; every consumer of a union
    id must project payload (and tag when discriminating).
 3. Backends: no changes (values stay f64/i64/ptr triples in

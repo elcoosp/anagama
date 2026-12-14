@@ -1,0 +1,8 @@
+[package]
+name = "anagama-cg"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anagama-lir = { path = "../anagama-lir" }
+serde = { version = "=1.0.230", features = ["derive"] }

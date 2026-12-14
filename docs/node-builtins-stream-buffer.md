@@ -26,7 +26,7 @@ code, HTTP stacks):
 
 Representation options:
 1. **Arr-backed (recommended Phase A)**: a Buffer is our existing
-   `Value::Arr` of byte numbers tagged with a `__kiln_buffer` prop
+   `Value::Arr` of byte numbers tagged with a `__anagama_buffer` prop
    (same boxing trick as regex values, Batch FT). Index reads,
    `.length`, iteration, and `Array.isArray(buf) === false`
    divergence (Node: false; ours would read true unless Tagged

@@ -1,0 +1,32 @@
+[package]
+name = "anagama-cg-patch"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+wasm-e2e = ["dep:wasmtime"]
+
+[dependencies]
+# Stencil JSON/GUARD hosts (anagama_json_*_shape, registry) live in the clif
+# host runtime; stencil compile populates the shared JSON registry.
+anagama-cg-clif = { path = "../anagama-cg-clif" }
+anagama-host = { path = "../anagama-host" }
+anagama-std = { path = "../anagama-std" }
+anagama-cg = { path = "../anagama-cg" }
+anagama-lir = { path = "../anagama-lir" }
+wasm-encoder = "=0.264.0"
+wasmtime = { version = "=51.0.1", optional = true }
+
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+# stencil backend is aarch64-only in this prototype; other hosts return an Err path
+
+[dev-dependencies]
+anagama-lower-dyn = { path = "../anagama-lower-dyn" }
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-types = { path = "../anagama-types" }
+anagama-lower = { path = "../anagama-lower" }
+divan = "=0.1.21"
+
+[[bench]]
+name = "compile_time"
+harness = false

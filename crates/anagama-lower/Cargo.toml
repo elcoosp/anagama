@@ -1,0 +1,12 @@
+[package]
+name = "anagama-lower"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anagama-host = { path = "../anagama-host" }
+anagama-std = { path = "../anagama-std" }
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-tir = { path = "../anagama-tir" }
+anagama-seal = { path = "../anagama-seal" }
+anagama-types = { path = "../anagama-types" }

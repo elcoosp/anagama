@@ -44,6 +44,305 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "anagama-cg"
+version = "0.1.0"
+dependencies = [
+ "anagama-lir",
+ "serde",
+]
+
+[[package]]
+name = "anagama-cg-clif"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg",
+ "anagama-host",
+ "anagama-interp",
+ "anagama-lir",
+ "anagama-lower",
+ "anagama-std",
+ "anagama-syntax",
+ "anagama-types",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-object",
+ "divan",
+ "memchr",
+ "target-lexicon",
+]
+
+[[package]]
+name = "anagama-cg-patch"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg",
+ "anagama-cg-clif",
+ "anagama-host",
+ "anagama-lir",
+ "anagama-lower",
+ "anagama-lower-dyn",
+ "anagama-std",
+ "anagama-syntax",
+ "anagama-types",
+ "divan",
+ "wasm-encoder 0.264.0",
+ "wasmtime",
+]
+
+[[package]]
+name = "anagama-claims"
+version = "0.1.0"
+dependencies = [
+ "anagama-seal",
+ "anagama-syntax",
+ "anagama-tir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "anagama-db"
+version = "0.1.0"
+dependencies = [
+ "anagama-lir",
+ "anagama-lower",
+ "anagama-seal",
+ "anagama-syntax",
+ "anagama-tir",
+ "anagama-types",
+ "salsa",
+ "serde",
+]
+
+[[package]]
+name = "anagama-dev"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg",
+ "anagama-cg-clif",
+ "anagama-driver",
+ "anagama-lir",
+]
+
+[[package]]
+name = "anagama-driver"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg",
+ "anagama-cg-clif",
+ "anagama-cg-patch",
+ "anagama-claims",
+ "anagama-host",
+ "anagama-interp",
+ "anagama-lir",
+ "anagama-lower",
+ "anagama-lower-dyn",
+ "anagama-opt",
+ "anagama-seal",
+ "anagama-store",
+ "anagama-syntax",
+ "anagama-tir",
+ "anagama-types",
+ "divan",
+ "serde",
+ "serde_json",
+ "wasmtime",
+]
+
+[[package]]
+name = "anagama-dyn"
+version = "0.1.0"
+dependencies = [
+ "rquickjs",
+]
+
+[[package]]
+name = "anagama-gc"
+version = "0.1.0"
+dependencies = [
+ "divan",
+]
+
+[[package]]
+name = "anagama-host"
+version = "0.1.0"
+
+[[package]]
+name = "anagama-interp"
+version = "0.1.0"
+dependencies = [
+ "anagama-host",
+ "anagama-lower",
+ "anagama-repr",
+ "anagama-rt",
+ "anagama-std",
+ "anagama-syntax",
+ "anagama-tir",
+ "anagama-types",
+]
+
+[[package]]
+name = "anagama-link"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg-clif",
+ "anagama-driver",
+ "object",
+ "serde",
+]
+
+[[package]]
+name = "anagama-lir"
+version = "0.1.0"
+dependencies = [
+ "anagama-host",
+ "anagama-interp",
+ "anagama-lower",
+ "anagama-repr",
+ "anagama-std",
+ "anagama-syntax",
+ "anagama-tir",
+ "anagama-types",
+ "foldhash",
+ "hashbrown 0.17.2",
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "anagama-lower"
+version = "0.1.0"
+dependencies = [
+ "anagama-host",
+ "anagama-seal",
+ "anagama-std",
+ "anagama-syntax",
+ "anagama-tir",
+ "anagama-types",
+]
+
+[[package]]
+name = "anagama-lower-dyn"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg",
+ "anagama-cg-clif",
+ "anagama-cg-patch",
+ "anagama-host",
+ "anagama-interp",
+ "anagama-lir",
+ "anagama-rt",
+ "anagama-std",
+ "anagama-syntax",
+ "regex",
+ "serde",
+]
+
+[[package]]
+name = "anagama-npm"
+version = "0.1.0"
+dependencies = [
+ "anagama-lower",
+ "anagama-seal",
+ "anagama-syntax",
+ "anagama-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "anagama-opt"
+version = "0.1.0"
+dependencies = [
+ "anagama-cg",
+ "anagama-cg-clif",
+ "anagama-driver",
+ "anagama-lir",
+ "anagama-lower",
+ "anagama-syntax",
+ "anagama-types",
+ "cranelift-egraph",
+ "cranelift-entity 0.91.1",
+ "divan",
+]
+
+[[package]]
+name = "anagama-repr"
+version = "0.1.0"
+dependencies = [
+ "anagama-lower",
+ "anagama-syntax",
+ "anagama-tir",
+ "anagama-types",
+]
+
+[[package]]
+name = "anagama-rt"
+version = "0.1.0"
+dependencies = [
+ "anagama-gc",
+ "anagama-interp",
+ "anagama-lower",
+ "anagama-repr",
+ "anagama-syntax",
+ "anagama-types",
+]
+
+[[package]]
+name = "anagama-seal"
+version = "0.1.0"
+dependencies = [
+ "anagama-syntax",
+ "serde",
+]
+
+[[package]]
+name = "anagama-std"
+version = "0.1.0"
+
+[[package]]
+name = "anagama-store"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "anagama-syntax"
+version = "0.1.0"
+dependencies = [
+ "foldhash",
+ "hashbrown 0.17.2",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "serde",
+]
+
+[[package]]
+name = "anagama-tir"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "anagama-types"
+version = "0.1.0"
+dependencies = [
+ "anagama-syntax",
+ "postcard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "anstyle"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1136,305 +1435,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "kiln-cg"
-version = "0.1.0"
-dependencies = [
- "kiln-lir",
- "serde",
-]
-
-[[package]]
-name = "kiln-cg-clif"
-version = "0.1.0"
-dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-object",
- "divan",
- "kiln-cg",
- "kiln-host",
- "kiln-interp",
- "kiln-lir",
- "kiln-lower",
- "kiln-std",
- "kiln-syntax",
- "kiln-types",
- "memchr",
- "target-lexicon",
-]
-
-[[package]]
-name = "kiln-cg-patch"
-version = "0.1.0"
-dependencies = [
- "divan",
- "kiln-cg",
- "kiln-cg-clif",
- "kiln-host",
- "kiln-lir",
- "kiln-lower",
- "kiln-lower-dyn",
- "kiln-std",
- "kiln-syntax",
- "kiln-types",
- "wasm-encoder 0.264.0",
- "wasmtime",
-]
-
-[[package]]
-name = "kiln-claims"
-version = "0.1.0"
-dependencies = [
- "kiln-seal",
- "kiln-syntax",
- "kiln-tir",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kiln-db"
-version = "0.1.0"
-dependencies = [
- "kiln-lir",
- "kiln-lower",
- "kiln-seal",
- "kiln-syntax",
- "kiln-tir",
- "kiln-types",
- "salsa",
- "serde",
-]
-
-[[package]]
-name = "kiln-dev"
-version = "0.1.0"
-dependencies = [
- "kiln-cg",
- "kiln-cg-clif",
- "kiln-driver",
- "kiln-lir",
-]
-
-[[package]]
-name = "kiln-driver"
-version = "0.1.0"
-dependencies = [
- "divan",
- "kiln-cg",
- "kiln-cg-clif",
- "kiln-cg-patch",
- "kiln-claims",
- "kiln-host",
- "kiln-interp",
- "kiln-lir",
- "kiln-lower",
- "kiln-lower-dyn",
- "kiln-opt",
- "kiln-seal",
- "kiln-store",
- "kiln-syntax",
- "kiln-tir",
- "kiln-types",
- "serde",
- "serde_json",
- "wasmtime",
-]
-
-[[package]]
-name = "kiln-dyn"
-version = "0.1.0"
-dependencies = [
- "rquickjs",
-]
-
-[[package]]
-name = "kiln-gc"
-version = "0.1.0"
-dependencies = [
- "divan",
-]
-
-[[package]]
-name = "kiln-host"
-version = "0.1.0"
-
-[[package]]
-name = "kiln-interp"
-version = "0.1.0"
-dependencies = [
- "kiln-host",
- "kiln-lower",
- "kiln-repr",
- "kiln-rt",
- "kiln-std",
- "kiln-syntax",
- "kiln-tir",
- "kiln-types",
-]
-
-[[package]]
-name = "kiln-link"
-version = "0.1.0"
-dependencies = [
- "kiln-cg-clif",
- "kiln-driver",
- "object",
- "serde",
-]
-
-[[package]]
-name = "kiln-lir"
-version = "0.1.0"
-dependencies = [
- "foldhash",
- "hashbrown 0.17.2",
- "kiln-host",
- "kiln-interp",
- "kiln-lower",
- "kiln-repr",
- "kiln-std",
- "kiln-syntax",
- "kiln-tir",
- "kiln-types",
- "memchr",
- "serde",
-]
-
-[[package]]
-name = "kiln-lower"
-version = "0.1.0"
-dependencies = [
- "kiln-host",
- "kiln-seal",
- "kiln-std",
- "kiln-syntax",
- "kiln-tir",
- "kiln-types",
-]
-
-[[package]]
-name = "kiln-lower-dyn"
-version = "0.1.0"
-dependencies = [
- "kiln-cg",
- "kiln-cg-clif",
- "kiln-cg-patch",
- "kiln-host",
- "kiln-interp",
- "kiln-lir",
- "kiln-rt",
- "kiln-std",
- "kiln-syntax",
- "regex",
- "serde",
-]
-
-[[package]]
-name = "kiln-npm"
-version = "0.1.0"
-dependencies = [
- "kiln-lower",
- "kiln-seal",
- "kiln-syntax",
- "kiln-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kiln-opt"
-version = "0.1.0"
-dependencies = [
- "cranelift-egraph",
- "cranelift-entity 0.91.1",
- "divan",
- "kiln-cg",
- "kiln-cg-clif",
- "kiln-driver",
- "kiln-lir",
- "kiln-lower",
- "kiln-syntax",
- "kiln-types",
-]
-
-[[package]]
-name = "kiln-repr"
-version = "0.1.0"
-dependencies = [
- "kiln-lower",
- "kiln-syntax",
- "kiln-tir",
- "kiln-types",
-]
-
-[[package]]
-name = "kiln-rt"
-version = "0.1.0"
-dependencies = [
- "kiln-gc",
- "kiln-interp",
- "kiln-lower",
- "kiln-repr",
- "kiln-syntax",
- "kiln-types",
-]
-
-[[package]]
-name = "kiln-seal"
-version = "0.1.0"
-dependencies = [
- "kiln-syntax",
- "serde",
-]
-
-[[package]]
-name = "kiln-std"
-version = "0.1.0"
-
-[[package]]
-name = "kiln-store"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.11.3",
-]
-
-[[package]]
-name = "kiln-syntax"
-version = "0.1.0"
-dependencies = [
- "foldhash",
- "hashbrown 0.17.2",
- "oxc_allocator",
- "oxc_ast",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "serde",
-]
-
-[[package]]
-name = "kiln-tir"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "kiln-types"
-version = "0.1.0"
-dependencies = [
- "kiln-syntax",
- "postcard",
- "serde",
- "serde_json",
 ]
 
 [[package]]

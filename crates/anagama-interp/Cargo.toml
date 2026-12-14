@@ -1,0 +1,16 @@
+[package]
+name = "anagama-interp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anagama-rt = { path = "../anagama-rt" }
+anagama-repr = { path = "../anagama-repr" }
+anagama-host = { path = "../anagama-host" }
+anagama-std = { path = "../anagama-std" }
+anagama-tir = { path = "../anagama-tir" }
+
+[dev-dependencies]
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-types = { path = "../anagama-types" }
+anagama-lower = { path = "../anagama-lower" }

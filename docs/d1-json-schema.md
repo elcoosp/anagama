@@ -12,9 +12,9 @@ decode fields with kinds. D0 keeps its dynamic behavior.
 
 ## Sketch
 
-1. Converter (`kiln-syntax`): keep the cast target. Today
+1. Converter (`anagama-syntax`): keep the cast target. Today
    `Expr::TypeCast(inner, _) => self.expr(inner)` in
-   kiln-lower-dyn drops it. The D1-relevant path would be a new
+   anagama-lower-dyn drops it. The D1-relevant path would be a new
    bytecode variant `JsonParseShape { shape: u32 }` emitted only
    when the cast target is an object type literal with all-known
    field types.
@@ -32,7 +32,7 @@ decode fields with kinds. D0 keeps its dynamic behavior.
 
 ## Cost/risk
 
-- kiln-syntax cast preservation + a ByteInst variant (touches all
+- anagama-syntax cast preservation + a ByteInst variant (touches all
   walkers, jsemit, D0 exec ignore arm).
 - Shape interning for type annotations (new in the D0 lowering
   path; sealed already does it in its own ShapeBuilder).

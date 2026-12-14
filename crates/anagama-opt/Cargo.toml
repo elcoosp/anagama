@@ -1,0 +1,23 @@
+[package]
+name = "anagama-opt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anagama-lir = { path = "../anagama-lir" }
+cranelift-egraph = "=0.91.1"
+cranelift-entity = "=0.91.1"
+
+[dev-dependencies]
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-types = { path = "../anagama-types" }
+anagama-lower = { path = "../anagama-lower" }
+
+anagama-cg = { path = "../anagama-cg" }
+anagama-cg-clif = { path = "../anagama-cg-clif" }
+anagama-driver = { path = "../anagama-driver" }
+divan = "=0.1.21"
+
+[[bench]]
+name = "opt"
+harness = false

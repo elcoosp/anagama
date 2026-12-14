@@ -1,0 +1,39 @@
+[package]
+name = "anagama-driver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anagama-host = { path = "../anagama-host" }
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-types = { path = "../anagama-types" }
+anagama-seal = { path = "../anagama-seal" }
+anagama-tir = { path = "../anagama-tir" }
+anagama-lower = { path = "../anagama-lower" }
+anagama-interp = { path = "../anagama-interp" }
+anagama-lir = { path = "../anagama-lir" }
+anagama-cg = { path = "../anagama-cg" }
+anagama-cg-clif = { path = "../anagama-cg-clif" }
+anagama-cg-patch = { path = "../anagama-cg-patch" }
+anagama-claims = { path = "../anagama-claims" }
+anagama-opt = { path = "../anagama-opt" }
+anagama-lower-dyn = { path = "../anagama-lower-dyn" }
+anagama-store = { path = "../anagama-store" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
+# Test-only (wasm-e2e feature): execute --wasm artifacts under wasmtime.
+wasmtime = { version = "=51.0.1", optional = true }
+
+[[bin]]
+name = "anagama"
+path = "src/main.rs"
+
+[features]
+wasm-e2e = ["dep:wasmtime"]
+
+[dev-dependencies]
+divan = "=0.1.21"
+
+[[bench]]
+name = "pipeline"
+harness = false

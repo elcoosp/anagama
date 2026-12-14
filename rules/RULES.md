@@ -1,4 +1,4 @@
-# RULES — TS-Native Engine (Kiln)
+# RULES — TS-Native Engine (Anagama)
 
 Binding process law (ADR-46). Budgets are trades, not limits: exceeding one
 means naming what matters less and removing it in the same change.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kiln-syntax", "crates/kiln-types", "crates/kiln-seal", "crates/kiln-tir", "crates/kiln-lower", "crates/kiln-interp", "crates/kiln-lir", "crates/kiln-cg", "crates/kiln-cg-clif", "crates/kiln-db", "crates/kiln-claims", "crates/kiln-driver", "crates/kiln-opt", "crates/kiln-cg-patch", "crates/kiln-link", "crates/kiln-lower-dyn", "crates/kiln-npm", "crates/kiln-repr", "crates/kiln-store", "crates/kiln-std", "crates/kiln-host", "crates/kiln-gc", "crates/kiln-dev", "crates/kiln-rt", "crates/kiln-dyn"]
+members = ["crates/anagama-syntax", "crates/anagama-types", "crates/anagama-seal", "crates/anagama-tir", "crates/anagama-lower", "crates/anagama-interp", "crates/anagama-lir", "crates/anagama-cg", "crates/anagama-cg-clif", "crates/anagama-db", "crates/anagama-claims", "crates/anagama-driver", "crates/anagama-opt", "crates/anagama-cg-patch", "crates/anagama-link", "crates/anagama-lower-dyn", "crates/anagama-npm", "crates/anagama-repr", "crates/anagama-store", "crates/anagama-std", "crates/anagama-host", "crates/anagama-gc", "crates/anagama-dev", "crates/anagama-rt", "crates/anagama-dyn"]
 
 [profile.dev]
 opt-level = 1

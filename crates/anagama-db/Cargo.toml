@@ -1,0 +1,14 @@
+[package]
+name = "anagama-db"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+salsa = { version = "=0.28.7" }
+serde = { version = "=1.0.230", features = ["derive"] }
+anagama-syntax = { path = "../anagama-syntax" }
+anagama-types = { path = "../anagama-types" }
+anagama-tir = { path = "../anagama-tir" }
+anagama-lower = { path = "../anagama-lower" }
+anagama-lir = { path = "../anagama-lir" }
+anagama-seal = { path = "../anagama-seal" }

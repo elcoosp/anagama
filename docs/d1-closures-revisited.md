@@ -105,7 +105,7 @@ implementation: unsupported sub-shapes keep Erring by name.
   the current no-GC heap model (documented leak, same as Obj).
 - Sealed tier is unaffected (closures already Err there via
   `new expressions unsupported` / unknown-function paths);
-  T0 oracle runs closures via kiln-interp — D1 must match D0,
+  T0 oracle runs closures via anagama-interp — D1 must match D0,
   not T0, on these shapes (D0_CASES style pins).
 
 ## Decision

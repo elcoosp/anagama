@@ -1,6 +1,6 @@
 {
   "kind": "pristine-corpus-skeleton",
-  "note": "Upstream-intact libraries vendored verbatim under vendor/ (entry + LICENSE + package.json from the pinned registry tarball). Integrity is the registry sha512 below; entry_sha256 is over the vendored entry bytes (verify: shasum -a 256 vendor/<lib>/<entry>). Execution model: harness appends the probe suffix to the pristine entry bytes (lib bytes unmodified) and runs the concatenation under Node (sanity: probe is valid upstream behavior) and under kiln D0 via parse_source+lower_dyn. Outcomes are pinned per lib; a flip (e.g. module system lands) must update this file deliberately. Published losses are the expected_err_substrings.",
+  "note": "Upstream-intact libraries vendored verbatim under vendor/ (entry + LICENSE + package.json from the pinned registry tarball). Integrity is the registry sha512 below; entry_sha256 is over the vendored entry bytes (verify: shasum -a 256 vendor/<lib>/<entry>). Execution model: harness appends the probe suffix to the pristine entry bytes (lib bytes unmodified) and runs the concatenation under Node (sanity: probe is valid upstream behavior) and under anagama D0 via parse_source+lower_dyn. Outcomes are pinned per lib; a flip (e.g. module system lands) must update this file deliberately. Published losses are the expected_err_substrings.",
   "libs": [
     {
       "name": "is-number",
@@ -16,7 +16,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch FR (require/module.exports in D0). Remaining limits: loaded-module shapes reinterpreted in host table; static calls in loaded modules resolve by name in host module."
     },
@@ -33,7 +33,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch FR (require/module.exports in D0). Remaining limits: loaded-module shapes reinterpreted in host table; static calls in loaded modules resolve by name in host module."
     },
@@ -50,7 +50,7 @@
         "a b d e",
         "1"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch FT (multi-declarator/no-init vars, sequence exprs, for-init exprs, export default, loose equality, Array.isArray builtin). Remaining limits: loose-eq object coercion subset only."
     },
@@ -68,7 +68,7 @@
         "1m",
         "129600000"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch FV (switch fallthrough, regex exec, parseFloat/isFinite builtins)."
     },
@@ -88,7 +88,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Arrow-frame null ident fix (Batch FV)."
     },
@@ -108,7 +108,7 @@
         "8080",
         "#h"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch FY (url builtin shim: legacy parse subset + Url ctor). Other node builtins still unresolved."
     },
@@ -124,7 +124,7 @@
       "expected_node_output": [
         "/foo%20bar?a=1&b=%3Cx%3E"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Surrogate \\\\uD800-\\\\uDFFF regex escapes degrade to U+FFFD (Rust regex scalars only)."
     },
@@ -140,7 +140,7 @@
       "expected_node_output": [
         "&lt;a href=&quot;x&quot;&gt;&amp;"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "charCodeAt indexes Rust chars (scalar index; BMP-identical)."
     },
@@ -156,7 +156,7 @@
       "expected_node_output": [
         "MyCoolname_2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "String.split string-separator only (regex separator Errs)."
     },
@@ -173,7 +173,7 @@
         "generic",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "inherits_browser fallback unused (util shim present)."
     },
@@ -193,7 +193,7 @@
         "text/html",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "exports.* alias via LoadExports; Object.keys/sort/lastIndexOf/substr surface added."
     },
@@ -209,7 +209,7 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Function.prototype.apply thisArg not honored (documented); emitter callbacks get no `this` binding."
     },
@@ -226,7 +226,7 @@
         "Accept-Encoding",
         "Accept-Encoding, Accept-Language"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "vary(res, field) 2-arg form only (current upstream API)."
     },
@@ -245,7 +245,7 @@
         "image/png",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Deps vendored: media-typer (entry), mime-types + mime-db (JSON data via JSON require)."
     },
@@ -262,7 +262,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Probe uses etag match only."
     },
@@ -279,7 +279,7 @@
         "text/html",
         "application/json; charset=utf-8"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "RegExp lastIndex honored for global exec (Batch GH)."
     },
@@ -295,7 +295,7 @@
       "expected_node_output": [
         "function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Load-time only probe (process.cwd + path.relative at load); deprecate() call path uses process.emitWarning (unsupported, untested)."
     },
@@ -311,7 +311,7 @@
       "expected_node_output": [
         "\"5-qvTGHdzF6KLavt4PO0gs2a6pQ00\""
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch GJ (crypto createHash sha1 + fs.Stats shim + Number.toString radix)."
     },
@@ -329,7 +329,7 @@
         "true",
         "AA"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Destructuring via require('buffer') in probe (Buffer global also works)."
     },
@@ -347,7 +347,7 @@
         "104",
         "aGVsbG8="
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "typeof Uint8Array guard desugars to 'undefined' (no typed arrays); Array fallback path taken."
     },
@@ -363,7 +363,7 @@
       "expected_node_output": [
         "1.5"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Low-level read/write API with explicit mLen/nBytes (no readFloat wrappers in this version)."
     },
@@ -381,7 +381,7 @@
         "1.5KB",
         "1536"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Thousands-separator lookahead regex shimmed by exact-pattern replace (Batch GO); other lookaheads Err."
     },
@@ -401,7 +401,7 @@
         "50",
         "99"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Suffix ranges and multi-range via regex exec (lastIndex honored)."
     },
@@ -417,7 +417,7 @@
       "expected_node_output": [
         "function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flipped to run in Batch GR (stream/zlib shims loaded; destroy() call paths beyond load untested by probe)."
     },
@@ -433,7 +433,7 @@
       "expected_node_output": [
         "1,2,3,4"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "CJS dist entry used (ESM dist.es2015 also vendored upstream, not the entry)."
     },
@@ -450,7 +450,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Native Array.isArray path taken (fallback toString.call shim unused)."
     },
@@ -467,7 +467,7 @@
         "get",
         "35"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "http builtin shim provides METHODS only (no server surface)."
     },
@@ -485,7 +485,7 @@
         "text/html",
         "utf-8"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Multi-file package executed via absolute require of the vendored entry (lib/ submodules resolve relatively)."
     },
@@ -502,7 +502,7 @@
         "7",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "wrappy copies own enumerable props only (no .wrapped marker \u2014 matches upstream)."
     },
@@ -520,7 +520,7 @@
         "1",
         "1"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Depends on wrappy (vendored); package.json main resolution exercised."
     },
@@ -536,7 +536,7 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Native Object.assign path taken (sentinel); feature-detect probes (new String, getOwnPropertyNames) exercised at load."
     },
@@ -553,7 +553,7 @@
         "5",
         "undefined"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -574,7 +574,7 @@
         "true",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Transpiled inheritance via Object.create/setPrototypeOf/__proto__ reads; captureStackTrace absent (guarded upstream)."
     },
@@ -591,7 +591,7 @@
         "42",
         "x"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -609,7 +609,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Buffer.prototype.constructor field provided by Buffer shim proto."
     },
@@ -627,7 +627,7 @@
         "0",
         "10"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -643,7 +643,7 @@
       "expected_node_output": [
         "1,2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Needs Array.prototype.splice (Batch HF)."
     },
@@ -661,7 +661,7 @@
         "42",
         "1"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Dep-only lodash.before vendored alongside (harness symlink). Modular lodash standalone file."
     },
@@ -679,7 +679,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "package.json main points at ./src directory (resolver index fallback, Batch HF); uses Function.prototype.call.bind."
     },
@@ -695,7 +695,7 @@
       "expected_node_output": [
         "1,2,3"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes unsupported"
       ],
@@ -719,7 +719,7 @@
         "undefined",
         "buffer"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Date is a sentinel global for instanceof only; Date construction explicit Err. Needs void operator desugar (Batch HH)."
     },
@@ -737,7 +737,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Dep-only is-primitive vendored alongside. Needs for-in over primitives as zero iterations."
     },
@@ -754,7 +754,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -771,7 +771,7 @@
         "a\\.b\\*c",
         "hello\\x2dworld"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "ESM entry (export default); probe unwraps .default. Needs JS character-class translation (Batch HK)."
     },
@@ -788,7 +788,7 @@
         "true",
         "0"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Reflect subset (Batch HK): ownKeys/getOwnPropertyDescriptor/defineProperty data descriptors only; accessor descriptors materialize as value+undefined."
     },
@@ -805,7 +805,7 @@
         "42",
         "12"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line). Needs global-object detection (Batch HN)."
     },
@@ -823,7 +823,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -840,7 +840,7 @@
         "b,a",
         "0,1"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Multi-file package (implementation/isArguments vendored). Needs Array as a function value (Batch HQ).",
       "multi_file": true
@@ -859,7 +859,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -877,7 +877,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -895,7 +895,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -913,7 +913,7 @@
         "\u001b[1C",
         "\u001b[T\u001b[T\u001b[T"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "package.json main points at src/index.js. Needs object-literal methods, concise template arrows, String.repeat (Batch HT)."
     },
@@ -931,7 +931,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Needs Object.prototype.toString RegExp tag (Batch HW)."
     },
@@ -949,7 +949,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -968,7 +968,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Dep-only is-extglob vendored alongside."
     },
@@ -988,7 +988,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "CJS bundle entry (index.cjs.js is package main). Needs constructor/isPrototypeOf prototype semantics (Batch HZ)."
     },
@@ -1005,7 +1005,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1025,7 +1025,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs String-wrapper toString tag (Batch HZ)."
     },
@@ -1042,7 +1042,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -1059,7 +1059,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1079,7 +1079,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs new Boolean() wrapper (Batch IF)."
     },
@@ -1096,7 +1096,7 @@
         "fooBar",
         "fooBar"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1117,7 +1117,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -1137,7 +1137,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -1156,7 +1156,7 @@
         "true",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs new Number() wrapper (Batch IL)."
     },
@@ -1174,7 +1174,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -1193,7 +1193,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -1211,7 +1211,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1228,7 +1228,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Minimal Date subset (Batch JJ): ms-epoch holders with UTC getters; string date parsing is numeric-only and toString zone naming is UTC-fixed (recorded)."
     },
@@ -1246,7 +1246,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs arguments callee marker + propertyIsEnumerable + Arguments tag (Batch IR)."
     },
@@ -1265,7 +1265,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1284,7 +1284,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Vendored in Batch IR; manifested here."
     },
@@ -1303,9 +1303,9 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Modular lodash standalone file (Buffer tags [object Uint8Array] in kiln). Vendored in Batch IR; manifested here."
+      "losses": "Modular lodash standalone file (Buffer tags [object Uint8Array] in anagama). Vendored in Batch IR; manifested here."
     },
     {
       "name": "lodash.isplainobject",
@@ -1322,7 +1322,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs Symbol-free plain-object detection (Batch IY null-proto ToPrimitive throw is what makes its isHostObject probe pass)."
     },
@@ -1340,7 +1340,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Minimal Symbol subset (Batch IY): tagged unique values with typeof/toString identity; Symbol.for, well-known symbols, and symbol-keyed properties are not modeled."
     },
@@ -1359,7 +1359,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1376,7 +1376,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1397,7 +1397,7 @@
         "plain",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Single-file package; probe exercises flag values and positionals."
     },
@@ -1416,7 +1416,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1434,7 +1434,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Minimal ArrayBuffer subset (Batch JH): byteLength-tagged holders; DataView/typed-array views unsupported (explicit)."
     },
@@ -1453,7 +1453,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line). No standalone lodash.isinfinity package exists on npm (checked in this batch)."
     },
@@ -1472,7 +1472,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1491,7 +1491,7 @@
         "a\\.b\\*c",
         "hello"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs RegExp source copying + source/flags accessors (Batch KQ)."
     },
@@ -1508,7 +1508,7 @@
         "&lt;a&gt; &amp; &#39;x&#39;",
         "plain"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs RegExp source copying (Batch KQ)."
     },
@@ -1526,7 +1526,7 @@
         "1,2,3,4",
         "0,3,6,9"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line). Needs missing-arg params to read undefined (Batch KT)."
     },
@@ -1543,7 +1543,7 @@
         "6",
         "6"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1562,7 +1562,7 @@
         "Fred",
         "Fred"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1581,7 +1581,7 @@
         "Fred",
         ""
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1601,7 +1601,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1621,7 +1621,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1640,7 +1640,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1659,11 +1659,11 @@
         "false",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). WeakMap construction itself is also an explicit Err in kiln."
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). WeakMap construction itself is also an explicit Err in anagama."
     },
     {
       "name": "lodash.trim",
@@ -1678,7 +1678,7 @@
         "[abc]",
         "[ab]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1697,7 +1697,7 @@
         "[abc  ]",
         "[abc]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1716,7 +1716,7 @@
         "1-2|3-4|5",
         "0"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1732,7 +1732,7 @@
       "expected_node_output": [
         "1,2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -1750,7 +1750,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs module wrapper + global Buffer (Batch LL)."
     },
@@ -1768,7 +1768,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs WeakSet holders + tags (Batches LK/LC)."
     },
@@ -1785,7 +1785,7 @@
         "5",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs var-hoisted reads (Batch LN)."
     },
@@ -1802,7 +1802,7 @@
         "6",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1819,7 +1819,7 @@
         "1",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1836,7 +1836,7 @@
         "2.5",
         "NaN"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Requires lodash.sum (vendored). Harness concat mode resolves it from the temp node_modules; nested-require-from-loaded-module gave undefined in manual probing (recorded if harness agrees)."
     },
@@ -1853,7 +1853,7 @@
         "1,3",
         "1,2"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1872,7 +1872,7 @@
         "1",
         "0"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1891,7 +1891,7 @@
         "5",
         "0"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs Math.random (Batch LT)."
     },
@@ -1909,7 +1909,7 @@
         "30",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1926,7 +1926,7 @@
         "b,a",
         "0,1"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -1942,7 +1942,7 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -1960,7 +1960,7 @@
       "expected_node_output": [
         "1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Depends on lodash.keys (vendored)."
     },
@@ -1976,7 +1976,7 @@
       "expected_node_output": [
         "1,3,undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs fn.length arity (Batch LX)."
     },
@@ -1992,7 +1992,7 @@
       "expected_node_output": [
         "8"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -2008,7 +2008,7 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2026,7 +2026,7 @@
       "expected_node_output": [
         "2"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2045,7 +2045,7 @@
         "2",
         "undefined"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2063,7 +2063,7 @@
       "expected_node_output": [
         "1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2079,7 +2079,7 @@
       "expected_node_output": [
         "2"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2097,7 +2097,7 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2117,7 +2117,7 @@
         "false",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. No standalone lodash.iswindow package exists on npm (checked this batch)."
     },
@@ -2134,7 +2134,7 @@
         "1",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Multi-file package (mode/windows cores vendored). Needs fs.statSync/stat + process.getuid/getgid (Batch MJ).",
       "multi_file": true
@@ -2151,7 +2151,7 @@
       "expected_node_output": [
         "1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2167,7 +2167,7 @@
       "expected_node_output": [
         "1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2183,7 +2183,7 @@
       "expected_node_output": [
         "<a & \""
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2199,7 +2199,7 @@
       "expected_node_output": [
         "ababab"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2215,7 +2215,7 @@
       "expected_node_output": [
         "007"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2233,7 +2233,7 @@
       "expected_node_output": [
         "pos"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2252,7 +2252,7 @@
         "1",
         "true"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2270,7 +2270,7 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2288,7 +2288,7 @@
       "expected_node_output": [
         "2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Needs Batch MP timers. Delay ordering is virtual-clock (recorded in the timers claim)."
     },
@@ -2305,7 +2305,7 @@
         "2",
         "2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Needs Batch MP timers. Delay ordering is virtual-clock (recorded in the timers claim)."
     },
@@ -2321,7 +2321,7 @@
       "expected_node_output": [
         "0,1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2338,7 +2338,7 @@
         "string",
         "string"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Probe asserts id types only (values are counter/time-derived)."
     },
@@ -2355,7 +2355,7 @@
         "number",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Probe asserts type/positivity only (wall-clock value differs by run)."
     },
@@ -2371,7 +2371,7 @@
       "expected_node_output": [
         "foo-bar-baz"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2389,7 +2389,7 @@
       "expected_node_output": [
         "foo_bar_baz"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2408,7 +2408,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2425,7 +2425,7 @@
         "sync",
         "d41"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Needs Batch MP timers (virtual-clock ordering)."
     },
@@ -2442,7 +2442,7 @@
         "sync",
         "d42"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Needs Batch MP timers (virtual-clock ordering)."
     },
@@ -2458,7 +2458,7 @@
       "expected_node_output": [
         "foo bar"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2476,7 +2476,7 @@
       "expected_node_output": [
         "FOO BAR"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2495,7 +2495,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2513,7 +2513,7 @@
       "expected_node_output": [
         "33"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs Batch MV ToPrimitive array semantics (1+2+[3] === '33')."
     },
@@ -2529,7 +2529,7 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2545,7 +2545,7 @@
       "expected_node_output": [
         "-7"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2563,7 +2563,7 @@
       "expected_node_output": [
         "NaN"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2581,7 +2581,7 @@
       "expected_node_output": [
         "a"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2599,7 +2599,7 @@
       "expected_node_output": [
         "CAB"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2617,7 +2617,7 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2635,7 +2635,7 @@
       "expected_node_output": [
         "1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2652,7 +2652,7 @@
         "7",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Probe uses singleton/empty arrays so the random pick is deterministic."
     },
@@ -2669,7 +2669,7 @@
         "9",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2685,7 +2685,7 @@
       "expected_node_output": [
         "2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2702,7 +2702,7 @@
         "1,3",
         "1,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2718,7 +2718,7 @@
       "expected_node_output": [
         "1,3"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2737,7 +2737,7 @@
         "9",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line; head alias origin)."
     },
@@ -2754,7 +2754,7 @@
         "8",
         "undefined"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
     },
@@ -2770,7 +2770,7 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2786,7 +2786,7 @@
       "expected_node_output": [
         "1,2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2802,7 +2802,7 @@
       "expected_node_output": [
         "1"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2818,7 +2818,7 @@
       "expected_node_output": [
         "2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2835,7 +2835,7 @@
         "1",
         "0"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2852,7 +2852,7 @@
         "1",
         "2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2868,7 +2868,7 @@
       "expected_node_output": [
         "2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2884,7 +2884,7 @@
       "expected_node_output": [
         "1,2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
     },
@@ -2900,7 +2900,7 @@
       "expected_node_output": [
         "1,2,3"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs Batch NB non-index property semantics (args[-1] write in its reverse-copy loop)."
     },
@@ -2916,7 +2916,7 @@
       "expected_node_output": [
         "1"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -2936,7 +2936,7 @@
         "[1,2,3]",
         "[\"a=1\",\"b=2\"]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent, Batch NE)."
     },
@@ -2955,7 +2955,7 @@
         "true",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent, Batch NE)."
     },
@@ -2972,7 +2972,7 @@
         "[[\"a\",1,true],[\"b\",2,false]]",
         "[[1,3],[2,null]]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent, Batch NE)."
     },
@@ -2989,7 +2989,7 @@
         "[[\"a\",\"b\"],[1,2],[true,false]]",
         "[[1,3,5],[2,4,6]]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file, 3.x line (scouted by parallel agent, Batch NE)."
     },
@@ -3005,7 +3005,7 @@
       "expected_node_output": [
         "10"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3023,7 +3023,7 @@
       "expected_node_output": [
         "[2,4,6]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3041,7 +3041,7 @@
       "expected_node_output": [
         "[2,4,6]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3059,7 +3059,7 @@
       "expected_node_output": [
         "true"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3077,7 +3077,7 @@
       "expected_node_output": [
         "true"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3095,7 +3095,7 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3117,7 +3117,7 @@
         "short",
         "12..."
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line). Dep-only lodash._basetostring@3.0.1 + lodash._isiterateecall@3.0.9 vendored alongside (harness symlink); lodash.isregexp resolves to the already-vendored entry. Scouted by parallel agent round 2."
     },
@@ -3136,7 +3136,7 @@
         "\"plain ascii 123\"",
         "\"Creme brulee\""
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 2)."
     },
@@ -3156,7 +3156,7 @@
         "Error:kablam",
         "42"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 2)."
     },
@@ -3174,7 +3174,7 @@
         "8",
         "25"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file, 3.x line (scouted by parallel agent round 2)."
     },
@@ -3191,7 +3191,7 @@
         "[\"fred\",\"barney\",\"peebles\"]",
         "[\"foo\",\"Bar\",\"42\",\"baz\",\"qux\"]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3209,7 +3209,7 @@
       "expected_node_output": [
         "hello fred!"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3229,7 +3229,7 @@
         "plain",
         "20"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3249,7 +3249,7 @@
         "1",
         "0"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3267,7 +3267,7 @@
       "expected_node_output": [
         "A/B/C/D"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3288,7 +3288,7 @@
         "true",
         "{\"a\":{\"c\":2},\"d\":[null,2,3]}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3309,7 +3309,7 @@
         "[5,7,3]",
         "[]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 3)."
     },
@@ -3325,11 +3325,11 @@
       "expected_node_output": [
         "[1,3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes"
       ],
-      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
+      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
     },
     {
       "name": "lodash.union",
@@ -3343,11 +3343,11 @@
       "expected_node_output": [
         "[2,1,3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes"
       ],
-      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
+      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
     },
     {
       "name": "lodash.intersection",
@@ -3361,7 +3361,7 @@
       "expected_node_output": [
         "[2]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3379,7 +3379,7 @@
       "expected_node_output": [
         "[3,2]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3397,7 +3397,7 @@
       "expected_node_output": [
         "{\"1\":\"c\",\"2\":\"b\"}"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Runs since Batch NJ numeric object-key coercion (scout round 3 probed a pre-NJ binary and saw the index-set Err). Value keys are strings/numbers via toString coercion in the index-set path."
     },
@@ -3416,7 +3416,7 @@
         "arr:[1,2,3]",
         "null:[]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3434,7 +3434,7 @@
       "expected_node_output": [
         "{\"a\":{\"b\":1}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3452,7 +3452,7 @@
       "expected_node_output": [
         "{\"a\":{\"x\":1,\"y\":2}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3470,7 +3470,7 @@
       "expected_node_output": [
         "{\"a\":{\"b\":[{\"c\":1},{\"d\":2}]}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3488,7 +3488,7 @@
       "expected_node_output": [
         "{\"a\":{\"b\":1}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3506,7 +3506,7 @@
       "expected_node_output": [
         "{\"a\":1}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3524,7 +3524,7 @@
       "expected_node_output": [
         "{\"x\":1,\"own\":1,\"inh\":9,\"y\":2}"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Runs since Batch NS inherited for-in enumeration (scout round 4 probed a pre-NS binary and saw the .length Err). Indirect inherited props via prototype chain are enumerated by forin_names."
     },
@@ -3540,7 +3540,7 @@
       "expected_node_output": [
         "{\"a\":{\"x\":1,\"y\":2}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3558,7 +3558,7 @@
       "expected_node_output": [
         "{\"a\":1,\"b\":2}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3576,7 +3576,7 @@
       "expected_node_output": [
         "[2,4,6]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3594,11 +3594,11 @@
       "expected_node_output": [
         "[1,3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes"
       ],
-      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
+      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
     },
     {
       "name": "lodash.unionby",
@@ -3612,11 +3612,11 @@
       "expected_node_output": [
         "[2.1,1]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes"
       ],
-      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
+      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
     },
     {
       "name": "lodash.differencewith",
@@ -3630,7 +3630,7 @@
       "expected_node_output": [
         "[2,3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3648,7 +3648,7 @@
       "expected_node_output": [
         "[2.1,1]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3669,7 +3669,7 @@
         "[]",
         "[\"a\",\"b\"]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 5)."
     },
@@ -3688,7 +3688,7 @@
         "[]",
         "[]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 5)."
     },
@@ -3704,7 +3704,7 @@
       "expected_node_output": [
         "[1.2,2.3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3722,11 +3722,11 @@
       "expected_node_output": [
         "[{\"x\":1},{\"x\":2},{\"x\":3}]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes"
       ],
-      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
+      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
     },
     {
       "name": "lodash.xorwith",
@@ -3740,11 +3740,11 @@
       "expected_node_output": [
         "[1,3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "array holes"
       ],
-      "losses": "Fails at load under kiln (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
+      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
     },
     {
       "name": "lodash.intersectionwith",
@@ -3758,7 +3758,7 @@
       "expected_node_output": [
         "[2,3]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3777,7 +3777,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3795,7 +3795,7 @@
       "expected_node_output": [
         "true"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3815,7 +3815,7 @@
         "2",
         "20"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3833,7 +3833,7 @@
       "expected_node_output": [
         "{\"1\":[\"a\",\"c\"],\"2\":[\"b\"]}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3851,7 +3851,7 @@
       "expected_node_output": [
         "[1,3,0,-1,3,2]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 6)."
     },
@@ -3867,7 +3867,7 @@
       "expected_node_output": [
         "[3,1,4,-1,3,3]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 6)."
     },
@@ -3883,7 +3883,7 @@
       "expected_node_output": [
         "[\"function\",\"function\",\"boolean\",\"hi\",\"\\u001b[31mhi\\u001b[39m\",\"\\u001b[1mx\\u001b[22m\",\"x\",\"\\u001b[32ma'b\\u001b[39m\"]"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Single-file CJS entry (picocolors.js; browser build vendored but unused). Scouted by parallel agent round 6."
     },
@@ -3900,9 +3900,9 @@
         "[\"\u2764\ufe0f\"]",
         "function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "ESM entry (index.mjs), multi-file harness mode. Runs on BMP emoji; recorded divergence: surrogate-pair emoji sequences (e.g. U+1F600) do not match under kiln codepoint regex semantics, and require() returns the factory directly instead of an ESM namespace object.",
+      "losses": "ESM entry (index.mjs), multi-file harness mode. Runs on BMP emoji; recorded divergence: surrogate-pair emoji sequences (e.g. U+1F600) do not match under anagama codepoint regex semantics, and require() returns the factory directly instead of an ESM namespace object.",
       "multi_file": true
     },
     {
@@ -3917,7 +3917,7 @@
       "expected_node_output": [
         "\"  abc   \""
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3935,7 +3935,7 @@
       "expected_node_output": [
         "\"abc   \""
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3953,7 +3953,7 @@
       "expected_node_output": [
         "\"  abc\""
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3971,7 +3971,7 @@
       "expected_node_output": [
         "\"Foo Bar\""
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -3989,7 +3989,7 @@
       "expected_node_output": [
         "{\"a\":{\"b\":[null,null,{\"c\":3}]}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4007,7 +4007,7 @@
       "expected_node_output": [
         "{\"a\":2,\"b\":{\"c\":10}}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4026,7 +4026,7 @@
         "[1.5,3.3333333333333335,-3.5,0,\"Infinity\",\"NaN\",1.5,0,2]",
         "2 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4043,7 +4043,7 @@
         "[24,-7.5,0,\"NaN\",12,0,3]",
         "2 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4060,7 +4060,7 @@
         "[2,2,0,0,2,-2,\"NaN\"]",
         "2 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4077,7 +4077,7 @@
         "[5,6.01,6100,-4,0.05,5,5,\"NaN\",null]",
         "2 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4094,7 +4094,7 @@
         "[4,0.04,4000,-5,6,4,\"NaN\",null]",
         "2 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4111,7 +4111,7 @@
         "[4,4.01,4100,5,-4,3,4.01,\"NaN\",4]",
         "2 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4133,7 +4133,7 @@
         "\"a[1]b[2]\" \"Fee fi fo fum\"",
         "0 function"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 7)."
     },
@@ -4149,7 +4149,7 @@
       "expected_node_output": [
         "{\"n\":3,\"id\":\"c\"}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4167,7 +4167,7 @@
       "expected_node_output": [
         "{\"n\":1,\"id\":\"a\"}"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4185,7 +4185,7 @@
       "expected_node_output": [
         "[\"a\",\"b\",\"c\"]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4204,7 +4204,7 @@
         "{\"a\":11,\"b\":20,\"c\":30}",
         "2"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted by parallel agent round 8). Runs byte-identical in D0."
     },
@@ -4224,7 +4224,7 @@
         "true",
         "true"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted round 8). Runs byte-identical in D0."
     },
@@ -4244,7 +4244,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "run",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (scouted round 8). Runs byte-identical in D0."
     },
@@ -4262,7 +4262,7 @@
         "4",
         "undefined"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4284,7 +4284,7 @@
         "",
         "_Fred"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4304,7 +4304,7 @@
         "[1,2,null]",
         "[10,30]"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4325,7 +4325,7 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "look-around"
       ],
@@ -4350,7 +4350,7 @@
         "false",
         "true"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "Cannot find module 'process'"
       ],
@@ -4374,7 +4374,7 @@
         "undefined",
         "148"
       ],
-      "expected_kiln": "err",
+      "expected_anagama": "err",
       "expected_err_substrings": [
         "D0 call of non-function value"
       ],

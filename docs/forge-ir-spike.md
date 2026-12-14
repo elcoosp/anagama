@@ -12,7 +12,7 @@ Forge-IR as the release-candidate backend, without growing a second IR?
   (`/Users/adm/Documents/Repos` searched: `cv-forge` is an unrelated web
   project; no `forge` compiler crate, no aegraph/Forge-IR sources).
 - Therefore no code-level adaptability test was possible. Per ADR-46
-  (real seams only, no lookalike modules), no `kiln-cg-forge` lookalike
+  (real seams only, no lookalike modules), no `anagama-cg-forge` lookalike
   IR was created. The crate slot stays deferred in
   `workspace-architecture.json`.
 
@@ -31,7 +31,7 @@ pass, (c) compile-CPU ratio vs Cranelift on the bench corpus.
 ## Decision
 
 NO-GO for now (not a rejection of Forge-IR): stay on Cranelift 0.138.1 as
-the release backend; keep `kiln-cg-forge` deferred. Re-run this spike when
+the release backend; keep `anagama-cg-forge` deferred. Re-run this spike when
 the Forge repository is available in-environment. Exit criterion for the
 re-run: lower the bench corpus LIR to Forge-IR, run it, and record
 compile-time + steady-state vs Cranelift in LEDGER (same liveness and

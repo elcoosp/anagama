@@ -2,7 +2,7 @@
 
 ## Current state
 
-`kiln-syntax` converts unlabeled `break`/`continue` to
+`anagama-syntax` converts unlabeled `break`/`continue` to
 `StmtKind::Break` / `StmtKind::Continue`. Labeled statements
 (`Statement::LabeledStatement`) and labeled jumps
 (`BreakStatement`/`ContinueStatement` with an optional label) hit the
@@ -17,7 +17,7 @@ statement (usually a loop or block), `continue label` continues the
 enclosing loop carrying that label. Labels are lexically scoped and
 may shadow outer labels with the same name.
 
-## Cost in D0 (`kiln-lower-dyn`)
+## Cost in D0 (`anagama-lower-dyn`)
 
 `LoopCtx` already records `breaks`/`continues` patch lists per loop
 plus a `try_depth` for unwinding. Label support:
@@ -43,7 +43,7 @@ plus a `try_depth` for unwinding. Label support:
 Estimated D0 change: ~60 lines + tests. No bytecode changes (labels
 resolve entirely at lowering time).
 
-## Cost in D1 (`kiln-lower-dyn/src/d1.rs`)
+## Cost in D1 (`anagama-lower-dyn/src/d1.rs`)
 
 D1 lowers the D0 bytecode leaders/blocks; break/continue are already
 plain `Jump`/`JumpIfFalse` to resolved targets in bytecode, and D1's
@@ -53,7 +53,7 @@ same as for-of/for-in desugars. Verification = the usual all-backend
 differential cases (nested loops with labeled break/continue, label
 on a plain block, shadowed label).
 
-## Cost in sealed TIR (`kiln-lower`)
+## Cost in sealed TIR (`anagama-lower`)
 
 The sealed tier lowers `StmtKind` directly. It would need the same
 named-context stack (~40 lines) or an explicit Err. Recommendation:

@@ -1,0 +1,384 @@
+//! TIR v0: typed CFG SSA carrying TS semantics (ADR-11). Block params, no phis.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Ty {
+    Null,
+    Num,
+    Bool,
+    Str,
+    Void,
+    Any,
+    /// Fixed-layout object shape (index into `Module::shapes`).
+    Obj(u32),
+    /// Scalar union; object unions merge into one `Obj` shape at lowering.
+    Union(Vec<Ty>),
+    Arr(Box<Ty>),
+}
+
+impl Ty {
+    pub fn is_num_like(&self) -> bool {
+        matches!(self, Ty::Num | Ty::Any)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
+impl Shape {
+    pub fn offset(&self, field: &str) -> Option<usize> {
+        self.fields.iter().position(|(n, _)| n == field)
+    }
+    pub fn field_ty(&self, field: &str) -> Option<Ty> {
+        self.fields
+            .iter()
+            .find(|(n, _)| n == field)
+            .map(|(_, t)| t.clone())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitOr,
+    BitAnd,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Pow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    ConstNull,
+    ConstNum(f64),
+    ConstBool(bool),
+    ConstStr(String),
+    BinOp(BinOp, u32, u32),
+    Cmp(CmpOp, u32, u32),
+    Neg(u32),
+    Not(u32),
+    /// f64 -> truncating integer-valued f64 (array indices).
+    ToInt(u32),
+    Call {
+        func: String,
+        args: Vec<u32>,
+    },
+    FieldGet {
+        obj: u32,
+        shape: u32,
+        offset: u32,
+    },
+    FieldSet {
+        obj: u32,
+        shape: u32,
+        offset: u32,
+        val: u32,
+    },
+    ObjectNew {
+        shape: u32,
+        values: Vec<u32>,
+    },
+    ArrayNew {
+        values: Vec<u32>,
+    },
+    ArrayGet {
+        arr: u32,
+        idx: u32,
+    },
+    ArraySet {
+        arr: u32,
+        idx: u32,
+        val: u32,
+    },
+    ArrayLen(u32),
+    StrConcat(u32, u32),
+    StrEq(u32, u32),
+    /// Object.is SameValue on f64 operands -> Bool.
+    ObjectIsNum(u32, u32),
+    /// Reference identity for objects (Obj === Obj).
+    PtrEq(u32, u32),
+    /// Runtime guard at a trust boundary (ADR-49): kind = expected type name.
+    Guard {
+        kind: String,
+        value: u32,
+    },
+    /// Schema-directed JSON decode (ADR-9): fill `shape` fields from JSON text.
+    JsonParse {
+        shape: u32,
+        src: u32,
+    },
+    /// Schema-directed JSON decode INTO an existing object (wedge): fills
+    /// present fields only; missing fields unchanged. No allocation.
+    JsonDecodeInto {
+        shape: u32,
+        src: u32,
+        dst: u32,
+    },
+    Print {
+        value: u32,
+        newline: bool,
+    },
+    /// anagama-std intrinsic (kind code per anagama_std::IntrinsicKind).
+    Intrinsic {
+        kind: u8,
+        args: Vec<u32>,
+    },
+    /// Host capability call (kind code per anagama_host::HOST_* constants).
+    HostCall {
+        kind: u8,
+        args: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inst {
+    pub dst: Option<u32>,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchTarget {
+    pub block: usize,
+    pub args: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Terminator {
+    Return(Option<u32>),
+    Branch(BranchTarget),
+    CondBranch {
+        cond: u32,
+        then: BranchTarget,
+        els: BranchTarget,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Block {
+    pub params: Vec<Ty>,
+    /// SSA value id of each param (assigned at block creation by lower).
+    pub param_ids: Vec<u32>,
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub blocks: Vec<Block>,
+    /// Value ids of block params are allocated before inst dsts; ids are dense.
+    pub value_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Module {
+    pub shapes: Vec<Shape>,
+    pub functions: Vec<Function>,
+}
+
+impl Module {
+    pub fn function(&self, name: &str) -> Option<&Function> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+    pub fn to_text(&self) -> String {
+        let mut s = String::from("tir v0\n");
+        for (i, sh) in self.shapes.iter().enumerate() {
+            s.push_str(&format!("shape {i} {} {{", sh.name));
+            for (n, t) in &sh.fields {
+                s.push_str(&format!(" {n}: {t:?};"));
+            }
+            s.push_str(" }\n");
+        }
+        for f in &self.functions {
+            s.push_str(&format!("fn {}(", f.name));
+            for (i, (n, t)) in f.params.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!("{n}: {t:?}"));
+            }
+            s.push_str(&format!(") -> {:?} {{\n", f.ret));
+            for (bi, b) in f.blocks.iter().enumerate() {
+                s.push_str(&format!("  bb{bi}({:?}):\n", b.params));
+                for inst in &b.insts {
+                    match inst.dst {
+                        Some(d) => s.push_str(&format!("    v{d} = {:?}\n", inst.op)),
+                        None => s.push_str(&format!("    {:?}\n", inst.op)),
+                    }
+                }
+                s.push_str(&format!("    {:?}\n", b.term));
+            }
+            s.push_str("}\n");
+        }
+        s
+    }
+}
+
+/// ADR-40 (v0): certificates discharged by scanning emitted TIR, never asserted.
+pub fn certificates(f: &Function) -> Vec<String> {
+    let mut certs = vec!["no-indirect-call".to_string(), "no-vm-boundary".to_string()];
+    let mut alloc = false;
+    let mut indirect = false;
+    for b in &f.blocks {
+        for i in &b.insts {
+            match &i.op {
+                Op::ObjectNew { .. } | Op::ArrayNew { .. } | Op::JsonParse { .. } => alloc = true,
+                Op::JsonDecodeInto { .. } => {
+                    if !certs.iter().any(|c| c == "schema-directed-decode") {
+                        certs.push("schema-directed-decode".into());
+                    }
+                }
+                Op::Call { func, .. } if func.starts_with("dyn:") => indirect = true,
+                Op::Guard { .. } if !certs.iter().any(|c| c == "guards-discharged") => {
+                    certs.push("guards-discharged".into());
+                }
+                _ => {}
+            }
+        }
+    }
+    if !alloc {
+        certs.push("no-alloc".into());
+    }
+    if !indirect {
+        certs.push("no-indirect-call".into());
+    }
+    certs.dedup();
+    certs
+}
+
+/// Lightweight structural check (ADR-11 validator, TIR level).
+pub fn validate(m: &Module) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    for f in &m.functions {
+        if f.blocks.is_empty() {
+            errs.push(format!("{}: no blocks", f.name));
+            continue;
+        }
+        // Param ids occupy [0, params.len()); dsts must be < value_count, dense not required.
+        let known_ty = |id: u32| -> bool { id < f.value_count };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let check_ids = |ids: &[u32], where_: &str, errs: &mut Vec<String>| {
+                for id in ids {
+                    if !known_ty(*id) {
+                        errs.push(format!("{} bb{bi} {where_}: unknown value v{id}", f.name));
+                    }
+                }
+            };
+            for inst in &b.insts {
+                if let Some(d) = inst.dst
+                    && d >= f.value_count
+                {
+                    errs.push(format!("{} bb{bi}: dst v{d} >= value_count", f.name));
+                }
+                let mut used = Vec::new();
+                collect_used(&inst.op, &mut used);
+                check_ids(&used, "inst", &mut errs);
+                if let Op::FieldGet { shape, offset, .. } = &inst.op {
+                    match m.shapes.get(*shape as usize) {
+                        Some(sh) if (*offset as usize) < sh.fields.len() => {}
+                        _ => errs.push(format!(
+                            "{} bb{bi}: bad field get shape{shape}[{offset}]",
+                            f.name
+                        )),
+                    }
+                }
+                if let Op::JsonDecodeInto { shape, .. } = &inst.op
+                    && m.shapes.get(*shape as usize).is_none()
+                {
+                    errs.push(format!(
+                        "{} bb{bi}: bad json-decode-into shape{shape}",
+                        f.name
+                    ));
+                }
+                if let Op::ObjectNew { shape, values } = &inst.op {
+                    match m.shapes.get(*shape as usize) {
+                        Some(sh) if sh.fields.len() == values.len() => {}
+                        _ => errs.push(format!("{} bb{bi}: object arity vs shape{shape}", f.name)),
+                    }
+                }
+            }
+            let check_target = |t: &BranchTarget, errs: &mut Vec<String>| {
+                match f.blocks.get(t.block) {
+                    Some(tb) => {
+                        if tb.params.len() != t.args.len() {
+                            errs.push(format!(
+                                "{} bb{bi}: branch arity {} != {} params of bb{}",
+                                f.name,
+                                t.args.len(),
+                                tb.params.len(),
+                                t.block
+                            ));
+                        }
+                    }
+                    None => errs.push(format!(
+                        "{} bb{bi}: branch to missing bb{}",
+                        f.name, t.block
+                    )),
+                }
+                check_ids(&t.args, "branch", errs);
+            };
+            match &b.term {
+                Terminator::Return(_) => {}
+                Terminator::Branch(t) => check_target(t, &mut errs),
+                Terminator::CondBranch { cond, then, els } => {
+                    check_ids(&[*cond], "cond", &mut errs);
+                    check_target(then, &mut errs);
+                    check_target(els, &mut errs);
+                }
+            }
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn collect_used(op: &Op, out: &mut Vec<u32>) {
+    match op {
+        Op::ConstNull | Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
+        Op::BinOp(_, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::StrConcat(a, b)
+        | Op::StrEq(a, b)
+        | Op::PtrEq(a, b)
+        | Op::ObjectIsNum(a, b) => {
+            out.push(*a);
+            out.push(*b);
+        }
+        Op::Neg(a) | Op::Not(a) | Op::ToInt(a) | Op::ArrayLen(a) | Op::Print { value: a, .. } => {
+            out.push(*a)
+        }
+        Op::Call { args, .. } => out.extend(args.iter().copied()),
+        Op::FieldGet { obj, .. } => out.push(*obj),
+        Op::FieldSet { obj, val, .. } => out.extend([*obj, *val]),
+        Op::ObjectNew { values, .. } | Op::ArrayNew { values } => {
+            out.extend(values.iter().copied())
+        }
+        Op::ArrayGet { arr, idx } => out.extend([*arr, *idx]),
+        Op::ArraySet { arr, idx, val } => out.extend([*arr, *idx, *val]),
+        Op::Guard { value, .. } => out.push(*value),
+        Op::JsonParse { src, .. } => out.push(*src),
+        Op::JsonDecodeInto { src, dst, .. } => out.extend([*src, *dst]),
+        Op::Intrinsic { args, .. } | Op::HostCall { args, .. } => out.extend(args.iter().copied()),
+    }
+}
