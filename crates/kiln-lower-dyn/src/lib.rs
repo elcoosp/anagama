@@ -629,6 +629,8 @@ impl Lower {
                     || n == "Function"
                     || n == "Date"
                     || n == "Reflect"
+                    || n == "global"
+                    || n == "globalThis"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -663,6 +665,7 @@ impl Lower {
                             "Function" => 29,
                             "Date" => 30,
                             "Reflect" => 31,
+                            "global" | "globalThis" => 32,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -4974,6 +4977,10 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
+        if cl.func == 0xFFFF_FF08 {
+            // `Function('return this')` fn (Batch HN).
+            return Ok(self.global_object());
+        }
         if cl.func == 0xFFFF_FF4E {
             // Bound-function call (Batch HF): captures =
             // [target, thisArg(ignored), ...preset].
@@ -7617,6 +7624,9 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
+        if cl.func == 0xFFFF_FF08 {
+            return Ok(self.global_object());
+        }
         if cl.func == 0xFFFF_FF4E {
             let caps = cl.captures.borrow().clone();
             if caps.is_empty() {
@@ -7675,6 +7685,22 @@ impl<'m> DynVm<'m> {
 
     fn arr_value(elems: Vec<Value>) -> Value {
         Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(elems))))
+    }
+
+    /// The global object singleton (Batch HN): `global` /
+    /// `globalThis` and the `Function('return this')()` idiom.
+    /// Fields: Object, global, globalThis (self-refs).
+    fn global_object(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF09) {
+            return v.clone();
+        }
+        let o = self.empty_obj();
+        let obj_ctor = self.builtin_object();
+        let _ = self.dyn_field_set(&o, "Object", obj_ctor);
+        let _ = self.dyn_field_set(&o, "global", o.clone());
+        let _ = self.dyn_field_set(&o, "globalThis", o.clone());
+        self.closure_cache0.insert(0xFFFF_FF09, o.clone());
+        o
     }
 
     /// Reflect namespace sentinel (memoized, Batch HK):
@@ -9126,6 +9152,7 @@ impl<'m> DynVm<'m> {
                         29 => self.function_ctor(),
                         30 => Self::sentinel_fn(0xFFFF_FF4F),
                         31 => self.builtin_reflect(),
+                        32 => self.global_object(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -9197,6 +9224,13 @@ impl<'m> DynVm<'m> {
                         let body = strs.pop().unwrap();
                         (strs, body)
                     };
+                    // Batch HN: the `Function('return this')()`
+                    // global-detection idiom (sloppy-mode Function
+                    // bodies see the global object as `this`).
+                    if body.trim() == "return this" {
+                        stack.push(Self::fn_with_captures(0xFFFF_FF08, vec![]));
+                        continue;
+                    }
                     let src = format!("function __kiln_anon({}) {{ {} }}", params.join(","), body);
                     let before = self.extra_fns.len();
                     self.compile_runtime_fn(&src, "__kiln_anon")?;

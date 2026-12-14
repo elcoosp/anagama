@@ -791,6 +791,41 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Reflect subset (Batch HK): ownKeys/getOwnPropertyDescriptor/defineProperty data descriptors only; accessor descriptors materialize as value+undefined."
+    },
+    {
+      "name": "lodash.add",
+      "version": "3.7.0",
+      "integrity_sha512": "sha512-/uxUZkB6vYiPoGSXADJJE+Ee4W2vU+bxZOFdvJdx+mDgv+qyAO76sWD84Q4FxsMgTjC1+gVFC9YNhdG243QRDw==",
+      "entry": "vendor/lodash.add/index.js",
+      "entry_bytes": 4859,
+      "entry_sha256": "e2d1829670dc35d776191ef9142b1f5e31bd450aaa195644af727eaa6b3f41ee",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(40, 2));\nconsole.log(module.exports(\"1\", 2));\n",
+      "expected_node_output": [
+        "42",
+        "12"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line). Needs global-object detection (Batch HN)."
+    },
+    {
+      "name": "lodash.gt",
+      "version": "3.9.2",
+      "integrity_sha512": "sha512-domcSKvpAZUmyzl0OCG+MIiN4r/tQyqdc0WCfV50Kb4DCNAvnzIWhejDT/cef4+ef1U7CiJI3qtQ0tudba4ehw==",
+      "entry": "vendor/lodash.gt/index.js",
+      "entry_bytes": 5286,
+      "entry_sha256": "ed8d45d86f091082531cddf62ec37ab39471996e3b0cbe58e868b002e0ce243c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(3, 2));\nconsole.log(module.exports(2, 3));\nconsole.log(module.exports(\"a\", \"b\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
     }
   ]
 }

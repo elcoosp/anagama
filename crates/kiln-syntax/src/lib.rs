@@ -426,6 +426,8 @@ impl Ctx {
             || name == "Function"
             || name == "Date"
             || name == "Reflect"
+            || name == "global"
+            || name == "globalThis"
             || name == "queueMicrotask"
             || name == "exports";
         let unique = if forced && !collides_unique {
@@ -2624,6 +2626,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "module",
                         "exports",
                         "require",
+                        "global",
+                        "globalThis",
                     ];
                     if !ctx.is_declared(raw) && !builtins.contains(&raw) {
                         return Some(Expr::Str("undefined".to_string()));
