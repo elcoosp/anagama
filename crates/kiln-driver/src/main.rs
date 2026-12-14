@@ -67,7 +67,7 @@ fn real_main() -> ExitCode {
                         .with_host(Box::new(kiln_host::RealHost::allow_all()))
                         .with_base_dir(base_dir.clone());
                     // Value is !Send (Rc interiors): reduce to () here.
-                    let r = vm.call("main", &[]).map(|_| ());
+                    let r = vm.call("__kiln_toplevel__", &[]).map(|_| ());
                     (vm.output.clone(), r)
                 });
                 match result {

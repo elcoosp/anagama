@@ -1012,6 +1012,16 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             fields: vec![],
         });
     }
+    // Batch NX: LIR entry convention is "main" — rename the
+    // synthetic toplevel to it unless a user fn already owns
+    // the name (then the synthetic stays __kiln_toplevel__).
+    if !functions.iter().any(|f| f.name == "main") {
+        for f in functions.iter_mut() {
+            if f.name == "__kiln_toplevel__" {
+                f.name = "main".to_string();
+            }
+        }
+    }
     Ok(LirModule { shapes, functions })
 }
 
@@ -2278,7 +2288,7 @@ fn lower_fn_full(
                                 block: catch_block,
                                 args: vec![],
                             };
-                        } else if f.name == "main" {
+                        } else if f.name == "main" || f.name == "__kiln_toplevel__" {
                             let z = lo.const_i(0);
                             let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
                             let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
@@ -3755,7 +3765,7 @@ fn lower_fn_full(
                                 block: catch_block,
                                 args: vec![],
                             };
-                        } else if f.name == "main" {
+                        } else if f.name == "main" || f.name == "__kiln_toplevel__" {
                             // Uncaught in main: GUARD trap (fatal).
                             let z = lo.const_i(0);
                             let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);

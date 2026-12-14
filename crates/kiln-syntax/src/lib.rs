@@ -893,6 +893,65 @@ fn expr_contains_await(e: &Expr) -> bool {
     !found.is_empty()
 }
 
+/// Await under a ternary branch (Batch NX, agent5 S2):
+/// segment splitting evaluates the awaited expression
+/// unconditionally, so an await in a consequent/alternate
+/// would fire even when the branch is not taken. Logical
+/// &&/|| desugar to ternaries at conversion, so this covers
+/// them too. FnExpr bodies are opaque.
+fn expr_await_in_branch(e: &Expr) -> bool {
+    match e {
+        Expr::FnExpr { .. } => false,
+        Expr::Ternary(a, b, c) => {
+            expr_contains_await(b)
+                || expr_contains_await(c)
+                || expr_await_in_branch(a)
+                || expr_await_in_branch(b)
+                || expr_await_in_branch(c)
+        }
+        Expr::BinOp(_, a, b) => expr_await_in_branch(a) || expr_await_in_branch(b),
+        Expr::UnaryNeg(x)
+        | Expr::UnaryPlus(x)
+        | Expr::UnaryNot(x)
+        | Expr::Typeof(x)
+        | Expr::Delete(x)
+        | Expr::Spread(x) => expr_await_in_branch(x),
+        Expr::IncDecMember { obj, key, .. } => {
+            expr_await_in_branch(obj)
+                || match key {
+                    MemberKey::Index(i) => expr_await_in_branch(i),
+                    _ => false,
+                }
+        }
+        Expr::Call(c, args) => expr_await_in_branch(c) || args.iter().any(expr_await_in_branch),
+        Expr::New(c, args) => expr_await_in_branch(c) || args.iter().any(expr_await_in_branch),
+        Expr::AssignVal(t, v) => expr_await_in_branch(t) || expr_await_in_branch(v),
+        Expr::Sequence(es) => es.iter().any(expr_await_in_branch),
+        Expr::LogicalAssign { target, value, .. } => {
+            expr_await_in_branch(target) || expr_await_in_branch(value)
+        }
+        Expr::Member(o, _) => expr_await_in_branch(o),
+        Expr::Index(o, i) => expr_await_in_branch(o) || expr_await_in_branch(i),
+        Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr_await_in_branch(v)),
+        Expr::ArrayLit(es) => es.iter().any(expr_await_in_branch),
+        Expr::TypeCast(x, _) => expr_await_in_branch(x),
+        _ => false,
+    }
+}
+
+fn stmt_await_in_branch(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::VarDecl { init, .. } => expr_await_in_branch(init),
+        StmtKind::Assign { target, value } => {
+            expr_await_in_branch(target) || expr_await_in_branch(value)
+        }
+        StmtKind::ExprStmt(e) => expr_await_in_branch(e),
+        StmtKind::Return(Some(e)) => expr_await_in_branch(e),
+        StmtKind::Throw(e) => expr_await_in_branch(e),
+        _ => false,
+    }
+}
+
 /// Does this statement contain await anywhere (excl. FnExpr bodies)?
 fn stmt_contains_await(s: &Stmt) -> bool {
     fn in_stmts(ss: &[Stmt]) -> bool {
@@ -1282,6 +1341,14 @@ fn build_segments(
                 kind: other,
             },
         };
+        // Batch NX (agent5 S2): awaits in ternary/logical
+        // branches would evaluate eagerly at segment split.
+        if stmt_await_in_branch(&stmt) {
+            ctx.err(format!(
+                "await in ternary/logical branch unsupported in subset in {name}"
+            ));
+            return None;
+        }
         // While/For with awaited body: recursive loop arrow
         // (Batch HD). Conditions/returns/breaks stay Errs.
         match &stmt.kind {
@@ -1712,6 +1779,18 @@ fn build_segments(
 /// awaits supported; loops/try/conditions/returns-in-branches
 /// remain explicit Errs.
 fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>> {
+    // Batch NX (agent5 S1): a return in a non-final segment
+    // would be overridden by later segments (dead code runs,
+    // wrong values). Until return-sentinel plumbing lands,
+    // reject loudly instead of diverging silently.
+    if let Some(last_await) = body.iter().rposition(stmt_contains_await)
+        && body[..last_await].iter().any(stmt_contains_return)
+    {
+        ctx.err(format!(
+            "return before await in async fn unsupported in subset in {name}"
+        ));
+        return None;
+    }
     // Batch HA fix: top-level VarDecl names are predeclared in
     // the function frame (shared cells across segments); segment
     // VarDecls for those names become assignments.

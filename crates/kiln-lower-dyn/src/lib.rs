@@ -2381,7 +2381,9 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         }
     }
     if !module.toplevel.is_empty() {
-        fn_index.insert("main".into(), module.functions.len() as u32);
+        // Batch NX (agent5 S3): synthetic entry renamed so a
+        // user function named `main` no longer collides.
+        fn_index.insert("__kiln_toplevel__".into(), module.functions.len() as u32);
     }
     let mut errors = Vec::new();
     // Global bindings: top-level VarDecl/FnDecl names (post-rename).
@@ -2533,7 +2535,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     }
     if !module.toplevel.is_empty() {
         functions.push(lower_one(
-            "main",
+            "__kiln_toplevel__",
             vec![],
             None,
             vec![],
@@ -12682,7 +12684,7 @@ impl<'m> DynVm<'m> {
                     _ => {}
                 }
             }
-            if nf.name == "main" {
+            if nf.name == "__kiln_toplevel__" {
                 main_tmpl = Some(nf.clone());
             }
             self.extra_fns.push(nf);
@@ -12770,15 +12772,27 @@ impl<'m> DynVm<'m> {
         if self.depth > self.depth_limit {
             return Err("D0 call depth exceeded".into());
         }
-        let f = match self.module.function(name) {
-            Some(f) => f.clone(),
-            None => self
-                .extra_fns
-                .iter()
-                .find(|f| f.name == name)
-                .cloned()
-                .ok_or_else(|| format!("no function {name}"))?,
-        };
+        // Batch NX: "main" falls back to the synthetic
+        // toplevel entry only when no user `main` exists
+        // (keeps library/test call sites working).
+        let f = self
+            .module
+            .function(name)
+            .cloned()
+            .or_else(|| {
+                if name == "main" {
+                    self.module.function("__kiln_toplevel__").cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.extra_fns
+                    .iter()
+                    .find(|f| f.name == name || (name == "main" && f.name == "__kiln_toplevel__"))
+                    .cloned()
+            })
+            .ok_or_else(|| format!("no function {name}"))?;
         self.depth += 1;
         let r = self.exec(&f, args);
         self.depth -= 1;
