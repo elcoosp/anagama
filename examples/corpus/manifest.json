@@ -3838,6 +3838,180 @@
         "look-around"
       ],
       "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.indexof",
+      "version": "4.0.5",
+      "integrity_sha512": "sha512-t9wLWMQsawdVmf6/IcAgVGqAJkNzYVcn4BHYZKTPW//l7N5Oq7Bq138BaVk19agcsPZePcidSgTTw4NqS1nUAw==",
+      "entry": "vendor/lodash.indexof/index.js",
+      "entry_bytes": 8174,
+      "entry_sha256": "4dd160b940037400fcd8a606c80b73b4c26e6948b8474b9828d34a3ded7a2d51",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify([module.exports([1, 2, 3, 2, 1], 2), module.exports([1, 2, 3, 2, 1], 2, 2), module.exports([1, 2, 3, 2, 1], 1), module.exports([1, 2, 3, 2, 1], 9), module.exports([1, 2, 3, 2, 1], 2, -3), module.exports('abca', 'c')]));\n",
+      "expected_node_output": [
+        "[1,3,0,-1,3,2]"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 6)."
+    },
+    {
+      "name": "lodash.lastindexof",
+      "version": "4.0.5",
+      "integrity_sha512": "sha512-6IJ8zdKlfIy2zury1axpzNUR03TtVIpQW+T9bELNYs/uT5fio09Fq2Xe8+3txlmxQZHRA2xfRElcHISsd8bGgQ==",
+      "entry": "vendor/lodash.lastindexof/index.js",
+      "entry_bytes": 7671,
+      "entry_sha256": "f57e557bd6cbfac2349759cf15d3417fb7dab14abea051bfd745bd891938ae7b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify([module.exports([1, 2, 3, 2, 1], 2), module.exports([1, 2, 3, 2, 1], 2, 1), module.exports([1, 2, 3, 2, 1], 1), module.exports([1, 2, 3, 2, 1], 9), module.exports([1, 2, 3, 2, 1], 2, -2), module.exports('abca', 'a')]));\n",
+      "expected_node_output": [
+        "[3,1,4,-1,3,3]"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 6)."
+    },
+    {
+      "name": "picocolors",
+      "version": "1.1.1",
+      "integrity_sha512": "sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==",
+      "entry": "vendor/picocolors/picocolors.js",
+      "entry_bytes": 2663,
+      "entry_sha256": "213bb870fcaad4def0215fe34fbb0f529836cc4d2462e02f14f1a49d09781625",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst off = module.exports.createColors(false);\nconst on = module.exports.createColors(true);\nconsole.log(JSON.stringify([typeof module.exports.red, typeof module.exports.createColors, typeof module.exports.isColorSupported, off.red('hi'), on.red('hi'), on.bold('x'), off.bold('x'), on.green(\"a'b\")]));\n",
+      "expected_node_output": [
+        "[\"function\",\"function\",\"boolean\",\"hi\",\"\\u001b[31mhi\\u001b[39m\",\"\\u001b[1mx\\u001b[22m\",\"x\",\"\\u001b[32ma'b\\u001b[39m\"]"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Single-file CJS entry (picocolors.js; browser build vendored but unused). Scouted by parallel agent round 6."
+    },
+    {
+      "name": "emoji-regex",
+      "version": "11.0.0",
+      "integrity_sha512": "sha512-2qQtc7syPcJmvF7BfKxBvwgvhzDth6u3q23+Jr4JOQUcmMGgmj7B4/ePZ2DmOhrrb77S8kMNHq2kilVASysfqA==",
+      "entry": "vendor/emoji-regex/index.mjs",
+      "entry_bytes": 14168,
+      "entry_sha256": "557dcc678161aac912a3a1db1a464b6062f706303b4622689f2d6a1350fb049a",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst factory = __lib.default || __lib;\nconst re = factory();\nconsole.log(JSON.stringify('a\\u2764\\uFE0Fb'.match(re)));\nconsole.log(typeof factory);\n",
+      "expected_node_output": [
+        "[\"\u2764\ufe0f\"]",
+        "function"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry (index.mjs), multi-file harness mode. Runs on BMP emoji; recorded divergence: surrogate-pair emoji sequences (e.g. U+1F600) do not match under kiln codepoint regex semantics, and require() returns the factory directly instead of an ESM namespace object.",
+      "multi_file": true
+    },
+    {
+      "name": "lodash.pad",
+      "version": "4.5.1",
+      "integrity_sha512": "sha512-mvUHifnLqM+03YNzeTBS1/Gr6JRFjd3rRx88FHWUvamVaT9k2O/kXha3yBSOwB9/DTQrSTLJNHvLBBt2FdX7Mg==",
+      "entry": "vendor/lodash.pad/index.js",
+      "entry_bytes": 14458,
+      "entry_sha256": "1d29201d00abb766b53335ed2c7e72b6bfa3ad9e756f171b1d19b61091e2ad52",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('abc', 8)));\n",
+      "expected_node_output": [
+        "\"  abc   \""
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+    },
+    {
+      "name": "lodash.padend",
+      "version": "4.6.1",
+      "integrity_sha512": "sha512-sOQs2aqGpbl27tmCS1QNZA09Uqp01ZzWfDUoD+xzTii0E7dSQfRKcRetFwa+uXaxaqL+TKm7CgD2JdKP7aZBSw==",
+      "entry": "vendor/lodash.padend/index.js",
+      "entry_bytes": 14334,
+      "entry_sha256": "c0cbd351b6e2e91bdf6332a8d2343731dcaf1b73d23a0f15e012cc1588527360",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('abc', 6)));\n",
+      "expected_node_output": [
+        "\"abc   \""
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+    },
+    {
+      "name": "lodash.trimend",
+      "version": "4.18.0",
+      "integrity_sha512": "sha512-8w2M3nZAWLN1OX/6mTPCwRlZiD/LhVyPV9l7DEbkd9wybExvg9AcCjbD19swj6oVzX5hcMZHp3/Y1b4Sl3sHKg==",
+      "entry": "vendor/lodash.trimend/index.js",
+      "entry_bytes": 13978,
+      "entry_sha256": "7b33a8a800ec5d2dd35c45c5e83a68905cc0c5e0d44ec972c806883a4218da75",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('  abc  ')));\n",
+      "expected_node_output": [
+        "\"  abc\""
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode-whitespace regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.startcase",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-+WKqsK294HMSc2jEbNgpHpd0JfIBhp7rEV4aqXWqFr6AlXov+SlcgB1Fv01y2kGe3Gc8nMW7VA0SrGuSkRfIEg==",
+      "entry": "vendor/lodash.startcase/index.js",
+      "entry_bytes": 18351,
+      "entry_sha256": "176032ee504ca7cd9847c7d97566425a6f8542b06800e53d82b77d5701b690ea",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('--foo-bar--')));\n",
+      "expected_node_output": [
+        "\"Foo Bar\""
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.kebabcase."
+    },
+    {
+      "name": "lodash.set",
+      "version": "4.3.2",
+      "integrity_sha512": "sha512-4hNPN5jlm/N/HLMCO43v8BXKq9Z7QdAGc/VGrRD61w8gN9g/6jF9A4L1pbUgBLCffi0w9VsXfTOij5x8iTyFvg==",
+      "entry": "vendor/lodash.set/index.js",
+      "entry_bytes": 25231,
+      "entry_sha256": "e9ac9629f36ec3a67c41ce2475bcb06f95ff0347b1e07f00d205f3d40c950849",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = {};\nmodule.exports(o, 'a.b[2].c', 3);\nconsole.log(JSON.stringify(o));\n",
+      "expected_node_output": [
+        "{\"a\":{\"b\":[null,null,{\"c\":3}]}}"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+    },
+    {
+      "name": "lodash.update",
+      "version": "4.10.2",
+      "integrity_sha512": "sha512-0d/9zvc/+lN6QruE81yEuoslwtgKSDStWJY5rgTolfSKiRMonCD3OYAR1Ea2hewjY+KDYzRw73+10Jxs7HwZsQ==",
+      "entry": "vendor/lodash.update/index.js",
+      "entry_bytes": 26934,
+      "entry_sha256": "a920c736168cab40fca4f6e75588b42b9bb1d5a99f8e5721a90dfb8fe9b3fff8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = { a: 1, b: { c: 10 } };\nmodule.exports(o, 'a', function (n) { return n + 1; });\nconsole.log(JSON.stringify(o));\n",
+      "expected_node_output": [
+        "{\"a\":2,\"b\":{\"c\":10}}"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
     }
   ]
 }

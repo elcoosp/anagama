@@ -4665,6 +4665,12 @@
       "value": "WeakMap/WeakSet Stage 1 (Batch NZ, agent5 design): side tables hold Rc::Weak key tokens (Obj fields / Arr / Fn allocations, ObjRt heap weak + cage ref with is_dead check); identity is upgrade+ptr_eq (never raw addresses); every op prunes dead keys first (retain on upgrade failure) \u2014 acyclic keys release their entries (and values) once externally unreachable, sound mid-execution by Rc construction. Registered (Symbol.for) symbol keys rejected in set/add and ctor init; ctor iterable init implemented for both WeakMap (pair entries) and WeakSet (keys). Recorded subsets: value->key ephemeron chains and cyclic keys remain retained (refcounting identity \u2014 needs quiescent mark-prune Stage 2 or traced heap); weak-key TypeErrors remain fatal internal Errs (uncatchable, pre-existing style); no WeakRef/FinalizationRegistry/gc surface (death unobservable from JS today). kiln-lower-dyn gains the kiln-rt path dependency for the ObjRt token type.",
       "unit": "bool",
       "source": "CLI wm1 probe byte-identical to Node (basic ops/chaining/tags/symbol keys/ctor init); kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_round6_indexof_picocolors_emoji",
+      "value": "Corpus expanded to 225 pristine libs (scout round 6, Batch OA); lodash.indexof/lodash.lastindexof/picocolors/emoji-regex run in kiln D0 with Node-identical probe output (142/225 pinned-run; emoji-regex pinned on BMP-only probe with surrogate-pair divergence recorded); lodash.pad/lodash.padend/lodash.trimend/lodash.startcase/lodash.set/lodash.update pinned Err on bundled lookahead regexes (83 pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
