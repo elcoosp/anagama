@@ -4797,6 +4797,12 @@
       "value": "Close-out at Batch OV: 793 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 248 pristine corpus libs (154 pinned-run, 94 pinned Errs), cold-target check green (6.9s fresh dev check). Session span 2026-12-14 (Batches OH-OU): Math intrinsics all backends, sealed Math fixes, x86 stencil repair + bounds guards, WeakMap Stage 2a mark-prune, WeakRef/FinalizationRegistry Stage 2b (FE sentinel widening), sealed string search, Str->Num parse pipeline, full brand rename to anagama (repo + remote renamed).",
       "unit": "bool",
       "source": "STATUS.md Batch OV row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "str_char_code_repeat",
+      "value": "charCodeAt + repeat across sealed/D0/D1 (Batch OW): LIR STR_CHAR_CODE=116 (Ptr,I64 -> F64; OOB NaN; BMP subset, non-BMP yields the code point not a surrogate pair) and STR_REPEAT=117 (Ptr,I64 -> Ptr; negative/NaN -> 0 reps; non-finite/huge clamps to empty on compiled tiers while D0 raises RangeError \u2014 recorded divergence) with host fns on Clif (delegating to interp via lir), both stencils, wasm, driver; TIR StrCharCode/StrRepeat + conversion (TO_INT_F indices); sealed gates (Str receiver, Num arg); D1 StrCall arms with probe dummies (charCodeAt Num, repeat Str). Recorded pre-existing gate: a repeat result cannot cross a D1 return (string returns unsupported in D1 v0).",
+      "unit": "bool",
+      "source": "ow1.cjs identical on d0 and d1 vs Node; ow2.ts identical on clif/lir/patch/t0/d0 (d1 inline identical; typed string return is the recorded gate)"
     }
   ],
   "perf": {

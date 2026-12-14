@@ -193,6 +193,8 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             7 + 7 + 7 + 10 + 3 + 2 + 7
         }
         op::PARSE_NUM => 7 + 7 + 7 + 10 + 3 + 2 + 8,
+        op::STR_CHAR_CODE => 7 + 7 + 10 + 3 + 2 + 8,
+        op::STR_REPEAT => 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         // (ARR_LEN sized at its arm below; a stray emit fragment
         // here broke the x86_64 build — removed Batch OK.)
@@ -320,6 +322,8 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_starts_with",
         "anagama_str_ends_with",
         "anagama_parse_num",
+        "anagama_str_char_code",
+        "anagama_str_repeat",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -463,6 +467,12 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::PARSE_NUM => {
                 needed.insert("anagama_parse_num");
+            }
+            op::STR_CHAR_CODE => {
+                needed.insert("anagama_str_char_code");
+            }
+            op::STR_REPEAT => {
+                needed.insert("anagama_str_repeat");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -770,6 +780,18 @@ fn emit_inst(
             put!(&load_reg(2, inst.c)); // rdx = arg2 (SysV)
             host_call!("anagama_parse_num");
             put!(&store_xmm(0, dst));
+        }
+        op::STR_CHAR_CODE => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            host_call!("anagama_str_char_code");
+            put!(&store_xmm(0, dst));
+        }
+        op::STR_REPEAT => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            host_call!("anagama_str_repeat");
+            put!(&store_reg(0, dst));
         }
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
             put!(&load_reg(7, inst.a));

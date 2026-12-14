@@ -77,6 +77,8 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::I64, LTy::I64],
         LTy::F64,
     ),
+    ("anagama_str_char_code", &[LTy::Ptr, LTy::I64], LTy::F64),
+    ("anagama_str_repeat", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     ("anagama_int_to_str", &[LTy::I64], LTy::Ptr),
     ("anagama_num_to_str", &[LTy::F64], LTy::Ptr),
     ("anagama_bool_to_str", &[LTy::I64], LTy::Ptr),
@@ -159,6 +161,8 @@ fn host_ptr(name: &str) -> usize {
         "anagama_str_starts_with" => host::anagama_str_starts_with as *const () as usize,
         "anagama_str_ends_with" => host::anagama_str_ends_with as *const () as usize,
         "anagama_parse_num" => host::anagama_parse_num as *const () as usize,
+        "anagama_str_char_code" => host::anagama_str_char_code as *const () as usize,
+        "anagama_str_repeat" => host::anagama_str_repeat as *const () as usize,
         "anagama_int_to_str" => host::anagama_int_to_str as *const () as usize,
         "anagama_num_to_str" => host::anagama_num_to_str as *const () as usize,
         "anagama_bool_to_str" => host::anagama_bool_to_str as *const () as usize,
@@ -775,6 +779,16 @@ fn emit_inst<M: ClifModule>(
             );
             let v = builder.inst_results(r)[0];
             def!(v, f64t);
+        }
+        op::STR_CHAR_CODE => {
+            let r = host_call!("anagama_str_char_code", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, f64t);
+        }
+        op::STR_REPEAT => {
+            let r = host_call!("anagama_str_repeat", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
         }
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
             let name = match inst.op {

@@ -143,6 +143,16 @@ pub enum Op {
         src: u32,
         radix: Option<u32>,
     },
+    /// Batch OW: char code at index (Num result).
+    StrCharCode {
+        src: u32,
+        idx: u32,
+    },
+    /// Batch OW: string repeat (Str result).
+    StrRepeat {
+        src: u32,
+        count: u32,
+    },
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
     /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
@@ -435,6 +445,10 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             if let Some(r) = radix {
                 out.push(*r);
             }
+        }
+        Op::StrCharCode { src, idx } | Op::StrRepeat { src, count: idx } => {
+            out.push(*src);
+            out.push(*idx);
         }
         Op::Neg(a)
         | Op::Not(a)

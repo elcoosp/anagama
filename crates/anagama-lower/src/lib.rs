@@ -415,6 +415,17 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Bool
                 }
+                // Batch OW: charCodeAt -> Num; repeat -> Str.
+                Expr::Member(obj, m)
+                    if self.infer(env, obj) == Ty::Str
+                        && matches!(m.as_str(), "charCodeAt" | "repeat") =>
+                {
+                    if m == "repeat" {
+                        Ty::Str
+                    } else {
+                        Ty::Num
+                    }
+                }
                 Expr::Member(obj, m)
                     if self.infer(env, obj) == Ty::Str
                         && matches!(m.as_str(), "indexOf" | "lastIndexOf") =>
@@ -1199,6 +1210,26 @@ impl<'a> FnLower<'a> {
                     None
                 };
                 return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
+            }
+            // Batch OW: charCodeAt / repeat (Str receiver, 1 Num arg).
+            if matches!(m.as_str(), "charCodeAt" | "repeat") && self.infer(env, obj) == Ty::Str {
+                if args.len() != 1 {
+                    return Err(format!("String.{m} expects 1 arg in sealed tier"));
+                }
+                let at = self.infer(env, &args[0]);
+                if at != Ty::Num {
+                    return Err(format!("String.{m} expects number arg, got {at:?}"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let nv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                return Ok(self.emit(
+                    if m == "charCodeAt" {
+                        Op::StrCharCode { src: rv, idx: nv }
+                    } else {
+                        Op::StrRepeat { src: rv, count: nv }
+                    },
+                    true,
+                ));
             }
             // Batch OT: string search methods on Str receivers.
             if matches!(

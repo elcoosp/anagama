@@ -250,6 +250,22 @@ pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
     hay[..p].ends_with(ndl.as_slice()) as i64
 }
 
+/// Batch OW: charCodeAt (BMP subset) and repeat on the shared
+/// interp helpers.
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_char_code(ptr: i64, idx: i64) -> f64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    anagama_lir::str_char_code_at(&s, idx)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_repeat(ptr: i64, count: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(anagama_lir::str_repeat(&s, count).as_bytes())
+}
+
 /// Batch OU: shared string-to-number parse (mode 0/1/2) on
 /// the same semantics as the dyn tier.
 #[unsafe(no_mangle)]

@@ -127,6 +127,31 @@ pub fn js_num_to_string(n: f64) -> String {
 /// Batch OU: shared JS string-to-number parse (D0 semantics,
 /// byte-for-byte with the dyn-tier helpers). mode: 0 ToNumber,
 /// 1 parseFloat prefix, 2 parseInt with radix (0 = auto/hex).
+/// Batch OW: JS charCodeAt (BMP subset: a non-BMP char yields
+/// its code point, not the UTF-16 surrogate pair; recorded).
+pub fn str_char_code_at(s: &str, idx: i64) -> f64 {
+    let len = s.chars().count() as i64;
+    if idx < 0 || idx >= len {
+        f64::NAN
+    } else {
+        s.chars()
+            .nth(idx as usize)
+            .map(|c| c as u32 as f64)
+            .unwrap_or(f64::NAN)
+    }
+}
+
+/// Batch OW: JS String.prototype.repeat count semantics (negative
+/// or NaN -> 0; the RangeError for non-finite/huge is a D0-only
+/// surface, compiled tiers clamp to the empty string).
+pub fn str_repeat(s: &str, count: i64) -> String {
+    if count <= 0 || count > 1_000_000 {
+        String::new()
+    } else {
+        s.repeat(count as usize)
+    }
+}
+
 pub fn parse_str_to_num(s: &str, mode: u32, radix: i64) -> f64 {
     if mode == 2 {
         // parseInt subset (Batch FV): radix 2..36 (0 = auto/hex).
@@ -843,6 +868,16 @@ impl<'m> Vm<'m> {
             }
             // Batch OT: string search (byte-indexed, mirroring
             // RefVm; values via to_display like StrEq).
+            Op::StrCharCode { src, idx } => {
+                let s = vals[*src as usize].to_display();
+                let i = vals[*idx as usize].as_num()? as i64;
+                set(Value::Num(str_char_code_at(&s, i)), vals);
+            }
+            Op::StrRepeat { src, count } => {
+                let s = vals[*src as usize].to_display();
+                let n = vals[*count as usize].as_num()? as i64;
+                set(Value::Str(str_repeat(&s, n)), vals);
+            }
             Op::ParseNum { src, radix, mode } => {
                 let s = vals[*src as usize].to_display();
                 let r = match radix {
