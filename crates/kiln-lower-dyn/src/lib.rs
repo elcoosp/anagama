@@ -1212,6 +1212,8 @@ impl Lower {
                             | "repeat"
                             | "codePointAt"
                             | "at"
+                            | "padStart"
+                            | "padEnd"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -3965,6 +3967,36 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 u as u32
             };
             Value::Num(cp as f64)
+        }
+        "padStart" | "padEnd" => {
+            // Batch IX: pad to target length (char-indexed
+            // subset; default pad is a single space).
+            arity(1..=2)?;
+            let raw = arg_num(0)?;
+            let target = if raw.is_nan() { 0.0 } else { raw.trunc() };
+            let cur = s.chars().count() as f64;
+            if target <= cur {
+                return Ok(Value::Str(s.to_string()));
+            }
+            let pad = if args.len() > 1 {
+                arg_str(1)?
+            } else {
+                " ".to_string()
+            };
+            if pad.is_empty() {
+                return Ok(Value::Str(s.to_string()));
+            }
+            let need = (target - cur) as usize;
+            let mut fill: String = String::new();
+            while fill.chars().count() < need {
+                fill.push_str(&pad);
+            }
+            let fill: String = fill.chars().take(need).collect();
+            if method == "padStart" {
+                Value::Str(format!("{fill}{s}"))
+            } else {
+                Value::Str(format!("{s}{fill}"))
+            }
         }
         "repeat" => {
             // Batch HT: String.prototype.repeat(count).
