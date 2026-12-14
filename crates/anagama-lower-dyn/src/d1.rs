@@ -2412,6 +2412,34 @@ fn lower_fn_full(
                             let v = lo.fresh(op::STR_SLICE, LTy::Ptr, recv, start, end, 0, 0);
                             lo.push_k(v, Kind::Str);
                         }
+                        // Batch PA: padStart/padEnd (Str result).
+                        "padStart" | "padEnd" if (1..=2).contains(argc) => {
+                            let (targ, tk) = argvk[0];
+                            lo.no_str("pad target", tk)?;
+                            let ti = lo.fresh(op::TO_INT_F, LTy::I64, targ, 0, 0, 0, 0);
+                            let pad = if *argc == 2 {
+                                let (parg, pk) = argvk[1];
+                                if !matches!(pk, Kind::Str | Kind::IdxStr) {
+                                    return Err(format!(
+                                        "D1 v0: pad string kind {pk:?} unsupported in {}",
+                                        f.name
+                                    ));
+                                }
+                                parg
+                            } else {
+                                lo.const_str(" ")
+                            };
+                            let v = lo.fresh(
+                                op::STR_PAD,
+                                LTy::Ptr,
+                                recv,
+                                ti,
+                                pad,
+                                0,
+                                if method == "padStart" { 0 } else { 1 },
+                            );
+                            lo.push_k(v, Kind::Str);
+                        }
                         // Batch OW: charCodeAt (Num) and repeat (Str).
                         "charCodeAt" | "repeat" if *argc == 1 => {
                             let (iarg, ik) = argvk[0];

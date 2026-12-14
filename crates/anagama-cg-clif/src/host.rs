@@ -250,6 +250,16 @@ pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
     hay[..p].ends_with(ndl.as_slice()) as i64
 }
 
+/// Batch PA: padStart/padEnd (mode 0 start, 1 end).
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_pad(ptr: i64, target: i64, pad: i64, mode: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    let pbytes = unsafe { str_bytes(pad) };
+    let p = String::from_utf8_lossy(&pbytes);
+    alloc_str_bytes(anagama_lir::pad_str(&s, target, &p, mode == 0).as_bytes())
+}
+
 /// Batch OW: charCodeAt (BMP subset) and repeat on the shared
 /// interp helpers.
 #[unsafe(no_mangle)]

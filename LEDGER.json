@@ -4821,6 +4821,12 @@
       "value": "D1 Bool call-result kinds (Batch OZ): unanimous_lenient_ret now infers Bool (was Obj-only), so a Bool-returning call gets Kind::Bool at the call site; the call boundary slot is F64 per the param/return mapping, so print emits TO_INT_F + PRINT_BOOL (true/false instead of 1/0), typeof reports boolean, and conditions/ternary/arithmetic/stringify paths stay correct (verified edge probes). This lifts the previously recorded subset 'Bool-returning CALL result prints 1/0 at D1 toplevel'. Mixed Void/Bool returns stay Num. Recorded remaining: JSON.stringify of an array literal of Bools is still unsupported in D1 (array stringify subset, pre-existing).",
       "unit": "bool",
       "source": "boolret/bool2/booledge/numpred/strsealed/parse2/strsearch5 probes all byte-identical on d1 vs Node; full gate green"
+    },
+    {
+      "name": "str_pad_and_sealed_string_ctor",
+      "value": "padStart/padEnd + sealed String() (Batch PA): LIR STR_PAD=118 (a=str, b=target i64, c=pad, aux 0 start / 1 end; canonical pad_str in interp) on RefVm, Clif host, both stencils, wasm and driver; TIR StrPad{src,target,pad,start} + StrPad conversion (default space pad interned); sealed gates (Str receiver, Num target, optional Str pad); D1 StrCall arm with const-space default. Also adds sealed String(x) for Num/Bool via existing NUM_TO_STR/BOOL_TO_STR ops (TIR NumToStr/BoolToStr), closing agent9 slice 5. Recorded: pad/repeat results still cannot cross a D1 return (string-return gate, pre-existing).",
+      "unit": "bool",
+      "source": "pad1.cjs identical on d0/d1 vs Node; pad2.ts identical on clif/lir/patch/t0/d0 (d1 inline identical, return gate recorded)"
     }
   ],
   "perf": {

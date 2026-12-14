@@ -215,6 +215,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => 8,
         op::PARSE_NUM => 8,
         op::STR_CHAR_CODE | op::STR_REPEAT => 7,
+        op::STR_PAD => 9,
         op::HOST_CALL => {
             let kind = anagama_std::IntrinsicKind::from_code(inst.aux as u8)
                 .ok_or("bad intrinsic kind")?;
@@ -368,6 +369,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_parse_num",
         "anagama_str_char_code",
         "anagama_str_repeat",
+        "anagama_str_pad",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -512,6 +514,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_REPEAT => {
                 needed.insert("anagama_str_repeat");
+            }
+            op::STR_PAD => {
+                needed.insert("anagama_str_pad");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -1126,6 +1131,19 @@ fn emit_inst(
             } else {
                 push(words, cur, str_x(0, X19, slot(dst)));
             }
+        }
+        op::STR_PAD => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            load_val(words, cur, LTy::I64, 2, inst.c);
+            push(words, cur, movz_x(3, inst.aux, 0));
+            let addr = base + host_pool_off + host_offsets["anagama_str_pad"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => {
             load_val(words, cur, LTy::I64, 0, inst.a);

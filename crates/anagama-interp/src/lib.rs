@@ -152,6 +152,25 @@ pub fn str_repeat(s: &str, count: i64) -> String {
     }
 }
 
+/// Batch PA: JS padStart/padEnd (char-indexed; target NaN -> 0).
+pub fn pad_str(s: &str, target: i64, pad: &str, start: bool) -> String {
+    let cur = s.chars().count() as i64;
+    if target <= cur || pad.is_empty() {
+        return s.to_string();
+    }
+    let need = (target - cur) as usize;
+    let mut fill = String::new();
+    while fill.chars().count() < need {
+        fill.push_str(pad);
+    }
+    let fill: String = fill.chars().take(need).collect();
+    if start {
+        format!("{fill}{s}")
+    } else {
+        format!("{s}{fill}")
+    }
+}
+
 pub fn parse_str_to_num(s: &str, mode: u32, radix: i64) -> f64 {
     if mode == 2 {
         // parseInt subset (Batch FV): radix 2..36 (0 = auto/hex).
@@ -868,6 +887,28 @@ impl<'m> Vm<'m> {
             }
             // Batch OT: string search (byte-indexed, mirroring
             // RefVm; values via to_display like StrEq).
+            Op::NumToStr(x) => {
+                let s = js_num_to_string(vals[*x as usize].as_num()?);
+                set(Value::Str(s), vals);
+            }
+            Op::BoolToStr(x) => {
+                let b = vals[*x as usize].as_num()? != 0.0;
+                set(
+                    Value::Str(if b { "true" } else { "false" }.to_string()),
+                    vals,
+                );
+            }
+            Op::StrPad {
+                src,
+                target,
+                pad,
+                start,
+            } => {
+                let s = vals[*src as usize].to_display();
+                let n = vals[*target as usize].as_num()? as i64;
+                let p = vals[pad.unwrap() as usize].to_display();
+                set(Value::Str(pad_str(&s, n, &p, *start)), vals);
+            }
             Op::StrCharCode { src, idx } => {
                 let s = vals[*src as usize].to_display();
                 let i = vals[*idx as usize].as_num()? as i64;

@@ -398,6 +398,11 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Num
                 }
+                Expr::Ident(n)
+                    if n == "String" && !self.sigs.contains_key(n) && env_get(env, n).is_none() =>
+                {
+                    Ty::Str
+                }
                 // Batch OQ: global isNaN/isFinite predicates -> Bool.
                 Expr::Ident(n)
                     if matches!(n.as_str(), "isNaN" | "isFinite")
@@ -415,15 +420,19 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Bool
                 }
-                // Batch OW: charCodeAt -> Num; repeat -> Str.
+                // Batch OW/PA: charCodeAt -> Num; repeat/padStart/
+                // padEnd -> Str.
                 Expr::Member(obj, m)
                     if self.infer(env, obj) == Ty::Str
-                        && matches!(m.as_str(), "charCodeAt" | "repeat") =>
+                        && matches!(
+                            m.as_str(),
+                            "charCodeAt" | "repeat" | "padStart" | "padEnd"
+                        ) =>
                 {
-                    if m == "repeat" {
-                        Ty::Str
-                    } else {
+                    if m == "charCodeAt" {
                         Ty::Num
+                    } else {
+                        Ty::Str
                     }
                 }
                 Expr::Member(obj, m)
@@ -1211,6 +1220,37 @@ impl<'a> FnLower<'a> {
                 };
                 return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
             }
+            // Batch PA: padStart / padEnd (Str receiver, Num target,
+            // optional Str pad).
+            if matches!(m.as_str(), "padStart" | "padEnd") && self.infer(env, obj) == Ty::Str {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!("String.{m} expects 1..=2 args in sealed tier"));
+                }
+                let tt = self.infer(env, &args[0]);
+                if tt != Ty::Num {
+                    return Err(format!("String.{m} expects number target, got {tt:?}"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let tv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                let pv = if args.len() == 2 {
+                    let pt = self.infer(env, &args[1]);
+                    if pt != Ty::Str {
+                        return Err(format!("String.{m} expects string pad, got {pt:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Str))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(
+                    Op::StrPad {
+                        src: rv,
+                        target: tv,
+                        pad: pv,
+                        start: m == "padStart",
+                    },
+                    true,
+                ));
+            }
             // Batch OW: charCodeAt / repeat (Str receiver, 1 Num arg).
             if matches!(m.as_str(), "charCodeAt" | "repeat") && self.infer(env, obj) == Ty::Str {
                 if args.len() != 1 {
@@ -1331,6 +1371,23 @@ impl<'a> FnLower<'a> {
             }
             // Batch OQ: global isNaN/isFinite (Num args only in
             // the sealed subset; JS coercion of Str/Bool is D0/D1).
+            // Batch PA: sealed String(x) for Num/Bool (existing LIR ops).
+            if name == "String" && !self.sigs.contains_key(name) && args.len() == 1 {
+                let at = self.infer(env, &args[0]);
+                return match at {
+                    Ty::Num => {
+                        let v = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                        Ok(self.emit(Op::NumToStr(v), true))
+                    }
+                    Ty::Bool => {
+                        let v = self.lower_expr(env, &args[0], Some(&Ty::Bool))?;
+                        Ok(self.emit(Op::BoolToStr(v), true))
+                    }
+                    _ => Err(format!(
+                        "String({at:?}) unsupported in sealed tier (D0 only)"
+                    )),
+                };
+            }
             // Batch OU: global Number()/parseInt/parseFloat.
             if matches!(name.as_str(), "Number" | "parseInt" | "parseFloat")
                 && !self.sigs.contains_key(name)

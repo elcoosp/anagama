@@ -132,6 +132,9 @@ pub mod op {
     /// non-finite or >1e6 clamps to empty on compiled tiers;
     /// D0 RangeError is the recorded divergence).
     pub const STR_REPEAT: u8 = 117;
+    /// Batch PA: pad string to a target char length.
+    /// a=str, b=target i64, c=pad str, aux 0 start / 1 end.
+    pub const STR_PAD: u8 = 118;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -977,6 +980,50 @@ fn lower_inst(
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
             em.emit(Inst::new(op::STR_CONCAT, LTy::Ptr, d, lx, ly, 0, 0, 0));
+        }
+        T::NumToStr(x) => {
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::NUM_TO_STR, LTy::Ptr, d, lx, 0, 0, 0, 0));
+        }
+        T::BoolToStr(x) => {
+            let lx = a(idmap, *x);
+            let ti = em.alloc_id();
+            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, lx, 0, 0, 0, 0));
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::BOOL_TO_STR, LTy::Ptr, d, ti, 0, 0, 0, 0));
+        }
+        T::StrPad {
+            src,
+            target,
+            pad,
+            start,
+        } => {
+            let ls = a(idmap, *src);
+            let lt = a(idmap, *target);
+            let ti = em.alloc_id();
+            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, lt, 0, 0, 0, 0));
+            let lp = match pad {
+                Some(p) => a(idmap, *p),
+                None => {
+                    if !em.strings.iter().any(|x| x == " ") {
+                        em.strings.push(" ".into());
+                    }
+                    let idx = em.strings.iter().position(|x| x == " ").unwrap() as u32;
+                    em.const_str_plain(idx)
+                }
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(
+                op::STR_PAD,
+                LTy::Ptr,
+                d,
+                ls,
+                ti,
+                lp,
+                0,
+                if *start { 0 } else { 1 },
+            ));
         }
         T::StrCharCode { src, idx } => {
             let ls = a(idmap, *src);
@@ -2004,6 +2051,14 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
+            op::STR_PAD => {
+                let s = self.str_of(get(vals, inst.a));
+                let target = get(vals, inst.b);
+                let pad = self.str_of(get(vals, inst.c));
+                let out = anagama_interp::pad_str(&s, target, &pad, inst.aux == 0);
+                let id = self.alloc(HeapObj::Str(out));
+                set(vals, inst, id);
+            }
             op::PARSE_NUM => {
                 let s = self.str_of(get(vals, inst.a));
                 let radix = get(vals, inst.b);
@@ -2350,6 +2405,11 @@ pub fn str_repeat(s: &str, count: i64) -> String {
     anagama_interp::str_repeat(s, count)
 }
 
+/// Batch PA: padStart/padEnd delegation (canonical in interp).
+pub fn pad_str(s: &str, target: i64, pad: &str, start: bool) -> String {
+    anagama_interp::pad_str(s, target, pad, start)
+}
+
 pub fn fmt_num(n: f64) -> String {
     // Batch OB: shared JS Number::toString (was Rust Display:
     // inf/1e21/5e-324 divergences on lir/clif/patch/wasm).
@@ -2426,6 +2486,7 @@ mod tests {
             ("PARSE_NUM", op::PARSE_NUM),
             ("STR_CHAR_CODE", op::STR_CHAR_CODE),
             ("STR_REPEAT", op::STR_REPEAT),
+            ("STR_PAD", op::STR_PAD),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2447,7 +2508,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 70, "op const added/removed: update this list");
+        assert_eq!(all.len(), 71, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

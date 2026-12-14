@@ -153,6 +153,17 @@ pub enum Op {
         src: u32,
         count: u32,
     },
+    /// Batch PA: padStart/padEnd (start=true is padStart).
+    StrPad {
+        src: u32,
+        target: u32,
+        pad: Option<u32>,
+        start: bool,
+    },
+    /// Batch PA: String(x) for a Num operand (exists NUM_TO_STR).
+    NumToStr(u32),
+    /// Batch PA: String(x) for a Bool operand (exists BOOL_TO_STR).
+    BoolToStr(u32),
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
     /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
@@ -450,6 +461,16 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*src);
             out.push(*idx);
         }
+        Op::StrPad {
+            src, target, pad, ..
+        } => {
+            out.push(*src);
+            out.push(*target);
+            if let Some(p) = pad {
+                out.push(*p);
+            }
+        }
+        Op::NumToStr(a) | Op::BoolToStr(a) => out.push(*a),
         Op::Neg(a)
         | Op::Not(a)
         | Op::ToInt(a)
