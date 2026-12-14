@@ -7403,6 +7403,10 @@ impl<'m> DynVm<'m> {
                     Some(Value::Arr(a)) => {
                         if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
                             "[object Uint8Array]"
+                        } else if matches!(a.borrow().prop("__kiln_regex"), Some(Value::Bool(true)))
+                        {
+                            // Batch HW: RegExp values are tagged Arrs.
+                            "[object RegExp]"
                         } else {
                             "[object Array]"
                         }

@@ -916,6 +916,61 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "package.json main points at src/index.js. Needs object-literal methods, concise template arrows, String.repeat (Batch HT)."
+    },
+    {
+      "name": "is-regexp",
+      "version": "2.1.0",
+      "integrity_sha512": "sha512-OZ4IlER3zmRIoB9AqNhEggVxqIH4ofDns5nRrPS6yQxXE1TPCUpFznBfRQmQa8uC+pXqjMnukiJBxCisIxiLGA==",
+      "entry": "vendor/is-regexp/index.js",
+      "entry_bytes": 102,
+      "entry_sha256": "ce3be03585b36552f54971cf25aab600c8fd59451e5a5cfce84ecacf95825a04",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(/x/));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(new RegExp(\"y\")));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Needs Object.prototype.toString RegExp tag (Batch HW)."
+    },
+    {
+      "name": "lodash.isnil",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-up2Mzq3545mwVnMhTDMdfoG1OurpA/s5t88JmQX809eH3C8491iu2sfKhTfhQtKY78oPNhiaHJUpT/dUDAAtng==",
+      "entry": "vendor/lodash.isnil/index.js",
+      "entry_bytes": 812,
+      "entry_sha256": "73d9ff36f75adbd98ffbd5b45a22c04249f5717eead34245c2afbc8908edf221",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(null));\nconsole.log(module.exports(undefined));\nconsole.log(module.exports(0));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "is-glob",
+      "version": "4.0.3",
+      "integrity_sha512": "sha512-xelSayHH36ZgE7ZWhli7pW34hNbNl8Ojv5KVmkJD4hBdD3th8Tfk9vYasLM+mXWOZhFkgZfxhLSnrwRr4elSSg==",
+      "entry": "vendor/is-glob/index.js",
+      "entry_bytes": 3628,
+      "entry_sha256": "3d6b458efdfc6c26e196b907ca56f14ee015e7272d46e179e5b6fccfb7b99a39",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"*.js\"));\nconsole.log(module.exports(\"plain.txt\"));\nconsole.log(module.exports(\"a?b\"));\nconsole.log(module.exports(\"ext+(a|b)\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Dep-only is-extglob vendored alongside."
     }
   ]
 }
