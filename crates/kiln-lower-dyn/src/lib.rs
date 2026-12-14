@@ -684,13 +684,23 @@ impl Lower {
                     // (Batch GB; user decls renamed in converter).
                     self.emit(ByteInst::LoadExports);
                 } else if n == "module" {
-                    // Batch IC: bare `module` ident (freeModule
-                    // detection idiom) loads the exports value
-                    // instead of a TDZ local slot; `module.exports`
-                    // member paths keep their special-casing.
-                    // Recorded divergence: bare `module` is the
-                    // exports value, not a {exports} wrapper.
+                    // Batch IC/LL: bare `module` ident (freeModule
+                    // detection idiom) loads a {exports} wrapper
+                    // around the current exports value instead of
+                    // a TDZ local slot; `module.exports` member
+                    // paths keep their special-casing. The wrapper
+                    // makes `module.exports === exports` hold, as
+                    // in CJS.
                     self.emit(ByteInst::LoadExports);
+                    let names = vec!["exports".to_string()];
+                    let shape = match self.shapes.iter().position(|s| *s == names) {
+                        Some(i) => i as u32,
+                        None => {
+                            self.shapes.push(names);
+                            (self.shapes.len() - 1) as u32
+                        }
+                    };
+                    self.emit(ByteInst::ObjectNew { shape });
                 } else if n == "Infinity" {
                     self.emit(ByteInst::ConstNum(f64::INFINITY));
                 } else if n == "NaN" {
@@ -9175,6 +9185,10 @@ impl<'m> DynVm<'m> {
         // Batch IR: global isFinite/isNaN bindings (lodash
         // `root.isFinite` detection reads these).
         let _ = self.dyn_field_set(&o, "isFinite", Self::sentinel_fn(0xFFFF_FF40));
+        // Batch LL: global Buffer binding (lodash root.Buffer
+        // detection in isbuffer-style modules).
+        let buf = self.buffer_ctor();
+        let _ = self.dyn_field_set(&o, "Buffer", buf);
         let _ = self.dyn_field_set(&o, "isNaN", Self::sentinel_fn(0xFFFF_FF41));
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());

@@ -1735,6 +1735,42 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.isbuffer",
+      "version": "4.3.4",
+      "integrity_sha512": "sha512-TByVqScg8zjrG/UY8J4GCAddJ19OCkd7aTkCagQ0XFvipIvOeU4343TWdkYHNu69ND+Nzsp5MLaMT4dXY7WHZg==",
+      "entry": "vendor/lodash.isbuffer/index.js",
+      "entry_bytes": 2060,
+      "entry_sha256": "be8aebb1dbe757a97698764ba477458d495608f3ee95dbb853b4bf29b60cc04f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(Buffer.from(\"a\")));\nconsole.log(module.exports([1]));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs module wrapper + global Buffer (Batch LL)."
+    },
+    {
+      "name": "lodash.isweakset",
+      "version": "4.3.0",
+      "integrity_sha512": "sha512-ShVHCh1DcqFaQbS/MZmMHz6R74d/vHHJiosQFEuKVSyWRjpXLDqD0GngfxwfVTruWbdPUJI1b5ysCmQN+KnaBQ==",
+      "entry": "vendor/lodash.isweakset/index.js",
+      "entry_bytes": 1780,
+      "entry_sha256": "53bee4abcaa242f574e421351d8d9544692b6f211b59304aebb8a5cfc8e3c9a4",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(new WeakSet()));\nconsole.log(module.exports(new WeakMap()));\nconsole.log(module.exports({}));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs WeakSet holders + tags (Batches LK/LC)."
     }
   ]
 }
