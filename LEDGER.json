@@ -4533,6 +4533,12 @@
       "value": "Parallel-agent audit fixes (Batch NF): T0 interp ArrayGet/ArraySet use canonical-index guards (named props for -1/1.5 keys); D0 string numeric indexing requires canonical indices; charCodeAt out-of-range is NaN; String.fromCharCode wraps via ToUint16; JS Number::toString formatting (js_num_to_string: exponential >=1e21/<1e-6, Infinity spelling, no i64 saturation >=2^63) shared by interp/lower-dyn/IntToStr; typeof-builtin list completed (Promise/Map/Set/WeakMap/WeakSet/Function/Date/Reflect/Boolean/RegExp/queueMicrotask); Math.max/min variadic sentinel path with NaN propagation and empty-arg -/+Infinity (fixed-arity intrinsic gate), Math.hypot sentinel; Object.hasOwn and Array.from sentinels; Array.prototype.with via ArrCall. Recorded subsets: T0 literal fractional indices still truncate at sealed lowering; Array.from thisArg ignored; Array(n) negative/fractional RangeError and radix RangeError not yet done.",
       "unit": "bool",
       "source": "agent audit probes p0/p1/p2/p4/p6 + semantics p08/p12 byte-identical to Node (d0); nf1 probe byte-identical both tiers for supported forms; kiln-interp/kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_ng",
+      "value": "Close-out at Batch NG: 750 claims (0 dupes), 25 crates kiln-*, 139 D0 + 47 typed skeleton cases vs Node, 175 pristine corpus libs (129 pinned-run, 46 pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.capitalize, lodash.upperfirst, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.trim, lodash.trimstart, lodash.difference, lodash.shuffle, lodash.bind, lodash.partial, lodash.get, lodash.omit, lodash.mapvalues, lodash.curry, lodash.padstart, lodash.cond, lodash.iteratee, lodash.property, lodash.kebabcase, lodash.snakecase, lodash.lowercase, lodash.uppercase, lodash.has, lodash.flip, lodash.ary, lodash.unary, lodash.rearg, lodash.wrap, lodash.without, lodash.findindex, lodash.reduce, lodash.map, lodash.filter, lodash.every, lodash.some, lodash.find), cold-target check green (fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch NG row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
