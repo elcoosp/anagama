@@ -5769,6 +5769,102 @@ impl<'m> DynVm<'m> {
                     + g(6, 0.0);
                 return Ok(Value::Num(ms));
             }
+            0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 => {
+                // Date setters (Batch JP): recv-prefixed; mutate
+                // __kiln_time, return new ms. UTC arithmetic with
+                // overflow normalization (local names alias UTC).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(ms0) = self.date_time_of(&recv) else {
+                    return Err("TypeError: Date method called on non-Date".into());
+                };
+                let arg = |i: usize| -> Option<f64> { argv.get(i + 1).map(to_number_js) };
+                let trunc_or_nan = |v: Option<f64>| -> f64 {
+                    match v {
+                        Some(n) if n.is_nan() => f64::NAN,
+                        Some(n) => n.trunc(),
+                        None => f64::NAN,
+                    }
+                };
+                let (y0, mo0, d0, _, h0, mi0, s0, milli0) =
+                    Self::date_parts(ms0).unwrap_or((1970, 0, 1, 0, 0, 0, 0, 0));
+                let tod = |h: i64, mi: i64, s: i64, ms: i64| -> f64 {
+                    (h * 3600 + mi * 60 + s) as f64 * 1000.0 + ms as f64
+                };
+                let new_ms: f64 = match code {
+                    0xFFFF_FF69 => trunc_or_nan(arg(0)),
+                    0xFFFF_FF6A..=0xFFFF_FF6C => {
+                        let (mut yy, mut mm, mut dd) = (y0, mo0 as i64, d0 as i64);
+                        if code == 0xFFFF_FF6A {
+                            yy = trunc_or_nan(arg(0)) as i64;
+                            if argv.len() > 2 {
+                                mm = trunc_or_nan(arg(1)) as i64;
+                            }
+                            if argv.len() > 3 {
+                                dd = trunc_or_nan(arg(2)) as i64;
+                            }
+                        } else if code == 0xFFFF_FF6B {
+                            mm = trunc_or_nan(arg(0)) as i64;
+                            if argv.len() > 2 {
+                                dd = trunc_or_nan(arg(1)) as i64;
+                            }
+                        } else {
+                            dd = trunc_or_nan(arg(0)) as i64;
+                        }
+                        let total_months = yy * 12 + mm;
+                        let ny = total_months.div_euclid(12);
+                        let nm = total_months.rem_euclid(12) + 1;
+                        let days = Self::days_from_civil(ny, nm, 1) + (dd - 1);
+                        days as f64 * 86_400_000.0
+                            + tod(h0 as i64, mi0 as i64, s0 as i64, milli0 as i64)
+                    }
+                    _ => {
+                        // Batch JP: time setters on an Invalid Date
+                        // stay NaN (date setters above may revive).
+                        if Self::date_parts(ms0).is_none() {
+                            return Ok(Value::Num(f64::NAN));
+                        }
+                        let days = Self::days_from_civil(y0, mo0 as i64 + 1, d0 as i64);
+                        let day_ms = days as f64 * 86_400_000.0;
+                        let (mut h, mut mi, mut s, mut milli) =
+                            (h0 as i64, mi0 as i64, s0 as i64, milli0 as i64);
+                        match code {
+                            0xFFFF_FF6D => {
+                                h = trunc_or_nan(arg(0)) as i64;
+                                if argv.len() > 2 {
+                                    mi = trunc_or_nan(arg(1)) as i64;
+                                }
+                                if argv.len() > 3 {
+                                    s = trunc_or_nan(arg(2)) as i64;
+                                }
+                                if argv.len() > 4 {
+                                    milli = trunc_or_nan(arg(3)) as i64;
+                                }
+                            }
+                            0xFFFF_FF6E => {
+                                mi = trunc_or_nan(arg(0)) as i64;
+                                if argv.len() > 2 {
+                                    s = trunc_or_nan(arg(1)) as i64;
+                                }
+                                if argv.len() > 3 {
+                                    milli = trunc_or_nan(arg(2)) as i64;
+                                }
+                            }
+                            0xFFFF_FF6F => {
+                                s = trunc_or_nan(arg(0)) as i64;
+                                if argv.len() > 2 {
+                                    milli = trunc_or_nan(arg(1)) as i64;
+                                }
+                            }
+                            _ => {
+                                milli = trunc_or_nan(arg(0)) as i64;
+                            }
+                        }
+                        day_ms + tod(h, mi, s, milli)
+                    }
+                };
+                let _ = self.dyn_field_set(&recv, "__kiln_time", Value::Num(new_ms));
+                return Ok(Value::Num(new_ms));
+            }
             0xFFFF_FF31..=0xFFFF_FF3D => {
                 // Date.prototype methods (Batch JJ): recv-prefixed,
                 // UTC getters (local-time getters recorded subset).
@@ -6760,7 +6856,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -6796,7 +6892,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -8836,6 +8932,23 @@ impl<'m> DynVm<'m> {
             ("getMilliseconds", 0xFFFF_FF3B),
             ("toString", 0xFFFF_FF3C),
             ("toJSON", 0xFFFF_FF3D),
+            // Batch JP: setters (local names alias UTC codes;
+            // local-time semantics recorded subset).
+            ("setTime", 0xFFFF_FF69),
+            ("setUTCFullYear", 0xFFFF_FF6A),
+            ("setFullYear", 0xFFFF_FF6A),
+            ("setUTCMonth", 0xFFFF_FF6B),
+            ("setMonth", 0xFFFF_FF6B),
+            ("setUTCDate", 0xFFFF_FF6C),
+            ("setDate", 0xFFFF_FF6C),
+            ("setUTCHours", 0xFFFF_FF6D),
+            ("setHours", 0xFFFF_FF6D),
+            ("setUTCMinutes", 0xFFFF_FF6E),
+            ("setMinutes", 0xFFFF_FF6E),
+            ("setUTCSeconds", 0xFFFF_FF6F),
+            ("setSeconds", 0xFFFF_FF6F),
+            ("setUTCMilliseconds", 0xFFFF_FF72),
+            ("setMilliseconds", 0xFFFF_FF72),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
@@ -10855,6 +10968,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
+                            || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
@@ -10938,6 +11053,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
+                            || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7

@@ -4041,6 +4041,12 @@
       "value": "Close-out at Batch JO: 667 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 82 pristine corpus libs (75 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty pinned Errs), cold-target check green (6.7s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch JO row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_date_setters",
+      "value": "Date setters in D0: setTime/setUTCFullYear/setUTCMonth/setUTCDate/setUTCHours/setUTCMinutes/setUTCSeconds/setUTCMilliseconds (local-name aliases map to the UTC codes \u2014 local-time semantics recorded subset); overflow normalization, invalid-date rules (time setters stay NaN, date setters revive from epoch defaults), returns new ms",
+      "unit": "bool",
+      "source": "CLI ds1/ds2 probes vs Node (TZ=UTC) byte-identical"
     }
   ],
   "perf": {
