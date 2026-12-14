@@ -4227,6 +4227,18 @@
       "value": "Close-out at Batch LO: 698 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 100 pristine corpus libs (84 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart pinned Errs), cold-target check green (7.7s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LO row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xlii",
+      "value": "Corpus expanded to 102 pristine libs; lodash.min/lodash.mean run in kiln D0 with Node-identical probe output (86/102 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.capitalize, lodash.upperfirst, lodash.trim, lodash.trimstart)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_binop_tonumber_coercion",
+      "value": "Binary arithmetic/relational operators coerce via JS ToNumber (undefined -> NaN, numeric strings parse, bool/null convert) instead of hard Errs; fixes lodash.mean([]) -> NaN parity",
+      "unit": "bool",
+      "source": "CLI z49/z55 probes vs Node byte-identical; kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

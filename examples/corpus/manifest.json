@@ -1805,6 +1805,40 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.min",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-evqGbKKpUlPcSIMoPamfAEL2byHsHsInyNO3Q3vytHKkoXbWOgOONY1Mmj6vPHlL9JDJFTZ0DTUA==",
+      "entry": "vendor/lodash.min/index.js",
+      "entry_bytes": 3818,
+      "entry_sha256": "167a1014a2346f870be439ff76c0036b255854ad20b4102186db9282c8c25337",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([3, 1, 2]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "1",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.mean",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-f05q5Cb0Uj1nkgNA8XgucvRZte6Qhzwzmvs1F9bJvA0kj/6Mot7Q+2gXYRYN1pzIDe9kNeUWQaJZx8rrJUn3rQ==",
+      "entry": "vendor/lodash.mean/index.js",
+      "entry_bytes": 777,
+      "entry_sha256": "9a7d42541746eff387f84d4252f81b00c523502f58401ecea7ebe24f4512d936",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3, 4]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "2.5",
+        "NaN"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Requires lodash.sum (vendored). Harness concat mode resolves it from the temp node_modules; nested-require-from-loaded-module gave undefined in manual probing (recorded if harness agrees)."
     }
   ]
 }

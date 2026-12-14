@@ -4464,14 +4464,16 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
             } else if let (s, Value::Str(t)) = (&x, &y) {
                 Value::Str(format!("{}{}", s.to_display(), t))
             } else {
-                Value::Num(as_num(&x)? + as_num(&y)?)
+                // Batch LP: JS ToNumber coercion (undefined -> NaN,
+                // numeric strings parse, bool/null convert).
+                Value::Num(to_number_js(&x) + to_number_js(&y))
             }
         }
-        B::Sub => Value::Num(as_num(&x)? - as_num(&y)?),
-        B::Mul => Value::Num(as_num(&x)? * as_num(&y)?),
-        B::Div => Value::Num(as_num(&x)? / as_num(&y)?),
-        B::Rem => Value::Num(as_num(&x)? % as_num(&y)?),
-        B::Pow => Value::Num(as_num(&x)?.powf(as_num(&y)?)),
+        B::Sub => Value::Num(to_number_js(&x) - to_number_js(&y)),
+        B::Mul => Value::Num(to_number_js(&x) * to_number_js(&y)),
+        B::Div => Value::Num(to_number_js(&x) / to_number_js(&y)),
+        B::Rem => Value::Num(to_number_js(&x) % to_number_js(&y)),
+        B::Pow => Value::Num(to_number_js(&x).powf(to_number_js(&y))),
         B::Instanceof => return Err("instanceof is handled by the VM (proto links)".into()),
         B::In => return Err("in is handled by the VM (shape lookup)".into()),
         B::LooseEq => Value::Bool(loose_eq(&x, &y)),
@@ -4536,7 +4538,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
                     _ => a >= b,
                 },
                 _ => {
-                    let (m, n) = (as_num(&x)?, as_num(&y)?);
+                    let (m, n) = (to_number_js(&x), to_number_js(&y));
                     match op {
                         B::Lt => m < n,
                         B::Le => m <= n,
