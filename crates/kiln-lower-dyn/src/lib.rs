@@ -5788,6 +5788,103 @@ impl<'m> DynVm<'m> {
                     + g(6, 0.0);
                 return Ok(Value::Num(ms));
             }
+            0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F => {
+                // Local setters (Batch KV): compute in local
+                // timeline (host TZif offset), convert back.
+                // DST gap/overlap resolution is approximate
+                // (two-pass offset guess; recorded subset).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(ms0) = self.date_time_of(&recv) else {
+                    return Err("TypeError: Date method called on non-Date".into());
+                };
+                let arg = |i: usize| -> Option<f64> { argv.get(i + 1).map(to_number_js) };
+                let trunc_or_nan = |v: Option<f64>| -> f64 {
+                    match v {
+                        Some(n) if n.is_nan() => f64::NAN,
+                        Some(n) => n.trunc(),
+                        None => f64::NAN,
+                    }
+                };
+                let base_local = ms0 + Self::local_offset_ms(ms0) as f64;
+                let (y0, mo0, d0, _, h0, mi0, s0, milli0) =
+                    Self::date_parts(base_local).unwrap_or((1970, 0, 1, 0, 0, 0, 0, 0));
+                let tod = |h: i64, mi: i64, s: i64, ms: i64| -> f64 {
+                    (h * 3600 + mi * 60 + s) as f64 * 1000.0 + ms as f64
+                };
+                let local_new: f64 = match code {
+                    0xFFFF_FF7C..=0xFFFF_FF7E => {
+                        let (mut yy, mut mm, mut dd) = (y0, mo0 as i64, d0 as i64);
+                        if code == 0xFFFF_FF7C {
+                            yy = trunc_or_nan(arg(0)) as i64;
+                            if argv.len() > 2 {
+                                mm = trunc_or_nan(arg(1)) as i64;
+                            }
+                            if argv.len() > 3 {
+                                dd = trunc_or_nan(arg(2)) as i64;
+                            }
+                        } else if code == 0xFFFF_FF7D {
+                            mm = trunc_or_nan(arg(0)) as i64;
+                            if argv.len() > 2 {
+                                dd = trunc_or_nan(arg(1)) as i64;
+                            }
+                        } else {
+                            dd = trunc_or_nan(arg(0)) as i64;
+                        }
+                        let total_months = yy * 12 + mm;
+                        let ny = total_months.div_euclid(12);
+                        let nm = total_months.rem_euclid(12) + 1;
+                        let days = Self::days_from_civil(ny, nm, 1) + (dd - 1);
+                        days as f64 * 86_400_000.0
+                            + tod(h0 as i64, mi0 as i64, s0 as i64, milli0 as i64)
+                    }
+                    _ => {
+                        if Self::date_parts(ms0).is_none() {
+                            return Ok(Value::Num(f64::NAN));
+                        }
+                        let days = Self::days_from_civil(y0, mo0 as i64 + 1, d0 as i64);
+                        let day_ms = days as f64 * 86_400_000.0;
+                        let (mut h, mut mi, mut s, mut milli) =
+                            (h0 as i64, mi0 as i64, s0 as i64, milli0 as i64);
+                        match code {
+                            0xFFFF_FF7F => {
+                                h = trunc_or_nan(arg(0)) as i64;
+                                if argv.len() > 2 {
+                                    mi = trunc_or_nan(arg(1)) as i64;
+                                }
+                                if argv.len() > 3 {
+                                    s = trunc_or_nan(arg(2)) as i64;
+                                }
+                                if argv.len() > 4 {
+                                    milli = trunc_or_nan(arg(3)) as i64;
+                                }
+                            }
+                            0xFFFF_FF8D => {
+                                mi = trunc_or_nan(arg(0)) as i64;
+                                if argv.len() > 2 {
+                                    s = trunc_or_nan(arg(1)) as i64;
+                                }
+                                if argv.len() > 3 {
+                                    milli = trunc_or_nan(arg(2)) as i64;
+                                }
+                            }
+                            0xFFFF_FF8E => {
+                                s = trunc_or_nan(arg(0)) as i64;
+                                if argv.len() > 2 {
+                                    milli = trunc_or_nan(arg(1)) as i64;
+                                }
+                            }
+                            _ => {
+                                milli = trunc_or_nan(arg(0)) as i64;
+                            }
+                        }
+                        day_ms + tod(h, mi, s, milli)
+                    }
+                };
+                let guess = local_new - Self::local_offset_ms(ms0) as f64;
+                let utc = local_new - Self::local_offset_ms(guess) as f64;
+                let _ = self.dyn_field_set(&recv, "__kiln_time", Value::Num(utc));
+                return Ok(Value::Num(utc));
+            }
             0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 => {
                 // Date setters (Batch JP): recv-prefixed; mutate
                 // __kiln_time, return new ms. UTC arithmetic with
@@ -6894,7 +6991,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -6930,7 +7027,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -9122,19 +9219,19 @@ impl<'m> DynVm<'m> {
             // local-time semantics recorded subset).
             ("setTime", 0xFFFF_FF69),
             ("setUTCFullYear", 0xFFFF_FF6A),
-            ("setFullYear", 0xFFFF_FF6A),
+            ("setFullYear", 0xFFFF_FF7C),
             ("setUTCMonth", 0xFFFF_FF6B),
-            ("setMonth", 0xFFFF_FF6B),
+            ("setMonth", 0xFFFF_FF7D),
             ("setUTCDate", 0xFFFF_FF6C),
-            ("setDate", 0xFFFF_FF6C),
+            ("setDate", 0xFFFF_FF7E),
             ("setUTCHours", 0xFFFF_FF6D),
-            ("setHours", 0xFFFF_FF6D),
+            ("setHours", 0xFFFF_FF7F),
             ("setUTCMinutes", 0xFFFF_FF6E),
-            ("setMinutes", 0xFFFF_FF6E),
+            ("setMinutes", 0xFFFF_FF8D),
             ("setUTCSeconds", 0xFFFF_FF6F),
-            ("setSeconds", 0xFFFF_FF6F),
+            ("setSeconds", 0xFFFF_FF8E),
             ("setUTCMilliseconds", 0xFFFF_FF72),
-            ("setMilliseconds", 0xFFFF_FF72),
+            ("setMilliseconds", 0xFFFF_FF8F),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
@@ -11159,6 +11256,8 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
+                            || (0xFFFF_FF7C..=0xFFFF_FF7F).contains(&cl.func)
+                            || (0xFFFF_FF8D..=0xFFFF_FF8F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
@@ -11245,6 +11344,8 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
+                            || (0xFFFF_FF7C..=0xFFFF_FF7F).contains(&cl.func)
+                            || (0xFFFF_FF8D..=0xFFFF_FF8F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
