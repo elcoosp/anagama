@@ -3644,6 +3644,7 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+
                                 Kind::Arr { .. } => {
                                     let aux = k.arr_aux();
                                     lo.emit(LInst::new(

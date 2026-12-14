@@ -417,6 +417,65 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// Batch OT byte-indexed search helpers (mirror RefVm arms;
+    /// position is f64 from TIR, clamped like the LIR host fns).
+    fn str_clamp_pos(pos: f64, len: usize) -> usize {
+        if pos.is_nan() || pos <= 0.0 {
+            0
+        } else if pos >= len as f64 {
+            len
+        } else {
+            pos.trunc() as usize
+        }
+    }
+
+    fn str_index_of(s: &str, needle: &str, pos: f64) -> i64 {
+        let hay = s.as_bytes();
+        let ndl = needle.as_bytes();
+        let p = Self::str_clamp_pos(pos, hay.len());
+        if ndl.is_empty() {
+            return p as i64;
+        }
+        if hay.len() < ndl.len() || p > hay.len() - ndl.len() {
+            return -1;
+        }
+        hay[p..]
+            .windows(ndl.len())
+            .position(|w| w == ndl)
+            .map(|i| (p + i) as i64)
+            .unwrap_or(-1)
+    }
+
+    fn str_last_index_of(s: &str, needle: &str, pos: f64) -> i64 {
+        let hay = s.as_bytes();
+        let ndl = needle.as_bytes();
+        let p = Self::str_clamp_pos(pos, hay.len());
+        if ndl.is_empty() {
+            return p as i64;
+        }
+        if hay.len() < ndl.len() {
+            return -1;
+        }
+        let max_start = p.min(hay.len() - ndl.len());
+        (0..=max_start)
+            .rev()
+            .find(|&i| &hay[i..i + ndl.len()] == ndl)
+            .map(|i| i as i64)
+            .unwrap_or(-1)
+    }
+
+    fn str_starts_with(s: &str, needle: &str, pos: f64) -> bool {
+        let hay = s.as_bytes();
+        let p = Self::str_clamp_pos(pos, hay.len());
+        hay[p..].starts_with(needle.as_bytes())
+    }
+
+    fn str_ends_with(s: &str, needle: &str, pos: f64) -> bool {
+        let hay = s.as_bytes();
+        let p = Self::str_clamp_pos(pos, hay.len());
+        hay[..p].ends_with(needle.as_bytes())
+    }
+
     fn exec_inst(
         &mut self,
         inst: &Inst,
@@ -671,6 +730,52 @@ impl<'m> Vm<'m> {
                     Value::Str(format!("{}{}", x.to_display(), y.to_display())),
                     vals,
                 );
+            }
+            // Batch OT: string search (byte-indexed, mirroring
+            // RefVm; values via to_display like StrEq).
+            Op::StrIncludes(recv, needle) => {
+                let s = vals[*recv as usize].to_display();
+                let n = vals[*needle as usize].to_display();
+                set(Value::Bool(s.contains(&n)), vals);
+            }
+            Op::StrIndexOf { recv, needle, from } => {
+                let s = vals[*recv as usize].to_display();
+                let n = vals[*needle as usize].to_display();
+                let pos = match from {
+                    Some(f) => vals[*f as usize].as_num()?,
+                    None => 0.0,
+                };
+                set(Value::Num(Self::str_index_of(&s, &n, pos) as f64), vals);
+            }
+            Op::StrLastIndexOf { recv, needle, from } => {
+                let s = vals[*recv as usize].to_display();
+                let n = vals[*needle as usize].to_display();
+                let pos = match from {
+                    Some(f) => vals[*f as usize].as_num()?,
+                    None => f64::INFINITY,
+                };
+                set(
+                    Value::Num(Self::str_last_index_of(&s, &n, pos) as f64),
+                    vals,
+                );
+            }
+            Op::StrStartsWith { recv, needle, from } => {
+                let s = vals[*recv as usize].to_display();
+                let n = vals[*needle as usize].to_display();
+                let pos = match from {
+                    Some(f) => vals[*f as usize].as_num()?,
+                    None => 0.0,
+                };
+                set(Value::Bool(Self::str_starts_with(&s, &n, pos)), vals);
+            }
+            Op::StrEndsWith { recv, needle, from } => {
+                let s = vals[*recv as usize].to_display();
+                let n = vals[*needle as usize].to_display();
+                let pos = match from {
+                    Some(f) => vals[*f as usize].as_num()?,
+                    None => f64::INFINITY,
+                };
+                set(Value::Bool(Self::str_ends_with(&s, &n, pos)), vals);
             }
             Op::StrEq(a, b) => {
                 let r = vals[*a as usize].to_display() == vals[*b as usize].to_display();

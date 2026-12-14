@@ -393,6 +393,20 @@ impl<'a> FnLower<'a> {
                     Ty::Bool
                 }
                 Expr::Ident(n) => self.sigs.get(n).map(|(_, r)| r.clone()).unwrap_or(Ty::Any),
+                // Batch OT: string search methods on Str
+                // receivers -> Bool (includes family) / Num.
+                Expr::Member(obj, m)
+                    if self.infer(env, obj) == Ty::Str
+                        && matches!(m.as_str(), "includes" | "startsWith" | "endsWith") =>
+                {
+                    Ty::Bool
+                }
+                Expr::Member(obj, m)
+                    if self.infer(env, obj) == Ty::Str
+                        && matches!(m.as_str(), "indexOf" | "lastIndexOf") =>
+                {
+                    Ty::Num
+                }
                 // Batch OQ: Number.is* predicates -> Bool.
                 Expr::Member(obj, m)
                     if matches!(&**obj, Expr::Ident(x) if x == "Number")
@@ -1146,6 +1160,61 @@ impl<'a> FnLower<'a> {
                 }
                 let v = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
                 return Ok(self.emit(Op::NumPred(v, pred), true));
+            }
+            // Batch OT: string search methods on Str receivers.
+            if matches!(
+                m.as_str(),
+                "includes" | "indexOf" | "lastIndexOf" | "startsWith" | "endsWith"
+            ) && self.infer(env, obj) == Ty::Str
+            {
+                let max_args = if m == "includes" { 1 } else { 2 };
+                if args.is_empty() || args.len() > max_args {
+                    return Err(format!(
+                        "String.{m} expects {} arg(s) in sealed tier",
+                        if max_args == 1 { "1" } else { "1..=2" }
+                    ));
+                }
+                let nt = self.infer(env, &args[0]);
+                if nt != Ty::Str {
+                    return Err(format!("String.{m} expects string needle, got {nt:?}"));
+                }
+                let from = if args.len() == 2 {
+                    let ft = self.infer(env, &args[1]);
+                    if ft != Ty::Num {
+                        return Err(format!("String.{m} expects number position, got {ft:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let nv = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                return Ok(self.emit(
+                    match m.as_str() {
+                        "includes" => Op::StrIncludes(rv, nv),
+                        "indexOf" => Op::StrIndexOf {
+                            recv: rv,
+                            needle: nv,
+                            from,
+                        },
+                        "lastIndexOf" => Op::StrLastIndexOf {
+                            recv: rv,
+                            needle: nv,
+                            from,
+                        },
+                        "startsWith" => Op::StrStartsWith {
+                            recv: rv,
+                            needle: nv,
+                            from,
+                        },
+                        _ => Op::StrEndsWith {
+                            recv: rv,
+                            needle: nv,
+                            from,
+                        },
+                    },
+                    true,
+                ));
             }
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }

@@ -4779,6 +4779,12 @@
       "value": "WeakRef + FinalizationRegistry surface (Batch OS, agent9-weak Stage 2b): sentinel space widened FF00->FE00 threshold at 8 sites (FF byte space exhausted); FE10 WeakRef ctor, FE11 deref, FE12 FR ctor, FE13 register, FE14 unregister, proto cache keys FE15/FE16; LoadBuiltin kinds 46/47 + all ident/call/rename/syntax/name-map registrations mirroring WeakMap. WeakKey::Obj now carries the shape Weak so deref() reconstructs identity-true objects. deref answers from the last mark-prune marked set when a prune postdates creation (cyclically-dead targets read undefined deterministically at the checkpoint \u2014 divergence from Node's lazy GC timing, recorded; mid-job deref still upgrade-based). FR regs are ephemeron edges in the marker; dead targets enqueue Finalize jobs on the microtask tail (drained before the next timer). Node-verified token semantics: omitted register token gets a fresh internal object (unregister(target) finds nothing); unregister() without a token is a TypeError. Symbol targets accepted (tagged-Arr subset, recorded). d0-weakref-fr-live pinned deterministic-live case.",
       "unit": "bool",
       "source": "weakref1/weakref2/fr1 probes (live parity vs Node; death timing deterministic-divergent by design); d0_subset_vs_node green with new case (142 D0 cases); unregister token semantics verified vs Node directly"
+    },
+    {
+      "name": "sealed_string_search_methods",
+      "value": "Sealed-tier string search methods (Batch OT, agent9 slices 2-3): TIR ops StrIncludes/StrIndexOf/StrLastIndexOf/StrStartsWith/StrEndsWith (optional from), LIR conversion reusing the Batch ON ops 111-114 (+ TO_INT_F positions, TO_NUM_I for numeric results), T0 arms with shared byte-indexed helpers mirroring RefVm, and sealed lower gates (Str receiver required, Str needle, Num position, 1..=2 args). All tiers agree on typed probes; Remaining recorded subset (pre-existing, verified on the pre-OT tree): a Bool-returning CALL result prints 1/0 at D1 toplevel (return-kind inference covers Obj only) while locals print true/false.",
+      "unit": "bool",
+      "source": "strsealed.ts: clif/lir/patch/t0/d0 identical to Node; d1 identical after the print fix except call-result print; strsearch3 regression identical on d0/d1"
     }
   ],
   "perf": {

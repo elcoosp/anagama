@@ -969,6 +969,93 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
             em.emit(Inst::new(op::STR_CONCAT, LTy::Ptr, d, lx, ly, 0, 0, 0));
         }
+        T::StrIncludes(recv, needle) => {
+            let (lr, ln) = (a(idmap, *recv), a(idmap, *needle));
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(op::STR_INCLUDES, LTy::I64, d, lr, ln, 0, 0, 0));
+        }
+        T::StrIndexOf { recv, needle, from } => {
+            let lr = a(idmap, *recv);
+            let ln = a(idmap, *needle);
+            let lc = match from {
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(0).plain().0,
+            };
+            let tmp = em.alloc_id();
+            em.emit(Inst::new(op::STR_INDEX_OF, LTy::I64, tmp, lr, ln, lc, 0, 0));
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(op::TO_NUM_I, LTy::F64, d, tmp, 0, 0, 0, 0));
+        }
+        T::StrLastIndexOf { recv, needle, from } => {
+            let lr = a(idmap, *recv);
+            let ln = a(idmap, *needle);
+            let lc = match from {
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(i64::MAX).plain().0,
+            };
+            let tmp = em.alloc_id();
+            em.emit(Inst::new(
+                op::STR_LAST_INDEX_OF,
+                LTy::I64,
+                tmp,
+                lr,
+                ln,
+                lc,
+                0,
+                0,
+            ));
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(op::TO_NUM_I, LTy::F64, d, tmp, 0, 0, 0, 0));
+        }
+        T::StrStartsWith { recv, needle, from } => {
+            let lr = a(idmap, *recv);
+            let ln = a(idmap, *needle);
+            let lc = match from {
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(0).plain().0,
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(
+                op::STR_STARTS_WITH,
+                LTy::I64,
+                d,
+                lr,
+                ln,
+                lc,
+                0,
+                0,
+            ));
+        }
+        T::StrEndsWith { recv, needle, from } => {
+            let lr = a(idmap, *recv);
+            let ln = a(idmap, *needle);
+            let lc = match from {
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(i64::MAX).plain().0,
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(op::STR_ENDS_WITH, LTy::I64, d, lr, ln, lc, 0, 0));
+        }
         T::StrEq(x, y) => {
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::I64);

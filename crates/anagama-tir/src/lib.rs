@@ -113,6 +113,29 @@ pub enum Op {
     ArrayLen(u32),
     StrConcat(u32, u32),
     StrEq(u32, u32),
+    /// Batch OT: string search (agent9 slices 2-3).
+    /// `from` is an optional position value id.
+    StrIncludes(u32, u32),
+    StrIndexOf {
+        recv: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
+    StrLastIndexOf {
+        recv: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
+    StrStartsWith {
+        recv: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
+    StrEndsWith {
+        recv: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
     /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
@@ -385,6 +408,20 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::ObjectIsNum(a, b) => {
             out.push(*a);
             out.push(*b);
+        }
+        Op::StrIncludes(a, b) => {
+            out.push(*a);
+            out.push(*b);
+        }
+        Op::StrIndexOf { recv, needle, from }
+        | Op::StrLastIndexOf { recv, needle, from }
+        | Op::StrStartsWith { recv, needle, from }
+        | Op::StrEndsWith { recv, needle, from } => {
+            out.push(*recv);
+            out.push(*needle);
+            if let Some(f) = from {
+                out.push(*f);
+            }
         }
         Op::Neg(a)
         | Op::Not(a)
