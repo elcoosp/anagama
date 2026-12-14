@@ -3885,6 +3885,12 @@
       "value": "arguments objects carry a callee marker prop (own for hasOwnProperty; reads still hit the strict poison intercept) and tag [object Arguments] in Object.prototype.toString; Object.prototype.propertyIsEnumerable sentinel (FF0F) on the anchor + literal fallback with recv-prefixed dispatch composition",
       "unit": "bool",
       "source": "CLI z6/z7 probes vs Node byte-identical; corpus lodash.isarguments entry"
+    },
+    {
+      "name": "continuation_closeout_counts_is",
+      "value": "Close-out at Batch IS: 642 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 71 pristine corpus libs (65 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate pinned Errs), cold-target check green (9.2s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch IS row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
