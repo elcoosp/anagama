@@ -2308,6 +2308,92 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Needs Batch MP timers. Delay ordering is virtual-clock (recorded in the timers claim)."
+    },
+    {
+      "name": "lodash.times",
+      "version": "4.3.2",
+      "integrity_sha512": "sha512-FfaJzl0SA35CRPDh5SWe2BTght6y5KSK7yJv166qIp/8q7qOwBDCvuDZE2RUSMRpBkLF6rZKbLEUoTmaP3qg6A==",
+      "entry": "vendor/lodash.times/index.js",
+      "entry_bytes": 7435,
+      "entry_sha256": "f846a7538160c2652bbdd6e3d89b60304f3f8060a705e70f819393122d7f56e1",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(3, Number).join(','));\n",
+      "expected_node_output": [
+        "0,1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.uniqueid",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-GQQWaIeGlL6DIIr06kj1j6sSmBxyNMwI8kaX9aKpHR/XsMTiaXDVPNPAkiboOTK9OJpTJF/dXT3xYoFQnj386Q==",
+      "entry": "vendor/lodash.uniqueid/index.js",
+      "entry_bytes": 4089,
+      "entry_sha256": "9de3aa85991babc6795b4c60c58a1b2b8f18de0b1abfb06fc03508e181a0c8d8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(typeof module.exports());\nconsole.log(typeof module.exports('x_'));\n",
+      "expected_node_output": [
+        "string",
+        "string"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Probe asserts id types only (values are counter/time-derived)."
+    },
+    {
+      "name": "lodash.now",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-R9inc8oTVbhxKHzLZ8x7o3RfR8UACmzmiwWikMoJUYk5ddBNEFRl/Oowm3L8JDhA5qEtiNosG8nbkyAcAoSR0Q==",
+      "entry": "vendor/lodash.now/index.js",
+      "entry_bytes": 871,
+      "entry_sha256": "ed4b4af164ef7f9b5dfe73e719265ad15b1b687933a697824196b0bea0191534",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(typeof module.exports());\nconsole.log(module.exports() > 0);\n",
+      "expected_node_output": [
+        "number",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Probe asserts type/positivity only (wall-clock value differs by run)."
+    },
+    {
+      "name": "lodash.kebabcase",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-N8XRTIMMqqDgSy4VLKPnJ/+hpGZN+PHQiJnSenYqPaVV/NCqEogTnAdZLQiGKhxX+JCs8waWq2t1XHWKOmlY8g==",
+      "entry": "vendor/lodash.kebabcase/index.js",
+      "entry_bytes": 14569,
+      "entry_sha256": "8cb5e1ad1d96909588121af7751925c5b411b1cdc8b320364b0b2886afcc525f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('FooBar baz'));\n",
+      "expected_node_output": [
+        "foo-bar-baz"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+    },
+    {
+      "name": "lodash.snakecase",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-QZ1d4xoBHYUeuouhEq3lk3Uq7ldgyFXGBhg04+oRLnIz8o9T65Eh+8YdroUwn846zchkA9yDsDl5CVVaV2nqYw==",
+      "entry": "vendor/lodash.snakecase/index.js",
+      "entry_bytes": 14548,
+      "entry_sha256": "89987f0ed7bfebaf7e3d4b3aa40c8c8b86ca4d60303ac2d83e5842ac84e65cac",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('FooBar baz'));\n",
+      "expected_node_output": [
+        "foo_bar_baz"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
     }
   ]
 }
