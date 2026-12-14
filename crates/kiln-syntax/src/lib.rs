@@ -1025,9 +1025,43 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
 }
 
 /// Chain expression executing a statement list (Batch HA).
-fn chain_from_stmts(ctx: &mut Ctx, name: &str, stmts: Vec<Stmt>) -> Option<Expr> {
-    let (segments, temps) = build_segments(ctx, name, stmts, None)?;
+fn chain_from_stmts(
+    ctx: &mut Ctx,
+    name: &str,
+    stmts: Vec<Stmt>,
+    top_decls: Option<&Vec<String>>,
+) -> Option<Expr> {
+    let (segments, temps) = build_segments(ctx, name, stmts, top_decls)?;
     Some(chain_from_segments(ctx, segments, temps))
+}
+
+/// Top-level VarDecl names of a statement list (Batch HJ segment
+/// sharing: nested chains predeclare these in the enclosing
+/// segment/frame so later segment arrows capture shared cells).
+fn stmts_toplevel_decls(stmts: &[Stmt]) -> Vec<String> {
+    stmts
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::VarDecl { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `let <name> = undefined;` predeclares for segment sharing.
+fn predeclare_stmts(ctx: &mut Ctx, names: &[String]) -> Vec<Stmt> {
+    names
+        .iter()
+        .map(|n| Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                name: n.clone(),
+                ty: None,
+                init: Expr::Ident("undefined".to_string()),
+                is_var: false,
+            },
+        })
+        .collect()
 }
 
 /// Split a statement list into async segments at await points.
@@ -1065,7 +1099,8 @@ fn build_segments(
                     return None;
                 }
                 let loop_name = format!("__loop_{}", ctx.id());
-                let body_chain = chain_from_stmts(ctx, name, wbody.clone())?;
+                let body_decls = stmts_toplevel_decls(wbody);
+                let body_chain = chain_from_stmts(ctx, name, wbody.clone(), Some(&body_decls))?;
                 let recurse = Expr::FnExpr {
                     params: Vec::new(),
                     body: vec![Stmt {
@@ -1079,25 +1114,27 @@ fn build_segments(
                     defaults: Vec::new(),
                     arrow: true,
                 };
+                let mut arrow_body = predeclare_stmts(ctx, &body_decls);
+                arrow_body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Ternary(
+                        Box::new(cond.clone()),
+                        Box::new(Expr::Call(
+                            Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
+                            vec![recurse],
+                        )),
+                        Box::new(Expr::Call(
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident("Promise".to_string())),
+                                "resolve".to_string(),
+                            )),
+                            vec![],
+                        )),
+                    ))),
+                });
                 let arrow = Expr::FnExpr {
                     params: Vec::new(),
-                    body: vec![Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Return(Some(Expr::Ternary(
-                            Box::new(cond.clone()),
-                            Box::new(Expr::Call(
-                                Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
-                                vec![recurse],
-                            )),
-                            Box::new(Expr::Call(
-                                Box::new(Expr::Member(
-                                    Box::new(Expr::Ident("Promise".to_string())),
-                                    "resolve".to_string(),
-                                )),
-                                vec![],
-                            )),
-                        ))),
-                    }],
+                    body: arrow_body,
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
@@ -1151,7 +1188,8 @@ fn build_segments(
                     return None;
                 }
                 let loop_name = format!("__loop_{}", ctx.id());
-                let body_chain = chain_from_stmts(ctx, name, fbody.clone())?;
+                let body_decls = stmts_toplevel_decls(fbody);
+                let body_chain = chain_from_stmts(ctx, name, fbody.clone(), Some(&body_decls))?;
                 let mut after_body: Vec<Stmt> = vec![(**update).clone()];
                 after_body.push(Stmt {
                     id: ctx.id(),
@@ -1167,25 +1205,27 @@ fn build_segments(
                     defaults: Vec::new(),
                     arrow: true,
                 };
+                let mut arrow_body = predeclare_stmts(ctx, &body_decls);
+                arrow_body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Ternary(
+                        Box::new(cond.clone()),
+                        Box::new(Expr::Call(
+                            Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
+                            vec![recurse],
+                        )),
+                        Box::new(Expr::Call(
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident("Promise".to_string())),
+                                "resolve".to_string(),
+                            )),
+                            vec![],
+                        )),
+                    ))),
+                });
                 let arrow = Expr::FnExpr {
                     params: Vec::new(),
-                    body: vec![Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Return(Some(Expr::Ternary(
-                            Box::new(cond.clone()),
-                            Box::new(Expr::Call(
-                                Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
-                                vec![recurse],
-                            )),
-                            Box::new(Expr::Call(
-                                Box::new(Expr::Member(
-                                    Box::new(Expr::Ident("Promise".to_string())),
-                                    "resolve".to_string(),
-                                )),
-                                vec![],
-                            )),
-                        ))),
-                    }],
+                    body: arrow_body,
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
@@ -1229,7 +1269,10 @@ fn build_segments(
                     ));
                     return None;
                 }
-                let then_chain = chain_from_stmts(ctx, name, then.clone())?;
+                let mut decls = stmts_toplevel_decls(then);
+                decls.extend(stmts_toplevel_decls(els));
+                let then_chain = chain_from_stmts(ctx, name, then.clone(), Some(&decls))?;
+                let else_decls = stmts_toplevel_decls(els);
                 let else_chain = if els.is_empty() {
                     Expr::Call(
                         Box::new(Expr::Member(
@@ -1239,12 +1282,15 @@ fn build_segments(
                         vec![],
                     )
                 } else {
-                    chain_from_stmts(ctx, name, els.clone())?
+                    chain_from_stmts(ctx, name, els.clone(), Some(&else_decls))?
                 };
-                Some(Expr::Ternary(
-                    Box::new(cond.clone()),
-                    Box::new(then_chain),
-                    Box::new(else_chain),
+                Some((
+                    Expr::Ternary(
+                        Box::new(cond.clone()),
+                        Box::new(then_chain),
+                        Box::new(else_chain),
+                    ),
+                    decls,
                 ))
             }
             StmtKind::Block(inner) if stmt_contains_await(&stmt) => {
@@ -1254,11 +1300,81 @@ fn build_segments(
                     ));
                     return None;
                 }
-                Some(chain_from_stmts(ctx, name, inner.clone())?)
+                let decls = stmts_toplevel_decls(inner);
+                Some((
+                    chain_from_stmts(ctx, name, inner.clone(), Some(&decls))?,
+                    decls,
+                ))
+            }
+            // Batch HJ: try/catch with awaited body (or catch)
+            // becomes try_chain.then(undefined, (err) => catch_chain);
+            // the rejection handler binds the catch param from the
+            // `err` temp before running the catch segments.
+            StmtKind::TryCatch {
+                body: tbody,
+                param,
+                catch_body,
+            } if stmt_contains_await(&stmt) => {
+                if tbody.iter().any(stmt_contains_return)
+                    || catch_body.iter().any(stmt_contains_return)
+                {
+                    ctx.err(format!(
+                        "return in awaited branch unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                let mut decls = stmts_toplevel_decls(tbody);
+                decls.extend(stmts_toplevel_decls(catch_body));
+                if let Some(p) = param
+                    && !decls.contains(p)
+                {
+                    decls.push(p.clone());
+                }
+                let try_decls = stmts_toplevel_decls(tbody);
+                let try_chain = chain_from_stmts(ctx, name, tbody.clone(), Some(&try_decls))?;
+                let err_temp = format!("__await_err_{}", ctx.id());
+                let mut catch_stmts: Vec<Stmt> = Vec::new();
+                if let Some(p) = param {
+                    catch_stmts.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            name: p.clone(),
+                            ty: None,
+                            init: Expr::Ident(err_temp.clone()),
+                            is_var: false,
+                        },
+                    });
+                }
+                catch_stmts.extend(catch_body.clone());
+                let catch_decls = stmts_toplevel_decls(&catch_stmts);
+                let catch_chain = chain_from_stmts(ctx, name, catch_stmts, Some(&catch_decls))?;
+                let on_rejected = Expr::FnExpr {
+                    params: vec![err_temp],
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(catch_chain)),
+                    }],
+                    rest: None,
+                    defaults: vec![None],
+                    arrow: true,
+                };
+                Some((
+                    Expr::Call(
+                        Box::new(Expr::Member(Box::new(try_chain), "then".to_string())),
+                        vec![Expr::Ident("undefined".to_string()), on_rejected],
+                    ),
+                    decls,
+                ))
             }
             _ => None,
         };
-        if let Some(awaited) = nested_chain {
+        if let Some((awaited, decls)) = nested_chain {
+            // Batch HJ: predeclare branch locals in the current
+            // segment so every nested segment arrow captures the
+            // shared cells.
+            for s in predeclare_stmts(ctx, &decls) {
+                segments.last_mut().unwrap().push(s);
+            }
             segments.last_mut().unwrap().push(Stmt {
                 id: ctx.id(),
                 kind: StmtKind::Return(Some(awaited)),
