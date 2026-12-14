@@ -1159,6 +1159,7 @@ impl Lower {
                             | "indexOf"
                             | "concat"
                             | "flat"
+                            | "flatMap"
                             | "map"
                             | "sort"
                             | "forEach"
@@ -3635,11 +3636,23 @@ fn arr_method_value(
             }))
         }
         "includes" => {
-            if args.len() != 1 {
+            // Batch IH: optional fromIndex (negative counts back).
+            if args.len() > 2 {
                 return Err("D0 array includes bad arity".into());
             }
+            let from = if args.len() > 1 {
+                let f = to_number_js(&args[1]) as i64;
+                let len = a.borrow().elems.len() as i64;
+                if f < 0 {
+                    (len + f).max(0) as usize
+                } else {
+                    f as usize
+                }
+            } else {
+                0
+            };
             // SameValueZero: NaN matches NaN (unlike indexOf).
-            let found = a.borrow().elems.iter().any(|v| {
+            let found = a.borrow().elems.iter().skip(from).any(|v| {
                 matches!((v, &args[0]), (Value::Num(x), Value::Num(y)) if x.is_nan() && y.is_nan())
                     || dyn_eq(v, &args[0])
             });
@@ -3817,8 +3830,20 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Str(s.trim().to_string())
         }
         "includes" => {
-            arity(1..=1)?;
-            Value::Bool(s.contains(&arg_str(0)?))
+            // Batch IH: optional fromIndex (char-indexed subset;
+            // negative clamps to 0 per String.prototype.includes).
+            arity(1..=2)?;
+            let needle = arg_str(0)?;
+            let from = if args.len() > 1 {
+                // JS String.includes clamps negative positions to
+                // 0 (unlike Array.includes' count-from-end).
+                let f = arg_num(1)?.trunc() as i64;
+                if f < 0 { 0 } else { f as usize }
+            } else {
+                0
+            };
+            let hay: String = s.chars().skip(from).collect();
+            Value::Bool(hay.contains(&needle))
         }
         "slice" => {
             arity(1..=2)?;
@@ -10748,6 +10773,38 @@ impl<'m> DynVm<'m> {
                         }
                         a.borrow_mut().elems = elems;
                         stack.push(recv);
+                        continue;
+                    }
+                    // Batch IH: Array.flatMap = map + flat(1)
+                    // (non-array results kept as single elements).
+                    if method == "flatMap" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 flatMap on non-array".into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        let mut out: Vec<Value> = Vec::new();
+                        for (i, el) in elems.iter().enumerate() {
+                            let r = self.call_fn_value(
+                                &cb,
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                            match &r {
+                                Value::Arr(inner) => {
+                                    out.extend(inner.borrow().elems.iter().cloned())
+                                }
+                                other => out.push(other.clone()),
+                            }
+                        }
+                        stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
+                            out,
+                        )))));
                         continue;
                     }
                     // Batch FX: Array.map(callback) via call_fn_value.
