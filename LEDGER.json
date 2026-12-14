@@ -4239,6 +4239,12 @@
       "value": "Binary arithmetic/relational operators coerce via JS ToNumber (undefined -> NaN, numeric strings parse, bool/null convert) instead of hard Errs; fixes lodash.mean([]) -> NaN parity",
       "unit": "bool",
       "source": "CLI z49/z55 probes vs Node byte-identical; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_lq",
+      "value": "Close-out at Batch LQ: 701 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 102 pristine corpus libs (86 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart pinned Errs), cold-target check green (6.9s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch LQ row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
