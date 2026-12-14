@@ -1626,6 +1626,44 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-ahead (explicit SyntaxError). Set tag itself fixed in Batch KZ."
+    },
+    {
+      "name": "lodash.ismatch",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-fPMfXjGQEV9Xsq/8MTSgUf255gawYRbjwMyDbcvDhXgV7enSZA0hynz6vMPnpAb5iONEzBHBPsT+0zes5Z301g==",
+      "entry": "vendor/lodash.ismatch/index.js",
+      "entry_bytes": 46774,
+      "entry_sha256": "3117f5bd61f60f2170cd8fe19a55bda0d0991086f5cd060f7b697ffb637b0d0e",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({a: 1, b: 2}, {a: 1}));\nconsole.log(module.exports({a: 1}, {a: 2}));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset."
+    },
+    {
+      "name": "lodash.isweakmap",
+      "version": "4.4.1",
+      "integrity_sha512": "sha512-yaYnWkzIWwrEEX4puQl6o5VX3h9PNm7KagQ5CPbDz7Q6AyIxkkWnJsr3gGPP59GTb2n5f/UHpUIGJt95zKazog==",
+      "entry": "vendor/lodash.isweakmap/index.js",
+      "entry_bytes": 8866,
+      "entry_sha256": "03afcd8f1c8f1c6cec6904f2b1d6d52f024950d6e3f1ea4686fbd6035cc5f958",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({}));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "false",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). WeakMap construction itself is also an explicit Err in kiln."
     }
   ]
 }

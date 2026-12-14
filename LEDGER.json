@@ -4137,6 +4137,12 @@
       "value": "Well-known symbol singletons on the memoized Symbol ctor (iterator/toStringTag/hasInstance/toPrimitive/species/match/matchAll/replace/search/split/unscopables) as unique tagged values with synthesized __sym_N keys; computed get/set, `in`, and hasOwnProperty resolve symbol keys; Object.keys excludes symbol-keyed fields. Symbol() values now carry unique ids, so identity semantics hold across calls.",
       "unit": "bool",
       "source": "CLI sym1/sym2 probes vs Node byte-identical; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_xxxvii",
+      "value": "Corpus expanded to 92 pristine libs; lodash.ismatch/lodash.isweakmap pinned Err on bundled load-time lookahead regex (78/92 pinned-run; Err classes: regex lookahead/backreferences, array holes). No standalone lodash.isiterable package exists on npm (checked this batch).",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
