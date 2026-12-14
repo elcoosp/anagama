@@ -525,6 +525,7 @@ pub fn parse_source(source: &str) -> ParseOutcome {
         .map(|e| format!("{e:?}"))
         .collect();
     let mut module = SyntaxModule::default();
+    predeclare_var_decls(&mut ctx, &program.body);
     for stmt in &program.body {
         match stmt {
             Statement::FunctionDeclaration(f) => {
@@ -1899,9 +1900,37 @@ fn predeclare_fn_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
     }
 }
 
+/// Batch NI: predeclare direct variable declarator names in
+/// the current scope before converting any statement, so
+/// inner locals shadowing them (params, catch bindings in
+/// earlier-declared functions) rename consistently instead
+/// of colliding with the later global slot in dyn lowering
+/// (which resolves globals before locals).
+fn predeclare_var_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
+    fn declare_decl(ctx: &mut Ctx, v: &oxc_ast::ast::VariableDeclaration<'_>) {
+        for d in v.declarations.iter() {
+            if let BindingPattern::BindingIdentifier(id) = &d.id {
+                ctx.declare(&id.name);
+            }
+        }
+    }
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(v) => declare_decl(ctx, v),
+            Statement::ExportDeclaration(e) => {
+                if let Declaration::VariableDeclaration(v) = &e.declaration {
+                    declare_decl(ctx, v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
     ctx.push_scope();
     predeclare_fn_decls(ctx, &b.body);
+    predeclare_var_decls(ctx, &b.body);
     let out: Vec<Stmt> = b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect();
     ctx.pop_scope();
     out
