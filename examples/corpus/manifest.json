@@ -1839,6 +1839,44 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Requires lodash.sum (vendored). Harness concat mode resolves it from the temp node_modules; nested-require-from-loaded-module gave undefined in manual probing (recorded if harness agrees)."
+    },
+    {
+      "name": "lodash.difference",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-dS2j+W26TQ7taQBGN8Lbbq04ssV3emRw4NY58WErlTO29pIqS0HmoT5aJ9+TUQ1N3G+JOZSji4eugsWwGp9yPA==",
+      "entry": "vendor/lodash.difference/index.js",
+      "entry_bytes": 29565,
+      "entry_sha256": "ac197a081ec3950b7a68bb0172a37b3990ce68b6489d766063d8920900f04dc2",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3], [2]).join(\",\"));\nconsole.log(module.exports([1, 2], [3]).join(\",\"));\n",
+      "expected_node_output": [
+        "1,3",
+        "1,2"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-ahead (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart."
+    },
+    {
+      "name": "lodash.shuffle",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-V/rTAABKLFjoecTZjKSv+A1ZomG8hZg8hlgeG6wwQVD9AGv+10zqqSf6mFq2tVA703Zd5R0YhSuSlXA+E/Ei+Q==",
+      "entry": "vendor/lodash.shuffle/index.js",
+      "entry_bytes": 30104,
+      "entry_sha256": "6a49e3d525e95de035e961aece125bfd2cd7d5595b1e700dd5ddd45dbca9f388",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1]).join(\",\"));\nconsole.log(module.exports([]).length);\n",
+      "expected_node_output": [
+        "1",
+        "0"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.difference."
     }
   ]
 }
