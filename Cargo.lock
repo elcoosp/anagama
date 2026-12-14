@@ -1328,6 +1328,7 @@ dependencies = [
  "kiln-host",
  "kiln-interp",
  "kiln-lir",
+ "kiln-rt",
  "kiln-std",
  "kiln-syntax",
  "regex",

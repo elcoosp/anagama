@@ -11,6 +11,7 @@ kiln-std = { path = "../kiln-std" }
 serde = { version = "=1.0.230", features = ["derive"] }
 kiln-syntax = { path = "../kiln-syntax" }
 kiln-interp = { path = "../kiln-interp" }
+kiln-rt = { path = "../kiln-rt" }
 
 [dev-dependencies]
 kiln-cg = { path = "../kiln-cg" }

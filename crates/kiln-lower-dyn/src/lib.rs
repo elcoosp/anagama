@@ -2960,6 +2960,26 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
 /// explicit-stack frames are the structural fix, deferred).
 pub const MAX_CALL_DEPTH: usize = 128;
 
+/// Weak key token (Batch NZ, agent5 design Stage 1):
+/// a non-owning Rc weak pointer to the key allocation.
+/// Identity is upgrade + ptr_eq (never raw addresses).
+#[derive(Debug, Clone)]
+enum WeakKey {
+    Obj(std::rc::Weak<std::cell::RefCell<Vec<Value>>>),
+    Arr(std::rc::Weak<std::cell::RefCell<kiln_interp::ArrVal>>),
+    Fn(std::rc::Weak<kiln_interp::ClosureVal>),
+    ObjRt {
+        heap: std::rc::Weak<std::cell::RefCell<kiln_rt::RtHeap>>,
+        rref: kiln_rt::CageRef,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct WeakEntry {
+    key: WeakKey,
+    value: Value,
+}
+
 /// Batch NO: synchronous desugar-executor nesting budget for
 /// the seg0 trampoline (agent3 design option b). Past this,
 /// async seg0 execution defers to a microtask job instead of
@@ -3040,11 +3060,14 @@ pub struct DynVm<'m> {
     /// instances link here so implicit Object.prototype
     /// fallbacks (constructor/hasOwnProperty) do not apply.
     null_proto: Option<Value>,
-    /// WeakMap/WeakSet states (Batch LK): strong side tables
-    /// keyed by hidden ids (ephemeron/GC semantics recorded as
-    /// not modeled — entries are held strongly).
-    weakmap_states: std::collections::HashMap<usize, Vec<(Value, Value)>>,
-    weakset_states: std::collections::HashMap<usize, Vec<Value>>,
+    /// WeakMap/WeakSet states (Batches LK/NZ): weak-key side
+    /// tables keyed by hidden ids. Keys are Rc::Weak tokens
+    /// (pruned when the last external strong ref drops);
+    /// values stay strong while the key lives. Ephemeron
+    /// value->key chains and cyclic keys remain retained
+    /// (recorded subset — needs traced marking, agent5 design).
+    weakmap_states: std::collections::HashMap<usize, Vec<WeakEntry>>,
+    weakset_states: std::collections::HashMap<usize, Vec<WeakKey>>,
     next_weakmap_id: usize,
     next_weakset_id: usize,
     /// Symbol.for global registry (Batch LH): key -> symbol value.
@@ -7319,28 +7342,23 @@ impl<'m> DynVm<'m> {
                         if !is_obj_key {
                             return Ok(Value::Void);
                         }
+                        self.prune_weakmap(id);
                         let found = self
                             .weakmap_states
                             .get(&id)
                             .and_then(|es| {
                                 es.iter()
-                                    .find(|(k, _)| dyn_eq(k, &key))
-                                    .map(|(_, v)| v.clone())
+                                    .find(|e| Self::weak_key_matches(&e.key, &key))
+                                    .map(|e| e.value.clone())
                             })
                             .unwrap_or(Value::Void);
                         return Ok(found);
                     }
-                    if !is_obj_key {
+                    if !is_obj_key || self.is_registered_symbol(&key) {
                         return Err("TypeError: Invalid value used as weak map key".into());
                     }
                     let val = argv.get(2).cloned().unwrap_or(Value::Void);
-                    if let Some(es) = self.weakmap_states.get_mut(&id) {
-                        if let Some(e) = es.iter_mut().find(|(k, _)| dyn_eq(k, &key)) {
-                            e.1 = val;
-                        } else {
-                            es.push((key, val));
-                        }
-                    }
+                    self.weakmap_insert(id, &key, val);
                     return Ok(recv);
                 }
                 if code == 0xFFFF_FF2E {
@@ -7350,14 +7368,10 @@ impl<'m> DynVm<'m> {
                                 .into(),
                         );
                     };
-                    if !is_obj_key {
+                    if !is_obj_key || self.is_registered_symbol(&key) {
                         return Err("TypeError: Invalid value used in weak set".into());
                     }
-                    if let Some(st) = self.weakset_states.get_mut(&id)
-                        && !st.iter().any(|e| dyn_eq(e, &key))
-                    {
-                        st.push(key);
-                    }
+                    self.weakset_insert(id, &key);
                     return Ok(recv);
                 }
                 // Shared has (FF2C) / delete (FF2D).
@@ -7365,17 +7379,19 @@ impl<'m> DynVm<'m> {
                     if !is_obj_key {
                         return Ok(Value::Bool(false));
                     }
+                    self.prune_weakmap(id);
                     if code == 0xFFFF_FF2C {
                         let has = self
                             .weakmap_states
                             .get(&id)
-                            .map(|es| es.iter().any(|(k, _)| dyn_eq(k, &key)))
+                            .map(|es| es.iter().any(|e| Self::weak_key_matches(&e.key, &key)))
                             .unwrap_or(false);
                         return Ok(Value::Bool(has));
                     }
                     let mut removed = false;
                     if let Some(es) = self.weakmap_states.get_mut(&id)
-                        && let Some(pos) = es.iter().position(|(k, _)| dyn_eq(k, &key))
+                        && let Some(pos) =
+                            es.iter().position(|e| Self::weak_key_matches(&e.key, &key))
                     {
                         es.remove(pos);
                         removed = true;
@@ -7386,17 +7402,18 @@ impl<'m> DynVm<'m> {
                     if !is_obj_key {
                         return Ok(Value::Bool(false));
                     }
+                    self.prune_weakset(id);
                     if code == 0xFFFF_FF2C {
                         let has = self
                             .weakset_states
                             .get(&id)
-                            .map(|st| st.iter().any(|e| dyn_eq(e, &key)))
+                            .map(|st| st.iter().any(|k| Self::weak_key_matches(k, &key)))
                             .unwrap_or(false);
                         return Ok(Value::Bool(has));
                     }
                     let mut removed = false;
                     if let Some(st) = self.weakset_states.get_mut(&id)
-                        && let Some(pos) = st.iter().position(|e| dyn_eq(e, &key))
+                        && let Some(pos) = st.iter().position(|k| Self::weak_key_matches(k, &key))
                     {
                         st.remove(pos);
                         removed = true;
@@ -10352,6 +10369,109 @@ impl<'m> DynVm<'m> {
     }
 
     /// Allocate a WeakMap holder (Batch LK).
+    fn weak_key_of(v: &Value) -> Option<WeakKey> {
+        match v {
+            Value::Obj { fields, .. } => Some(WeakKey::Obj(Rc::downgrade(fields))),
+            Value::Arr(a) => Some(WeakKey::Arr(Rc::downgrade(a))),
+            Value::Fn(cl) => Some(WeakKey::Fn(Rc::downgrade(cl))),
+            Value::ObjRt { heap, rref, .. } => Some(WeakKey::ObjRt {
+                heap: Rc::downgrade(heap),
+                rref: *rref,
+            }),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                Self::weak_key_of(&inner)
+            }
+            _ => None,
+        }
+    }
+
+    fn weak_key_alive(k: &WeakKey) -> bool {
+        match k {
+            WeakKey::Obj(w) => w.upgrade().is_some(),
+            WeakKey::Arr(w) => w.upgrade().is_some(),
+            WeakKey::Fn(w) => w.upgrade().is_some(),
+            WeakKey::ObjRt { heap, rref } => heap
+                .upgrade()
+                .map(|h| !h.borrow().is_dead(*rref))
+                .unwrap_or(false),
+        }
+    }
+
+    fn weak_key_matches(k: &WeakKey, v: &Value) -> bool {
+        match (k, v) {
+            (WeakKey::Obj(w), Value::Obj { fields, .. }) => w
+                .upgrade()
+                .map(|rc| Rc::ptr_eq(&rc, fields))
+                .unwrap_or(false),
+            (WeakKey::Arr(w), Value::Arr(a)) => {
+                w.upgrade().map(|rc| Rc::ptr_eq(&rc, a)).unwrap_or(false)
+            }
+            (WeakKey::Fn(w), Value::Fn(cl)) => {
+                w.upgrade().map(|rc| Rc::ptr_eq(&rc, cl)).unwrap_or(false)
+            }
+            (
+                WeakKey::ObjRt { heap, rref },
+                Value::ObjRt {
+                    heap: h2, rref: r2, ..
+                },
+            ) => {
+                rref == r2
+                    && heap
+                        .upgrade()
+                        .map(|h| Rc::ptr_eq(&h, h2) && !h.borrow().is_dead(*rref))
+                        .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    fn prune_weakmap(&mut self, id: usize) {
+        if let Some(es) = self.weakmap_states.get_mut(&id) {
+            es.retain(|e| Self::weak_key_alive(&e.key));
+        }
+    }
+
+    fn prune_weakset(&mut self, id: usize) {
+        if let Some(st) = self.weakset_states.get_mut(&id) {
+            st.retain(Self::weak_key_alive);
+        }
+    }
+
+    fn is_registered_symbol(&self, v: &Value) -> bool {
+        let Some(k) = Self::obj_key(v) else {
+            return false;
+        };
+        self.symbol_registry
+            .values()
+            .any(|sv| Self::obj_key(sv) == Some(k))
+    }
+
+    /// Insert/replace a WeakMap entry (prunes dead keys first).
+    fn weakmap_insert(&mut self, id: usize, key: &Value, val: Value) {
+        self.prune_weakmap(id);
+        if let Some(es) = self.weakmap_states.get_mut(&id) {
+            if let Some(e) = es.iter_mut().find(|e| Self::weak_key_matches(&e.key, key)) {
+                e.value = val;
+            } else if let Some(wk) = Self::weak_key_of(key) {
+                es.push(WeakEntry {
+                    key: wk,
+                    value: val,
+                });
+            }
+        }
+    }
+
+    fn weakset_insert(&mut self, id: usize, key: &Value) {
+        self.prune_weakset(id);
+        if let Some(st) = self.weakset_states.get_mut(&id)
+            && !st.iter().any(|k| Self::weak_key_matches(k, key))
+            && let Some(wk) = Self::weak_key_of(key)
+        {
+            st.push(wk);
+        }
+    }
+
     fn new_weakmap(&mut self) -> Value {
         let proto = self.weakmap_proto();
         let obj = self.empty_obj();
@@ -13660,11 +13780,62 @@ impl<'m> DynVm<'m> {
                     }
                     if cl.func == 0xFFFF_FFFD {
                         let inst = self.new_weakmap();
+                        // Batch NZ: iterable init pairs (Stage 0).
+                        if let Some(init) = argv.first().cloned()
+                            && !matches!(init, Value::Null | Value::Void)
+                        {
+                            let id = self.coll_key(&inst, "__kiln_weakmap_id").unwrap_or(0);
+                            let elems = self.iterable_elems(&init)?;
+                            for pair in &elems {
+                                let Value::Arr(pa) = pair else {
+                                    return Err(
+                                        "TypeError: WeakMap initializer entries must be pairs"
+                                            .into(),
+                                    );
+                                };
+                                let pe = pa.borrow().elems.clone();
+                                let k = pe.first().cloned().unwrap_or(Value::Void);
+                                let v = pe.get(1).cloned().unwrap_or(Value::Void);
+                                let ok_key = matches!(
+                                    k,
+                                    Value::Obj { .. }
+                                        | Value::ObjRt { .. }
+                                        | Value::Arr(_)
+                                        | Value::Fn(_)
+                                );
+                                if !ok_key || self.is_registered_symbol(&k) {
+                                    return Err(
+                                        "TypeError: Invalid value used as weak map key".into()
+                                    );
+                                }
+                                self.weakmap_insert(id, &k, v);
+                            }
+                        }
                         stack.push(inst);
                         continue;
                     }
                     if cl.func == 0xFFFF_FFFE {
                         let inst = self.new_weakset();
+                        // Batch NZ: iterable init keys (Stage 0).
+                        if let Some(init) = argv.first().cloned()
+                            && !matches!(init, Value::Null | Value::Void)
+                        {
+                            let id = self.coll_key(&inst, "__kiln_weakset_id").unwrap_or(0);
+                            let elems = self.iterable_elems(&init)?;
+                            for k in &elems {
+                                let ok_key = matches!(
+                                    k,
+                                    Value::Obj { .. }
+                                        | Value::ObjRt { .. }
+                                        | Value::Arr(_)
+                                        | Value::Fn(_)
+                                );
+                                if !ok_key || self.is_registered_symbol(k) {
+                                    return Err("TypeError: Invalid value used in weak set".into());
+                                }
+                                self.weakset_insert(id, k);
+                            }
+                        }
                         stack.push(inst);
                         continue;
                     }

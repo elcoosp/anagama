@@ -4659,6 +4659,12 @@
       "value": "Close-out at Batch NY: 770 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 215 pristine corpus libs (138 pinned-run, 77 pinned Errs), cold-target check green (fresh dev check). Swarm round 5: corpus scout 5 (NW), WeakMap ephemeron design (Stage 1 Rc::Weak + Stage 2 quiescent mark-prune, no JS-observable change today), async audit with S1/S2/S3 fixes landed (NX).",
       "unit": "bool",
       "source": "STATUS.md Batch NY row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "weakmap_stage1_rcweak",
+      "value": "WeakMap/WeakSet Stage 1 (Batch NZ, agent5 design): side tables hold Rc::Weak key tokens (Obj fields / Arr / Fn allocations, ObjRt heap weak + cage ref with is_dead check); identity is upgrade+ptr_eq (never raw addresses); every op prunes dead keys first (retain on upgrade failure) \u2014 acyclic keys release their entries (and values) once externally unreachable, sound mid-execution by Rc construction. Registered (Symbol.for) symbol keys rejected in set/add and ctor init; ctor iterable init implemented for both WeakMap (pair entries) and WeakSet (keys). Recorded subsets: value->key ephemeron chains and cyclic keys remain retained (refcounting identity \u2014 needs quiescent mark-prune Stage 2 or traced heap); weak-key TypeErrors remain fatal internal Errs (uncatchable, pre-existing style); no WeakRef/FinalizationRegistry/gc surface (death unobservable from JS today). kiln-lower-dyn gains the kiln-rt path dependency for the ObjRt token type.",
+      "unit": "bool",
+      "source": "CLI wm1 probe byte-identical to Node (basic ops/chaining/tags/symbol keys/ctor init); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {
