@@ -947,6 +947,41 @@ fn stmt_contains_return(s: &Stmt) -> bool {
     }
 }
 
+/// Switch-case suffix truncation (Batch HS): scans a case body,
+/// stopping at a top-level break/return/throw (recursing into
+/// braced Block bodies so `{ ...; break; }` cases truncate).
+/// Returns the kept statements and whether control falls through.
+fn switch_suffix(stmts: &[Stmt]) -> (Vec<Stmt>, bool) {
+    let mut out: Vec<Stmt> = Vec::new();
+    let mut falls = true;
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Break => {
+                falls = false;
+                break;
+            }
+            StmtKind::Return(_) | StmtKind::Throw(_) => {
+                out.push(s.clone());
+                falls = false;
+                break;
+            }
+            StmtKind::Block(inner) => {
+                let (inner_trunc, inner_falls) = switch_suffix(inner);
+                out.push(Stmt {
+                    id: s.id,
+                    kind: StmtKind::Block(inner_trunc),
+                });
+                if !inner_falls {
+                    falls = false;
+                    break;
+                }
+            }
+            _ => out.push(s.clone()),
+        }
+    }
+    (out, falls)
+}
+
 /// Labeled break/continue targeting some loop (Batch HP: still
 /// explicit Errs in awaited loops; unlabeled ones flag-desugar).
 fn stmts_contain_labeled_break_continue(ss: &[Stmt]) -> bool {
@@ -2484,22 +2519,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let mut suffixes: Vec<Vec<Stmt>> = vec![Vec::new(); n];
             let mut next_suffix: Vec<Stmt> = Vec::new();
             for i in (0..n).rev() {
-                let mut suf: Vec<Stmt> = Vec::new();
-                let mut falls = true;
-                for s in &bodies[i] {
-                    match &s.kind {
-                        StmtKind::Break => {
-                            falls = false;
-                            break;
-                        }
-                        StmtKind::Return(_) | StmtKind::Throw(_) => {
-                            suf.push(s.clone());
-                            falls = false;
-                            break;
-                        }
-                        _ => suf.push(s.clone()),
-                    }
-                }
+                let (mut suf, falls) = switch_suffix(&bodies[i]);
                 if falls {
                     suf.extend(next_suffix.iter().cloned());
                 }

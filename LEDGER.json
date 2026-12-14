@@ -3669,6 +3669,12 @@
       "value": "Close-out at Batch HR: 605 claims (0 dupes), 25 crates kiln-*, 131 D0 + 47 typed skeleton cases vs Node, 49 pristine corpus libs (47 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (8.0s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch HR row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "async_await_in_switch_braced_cases",
+      "value": "Await in switch case bodies (including braced Block case bodies and fallthrough into awaited cases) desugars via the converter switch if/else chain feeding the async segment builders; switch suffix truncation now recurses into Block bodies so a top-level break inside a braced case truncates correctly (also fixes non-async braced cases)",
+      "unit": "bool",
+      "source": "CLI sw1-sw6 probes vs Node byte-identical; D0_CASE d0-async-switch (kiln-driver test262)"
     }
   ],
   "perf": {

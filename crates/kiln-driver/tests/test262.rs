@@ -1167,6 +1167,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() { try { const v = await Promise.reject(41); console.log(v); } catch (e) { const w = await Promise.resolve(9); console.log(w); console.log(e); } console.log(\"after\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
     (
+        "d0-async-switch",
+        "async function main2() { switch (2) { case 1: console.log(\"one\"); break; case 2: { const v = await Promise.resolve(41); console.log(v + 1); break; } default: console.log(\"other\"); break; } console.log(\"done\"); switch (1) { case 1: console.log(\"fall\"); case 2: { const w = await Promise.resolve(7); console.log(w); break; } default: console.log(\"bad\"); break; } }\nmain2();\nconsole.log(\"sync\");\n",
+    ),
+    (
         "d0-async-loop-break",
         "async function main2() { let i = 0; while (i < 10) { await Promise.resolve(i); i = i + 1; if (i === 2) { continue; } if (i === 4) { break; } console.log(i); } console.log(i); for (let j = 0; j < 5; j++) { if (j === 1) { await Promise.resolve(0); continue; } if (j === 3) { break; } console.log(j); } console.log(\"done\"); }\nmain2();\n",
     ),
