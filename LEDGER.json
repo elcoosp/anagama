@@ -3999,6 +3999,12 @@
       "value": "Minimal ArrayBuffer in D0: new ArrayBuffer(n) creates byteLength-tagged holders reading [object ArrayBuffer] (plain call without new is explicit TypeError; DataView/typed-array views remain unsupported, recorded); typeof ArrayBuffer is function",
       "unit": "bool",
       "source": "CLI z19/z22 probes vs Node byte-identical; corpus lodash.isarraybuffer entry"
+    },
+    {
+      "name": "continuation_closeout_counts_ji",
+      "value": "Close-out at Batch JI: 661 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 80 pristine corpus libs (73 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate + lodash.isnative pinned Errs), cold-target check green (8.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch JI row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
