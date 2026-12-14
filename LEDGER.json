@@ -4467,6 +4467,12 @@
       "value": "Corpus expanded to 147 pristine libs; lodash.rest/lodash.spread run in kiln D0 with Node-identical probe output (109/147 pinned-run); lodash.flip/lodash.ary/lodash.unary/lodash.rearg/lodash.wrap pinned Err on bundled host-constructor lookahead regex",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "continuation_closeout_counts_mw",
+      "value": "Close-out at Batch MW: 739 claims (0 dupes), 25 crates kiln-*, 138 D0 + 47 typed skeleton cases vs Node, 147 pristine corpus libs (109 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.capitalize + lodash.upperfirst + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind + lodash.partial + lodash.get + lodash.omit + lodash.mapvalues + lodash.curry + lodash.padstart + lodash.cond + lodash.iteratee + lodash.property + lodash.kebabcase + lodash.snakecase + lodash.lowercase + lodash.uppercase + lodash.has + lodash.flip + lodash.ary + lodash.unary + lodash.rearg + lodash.wrap pinned Errs), cold-target check green (7.9s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch MW row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
