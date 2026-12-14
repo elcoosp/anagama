@@ -1345,6 +1345,44 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Minimal Symbol subset (Batch IY): tagged unique values with typeof/toString identity; Symbol.for, well-known symbols, and symbol-keyed properties are not modeled."
+    },
+    {
+      "name": "lodash.issafeinteger",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-B7S5YipMJ+9KNLtA90yotBsevToFVIp5zbfLWpJ5rTULAe4Ei9Pbe6lBX3gB4KKzPU/2npboCNZODyI/469R4A==",
+      "entry": "vendor/lodash.issafeinteger/index.js",
+      "entry_bytes": 5753,
+      "entry_sha256": "221e0b8382cf989f485e2e367a9ac9dbedd3f2715543e29590ab99cfdaa2edb9",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(5));\nconsole.log(module.exports(5.5));\nconsole.log(module.exports(\"5\"));\nconsole.log(module.exports(9007199254740993));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.isnative",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-GihmJJ4lUO/8eJsXvnNJ1BKvY1sOuorU5t9bmOhthouFkjNWiyHH34f6oBPmrS6MqmH5+CwukqsXa18w8Y+i6A==",
+      "entry": "vendor/lodash.isnative/index.js",
+      "entry_bytes": 6677,
+      "entry_sha256": "bdb78abfe2517bf7b0b70bef2ed70fd647991a6e3bb3649d519c63cd472ae17e",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(function() {}));\nconsole.log(module.exports(Array.isArray));\n",
+      "expected_node_output": [
+        "false",
+        "true"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Builds a lookahead regex at load time (host-constructor detection); regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase."
     }
   ]
 }

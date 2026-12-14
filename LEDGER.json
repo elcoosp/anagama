@@ -3951,6 +3951,12 @@
       "value": "String.prototype.matchAll in D0: global RegExp required (explicit TypeError otherwise), returns an Arr of match-result Arrs with captures/index/input (iterator-object subset like Map keys; .next() on the result is not provided, recorded); empty matches advance one char",
       "unit": "bool",
       "source": "CLI ma1/ma3 probes vs Node byte-identical; ma2 non-global TypeError parity"
+    },
+    {
+      "name": "corpus_expansion_xxviii",
+      "value": "Corpus expanded to 77 pristine libs; lodash.issafeinteger runs in kiln D0 with Node-identical probe output (70/77 pinned-run); lodash.isnative pinned Err on load-time lookahead regex (with pickby/uniq/isarray/isequal/camelcase/isdate)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
