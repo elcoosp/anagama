@@ -1162,6 +1162,8 @@ impl Lower {
                             | "flatMap"
                             | "some"
                             | "every"
+                            | "reduce"
+                            | "reduceRight"
                             | "find"
                             | "findIndex"
                             | "findLast"
@@ -10911,6 +10913,46 @@ impl<'m> DynVm<'m> {
                         stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
                             out,
                         )))));
+                        continue;
+                    }
+                    // Batch IT: Array.reduce/reduceRight.
+                    if method == "reduce" || method == "reduceRight" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err(format!("D0 {method} on non-array").into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        let backwards = method == "reduceRight";
+                        let order: Vec<usize> = if backwards {
+                            (0..elems.len()).rev().collect()
+                        } else {
+                            (0..elems.len()).collect()
+                        };
+                        let mut idx_iter = order.iter();
+                        let mut acc =
+                            match argv0.get(1) {
+                                Some(init) => init.clone(),
+                                None => match idx_iter.next() {
+                                    Some(&i) => elems[i].clone(),
+                                    None => return Err(
+                                        "TypeError: Reduce of empty array with no initial value"
+                                            .into(),
+                                    ),
+                                },
+                            };
+                        for &i in idx_iter {
+                            acc = self.call_fn_value(
+                                &cb,
+                                &[acc, elems[i].clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                        }
+                        stack.push(acc);
                         continue;
                     }
                     // Batch IQ: Array.some/every (short-circuit).

@@ -3891,6 +3891,12 @@
       "value": "Close-out at Batch IS: 642 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 71 pristine corpus libs (65 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate pinned Errs), cold-target check green (9.2s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch IS row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_array_reduce_family",
+      "value": "Array.prototype.reduce/reduceRight in D0 via ArrCall (optional initial value, first/last element seed, empty-without-init TypeError; callback receives (acc, el, idx, arr))",
+      "unit": "bool",
+      "source": "CLI red1/red3 probes vs Node byte-identical; red2 empty TypeError parity"
     }
   ],
   "perf": {
