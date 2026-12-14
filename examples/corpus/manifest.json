@@ -1979,6 +1979,40 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs fn.length arity (Batch LX)."
+    },
+    {
+      "name": "lodash.flow",
+      "version": "3.5.0",
+      "integrity_sha512": "sha512-ff3BX/tSioo+XojX4MOsOMhJw0nZoUEF011LX8g8d3gvjVbxd89cCio4BCXronjxcTUIJUoqKEUA+n4CqvvRPw==",
+      "entry": "vendor/lodash.flow/index.js",
+      "entry_bytes": 11640,
+      "entry_sha256": "7660a993cd3cac8d68fb943c84f3d9720285283b61a87ce233f0c10d9e52c8ca",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst f = module.exports([(x) => x + 1, (x) => x * 2]);\nconsole.log(f(3));\n",
+      "expected_node_output": [
+        "8"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.partial",
+      "version": "4.2.1",
+      "integrity_sha512": "sha512-qsiGr0kiA31O7chhmKSUiEGtxXnYtwmaJF00TPAUW79C5PCfaVeLTUN3sLT+rEPcqZooPtiFcGhnphQzFhkqmg==",
+      "entry": "vendor/lodash.partial/index.js",
+      "entry_bytes": 36514,
+      "entry_sha256": "c81b9db602c38be0f8fb1e7d6bfa3fc3b8cd801b85f7f6ea55263c88e8477cc2",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction add(a, b) { return a + b; }\nconsole.log(module.exports(add, 40)(2));\n",
+      "expected_node_output": [
+        "42"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart/difference/shuffle/bind."
     }
   ]
 }
