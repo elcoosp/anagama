@@ -1586,6 +1586,46 @@
         "look-around"
       ],
       "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase."
+    },
+    {
+      "name": "lodash.ismap",
+      "version": "4.4.2",
+      "integrity_sha512": "sha512-djSMwsQ2aRroLLC+xNzJXIFkEkM28FYzNykbBPZpcgdsNV9vx+BIwuMUoSBSf+1f7wB+pym/nlAWCOeI+L8ysw==",
+      "entry": "vendor/lodash.ismap/index.js",
+      "entry_bytes": 10159,
+      "entry_sha256": "d1e0b4fcd38d7413dbfa30388babe8a11c2e602e5c7d125728e65ce65aba0af8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(new Map()));\nconsole.log(module.exports(new Set()));\nconsole.log(module.exports({}));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Map tag itself fixed in Batch KZ."
+    },
+    {
+      "name": "lodash.isset",
+      "version": "4.4.2",
+      "integrity_sha512": "sha512-3+m3GgoE5hTnRfbgCvOjGVHp2YAm/+MKpAS2JkaL9b5BISNRT+VkGngS7r3nAAschsx4fdLnWsM4wcDyvu0UCA==",
+      "entry": "vendor/lodash.isset/index.js",
+      "entry_bytes": 10159,
+      "entry_sha256": "ca2dd3dd577198e70bcdfe0bc033bf0f4c49b76d0b034e2166e16c6f60ca3b0c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(new Set()));\nconsole.log(module.exports(new Map()));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-ahead (explicit SyntaxError). Set tag itself fixed in Batch KZ."
     }
   ]
 }

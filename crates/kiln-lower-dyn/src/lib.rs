@@ -5388,6 +5388,8 @@ impl<'m> DynVm<'m> {
                         let names = self.shape_names(shape.get());
                         let n = names.len();
                         let is_bool_wrapper = n == 1 && names[0] == "__kiln_bool";
+                        let is_map_wrapper = n == 1 && names[0] == "__kiln_map_id";
+                        let is_set_wrapper = n == 1 && names[0] == "__kiln_set_id";
                         let is_date_wrapper = n == 1 && names[0] == "__kiln_time";
                         let is_num_wrapper = n == 1 && names[0] == "__kiln_number";
                         let is_str_wrapper = n >= 1
@@ -5399,6 +5401,10 @@ impl<'m> DynVm<'m> {
                             );
                         if is_date_wrapper {
                             "[object Date]"
+                        } else if is_map_wrapper {
+                            "[object Map]"
+                        } else if is_set_wrapper {
+                            "[object Set]"
                         } else if is_bool_wrapper {
                             "[object Boolean]"
                         } else if is_num_wrapper {

@@ -4113,6 +4113,18 @@
       "value": "Legacy date-string subset in Date.parse/new Date(string): slash dates (YYYY/MM/DD and MM/DD/YYYY), month-name forms (Jan 2 2020 / January 2, 2020 / 2 Jan 2020), optional weekday prefix and GMT/UTC suffix, optional time token; no-zone readings use UTC (recorded divergence vs local-time legacy parsing)",
       "unit": "bool",
       "source": "CLI dt5 probe vs Node (TZ=UTC) byte-identical"
+    },
+    {
+      "name": "corpus_expansion_xxxvi",
+      "value": "Corpus expanded to 90 pristine libs; lodash.ismap/lodash.isset pinned Err on bundled load-time lookahead regex (78/90 pinned-run; Err classes: regex lookahead/backreferences, array holes)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_object_tostring_map_set_tags",
+      "value": "Object.prototype.toString returns [object Map]/[object Set] for hidden-id Map/Set holders (dispatch-level shape detection like the other wrapper tags)",
+      "unit": "bool",
+      "source": "CLI z35 probe vs Node byte-identical"
     }
   ],
   "perf": {
