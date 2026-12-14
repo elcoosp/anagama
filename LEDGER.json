@@ -4545,6 +4545,12 @@
       "value": "Date.UTC/new Date multi-arg month overflow carries into the year (div_euclid), years 0..=99 map to 1900+, any provided NaN field yields NaN time (both date_ctor_ms and the FF0B Date.UTC arm); Array(n)/new Array(n) invalid lengths (negative/fractional/NaN/>2^32-1) are RangeErrors instead of saturating casts, with a 1e6 subset cap; Number.prototype.toString radix validated (undefined->10, NaN->0 truncates out of range, 2..36 only) with RangeError. Errors use the existing internal-Err style (uncatchable, recorded subset).",
       "unit": "bool",
       "source": "CLI date1/arrctor probes byte-identical (values) / matching RangeError lines vs Node; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "modern_surface_cheap_wins",
+      "value": "Surface-agent cheap wins (Batch NJ): Error options {cause} copied to own field in make_error; Promise.withResolvers (FFCE) and Promise.try (FFCF) statics; Object.fromEntries sentinel (FFC4, arrays/Map sources); Number.isNaN (FFBD, no coercion) + parseInt/parseFloat static props + Number constants (MAX/MIN_SAFE_INTEGER, MAX/MIN_VALUE, EPSILON, infinities, NaN); RegExp.escape (FFBE: SyntaxCharacters backslash-escaped, leading ASCII printable except '_' hex-escaped, tab/newline named escapes); Array.prototype.toSorted/toReversed/toSpliced immutable variants via ArrCall; numeric keys on objects coerce via js_num_to_string in ArrayGet (o[1] reads field '1', found via Object.fromEntries(Map) probe). Recorded subsets: Error cause is a plain enumerable field (Node: non-enumerable); Array.fromEntries pair validation is loose; typeof [].toSorted etc. still undefined (name-dispatched methods have no prototype props, pre-existing).",
+      "unit": "bool",
+      "source": "CLI nj1 probe byte-identical to Node; agent2 surface probes p01-p44 rechecked on fixed sites; kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

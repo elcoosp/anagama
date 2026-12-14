@@ -1264,6 +1264,9 @@ impl Lower {
                             | "forEach"
                             | "filter"
                             | "with"
+                            | "toSorted"
+                            | "toReversed"
+                            | "toSpliced"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -7388,6 +7391,37 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(target);
             }
+            0xFFFF_FFBE => {
+                // RegExp.escape (Batch NJ): SyntaxCharacters
+                // backslash-escaped; leading ASCII printable
+                // (except '_') hex-escaped (\xHH lowercase);
+                // \t\n\r\f\v named escapes.
+                let s = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => other.to_display(),
+                    None => "undefined".to_string(),
+                };
+                let mut out = String::new();
+                for (i, c) in s.chars().enumerate() {
+                    match c {
+                        '\t' => out.push_str("\\t"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\x0C' => out.push_str("\\f"),
+                        '\x0B' => out.push_str("\\v"),
+                        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{'
+                        | '}' | '|' | '/' => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                        _ if i == 0 && (' '..='~').contains(&c) && c != '_' => {
+                            out.push_str(&format!("\\x{:02x}", c as u32));
+                        }
+                        _ => out.push(c),
+                    }
+                }
+                return Ok(Value::Str(out));
+            }
             0xFFFF_FF8B => {
                 // String.fromCharCode subset (Batch GV).
                 let s: String = argv
@@ -7402,6 +7436,64 @@ impl<'m> DynVm<'m> {
                     })
                     .collect();
                 return Ok(Value::Str(s));
+            }
+            0xFFFF_FFC4 => {
+                // Object.fromEntries(entries) subset (Batch NJ).
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                let pairs: Vec<Value> = if let Some(id) = self.coll_key(&src, "__kiln_map_id") {
+                    self.map_states
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(k, v)| Self::arr_value(vec![k, v]))
+                        .collect()
+                } else if let Value::Arr(a) = &src {
+                    a.borrow().elems.clone()
+                } else {
+                    return Err("TypeError: Object.fromEntries expects an iterable of pairs".into());
+                };
+                let o = self.empty_obj();
+                for p in &pairs {
+                    let Value::Arr(pa) = p else {
+                        return Err("TypeError: Object.fromEntries entries must be pairs".into());
+                    };
+                    let pe = pa.borrow().elems.clone();
+                    if pe.len() < 2 {
+                        continue;
+                    }
+                    let key = match &pe[0] {
+                        Value::Str(s) => s.clone(),
+                        Value::Num(n) => kiln_interp::js_num_to_string(*n),
+                        Value::Bool(b) => b.to_string(),
+                        other => other.to_display(),
+                    };
+                    let _ = self.dyn_field_set(&o, &key, pe[1].clone());
+                }
+                return Ok(o);
+            }
+            0xFFFF_FFCE => {
+                // Promise.withResolvers (Batch NJ).
+                let p = self.new_promise();
+                let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]);
+                let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![p.clone()]);
+                let o = self.empty_obj();
+                let _ = self.dyn_field_set(&o, "promise", p);
+                let _ = self.dyn_field_set(&o, "resolve", resolve);
+                let _ = self.dyn_field_set(&o, "reject", reject);
+                return Ok(o);
+            }
+            0xFFFF_FFCF => {
+                // Promise.try(fn, ...args) (Batch NJ).
+                let p = self.new_promise();
+                let pk = self.promise_key(&p).unwrap_or(0);
+                let f = argv.first().cloned().unwrap_or(Value::Void);
+                match self.call_fn_value(&f, &argv[1..]) {
+                    Ok(v) => self.resolve_promise(pk, v),
+                    Err(DynFlow::Throw(v)) => self.reject_promise(pk, v),
+                    Err(e) => return Err(e),
+                }
+                return Ok(p);
             }
             0xFFFF_FFBA => {
                 // Object.hasOwn(obj, key) (Batch NF).
@@ -8530,6 +8622,14 @@ impl<'m> DynVm<'m> {
         }
         let _ = self.dyn_field_set(&obj, "message", Value::Str(msg));
         let _ = self.dyn_field_set(&obj, "name", Value::Str(name.to_string()));
+        // Batch NJ: Error options {cause} (own prop only).
+        if let Some(Value::Obj { shape, fields }) = argv.get(1) {
+            let names = self.shape_names(shape.get());
+            if let Some(i) = names.iter().position(|n| n == "cause") {
+                let cause = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                let _ = self.dyn_field_set(&obj, "cause", cause);
+            }
+        }
         obj
     }
 
@@ -9136,9 +9236,25 @@ impl<'m> DynVm<'m> {
                 ("isFinite".to_string(), Self::sentinel_fn(0xFFFF_FF01)),
                 ("isInteger".to_string(), Self::sentinel_fn(0xFFFF_FF02)),
                 ("isSafeInteger".to_string(), Self::sentinel_fn(0xFFFF_FF03)),
+                ("isNaN".to_string(), Self::sentinel_fn(0xFFFF_FFBD)),
+                ("parseInt".to_string(), Self::sentinel_fn(0xFFFF_FF43)),
+                ("parseFloat".to_string(), Self::sentinel_fn(0xFFFF_FF42)),
             ])),
         });
         let v = Value::Fn(cl);
+        // Batch NJ: Number constants.
+        for (n, val) in [
+            ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+            ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+            ("MAX_VALUE", f64::MAX),
+            ("MIN_VALUE", f64::MIN_POSITIVE),
+            ("EPSILON", f64::EPSILON),
+            ("POSITIVE_INFINITY", f64::INFINITY),
+            ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+            ("NaN", f64::NAN),
+        ] {
+            let _ = self.dyn_field_set(&v, n, Value::Num(val));
+        }
         self.closure_cache0.insert(0xFFFF_FF00, v.clone());
         v
     }
@@ -9181,6 +9297,10 @@ impl<'m> DynVm<'m> {
         let n0 = argv.first().map(to_number_js).unwrap_or(0.0);
         Ok(match code {
             0xFFFF_FF00 => Value::Num(if argv.is_empty() { 0.0 } else { n0 }),
+            0xFFFF_FFBD => {
+                // Number.isNaN (Batch NJ): no coercion.
+                Value::Bool(matches!(argv.first(), Some(Value::Num(n)) if n.is_nan()))
+            }
             0xFFFF_FF01 => {
                 Value::Bool(matches!(argv.first(), Some(Value::Num(n)) if n.is_finite()))
             }
@@ -10679,6 +10799,8 @@ impl<'m> DynVm<'m> {
             ("reject", 0xFFFF_FFD6),
             ("all", 0xFFFF_FFD7),
             ("race", 0xFFFF_FFD8),
+            ("withResolvers", 0xFFFF_FFCE),
+            ("try", 0xFFFF_FFCF),
         ] {
             let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
         }
@@ -12808,6 +12930,12 @@ impl<'m> DynVm<'m> {
                         let name_owned: String;
                         let name: &str = match &idx {
                             Value::Str(s) => s.as_str(),
+                            // Batch NJ: numeric keys coerce via
+                            // JS number-to-string (o[1] reads "1").
+                            Value::Num(n) => {
+                                name_owned = kiln_interp::js_num_to_string(*n);
+                                &name_owned
+                            }
                             other => match symbol_key(other) {
                                 Some(k) => {
                                     name_owned = k;
@@ -13305,6 +13433,68 @@ impl<'m> DynVm<'m> {
                     }
                     // Batch GB: Array.sort([comparator]) — default
                     // is string conversion compare (JS default).
+                    if method == "toReversed" || method == "toSpliced" {
+                        // Batch NJ: immutable variants operate
+                        // on a clone (splice mutates the clone).
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 toReversed/toSpliced on non-array".into());
+                        };
+                        let mut elems = a.borrow().elems.clone();
+                        if method == "toReversed" {
+                            elems.reverse();
+                        } else {
+                            let rc = Rc::new(RefCell::new(kiln_interp::ArrVal::new(elems.clone())));
+                            let _ = arr_method_value(&rc, "splice", &argv0)?;
+                            elems = rc.borrow().elems.clone();
+                        }
+                        stack.push(Self::arr_value(elems));
+                        continue;
+                    }
+                    if method == "toSorted" {
+                        // Batch NJ: sort a clone (default string
+                        // compare or comparator insertion sort).
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err("D0 toSorted on non-array".into());
+                        };
+                        let mut elems = a.borrow().elems.clone();
+                        match argv0.first() {
+                            Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
+                                let cmp_fn = argv0[0].clone();
+                                for i in 1..elems.len() {
+                                    let mut j = i;
+                                    while j > 0 {
+                                        let r = self.call_fn_value(
+                                            &cmp_fn,
+                                            &[elems[j].clone(), elems[j - 1].clone()],
+                                        )?;
+                                        if to_number_js(&r) < 0.0 {
+                                            elems.swap(j - 1, j);
+                                            j -= 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                elems.sort_by_cached_key(|x| x.to_display());
+                            }
+                        }
+                        stack.push(Self::arr_value(elems));
+                        continue;
+                    }
                     if method == "sort" {
                         let mut argv0 = Vec::new();
                         for _ in 0..argc {
@@ -13812,6 +14002,7 @@ impl<'m> DynVm<'m> {
                                 | "getPrototypeOf"
                                 | "setPrototypeOf"
                                 | "hasOwn"
+                                | "fromEntries"
                         ) {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
@@ -13824,6 +14015,7 @@ impl<'m> DynVm<'m> {
                                 "getPrototypeOf" => 0xFFFF_FF89,
                                 "setPrototypeOf" => 0xFFFF_FF8A,
                                 "hasOwn" => 0xFFFF_FFBA,
+                                "fromEntries" => 0xFFFF_FFC4,
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));
@@ -13835,6 +14027,10 @@ impl<'m> DynVm<'m> {
                         }
                         if name == "fromCharCode" && cl.func == 0xFFFF_FF48 {
                             stack.push(Self::sentinel_fn(0xFFFF_FF8B));
+                            continue;
+                        }
+                        if name == "escape" && cl.func == 0xFFFF_FF87 {
+                            stack.push(Self::sentinel_fn(0xFFFF_FFBE));
                             continue;
                         }
                         if name == "from" && cl.func == 0xFFFF_FF11 {
