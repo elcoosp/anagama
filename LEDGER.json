@@ -3753,6 +3753,12 @@
       "value": "Object.prototype.toString returns [object String] for String wrapper objects (sequential index fields + length shape pattern), dispatched at builtin_dispatch level with shape access",
       "unit": "bool",
       "source": "CLI v3 probe vs Node byte-identical; corpus lodash.isstring entry"
+    },
+    {
+      "name": "continuation_closeout_counts_ia",
+      "value": "Close-out at Batch IA: 620 claims (0 dupes), 25 crates kiln-*, 134 D0 + 47 typed skeleton cases vs Node, 58 pristine corpus libs (55 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray pinned Errs), cold-target check green (10.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch IA row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
