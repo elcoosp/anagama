@@ -826,6 +826,42 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "object-keys",
+      "version": "1.1.1",
+      "integrity_sha512": "sha512-NuAESUOUMrlIXOfHKzD6bpPu3tYt3xvjNdRIQ+FeT0lNb4K8WR70CaDxhuNguS2XG+GjkyMwOzsN5ZktImfhLA==",
+      "entry": "vendor/object-keys/index.js",
+      "entry_bytes": 823,
+      "entry_sha256": "4004588aa7a3769d8c34ef9a837e1632237487e53ed57caec51bfcc6668f2c29",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(__lib({b: 1, a: 2}).join(\",\"));\nconsole.log(__lib([10, 20]).join(\",\"));\n",
+      "expected_node_output": [
+        "b,a",
+        "0,1"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file package (implementation/isArguments vendored). Needs Array as a function value (Batch HQ).",
+      "multi_file": true
+    },
+    {
+      "name": "lodash.lt",
+      "version": "3.9.2",
+      "integrity_sha512": "sha512-WMyxj1+48IlnUWMYALOD6+o61apx5xdiXDtHBOp6QlkeZ19QpX7LiqHMXCnZWGd35QMZoZV/iJIhIhM01WPz3A==",
+      "entry": "vendor/lodash.lt/index.js",
+      "entry_bytes": 5277,
+      "entry_sha256": "06e6a9f3ae577d73a5c99fe79dfc9a45d109124192635384e8454b3c8a070985",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(2, 3));\nconsole.log(module.exports(3, 2));\nconsole.log(module.exports(\"a\", \"b\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
     }
   ]
 }

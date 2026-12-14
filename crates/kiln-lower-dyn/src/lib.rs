@@ -5022,6 +5022,17 @@ impl<'m> DynVm<'m> {
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
             }
+            0xFFFF_FF11 => {
+                // Array(...) plain call (Batch HQ): single
+                // numeric arg -> length array, else the args.
+                if argv.len() == 1
+                    && let Value::Num(n) = &argv[0]
+                {
+                    let len = (*n as usize).min(1_000_000);
+                    return Ok(Self::arr_value(vec![Value::Void; len]));
+                }
+                return Ok(Self::arr_value(argv.to_vec()));
+            }
             0xFFFF_FF04 => {
                 // Reflect.ownKeys(target) (Batch HK subset):
                 // Obj shape names; Fn length/name + own props;
@@ -7215,8 +7226,22 @@ impl<'m> DynVm<'m> {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF11) {
             return v.clone();
         }
-        let a = self.empty_obj();
-        let _ = self.dyn_field_set(&a, "isArray", Self::sentinel_fn(0xFFFF_FF30));
+        // Batch HQ: a sentinel Fn (was an Obj, which broke
+        // `Array.prototype.slice` value access); isArray rides
+        // in props, slice/splice on the ensured prototype.
+        let cl = Rc::new(kiln_interp::ClosureVal {
+            func: 0xFFFF_FF11,
+            captures: Rc::new(RefCell::new(Vec::new())),
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(vec![(
+                "isArray".to_string(),
+                Self::sentinel_fn(0xFFFF_FF30),
+            )])),
+        });
+        let a = Value::Fn(cl.clone());
+        let proto = self.ensure_proto(&cl);
+        let _ = self.dyn_field_set(&proto, "slice", Self::sentinel_fn(0xFFFF_FF49));
+        let _ = self.dyn_field_set(&proto, "splice", Self::sentinel_fn(0xFFFF_FF86));
         self.closure_cache0.insert(0xFFFF_FF11, a.clone());
         a
     }

@@ -3651,6 +3651,18 @@
       "value": "Unlabeled break/continue inside awaited while/for bodies desugar via per-iteration flag variables (__brk/__cont): break/continue become flag assigns, statement-list remainders after flag-setting statements are guarded by if(!brk){if(!cont){...}}, the recurse step exits on break (for-loops skip update only on break, run it on continue); labeled break/continue in awaited loops remain explicit Errs; labeled loops unwrap into the loop desugar",
       "unit": "bool",
       "source": "CLI aw3/bk1-bk4/bk6 probes vs Node byte-identical, bk5 labeled Err; D0_CASE d0-async-loop-break (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xvi",
+      "value": "Corpus expanded to 49 pristine libs; object-keys/lodash.lt run in kiln D0 with Node-identical probe output (47/49 pinned-run; lodash.pickby + lodash.uniq pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_array_sentinel_fn",
+      "value": "builtin Array is now a sentinel Fn (FF11) with isArray in props and slice/splice on its prototype (was an Obj, breaking Array.prototype value access); plain Array(...) call dispatch added (single numeric arg -> length array); typeof Array is function",
+      "unit": "bool",
+      "source": "CLI s1/s3/s4 probes vs Node byte-identical; corpus object-keys entry"
     }
   ],
   "perf": {
