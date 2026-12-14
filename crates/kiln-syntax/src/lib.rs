@@ -434,6 +434,7 @@ impl Ctx {
             || name == "queueMicrotask"
             || name == "crypto"
             || name == "structuredClone"
+            || name == "Uint8Array"
             || name == "setTimeout"
             || name == "setImmediate"
             || name == "clearImmediate"
@@ -2920,6 +2921,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "queueMicrotask",
                         "crypto",
                         "structuredClone",
+                        "Uint8Array",
                     ];
                     if !ctx.is_declared(raw) && !builtins.contains(&raw) {
                         return Some(Expr::Str("undefined".to_string()));

@@ -4623,6 +4623,12 @@
       "value": "for-in enumeration now includes inherited enumerable string keys (proto chain walk with shadow dedup; symbol-keyed/internal __kiln_ fields, prototype constructor back-ref, sentinel builtin methods, and the Object anchor excluded), shared by CollLen and ForInKey via forin_names. Fixes lodash.assignin dropping inherited props; plain-object enumeration unchanged. Computed member reads on objects now also fall back to the prototype chain and invoke accessors like dot access (found via assignin: src['inh'] read undefined while src.inh worked).",
       "unit": "bool",
       "source": "CLI forin1 probe byte-identical to Node (inherited data/method props, integer-key order); corpus green"
+    },
+    {
+      "name": "uint8array_subset",
+      "value": "Uint8Array global (Batch NT, agent4-u8 recipe): Arr tagged __kiln_uint8array (distinct from Buffer), memoized ctor FFA9 (plain call TypeError, catchable), prototype linked via ensure_proto so instanceof works; ctor forms: length (RangeError on negative/infinite, NaN->0, 16M cap), array/iterable/array-like/Buffer/u8 copy with ToUint8 wrap coercion, ArrayBuffer view (byteOffset/length validated); indexed stores coerce via ToUint8 and ignore out-of-range/non-canonical writes (length immutable), reads canonical-only; proto set/subarray/slice/fill/toString (subarray/slice are copies \u2014 shared-buffer recorded subset); statics from/of; byteLength/byteOffset/buffer accessors (synthesized stable ArrayBuffer holder); JSON object form for u8 and {type:Buffer,data} form for Buffer; Buffer.from/concat/byteLength and hash update accept u8 via byte_bytes; Array.isArray excludes u8; Object.prototype.toString tags [object Uint8Array]; crypto.getRandomValues (FFDD) fills byte-tagged arrays in place (65536 cap); structuredClone preserves u8 type. Also: to_uint8 helper replaces saturating `as u8` casts in Buffer paths (300 -> 44). ArrayBuffer ctor memoized + holders proto-linked (instanceof ArrayBuffer works). Recorded subsets: shared-buffer subarray/view aliasing, other typed arrays/DataView, values()/keys()/entries() method surface, string ctor source, numeric object-literal keys in converter.",
+      "unit": "bool",
+      "source": "CLI u8a/u8b/u8c probes byte-identical to Node (incl. catchable ctor TypeError/RangeError); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

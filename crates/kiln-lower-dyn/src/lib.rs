@@ -688,6 +688,7 @@ impl Lower {
                     || n == "queueMicrotask"
                     || n == "crypto"
                     || n == "structuredClone"
+                    || n == "Uint8Array"
                     || n == "setTimeout"
                     || n == "setImmediate"
                     || n == "clearImmediate"
@@ -748,6 +749,7 @@ impl Lower {
                             "queueMicrotask" => 23,
                             "crypto" => 43,
                             "structuredClone" => 44,
+                            "Uint8Array" => 45,
                             "setTimeout" => 36,
                             "setImmediate" => 40,
                             "clearImmediate" => 41,
@@ -1560,6 +1562,7 @@ impl Lower {
                             | "queueMicrotask"
                             | "crypto"
                             | "structuredClone"
+                            | "Uint8Array"
                             | "__kiln_iter_array__"
                             | "setTimeout"
                             | "setImmediate"
@@ -2364,6 +2367,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "queueMicrotask",
             "crypto",
             "structuredClone",
+            "Uint8Array",
             "setTimeout",
             "setImmediate",
             "clearImmediate",
@@ -3490,16 +3494,22 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Buffer.from argument conversion (Batch GI).
+/// JS ToUint8 (Batch NT): truncate then wrap mod 256
+/// (NaN/Infinity -> 0). Replaces saturating `as u8` casts.
+fn to_uint8(v: &Value) -> u8 {
+    let n = to_number_js(v);
+    if !n.is_finite() {
+        0
+    } else {
+        (((n.trunc() % 256.0) + 256.0) % 256.0) as u8
+    }
+}
+
 fn buffer_from_arg(arg: Option<&Value>) -> Result<Vec<u8>, String> {
     match arg {
         Some(Value::Str(s)) => Ok(s.as_bytes().to_vec()),
-        Some(Value::Arr(a)) => Ok(a
-            .borrow()
-            .elems
-            .iter()
-            .map(|e| to_number_js(e) as u8)
-            .collect()),
-        Some(other) => match DynVm::buffer_bytes(other) {
+        Some(Value::Arr(a)) => Ok(a.borrow().elems.iter().map(to_uint8).collect()),
+        Some(other) => match DynVm::byte_bytes(other) {
             Some(b) => Ok(b),
             None => Err("TypeError: Buffer.from argument must be string/array/Buffer".into()),
         },
@@ -5245,6 +5255,33 @@ impl<'m> DynVm<'m> {
             }
             Value::Bool(b) => Some(b.to_string()),
             Value::Str(s) => Some(json_quote(s)),
+            Value::Arr(a) if Self::is_uint8(v) || Self::buffer_bytes(v).is_some() => {
+                // Batch NT: Uint8Array serializes as an object
+                // with numeric keys; Buffer as {type,data}.
+                let elems: Vec<Value> = a.borrow().elems.clone();
+                let mut parts: Vec<String> = Vec::new();
+                if Self::buffer_bytes(v).is_some() {
+                    let data: Vec<String> = elems.iter().map(|e| e.to_display()).collect();
+                    parts.push(format!("{}:{}", json_quote("type"), json_quote("Buffer")));
+                    parts.push(format!("{}:[{}]", json_quote("data"), data.join(",")));
+                } else {
+                    for (i, e) in elems.iter().enumerate() {
+                        parts.push(format!("{}:{}", json_quote(&i.to_string()), e.to_display()));
+                    }
+                }
+                if indent.is_empty() || parts.is_empty() {
+                    Some(format!("{{{}}}", parts.join(",")))
+                } else {
+                    let inner = indent.repeat(depth + 1);
+                    let outer = indent.repeat(depth);
+                    Some(format!(
+                        "{{\n{}{}\n{}}}",
+                        inner,
+                        parts.join(&format!(",\n{inner}")),
+                        outer
+                    ))
+                }
+            }
             Value::Arr(a) => {
                 let id = json_value_identity(v);
                 if let Some(id) = id {
@@ -5516,6 +5553,12 @@ impl<'m> DynVm<'m> {
                     seen.insert(key, cloned.clone());
                     return Ok(cloned);
                 }
+                if Self::is_uint8(v) {
+                    let bytes = Self::uint8_bytes(v).unwrap_or_default();
+                    let cloned = self.make_uint8(&bytes);
+                    seen.insert(key, cloned.clone());
+                    return Ok(cloned);
+                }
                 if let Some((pat, flags)) = Self::regex_of(v) {
                     let cloned = self.make_regex_value(&pat, &flags);
                     seen.insert(key, cloned.clone());
@@ -5745,6 +5788,33 @@ impl<'m> DynVm<'m> {
         if let Some(k) = symbol_key(idx) {
             return self.dyn_array_set(arr, &Value::Str(k), val);
         }
+        // Batch NT: typed-array stores coerce via ToUint8 and
+        // ignore out-of-range writes (never auto-extend);
+        // "length" writes are ignored; other keys fall through.
+        if Self::is_uint8(arr) || Self::buffer_bytes(arr).is_some() {
+            if let Some(i) = kiln_interp::array_index_of(idx) {
+                if let Value::Arr(a) = arr {
+                    let mut b = a.borrow_mut();
+                    if i < b.elems.len() {
+                        b.elems[i] = Value::Num(to_uint8(&val) as f64);
+                    }
+                }
+                return Ok(());
+            }
+            if matches!(idx, Value::Str(s) if s == "length") {
+                return Ok(());
+            }
+            // Batch NT: negative/fractional numeric keys are
+            // ignored on byte-tagged arrays (not named props).
+            let numeric_noncanonical = match idx {
+                Value::Num(_) => true,
+                Value::Str(s) => s.trim().parse::<f64>().is_ok(),
+                _ => false,
+            };
+            if numeric_noncanonical {
+                return Ok(());
+            }
+        }
         // Batch GL: string-index assignment on functions sets
         // props (copyProps idiom in safe-buffer).
         if let Value::Fn(cl) = arr {
@@ -5847,6 +5917,9 @@ impl<'m> DynVm<'m> {
 
     fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
         if let Value::Arr(a) = obj {
+            if name == "length" && (Self::is_uint8(obj) || Self::buffer_bytes(obj).is_some()) {
+                return Ok(());
+            }
             if name == "length" {
                 let n = as_num(&val)?;
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
@@ -6114,6 +6187,18 @@ impl<'m> DynVm<'m> {
     /// Memoized RegExp ctor sentinel (Batch NR): LoadBuiltin
     /// must return the same Rc so ensure_proto identity (and
     /// instanceof) is stable across loads.
+    /// Memoized ArrayBuffer ctor sentinel (Batch NT):
+    /// LoadBuiltin must return the same Rc so ensure_proto
+    /// identity (instanceof) is stable across loads.
+    fn arraybuffer_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF0A) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF0A);
+        self.closure_cache0.insert(0xFFFF_FF0A, v.clone());
+        v
+    }
+
     fn regexp_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF87) {
             return v.clone();
@@ -6370,7 +6455,12 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Some(Value::Arr(a)) => {
-                        if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
+                        if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true)))
+                            || matches!(
+                                a.borrow().prop("__kiln_uint8array"),
+                                Some(Value::Bool(true))
+                            )
+                        {
                             "[object Uint8Array]"
                         } else if matches!(
                             a.borrow().prop("__kiln_arraybuffer"),
@@ -6481,6 +6571,16 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF0A => {
                 return Err("TypeError: Constructor ArrayBuffer requires 'new'".into());
+            }
+            0xFFFF_FFA9 => {
+                // Batch NT: catchable TypeError (unwinds at
+                // generic call sites since Batch NR).
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(
+                        "Constructor Uint8Array requires 'new'".to_string(),
+                    )],
+                )));
             }
             0xFFFF_FF9E => {
                 // Symbol.for(key) (Batch LH): global registry
@@ -7853,7 +7953,7 @@ impl<'m> DynVm<'m> {
                             .unwrap_or_else(|| "utf8".to_string());
                         encode_bytes(s, &enc)?
                     }
-                    Some(Value::Arr(_)) => Self::buffer_bytes(argv.get(1).unwrap())
+                    Some(Value::Arr(_)) => Self::byte_bytes(argv.get(1).unwrap())
                         .ok_or("TypeError: update data must be string or Buffer")?,
                     _ => Vec::new(),
                 };
@@ -8216,6 +8316,139 @@ impl<'m> DynVm<'m> {
                     Err(e) => return Err(e),
                 }
                 return Ok(p);
+            }
+            0xFFFF_FFDD => {
+                // crypto.getRandomValues (Batch NT): fills a
+                // byte-tagged array in place, returns it.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Arr(a) = &target else {
+                    return Err("TypeError: getRandomValues argument must be a typed array".into());
+                };
+                if Self::byte_bytes(&target).is_none() {
+                    return Err("TypeError: getRandomValues argument must be a typed array".into());
+                }
+                let len = a.borrow().elems.len();
+                if len > 65536 {
+                    return Err("QuotaExceededError: length exceeds 65536 bytes".into());
+                }
+                let vals: Vec<Value> = (0..len)
+                    .map(|_| Value::Num((Self::math_random() * 256.0) as u8 as f64))
+                    .collect();
+                a.borrow_mut().elems = vals;
+                return Ok(target);
+            }
+            0xFFFF_FFAA => {
+                // Uint8Array.prototype.set (Batch NT), recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::byte_bytes(&recv).is_none() {
+                    return Err("TypeError: set on incompatible receiver".into());
+                }
+                let src_bytes =
+                    self.uint8_bytes_from(&argv.get(1).cloned().unwrap_or(Value::Void))?;
+                let off_f = argv.get(2).map(to_number_js).unwrap_or(0.0);
+                let off = if off_f.is_nan() {
+                    0
+                } else {
+                    off_f.trunc() as i64
+                };
+                let Value::Arr(a) = &recv else {
+                    return Err("TypeError: set on incompatible receiver".into());
+                };
+                let len = a.borrow().elems.len() as i64;
+                if off < 0 || off + src_bytes.len() as i64 > len {
+                    return Err("RangeError: offset is out of bounds".into());
+                }
+                {
+                    let mut b = a.borrow_mut();
+                    for (i, byte) in src_bytes.iter().enumerate() {
+                        b.elems[(off as usize) + i] = Value::Num(*byte as f64);
+                    }
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FFAB | 0xFFFF_FFAC => {
+                // subarray/slice copies (Batch NT; sharing is a
+                // recorded subset), recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::byte_bytes(&recv) else {
+                    return Err("TypeError: slice on incompatible receiver".into());
+                };
+                let len = bytes.len() as i64;
+                let norm = |v: Option<f64>, dflt: i64| -> usize {
+                    let n = v.map(|x| x as i64).unwrap_or(dflt);
+                    let n = if n < 0 { (len + n).max(0) } else { n.min(len) };
+                    n as usize
+                };
+                let s = norm(argv.get(1).map(to_number_js), 0);
+                let e = norm(argv.get(2).map(to_number_js), len);
+                let part = if s <= e {
+                    bytes[s..e].to_vec()
+                } else {
+                    Vec::new()
+                };
+                return Ok(if Self::is_uint8(&recv) {
+                    self.make_uint8(&part)
+                } else {
+                    self.make_buffer(&part)
+                });
+            }
+            0xFFFF_FFAD => {
+                // Uint8Array.prototype.fill (Batch NT), recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::byte_bytes(&recv).is_none() {
+                    return Err("TypeError: fill on incompatible receiver".into());
+                }
+                let fill_v = to_uint8(&argv.get(1).cloned().unwrap_or(Value::Void));
+                let Value::Arr(a) = &recv else {
+                    return Err("TypeError: fill on incompatible receiver".into());
+                };
+                let len = a.borrow().elems.len() as i64;
+                let norm = |v: Option<f64>, dflt: i64| -> usize {
+                    let n = v.map(|x| x as i64).unwrap_or(dflt);
+                    let n = if n < 0 { (len + n).max(0) } else { n.min(len) };
+                    n as usize
+                };
+                let s = norm(argv.get(2).map(to_number_js), 0);
+                let e = norm(argv.get(3).map(to_number_js), len);
+                if s < e {
+                    let mut b = a.borrow_mut();
+                    for slot in &mut b.elems[s..e] {
+                        *slot = Value::Num(fill_v as f64);
+                    }
+                }
+                return Ok(recv);
+            }
+            0xFFFF_FFDC => {
+                // Uint8Array.prototype.toString (Batch NT): join.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::byte_bytes(&recv) else {
+                    return Err("TypeError: toString on incompatible receiver".into());
+                };
+                let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+                return Ok(Value::Str(parts.join(",")));
+            }
+            0xFFFF_FFDA => {
+                // Uint8Array.from(source[, mapFn]) (Batch NT).
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                let mut bytes = self.uint8_bytes_from(&src)?;
+                if let Some(f) = argv.get(1)
+                    && matches!(f, Value::Fn(_))
+                {
+                    let f = f.clone();
+                    let mut out = Vec::with_capacity(bytes.len());
+                    for (i, b) in bytes.iter().enumerate() {
+                        let rv =
+                            self.call_fn_value(&f, &[Value::Num(*b as f64), Value::Num(i as f64)])?;
+                        out.push(to_uint8(&rv));
+                    }
+                    bytes = out;
+                }
+                return Ok(self.make_uint8(&bytes));
+            }
+            0xFFFF_FFDB => {
+                // Uint8Array.of(...items) (Batch NT).
+                let bytes: Vec<u8> = argv.iter().map(to_uint8).collect();
+                return Ok(self.make_uint8(&bytes));
             }
             0xFFFF_FFA6 => {
                 // crypto.randomUUID (Batch NM): v4 UUID from
@@ -8585,6 +8818,8 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
@@ -8621,6 +8856,8 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
@@ -8667,7 +8904,7 @@ impl<'m> DynVm<'m> {
                 };
                 let mut bytes: Vec<u8> = Vec::new();
                 for el in list.borrow().elems.iter() {
-                    match Self::buffer_bytes(el) {
+                    match Self::byte_bytes(el) {
                         Some(b) => bytes.extend(b),
                         None => return Err("TypeError: concat entries must be Buffers".into()),
                     }
@@ -8686,7 +8923,7 @@ impl<'m> DynVm<'m> {
                             .unwrap_or_else(|| "utf8".to_string());
                         encode_bytes(s, &enc)?.len()
                     }
-                    Some(v) => Self::buffer_bytes(v).map(|b| b.len()).unwrap_or(0),
+                    Some(v) => Self::byte_bytes(v).map(|b| b.len()).unwrap_or(0),
                     None => 0,
                 };
                 return Ok(Value::Num(n as f64));
@@ -9005,6 +9242,162 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    /// Uint8Array ctor sentinel (Batch NT), memoized.
+    fn uint8_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFA9) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFA9);
+        let _ = self.dyn_field_set(&v, "BYTES_PER_ELEMENT", Value::Num(1.0));
+        let _ = self.dyn_field_set(&v, "from", Self::sentinel_fn(0xFFFF_FFDA));
+        let _ = self.dyn_field_set(&v, "of", Self::sentinel_fn(0xFFFF_FFDB));
+        self.closure_cache0.insert(0xFFFF_FFA9, v.clone());
+        v
+    }
+
+    /// Uint8Array prototype (Batch NT): the ctor's ensured
+    /// proto itself (never a fresh empty_obj), so instanceof
+    /// identity holds.
+    fn uint8_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFDE) {
+            return v.clone();
+        }
+        let ctor = self.uint8_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        let _ = self.dyn_field_set(&m, "BYTES_PER_ELEMENT", Value::Num(1.0));
+        for (name, code) in [
+            ("set", 0xFFFF_FFAAu32),
+            ("subarray", 0xFFFF_FFAB),
+            ("slice", 0xFFFF_FFAC),
+            ("fill", 0xFFFF_FFAD),
+            ("toString", 0xFFFF_FFDC),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FFDE, m.clone());
+        m
+    }
+
+    /// Box bytes as a Uint8Array (Arr tagged __kiln_uint8array).
+    fn make_uint8(&mut self, bytes: &[u8]) -> Value {
+        let mut av =
+            kiln_interp::ArrVal::new(bytes.iter().map(|b| Value::Num(*b as f64)).collect());
+        av.set_prop("__kiln_uint8array", Value::Bool(true));
+        let v = Value::Arr(Rc::new(RefCell::new(av)));
+        let proto = self.uint8_proto();
+        if let Some(k) = Self::obj_key(&v) {
+            self.proto_links.insert(k, proto);
+        }
+        v
+    }
+
+    /// Source bytes for Uint8Array construction (Batch NT):
+    /// byte-backed copy, array elems, iterable elems, or
+    /// array-like length+indices; strings yield empty
+    /// (recorded Node quirk).
+    fn uint8_bytes_from(&mut self, src: &Value) -> Result<Vec<u8>, DynFlow> {
+        if let Some(b) = Self::byte_bytes(src) {
+            return Ok(b);
+        }
+        match src {
+            Value::Arr(a) => Ok(a.borrow().elems.iter().map(to_uint8).collect()),
+            Value::Str(_) | Value::Null | Value::Void => Ok(Vec::new()),
+            _ => {
+                if let Ok(elems) = self.iterable_elems(src) {
+                    return Ok(elems.iter().map(to_uint8).collect());
+                }
+                let len_f = to_number_js(&self.field_get_value(src, "length"));
+                let len = if len_f.is_nan() || len_f < 0.0 {
+                    0
+                } else {
+                    len_f.trunc() as usize
+                };
+                if len > 16_000_000 {
+                    return Err("RangeError: Invalid typed array length".into());
+                }
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(to_uint8(&self.field_get_value(src, &i.to_string())));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// `new Uint8Array(...)` construction (Batch NT).
+    fn uint8_ctor_dispatch(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let Some(first) = argv.first() else {
+            return Ok(self.make_uint8(&[]));
+        };
+        match first {
+            Value::Num(n) => {
+                if n.is_nan() {
+                    return Ok(self.make_uint8(&[]));
+                }
+                let t = n.trunc();
+                if !n.is_finite() || t < 0.0 {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str("Invalid typed array length".to_string())],
+                    )));
+                }
+                if t > 16_000_000.0 {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str(
+                            "Invalid typed array length (subset cap)".to_string(),
+                        )],
+                    )));
+                }
+                Ok(self.make_uint8(&vec![0u8; t as usize]))
+            }
+            Value::Arr(a)
+                if matches!(
+                    a.borrow().prop("__kiln_arraybuffer"),
+                    Some(Value::Bool(true))
+                ) =>
+            {
+                let elems = a.borrow().elems.clone();
+                let off_f = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                let off = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
+                if off < 0.0 || off > elems.len() as f64 {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str("Invalid typed array length".to_string())],
+                    )));
+                }
+                let rem = elems.len() as f64 - off;
+                let len_f = argv.get(2).map(to_number_js).unwrap_or(rem);
+                let len = if len_f.is_nan() { 0.0 } else { len_f.trunc() };
+                if len < 0.0 || off + len > elems.len() as f64 {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str("Invalid typed array length".to_string())],
+                    )));
+                }
+                let bytes: Vec<u8> = elems[off as usize..(off + len) as usize]
+                    .iter()
+                    .map(to_uint8)
+                    .collect();
+                let v = self.make_uint8(&bytes);
+                if let Value::Arr(av) = &v {
+                    av.borrow_mut().set_prop("__kiln_u8_buffer", first.clone());
+                    av.borrow_mut()
+                        .set_prop("__kiln_u8_byteOffset", Value::Num(off));
+                }
+                Ok(v)
+            }
+            _ => {
+                let bytes = self.uint8_bytes_from(first)?;
+                Ok(self.make_uint8(&bytes))
+            }
+        }
+    }
+
     /// Box bytes as a Buffer (Arr tagged __kiln_buffer, Batch GI).
     fn make_buffer(&mut self, bytes: &[u8]) -> Value {
         let mut av =
@@ -9025,7 +9418,34 @@ impl<'m> DynVm<'m> {
         if !matches!(b.prop("__kiln_buffer"), Some(Value::Bool(true))) {
             return None;
         }
-        Some(b.elems.iter().map(|e| to_number_js(e) as u8).collect())
+        Some(b.elems.iter().map(to_uint8).collect())
+    }
+
+    /// Batch NT: Uint8Array tag predicate (distinct from
+    /// __kiln_buffer so Buffer.isBuffer stays false for u8).
+    fn is_uint8(v: &Value) -> bool {
+        let Value::Arr(a) = v else {
+            return false;
+        };
+        matches!(
+            a.borrow().prop("__kiln_uint8array"),
+            Some(Value::Bool(true))
+        )
+    }
+
+    fn uint8_bytes(v: &Value) -> Option<Vec<u8>> {
+        if !Self::is_uint8(v) {
+            return None;
+        }
+        let Value::Arr(a) = v else {
+            return None;
+        };
+        Some(a.borrow().elems.iter().map(to_uint8).collect())
+    }
+
+    /// Bytes from either byte-backed kind (Buffer or u8).
+    fn byte_bytes(v: &Value) -> Option<Vec<u8>> {
+        Self::buffer_bytes(v).or_else(|| Self::uint8_bytes(v))
     }
 
     /// `buffer` module object (Batch GI): namespace forwarding
@@ -9555,6 +9975,7 @@ impl<'m> DynVm<'m> {
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "createHash", Self::sentinel_fn(0xFFFF_FFB0));
         let _ = self.dyn_field_set(&m, "randomUUID", Self::sentinel_fn(0xFFFF_FFA6));
+        let _ = self.dyn_field_set(&m, "getRandomValues", Self::sentinel_fn(0xFFFF_FFDD));
         self.closure_cache0.insert(0xFFFF_FF18, m.clone());
         m
     }
@@ -10158,7 +10579,12 @@ impl<'m> DynVm<'m> {
                 let tag = match argv.first() {
                     Some(Value::Obj { .. }) => "[object Object]",
                     Some(Value::Arr(a)) => {
-                        if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true))) {
+                        if matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true)))
+                            || matches!(
+                                a.borrow().prop("__kiln_uint8array"),
+                                Some(Value::Bool(true))
+                            )
+                        {
                             "[object Uint8Array]"
                         } else if matches!(
                             a.borrow().prop("__kiln_arraybuffer"),
@@ -10247,6 +10673,10 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF30 => Value::Bool(match argv.first() {
                 Some(Value::Arr(a)) => {
                     !matches!(a.borrow().prop("__kiln_buffer"), Some(Value::Bool(true)))
+                        && !matches!(
+                            a.borrow().prop("__kiln_uint8array"),
+                            Some(Value::Bool(true))
+                        )
                 }
                 _ => false,
             }),
@@ -10610,6 +11040,9 @@ impl<'m> DynVm<'m> {
         let crypto_v = self.builtin_crypto();
         let _ = self.dyn_field_set(&o, "crypto", crypto_v);
         let _ = self.dyn_field_set(&o, "structuredClone", Self::sentinel_fn(0xFFFF_FFA8));
+        let u8_ctor_v = self.uint8_ctor();
+        let _ = self.dyn_field_set(&o, "Uint8Array", u8_ctor_v);
+        let _ = self.dyn_field_set(&o, "ArrayBuffer", Self::sentinel_fn(0xFFFF_FF0A));
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
@@ -12903,6 +13336,7 @@ impl<'m> DynVm<'m> {
                         42 => Self::sentinel_fn(0xFFFF_FFBF),
                         43 => self.builtin_crypto(),
                         44 => Self::sentinel_fn(0xFFFF_FFA8),
+                        45 => self.uint8_ctor(),
                         37 => Self::sentinel_fn(0xFFFF_FFB5),
                         38 => Self::sentinel_fn(0xFFFF_FFB6),
                         39 => Self::sentinel_fn(0xFFFF_FFB7),
@@ -12918,7 +13352,7 @@ impl<'m> DynVm<'m> {
                         32 => self.global_object(),
                         33 => Self::sentinel_fn(0xFFFF_FF0C),
                         34 => self.symbol_ctor(),
-                        35 => Self::sentinel_fn(0xFFFF_FF0A),
+                        35 => self.arraybuffer_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -13227,6 +13661,17 @@ impl<'m> DynVm<'m> {
                         stack.push(o);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FFA9 {
+                        // Batch NT: new Uint8Array(...).
+                        match self.uint8_ctor_dispatch(&argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF0A {
                         // Batch JH: minimal ArrayBuffer holder
                         // (byteLength-tagged Arr; DataView/typed
@@ -13239,7 +13684,13 @@ impl<'m> DynVm<'m> {
                         let mut av = kiln_interp::ArrVal::new(vec![Value::Void; len as usize]);
                         av.set_prop("__kiln_arraybuffer", Value::Bool(true));
                         av.set_prop("byteLength", Value::Num(len));
-                        stack.push(Value::Arr(Rc::new(RefCell::new(av))));
+                        let holder = Value::Arr(Rc::new(RefCell::new(av)));
+                        // Batch NT: link ArrayBuffer.prototype.
+                        let proto = self.ensure_proto(cl);
+                        if let Some(k) = Self::obj_key(&holder) {
+                            self.proto_links.insert(k, proto);
+                        }
+                        stack.push(holder);
                         continue;
                     }
                     if cl.func == 0xFFFF_FF10 {
@@ -13387,6 +13838,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDC
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
@@ -13489,6 +13942,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDC
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
@@ -13844,9 +14299,34 @@ impl<'m> DynVm<'m> {
                         return Err("D0 index on non-array".into());
                     };
                     if let Value::Str(name) = &idx {
+                        // Batch NT: canonical string indices read
+                        // elements on byte-tagged arrays.
+                        if Self::byte_bytes(&arr).is_some()
+                            && let Some(i) = kiln_interp::array_index_of(&idx)
+                        {
+                            let v = a.borrow().elems.get(i).cloned().unwrap_or(Value::Void);
+                            stack.push(v);
+                            continue;
+                        }
                         let v = a.borrow().prop(name).unwrap_or(Value::Void);
                         stack.push(v);
                         continue;
+                    }
+                    // Batch NT: byte-tagged arrays read
+                    // non-canonical numeric keys as undefined.
+                    if Self::byte_bytes(&arr).is_some() {
+                        let numeric_noncanonical = match &idx {
+                            Value::Num(_) => kiln_interp::array_index_of(&idx).is_none(),
+                            Value::Str(s) => {
+                                s.trim().parse::<f64>().is_ok()
+                                    && kiln_interp::array_index_of(&idx).is_none()
+                            }
+                            _ => false,
+                        };
+                        if numeric_noncanonical {
+                            stack.push(Value::Void);
+                            continue;
+                        }
                     }
                     // Batch NB: non-index numeric keys read the
                     // named property, not a saturated usize cast.
@@ -14103,6 +14583,14 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     // Batch GI: Buffer.prototype.slice via StrCall list.
+                    if method == "slice" && Self::is_uint8(&recv) {
+                        // Batch NT: Uint8Array.prototype.slice copy.
+                        let mut a2 = vec![recv.clone()];
+                        a2.extend(argv.iter().cloned());
+                        let r = self.builtin_dispatch(0xFFFF_FFAC, &a2)?;
+                        stack.push(r);
+                        continue;
+                    }
                     if method == "slice" && Self::buffer_bytes(&recv).is_some() {
                         let mut a2 = vec![recv.clone()];
                         a2.extend(argv.iter().cloned());
@@ -14248,6 +14736,14 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     // Batch GI: Buffer.prototype.slice via StrCall list.
+                    if method == "slice" && Self::is_uint8(&recv) {
+                        // Batch NT: Uint8Array.prototype.slice copy.
+                        let mut a2 = vec![recv.clone()];
+                        a2.extend(argv.iter().cloned());
+                        let r = self.builtin_dispatch(0xFFFF_FFAC, &a2)?;
+                        stack.push(r);
+                        continue;
+                    }
                     if method == "slice" && Self::buffer_bytes(&recv).is_some() {
                         let mut a2 = vec![recv.clone()];
                         a2.extend(argv.iter().cloned());
@@ -14764,6 +15260,66 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FF8C));
                             continue;
                         }
+                        // Batch NT: byteLength/byteOffset/buffer
+                        // accessors on byte-tagged arrays.
+                        if Self::byte_bytes(&obj).is_some() {
+                            match name.as_str() {
+                                "byteLength" => {
+                                    let n = match &obj {
+                                        Value::Arr(a) => a.borrow().elems.len(),
+                                        _ => 0,
+                                    };
+                                    stack.push(Value::Num(n as f64));
+                                    continue;
+                                }
+                                "byteOffset" => {
+                                    let v = match &obj {
+                                        Value::Arr(a) => a
+                                            .borrow()
+                                            .prop("__kiln_u8_byteOffset")
+                                            .unwrap_or(Value::Num(0.0)),
+                                        _ => Value::Num(0.0),
+                                    };
+                                    stack.push(v);
+                                    continue;
+                                }
+                                "buffer" => {
+                                    let existing = match &obj {
+                                        Value::Arr(a) => a.borrow().prop("__kiln_u8_buffer"),
+                                        _ => None,
+                                    };
+                                    let v = match existing {
+                                        Some(v) => v,
+                                        None => {
+                                            let len = match &obj {
+                                                Value::Arr(a) => a.borrow().elems.len(),
+                                                _ => 0,
+                                            };
+                                            let mut av =
+                                                kiln_interp::ArrVal::new(vec![Value::Void; len]);
+                                            av.set_prop("__kiln_arraybuffer", Value::Bool(true));
+                                            av.set_prop("byteLength", Value::Num(len as f64));
+                                            let holder = Value::Arr(Rc::new(RefCell::new(av)));
+                                            let ab_ctor = self.arraybuffer_ctor();
+                                            if let Value::Fn(ab_cl) = &ab_ctor {
+                                                let proto = self.ensure_proto(ab_cl);
+                                                if let Some(k) = Self::obj_key(&holder) {
+                                                    self.proto_links.insert(k, proto);
+                                                }
+                                            }
+                                            if let Value::Arr(a) = &obj {
+                                                a.borrow_mut()
+                                                    .set_prop("__kiln_u8_buffer", holder.clone());
+                                            }
+                                            holder
+                                        }
+                                    };
+                                    stack.push(v);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         // Batch LE: Symbol.prototype surface
                         // (description/toString/valueOf on tagged
                         // symbol values).
@@ -14794,6 +15350,7 @@ impl<'m> DynVm<'m> {
                         // Batch HF: splice/slice/shift/unshift/
                         // reverse sentinels (own props win).
                         if let Value::Arr(aa) = &obj
+                            && !Self::is_uint8(&obj)
                             && aa.borrow().prop(&name).is_none()
                         {
                             let code = match name.as_str() {
@@ -14895,6 +15452,7 @@ impl<'m> DynVm<'m> {
                                 0xFFFF_FFFD => Some("WeakMap"),
                                 0xFFFF_FFFE => Some("WeakSet"),
                                 0xFFFF_FF4F => Some("Date"),
+                                0xFFFF_FFA9 => Some("Uint8Array"),
                                 _ => None,
                             };
                             if let Some(sn) = sentinel_name {
