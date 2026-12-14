@@ -1270,6 +1270,44 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.isfinite",
+      "version": "3.3.2",
+      "integrity_sha512": "sha512-7FGG40uhC8Mm633uKW1r58aElFlBlxCrg9JfSi3P6aYiWmfiWF0PgMd86ZUsxE5GwWPdHoS2+48bwTh2VPkIQA==",
+      "entry": "vendor/lodash.isfinite/index.js",
+      "entry_bytes": 1531,
+      "entry_sha256": "de548568a189052512e8b01b86a61ee793553fd834dadd503c4ca46f2521c8ea",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(3));\nconsole.log(module.exports(\"3\"));\nconsole.log(module.exports(Infinity));\nconsole.log(module.exports(NaN));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Vendored in Batch IR; manifested here."
+    },
+    {
+      "name": "lodash.istypedarray",
+      "version": "3.0.6",
+      "integrity_sha512": "sha512-lGWJ6N8AA3KSv+ZZxlTdn4f6A7kMfpJboeyvbFdE7IU9YAgweODqmOgdUHOA+c6lVWeVLysdaxciFXi+foVsWw==",
+      "entry": "vendor/lodash.istypedarray/index.js",
+      "entry_bytes": 4248,
+      "entry_sha256": "663aec95adcdbbecf76361f4d4d700a3aa1892a03db2ee3d35205bfb6badc883",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2]));\nconsole.log(module.exports({}));\nconsole.log(module.exports(Buffer.from(\"a\")));\nconsole.log(module.exports(\"x\"));\n",
+      "expected_node_output": [
+        "false",
+        "false",
+        "true",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (Buffer tags [object Uint8Array] in kiln). Vendored in Batch IR; manifested here."
     }
   ]
 }

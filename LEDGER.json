@@ -3903,6 +3903,12 @@
       "value": "Close-out at Batch IU: 644 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 71 pristine corpus libs (65 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate pinned Errs), cold-target check green (8.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch IU row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xxvi",
+      "value": "Corpus expanded to 73 pristine libs; lodash.isfinite/lodash.istypedarray (vendored in Batch IR) manifested and pinned-run in kiln D0 with Node-identical probe output (67/73 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isdate)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
