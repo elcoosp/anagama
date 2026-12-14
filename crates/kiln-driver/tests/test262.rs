@@ -1198,6 +1198,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-map-set",
         "const m = new Map([[\"a\", 1], [\"b\", 2]]);\nconsole.log(m.get(\"b\"));\nconsole.log(m.size);\nm.set(\"a\", 9);\nconsole.log(m.get(\"a\"));\nconsole.log(m.delete(\"b\"));\nconsole.log(m.has(\"b\"));\nconst s = new Set([1, 1, 2, 3]);\nconsole.log(s.size);\nconsole.log(s.has(2));\ns.add(4);\nconsole.log(s.size);\nfor (const v of s) { console.log(v); }\nm.forEach((v, k) => { console.log(k + \"=\" + v); });\nconsole.log(m instanceof Map);\nconsole.log(s instanceof Set);\n",
     ),
+    (
+        "d0-timers",
+        "console.log(typeof setTimeout);\nsetTimeout(() => { console.log(\"t50\"); }, 50);\nsetTimeout(() => { console.log(\"t0\"); }, 0);\nPromise.resolve().then(() => console.log(\"micro\"));\nconsole.log(\"sync\");\nconst id = setTimeout(() => { console.log(\"never\"); }, 10);\nclearTimeout(id);\nlet n = 0;\nconst iv = setInterval(() => { n = n + 1; console.log(\"iv\" + n); if (n >= 3) { clearInterval(iv); } }, 100);\nsetTimeout((x) => { console.log(\"arg\" + x); }, 20, 7);\n",
+    ),
 ];
 
 #[test]
