@@ -1140,6 +1140,43 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.isnumber",
+      "version": "3.0.3",
+      "integrity_sha512": "sha512-QYqzpfwO3/CWf3XP+Z+tkQsfaLL/EnUlXWVkIk5FUPc4sBdTehEqZONuyRt2P67PXAk+NXmTBcc97zw9t1FQrw==",
+      "entry": "vendor/lodash.isnumber/index.js",
+      "entry_bytes": 2025,
+      "entry_sha256": "8af07547259b1a9f9d55e5e9209242295ced23a63df9f6c0d6f3c58d913309de",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(5));\nconsole.log(module.exports(\"5\"));\nconsole.log(module.exports(new Number(5)));\nconsole.log(module.exports(NaN));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs new Number() wrapper (Batch IL)."
+    },
+    {
+      "name": "lodash.isnull",
+      "version": "3.0.0",
+      "integrity_sha512": "sha512-9D6/H5PSHfhyPwZerI9J5hKBaXayxhVy7gt6OBAsXv8XBm+i107KqG99AoeIJObC6uCnVwp1LM7Ww1DKYYIKog==",
+      "entry": "vendor/lodash.isnull/index.js",
+      "entry_bytes": 774,
+      "entry_sha256": "4e8b6e0bc6fc2b3903654600a2644dcd9f1a12b7f378d39f27b9c1b950f2ad1d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(null));\nconsole.log(module.exports(undefined));\nconsole.log(module.exports(0));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
     }
   ]
 }

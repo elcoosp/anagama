@@ -5208,6 +5208,7 @@ impl<'m> DynVm<'m> {
                         let names = self.shape_names(shape.get());
                         let n = names.len();
                         let is_bool_wrapper = n == 1 && names[0] == "__kiln_bool";
+                        let is_num_wrapper = n == 1 && names[0] == "__kiln_number";
                         let is_str_wrapper = n >= 1
                             && names.last().map(|s| s == "length").unwrap_or(false)
                             && (0..n - 1).all(|i| names[i] == i.to_string())
@@ -5217,6 +5218,8 @@ impl<'m> DynVm<'m> {
                             );
                         if is_bool_wrapper {
                             "[object Boolean]"
+                        } else if is_num_wrapper {
+                            "[object Number]"
                         } else if is_str_wrapper {
                             "[object String]"
                         } else {
@@ -9852,6 +9855,16 @@ impl<'m> DynVm<'m> {
                         let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
                         Self::compile_js_regex(&pattern, &flags)?;
                         stack.push(Self::make_regex_value(&pattern, &flags));
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FF00 {
+                        // Batch IL: new Number(x) wrapper object
+                        // (tagged __kiln_number field; toString
+                        // tag reads [object Number]).
+                        let n = to_number_js(&argv.first().cloned().unwrap_or(Value::Void));
+                        let obj = self.empty_obj();
+                        let _ = self.dyn_field_set(&obj, "__kiln_number", Value::Num(n));
+                        stack.push(obj);
                         continue;
                     }
                     if cl.func == 0xFFFF_FFC6 {
