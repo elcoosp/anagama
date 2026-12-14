@@ -1877,6 +1877,41 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.difference."
+    },
+    {
+      "name": "lodash.random",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-A6Vn7teN0+qSnhOsE8yx2bGowCS1G7D9e5abq8VhwOP98YHS/KrGMf43yYxA05lvcvloT+W9Z2ffkSajFTcPUA==",
+      "entry": "vendor/lodash.random/index.js",
+      "entry_bytes": 11478,
+      "entry_sha256": "ee74ae1fe4c8ed7a63c52b9ed7075117f73cd158ba6650d33ac214f1e384f779",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(5, 5));\nconsole.log(module.exports(0, 0));\n",
+      "expected_node_output": [
+        "5",
+        "0"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs Math.random (Batch LT)."
+    },
+    {
+      "name": "lodash.nth",
+      "version": "4.11.2",
+      "integrity_sha512": "sha512-nvnJclxAFSfktX7aV4ANp8UNnT4MOgqBeoL4irOB49Z/4S+wzvI8xGIOUwkop2TQGSuCEz8VXoNjdjUmFFSU0w==",
+      "entry": "vendor/lodash.nth/index.js",
+      "entry_bytes": 7042,
+      "entry_sha256": "7365130d99548ac5eea4c59e073b83c8ecc38c632943b66498e964f040f9a4ba",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([10, 20, 30], 1));\nconsole.log(module.exports([10, 20, 30], -1));\nconsole.log(module.exports([10], 5));\n",
+      "expected_node_output": [
+        "20",
+        "30",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
     }
   ]
 }

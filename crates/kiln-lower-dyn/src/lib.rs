@@ -5722,6 +5722,9 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Void);
             }
+            0xFFFF_FF5C => {
+                return Ok(Value::Num(Self::math_random()));
+            }
             0xFFFF_FF1D => {
                 // Symbol.prototype.toString (Batch LE).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -8712,6 +8715,8 @@ impl<'m> DynVm<'m> {
             ("sqrt", 0xFFFF_FF27),
             ("sign", 0xFFFF_FF28),
             ("log", 0xFFFF_FF29),
+            // Batch LT: Math.random (time-seeded splitmix).
+            ("random", 0xFFFF_FF5C),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -9459,6 +9464,23 @@ impl<'m> DynVm<'m> {
         let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
         let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
         (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    /// Math.random source (Batch LT): splitmix64 over
+    /// nanosecond time XOR a process counter (non-deterministic
+    /// by design, like the real Math.random).
+    fn math_random() -> f64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CTR: AtomicU64 = AtomicU64::new(0x2545_F491_4F6C_DD1D);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut x = nanos ^ CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        ((x >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
     fn now_ms() -> f64 {

@@ -4257,6 +4257,18 @@
       "value": "Close-out at Batch LS: 703 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 104 pristine corpus libs (86 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle pinned Errs), cold-target check green (3.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LS row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xliv",
+      "value": "Corpus expanded to 106 pristine libs; lodash.random/lodash.nth run in kiln D0 with Node-identical probe output (88/106 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.capitalize, lodash.upperfirst, lodash.trim, lodash.trimstart, lodash.difference, lodash.shuffle). lodash.invert/lodash.toarray dropped pre-vendor (non-standalone lodash._* dependency chains, also broken in Node without deps).",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_math_random",
+      "value": "Math.random in D0 via FF5C sentinel (time-seeded splitmix64 over nanosecond clock XOR process counter; values in [0,1))",
+      "unit": "bool",
+      "source": "CLI z61/z63 probes vs Node (degenerate-range and range checks byte-identical)"
     }
   ],
   "perf": {
