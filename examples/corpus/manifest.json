@@ -4485,6 +4485,101 @@
         "D0 call of non-function value"
       ],
       "losses": "Err: D0 call of non-function value at load/call (scouted round 9)."
+    },
+    {
+      "name": "lodash.castarray",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-aVx8ztPv7/2ULbArGJ2Y42bG1mEQ5mGjpdvrbJcJFU3TbYybe+QlLS4pst9zV52ymy2in1KpFPiZnAOATxD4+Q==",
+      "entry": "vendor/lodash.castarray/index.js",
+      "entry_bytes": 1595,
+      "entry_sha256": "895465258e182506ab5d0e4d13096b20c8b89913bd4aac7e091e1848855670a6",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction out(v) { console.log(JSON.stringify(v)); }\nout(module.exports());\nout(module.exports(1));\nout(module.exports('abc'));\nout(module.exports(null));\nout(module.exports(undefined));\nout(module.exports([1, 2]));\nconst arr = [3, 4];\nout(module.exports(arr) === arr);\nout(module.exports({ a: 1 }));\nout(module.exports(false));\n",
+      "expected_node_output": [
+        "[]",
+        "[1]",
+        "[\"abc\"]",
+        "[null]",
+        "[null]",
+        "[1,2]",
+        "true",
+        "[{\"a\":1}]",
+        "[false]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 10). Runs byte-identical in D0."
+    },
+    {
+      "name": "semver-compare",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-YM3/ITh2MJ5MtzaM429anh+x2jiLVjqILF4m4oyQB18W7Ggea7BfqdH/wGMK7dDiMghv/6WG7znWMwUDzJiXow==",
+      "entry": "vendor/semver-compare/index.js",
+      "entry_bytes": 372,
+      "entry_sha256": "aef1747f041d4661f297ffc3299a95307addb64d93e4abbc62c05b24ab63e99d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction out(a, b) { console.log(a + ' | ' + b + ' => ' + module.exports(a, b)); }\nout('1.2.3', '1.2.4');\nout('1.2.4', '1.2.3');\nout('1.2.3', '1.2.3');\nout('2.0.0', '10.0.0');\nout('10.0.0', '2.0.0');\nout('1.0', '1.0.0');\nout('1.0.0-alpha', '1.0.0');\nout('', '');\nout('1.2.3', '1.2');\n",
+      "expected_node_output": [
+        "1.2.3 | 1.2.4 => -1",
+        "1.2.4 | 1.2.3 => 1",
+        "1.2.3 | 1.2.3 => 0",
+        "2.0.0 | 10.0.0 => -1",
+        "10.0.0 | 2.0.0 => 1",
+        "1.0 | 1.0.0 => -1",
+        "1.0.0-alpha | 1.0.0 => -1",
+        " |  => 0",
+        "1.2.3 | 1.2 => 1"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Tiny standalone comparator (scouted round 10). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.reverse",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-9IomqU/gjPNlw1k4B7+nGi9q2rZv5JKhSTeCi+AMoPn0FV9/57DScjscY5spEN9TgLcU+ePKUceMEHWqyVkrsQ==",
+      "entry": "vendor/lodash.reverse/index.js",
+      "entry_bytes": 1177,
+      "entry_sha256": "fa4234d492d1e73b5d06c147f33e564b3649bb2b1590370ba81fbcf983195732",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction out(v) { console.log(JSON.stringify(v)); }\nconst a = [1, 2, 3];\nout(module.exports(a));\nout(a);\nout(module.exports([]));\nout(module.exports(null));\nout(module.exports(undefined));\nout(module.exports([1]));\n",
+      "expected_node_output": [
+        "[3,2,1]",
+        "[3,2,1]",
+        "[]",
+        "null",
+        "undefined",
+        "[1]"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0 field access on non-object"
+      ],
+      "losses": "Err: D0 field access on non-object (scouted round 10)."
+    },
+    {
+      "name": "lodash.pullat",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-FbIhYN2QGv8KX0Oc51lEOFHyQFpJIIV2X+9ZF9zBaXzvQNQeqnpnd07TsiWDcLyxujrnLckPTir/nLcmBQsu3g==",
+      "entry": "vendor/lodash.pullat/index.js",
+      "entry_bytes": 35949,
+      "entry_sha256": "e6f80d3587537f4e3a119b440051951a0b635d98ad41bde0d606cacfce52ee82",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction out(v) { console.log(JSON.stringify(v)); }\nconst a = [5, 10, 15, 20];\nout(module.exports(a, [1, 3]));\nout(a);\nconst b = [1, 2, 3, 4];\nout(module.exports(b, 0, 2));\nout(b);\nout(module.exports([], []));\nconst c = ['a', 'b', 'c'];\nout(module.exports(c, [2]));\nout(c);\n",
+      "expected_node_output": [
+        "[10,20]",
+        "[5,15]",
+        "[1,3]",
+        "[2,4]",
+        "[]",
+        "[\"c\"]",
+        "[\"a\",\"b\"]"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Load-time Err: string-path regex uses lookahead (scouted round 10)."
     }
   ]
 }
