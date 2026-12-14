@@ -4809,6 +4809,12 @@
       "value": "Corpus round 10 (agent10 scout): 4 vendored to 252 libs, 156 pinned-run: lodash.castarray and semver-compare run; lodash.reverse pinned Err (D0 field access on non-object); lodash.pullat pinned Err (lookahead regex). defaults/repeat/initial/head/last/ms/escape-string-regexp already vendored; padstart/lowercase already pinned Err.",
       "unit": "bool",
       "source": "pristine corpus harness green (252 libs); integrity verified vs npm view at integration"
+    },
+    {
+      "name": "continuation_closeout_counts_oy",
+      "value": "Close-out at Batch OY: 796 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 252 pristine corpus libs (156 pinned-run, 96 pinned Errs), cold-target check green (8.7s fresh dev check). Rows OW/OX added charCodeAt+repeat and corpus round 10 after the OV refresh; this row supersedes OV's counts.",
+      "unit": "bool",
+      "source": "STATUS.md Batch OY row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
