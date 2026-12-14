@@ -4611,6 +4611,18 @@
       "value": "structuredClone global (Batch NR, agent4 design study): deep clone with cycle/diamond preservation via seen-map; Dates/RegExps/Buffers/Maps/Sets/Errors rebuild through their makers (Map keys+values cloned, Error cause cloned, lastIndex reset); getters invoked once and stored as data; symbol-keyed props dropped; functions/symbols/Promises/WeakMap/WeakSet throw catchable DataCloneError (name overridden on the Error object); sentinel JS-throws now unwind at all generic/method call sites (macro + CallValue + CallValueSpread + method-call sites get unwind-on-Throw). Also: RegExp ctor memoized (LoadBuiltin 24) and regex values proto-linked, fixing instanceof RegExp for literals/ctor/clones; String.replace/replaceAll string forms leave $n literal when no capture groups exist. Recorded subsets: Buffer clones stay Buffers (Node: Uint8Array), subclass Error/custom fields, stack, transfer option, array holes, wrappers dropped to plain fields for String wrappers.",
       "unit": "bool",
       "source": "CLI nr1/nrdbg5/reinst probes byte-identical to Node; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_round4_all_err",
+      "value": "Corpus expanded to 205 pristine libs (scout round 4, Batch NS): lodash.assignin runs in kiln D0 with Node-identical probe output (136/205 pinned-run; flipped at integration after the NS inherited for-in enumeration fix postdated the scout binary); lodash.clone/lodash.clonewith/lodash.defaultsdeep/lodash.mergewith/lodash.transform/lodash.differencewith/lodash.intersectionby pinned Err on bundled lookahead regexes, lodash.xorby/lodash.unionby pinned Err (array holes in source) (69 pinned Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "forin_inherited_enumeration",
+      "value": "for-in enumeration now includes inherited enumerable string keys (proto chain walk with shadow dedup; symbol-keyed/internal __kiln_ fields, prototype constructor back-ref, sentinel builtin methods, and the Object anchor excluded), shared by CollLen and ForInKey via forin_names. Fixes lodash.assignin dropping inherited props; plain-object enumeration unchanged. Computed member reads on objects now also fall back to the prototype chain and invoke accessors like dot access (found via assignin: src['inh'] read undefined while src.inh worked).",
+      "unit": "bool",
+      "source": "CLI forin1 probe byte-identical to Node (inherited data/method props, integer-key order); corpus green"
     }
   ],
   "perf": {

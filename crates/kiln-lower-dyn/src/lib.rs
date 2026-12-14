@@ -5672,6 +5672,74 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Enumerable string keys for for-in (Batch NS): own
+    /// fields (integer-like keys first), then inherited
+    /// fields along the proto chain (shadowed deduped).
+    /// Exclusions modelling non-enumerables: symbol-keyed
+    /// fields, __kiln_-internal fields, the prototype
+    /// `constructor` back-ref, sentinel builtin methods on
+    /// protos, and everything at/above the Object anchor.
+    fn forin_names(&self, v: &Value) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let push = |name: &str, out: &mut Vec<String>| {
+            if !name.starts_with("__sym_") && !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        };
+        match v {
+            Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
+                let names = self.shape_names(shape.get());
+                for i in ordered_field_indices(&names) {
+                    push(&names[i].clone(), &mut out);
+                }
+            }
+            Value::Fn(cl) => {
+                for (n, _) in cl.props.borrow().iter() {
+                    push(n, &mut out);
+                }
+            }
+            _ => {}
+        }
+        // Inherited walk along proto links.
+        let mut cur = Self::obj_key(v).and_then(|k| self.proto_links.get(&k).cloned());
+        for _ in 0..16 {
+            let Some(p) = cur else { break };
+            if let Some(anchor) = &self.object_proto
+                && dyn_eq(&p, anchor)
+            {
+                break;
+            }
+            let fields: Vec<(String, Value)> = match &p {
+                Value::Obj { shape, fields } => {
+                    let names = self.shape_names(shape.get());
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            (
+                                n.clone(),
+                                fields.borrow().get(i).cloned().unwrap_or(Value::Void),
+                            )
+                        })
+                        .collect()
+                }
+                Value::Fn(cl) => cl.props.borrow().clone(),
+                _ => Vec::new(),
+            };
+            for (name, val) in &fields {
+                if name == "constructor"
+                    || name.starts_with("__kiln_")
+                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FF00)
+                {
+                    continue;
+                }
+                push(name, &mut out);
+            }
+            cur = Self::obj_key(&p).and_then(|k| self.proto_links.get(&k).cloned());
+        }
+        out
+    }
+
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
         // Batch LB: computed symbol keys use synthesized names.
         if let Some(k) = symbol_key(idx) {
@@ -13730,11 +13798,25 @@ impl<'m> DynVm<'m> {
                             },
                         };
                         let names = self.shape_names(shape.get());
-                        match names.iter().position(|n| n == name) {
-                            Some(i) => {
-                                stack.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void))
+                        // Batch NS: computed reads fall back to
+                        // the prototype chain (and invoke
+                        // accessors), matching dot access.
+                        let fv = match names.iter().position(|n| n == name) {
+                            Some(i) => fields.borrow().get(i).cloned().unwrap_or(Value::Void),
+                            None => self.proto_lookup(&arr, name, 0),
+                        };
+                        match accessor_parts(&fv) {
+                            Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                let recv = arr.clone();
+                                match self.call_accessor(&getter, &recv, &[]) {
+                                    Ok(v) => stack.push(v),
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                    }
+                                    Err(e) => return Err(e),
+                                }
                             }
-                            None => stack.push(Value::Void),
+                            _ => stack.push(fv),
                         }
                         continue;
                     }
@@ -13873,10 +13955,10 @@ impl<'m> DynVm<'m> {
                     let n = match &v {
                         Value::Arr(a) => a.borrow().elems.len() as f64,
                         Value::Str(s) => s.chars().count() as f64,
-                        Value::Obj { shape, .. } => self.shape_names(shape.get()).len() as f64,
-                        Value::ObjRt { shape, .. } => self.shape_names(shape.get()).len() as f64,
-                        // Batch GL: for-in over functions enumerates own props.
-                        Value::Fn(cl) => cl.props.borrow().len() as f64,
+                        // Batch NS: own + inherited enumerable keys.
+                        Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
+                            self.forin_names(&v).len() as f64
+                        }
                         // Batch HH: for-in over primitives/null/
                         // undefined enumerates zero keys (wrapper
                         // objects carry no enumerable own props).
@@ -13891,19 +13973,11 @@ impl<'m> DynVm<'m> {
                     let idx = as_num(&idxv)? as i64;
                     let key = match &coll {
                         Value::Arr(_) | Value::Str(_) => idx.to_string(),
-                        Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
-                            let names = self.shape_names(shape.get());
-                            // Batch NK: integer-like keys first.
-                            let order = ordered_field_indices(&names);
-                            match order.get(idx as usize) {
-                                Some(&fi) => names[fi].clone(),
-                                None => return Err("D0 for-in key index out of range".into()),
-                            }
-                        }
-                        Value::Fn(cl) => {
-                            let props = cl.props.borrow();
-                            match props.get(idx as usize) {
-                                Some((n, _)) => n.clone(),
+                        Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
+                            // Batch NS: own + inherited enumerable keys.
+                            let names = self.forin_names(&coll);
+                            match names.get(idx as usize) {
+                                Some(n) => n.clone(),
                                 None => return Err("D0 for-in key index out of range".into()),
                             }
                         }
