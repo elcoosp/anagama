@@ -5725,6 +5725,64 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF5C => {
                 return Ok(Value::Num(Self::math_random()));
             }
+            0xFFFF_FF5D => {
+                // fs.statSync(path) (Batch MJ).
+                let path = argv.first().map(|v| v.to_display()).unwrap_or_default();
+                return self.fs_stat_value(&path);
+            }
+            0xFFFF_FF5E => {
+                // fs.stat(path, cb) (Batch MJ): callback queued
+                // as a microtask job; error arg is a message string
+                // (Error-object subset, recorded).
+                let path = argv.first().map(|v| v.to_display()).unwrap_or_default();
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                let (err_v, stat_v) = match self.fs_stat_value(&path) {
+                    Ok(v) => (Value::Null, v),
+                    Err(DynFlow::Error(msg)) => (Value::Str(msg), Value::Void),
+                    Err(e) => return Err(e),
+                };
+                self.microtasks
+                    .push_back(Job::Call(cb, vec![err_v, stat_v]));
+                return Ok(Value::Void);
+            }
+            0xFFFF_FF1F => {
+                // Stats.isFile() (Batch MJ).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(matches!(
+                    self.field_get_value(&recv, "__kiln_stat_isfile"),
+                    Value::Bool(true)
+                )));
+            }
+            0xFFFF_FF5F => {
+                // Stats.isDirectory() (Batch MJ).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(matches!(
+                    self.field_get_value(&recv, "__kiln_stat_isdir"),
+                    Value::Bool(true)
+                )));
+            }
+            0xFFFF_FFA3 => {
+                #[cfg(unix)]
+                {
+                    unsafe extern "C" {
+                        fn getuid() -> u32;
+                    }
+                    return Ok(Value::Num(unsafe { getuid() } as f64));
+                }
+                #[allow(unreachable_code)]
+                return Ok(Value::Num(0.0));
+            }
+            0xFFFF_FFA4 => {
+                #[cfg(unix)]
+                {
+                    unsafe extern "C" {
+                        fn getgid() -> u32;
+                    }
+                    return Ok(Value::Num(unsafe { getgid() } as f64));
+                }
+                #[allow(unreachable_code)]
+                return Ok(Value::Num(0.0));
+            }
             0xFFFF_FF1D => {
                 // Symbol.prototype.toString (Batch LE).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -7337,7 +7395,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7373,7 +7431,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7839,6 +7897,8 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "version", Value::Str("v0.0.0-kiln".to_string()));
         let _ = self.dyn_field_set(&m, "platform", Value::Str("darwin".to_string()));
         let _ = self.dyn_field_set(&m, "cwd", Self::sentinel_fn(0xFFFF_FF96));
+        let _ = self.dyn_field_set(&m, "getuid", Self::sentinel_fn(0xFFFF_FFA3));
+        let _ = self.dyn_field_set(&m, "getgid", Self::sentinel_fn(0xFFFF_FFA4));
         let _ = self.dyn_field_set(&m, "nextTick", Self::sentinel_fn(0xFFFF_FFD1));
         self.closure_cache0.insert(0xFFFF_FF16, m.clone());
         m
@@ -8302,6 +8362,25 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    /// Build a Stats value from host metadata (Batch MJ).
+    fn fs_stat_value(&mut self, path: &str) -> Result<Value, DynFlow> {
+        let host = self
+            .host
+            .as_mut()
+            .ok_or_else(|| DynFlow::Error("fs.stat unavailable (no host bound)".into()))?;
+        let st = host.stat(path).map_err(DynFlow::Error)?;
+        let obj = self.empty_obj();
+        let _ = self.dyn_field_set(&obj, "mode", Value::Num(st.mode as f64));
+        let _ = self.dyn_field_set(&obj, "uid", Value::Num(st.uid as f64));
+        let _ = self.dyn_field_set(&obj, "gid", Value::Num(st.gid as f64));
+        let _ = self.dyn_field_set(&obj, "size", Value::Num(st.size as f64));
+        let _ = self.dyn_field_set(&obj, "__kiln_stat_isfile", Value::Bool(st.is_file));
+        let _ = self.dyn_field_set(&obj, "__kiln_stat_isdir", Value::Bool(st.is_dir));
+        let _ = self.dyn_field_set(&obj, "isFile", Self::sentinel_fn(0xFFFF_FF1F));
+        let _ = self.dyn_field_set(&obj, "isDirectory", Self::sentinel_fn(0xFFFF_FF5F));
+        Ok(obj)
+    }
+
     /// Node `fs` builtin subset (Batch GJ): Stats ctor +
     /// readFileSync/existsSync via host; rest explicit misses.
     fn builtin_fs(&mut self) -> Value {
@@ -8315,6 +8394,9 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "readFileSync", Self::sentinel_fn(0xFFFF_FFC1));
         let _ = self.dyn_field_set(&m, "existsSync", Self::sentinel_fn(0xFFFF_FFC2));
         let _ = self.dyn_field_set(&m, "ReadStream", Self::sentinel_fn(0xFFFF_FFE7));
+        // Batch MJ: statSync/stat via host.stat.
+        let _ = self.dyn_field_set(&m, "statSync", Self::sentinel_fn(0xFFFF_FF5D));
+        let _ = self.dyn_field_set(&m, "stat", Self::sentinel_fn(0xFFFF_FF5E));
         self.closure_cache0.insert(0xFFFF_FF19, m.clone());
         m
     }
@@ -11909,6 +11991,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF1D
                             || cl.func == 0xFFFF_FF1E
+                            || cl.func == 0xFFFF_FF1F
+                            || cl.func == 0xFFFF_FF5F
                             || (0xFFFF_FF2A..=0xFFFF_FF2F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
@@ -12002,6 +12086,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF1D
                             || cl.func == 0xFFFF_FF1E
+                            || cl.func == 0xFFFF_FF1F
+                            || cl.func == 0xFFFF_FF5F
                             || (0xFFFF_FF2A..=0xFFFF_FF2F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)

@@ -9,10 +9,26 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Metadata returned by `Host::stat` (Batch MJ, fs.stat subset).
+#[derive(Debug, Clone, Copy)]
+pub struct StatInfo {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub is_file: bool,
+    pub is_dir: bool,
+}
+
 pub trait Host {
     fn now_ms(&mut self) -> i64;
     fn random_f64(&mut self) -> f64;
     fn read_file(&mut self, path: &str) -> Result<String, String>;
+    /// Filesystem metadata (Batch MJ); hosts without stat
+    /// support inherit an explicit Err.
+    fn stat(&mut self, _path: &str) -> Result<StatInfo, String> {
+        Err("stat unsupported by host".into())
+    }
     fn print(&mut self, text: &str);
 }
 
@@ -86,6 +102,27 @@ impl Host for RealHost {
         }
         std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
     }
+    fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: stat {path}"));
+        }
+        let md = std::fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
+        #[cfg(unix)]
+        let (mode, uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            (md.mode(), md.uid(), md.gid())
+        };
+        #[cfg(not(unix))]
+        let (mode, uid, gid) = (if md.is_dir() { 0o40755 } else { 0o100644 }, 0, 0);
+        Ok(StatInfo {
+            mode,
+            uid,
+            gid,
+            size: md.len(),
+            is_file: md.is_file(),
+            is_dir: md.is_dir(),
+        })
+    }
     fn print(&mut self, text: &str) {
         println!("{text}");
     }
@@ -144,6 +181,23 @@ impl Host for SimHost {
             .get(path)
             .cloned()
             .ok_or_else(|| format!("no such file: {path}"))
+    }
+    fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
+        self.calls.push(format!("stat:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: stat {path}"));
+        }
+        match self.files.get(path) {
+            Some(content) => Ok(StatInfo {
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                size: content.len() as u64,
+                is_file: true,
+                is_dir: false,
+            }),
+            None => Err(format!("no such file: {path}")),
+        }
     }
     fn print(&mut self, text: &str) {
         self.out.push(text.to_string());

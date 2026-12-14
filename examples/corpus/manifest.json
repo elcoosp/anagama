@@ -2120,6 +2120,24 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. No standalone lodash.iswindow package exists on npm (checked this batch)."
+    },
+    {
+      "name": "isexe",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==",
+      "entry": "vendor/isexe/index.js",
+      "entry_bytes": 1192,
+      "entry_sha256": "7af7a68708317ab2b8743b44591d98ca6f5ca787e89e7c289154471fd2f67331",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(__lib.sync(\"/bin/sh\"));\nconsole.log(__lib.sync(\"/bin\"));\n",
+      "expected_node_output": [
+        "1",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file package (mode/windows cores vendored). Needs fs.statSync/stat + process.getuid/getgid (Batch MJ).",
+      "multi_file": true
     }
   ]
 }
