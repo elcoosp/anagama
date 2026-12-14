@@ -3567,6 +3567,12 @@
       "value": "Function as a value-position builtin global (FF4D sentinel with call/apply/bind prototype); Function.prototype.bind bound-function sentinel (FF4E) with preset args and thisArg preservation for call/apply composition; nested Function.prototype.call/apply unwrap; recv-prefixed sentinels reinsert thisArg under .call/.apply; plain literals read Object.prototype hasOwnProperty/toString; package.json main directory index fallback in require()",
       "unit": "bool",
       "source": "CLI bd1/bd2/bd3/bd4 probes vs Node byte-identical; corpus has/lodash.once entries"
+    },
+    {
+      "name": "continuation_closeout_counts_hg",
+      "value": "Close-out at Batch HG: 589 claims (0 dupes), 25 crates kiln-*, 128 D0 + 47 typed skeleton cases vs Node, 40 pristine corpus libs (38 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (9.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch HG row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
