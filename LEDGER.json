@@ -4569,6 +4569,12 @@
       "value": "Spread semantics (Batch NK, agent2 root-cause recipes): DynVm::iterable_elems (Arr/Str chars/Map entries/Set values) used by expand_spread_counts for call spreads and by the new __kiln_iter_array__ sentinel (LoadBuiltin kind 42, FFBF) that the syntax array-literal spread desugar now wraps dynamic spreads with (concat itself unchanged, JS-correct). JSON: toJSON hooks honored in json_ser_prop before the replacer (user templates via locals path, sentinel hooks like Date's via recv-prefixed dispatch); integer-like keys enumerate first ascending in JSON.stringify, Object.keys/values/entries, and for-in (ordered_field_indices); symbol-keyed fields excluded from stringify; real ancestor-identity cycle detection replaces the depth>100 pseudo-check (150-deep acyclic values serialize; 10000 depth fuel bound remains as RangeError); circular and replacer-throw errors are catchable JS Throws (unwind) instead of fatal internal errors.",
       "unit": "bool",
       "source": "CLI nk1 probe byte-identical to Node (spread Set/Map/string, call spread, toJSON, Date toJSON, key order in stringify/keys/for-in, caught circular TypeError, 150-deep acyclic); kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_nl",
+      "value": "Close-out at Batch NL: 756 claims (0 dupes), 25 crates kiln-*, 139 D0 + 47 typed skeleton cases vs Node, 185 pristine corpus libs (133 pinned-run, 52 pinned Errs), cold-target check green (fresh dev check). Agent2 stretch: root-cause investigation (spread/JSON recipes, sequential-await depth constants), corpus scout round 2, modern-surface probe \u2014 findings landed as NH/NJ/NI/NK.",
+      "unit": "bool",
+      "source": "STATUS.md Batch NL row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
