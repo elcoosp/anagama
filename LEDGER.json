@@ -3882,7 +3882,7 @@
     },
     {
       "name": "d0_arguments_object_semantics",
-      "value": "arguments objects carry a callee marker prop (own for hasOwnProperty; reads still hit the strict poison intercept) and tag [object Arguments] in Object.prototype.toString; Object.prototype.propertyIsEnumerable sentinel (FF0F) on the anchor + literal fallback with recv-prefixed dispatch composition",
+      "value": "arguments objects carry a callee marker prop (own for hasOwnProperty; reads still hit the strict poison intercept) and tag [object Arguments] in Object.prototype.toString; Object.prototype.propertyIsEnumerable sentinel (FF0F) on the anchor + literal fallback with recv-prefixed dispatch composition; fn_index aliases forced-renamed (__user) function declarations so lodash-style `function isFinite(){}` loads resolve instead of TDZ locals; the global object carries isFinite/isNaN bindings for root-detection idioms",
       "unit": "bool",
       "source": "CLI z6/z7 probes vs Node byte-identical; corpus lodash.isarguments entry"
     },

@@ -2200,6 +2200,55 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let mut fn_index: HashMap<String, u32> = HashMap::new();
     for (i, f) in module.functions.iter().enumerate() {
         fn_index.insert(f.name.clone(), i as u32);
+        // Batch IR: converter forced-renames user declarations
+        // of builtin names (`function isFinite(){}` ->
+        // references resolve to `isFinite__user`), but
+        // module.functions keeps the raw name; alias it so
+        // references hit MakeClosureMemo instead of a TDZ local.
+        const FORCED: &[&str] = &[
+            "undefined",
+            "Infinity",
+            "NaN",
+            "module",
+            "Number",
+            "Math",
+            "Array",
+            "isFinite",
+            "isNaN",
+            "parseFloat",
+            "parseInt",
+            "encodeURIComponent",
+            "decodeURIComponent",
+            "encodeURI",
+            "decodeURI",
+            "String",
+            "Object",
+            "Error",
+            "TypeError",
+            "RangeError",
+            "SyntaxError",
+            "ReferenceError",
+            "URIError",
+            "Boolean",
+            "process",
+            "Buffer",
+            "RegExp",
+            "Promise",
+            "Map",
+            "Set",
+            "WeakMap",
+            "WeakSet",
+            "Function",
+            "Date",
+            "Reflect",
+            "global",
+            "globalThis",
+            "queueMicrotask",
+            "exports",
+        ];
+        if FORCED.contains(&f.name.as_str()) {
+            fn_index.insert(format!("{}__user", f.name), i as u32);
+        }
     }
     if !module.toplevel.is_empty() {
         fn_index.insert("main".into(), module.functions.len() as u32);
@@ -8133,6 +8182,10 @@ impl<'m> DynVm<'m> {
         let o = self.empty_obj();
         let obj_ctor = self.builtin_object();
         let _ = self.dyn_field_set(&o, "Object", obj_ctor);
+        // Batch IR: global isFinite/isNaN bindings (lodash
+        // `root.isFinite` detection reads these).
+        let _ = self.dyn_field_set(&o, "isFinite", Self::sentinel_fn(0xFFFF_FF40));
+        let _ = self.dyn_field_set(&o, "isNaN", Self::sentinel_fn(0xFFFF_FF41));
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
