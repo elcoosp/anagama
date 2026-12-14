@@ -4635,6 +4635,12 @@
       "value": "Close-out at Batch NU: 766 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 205 pristine corpus libs (136 pinned-run, 69 pinned Errs), cold-target check green (fresh dev check). Swarm round 4: corpus scout 4 (NS), structuredClone design (NR), Uint8Array design + implementation (NT).",
       "unit": "bool",
       "source": "STATUS.md Batch NU row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "buffer_proto_identity_and_byte_iterators",
+      "value": "Buffer prototype identity fixed (Batch NV): buffer_proto now links the Buffer ctor ensured proto itself (was a fresh empty_obj, so buf instanceof Buffer was false) and chains it to the Uint8Array prototype (buf instanceof Uint8Array true, as in Node). Byte iterator methods values/keys/entries on both Buffer and Uint8Array protos via one capture-coded sentinel (FFDF; dispatch_sentinel reads the method-name capture, recv-prefixed sites route FFDF through dispatch_sentinel), returning Arr snapshots (iterator-object subset recorded; spread/for-of/Array.from work over them).",
+      "unit": "bool",
+      "source": "CLI nv1 probe byte-identical to Node (instanceof Buffer/Uint8Array, values/keys/entries on both, .call extraction); kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

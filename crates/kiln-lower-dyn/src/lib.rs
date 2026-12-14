@@ -6367,7 +6367,11 @@ impl<'m> DynVm<'m> {
             let mut a2 = vec![target.clone(), this_arg.clone()];
             a2.extend(preset.iter().cloned());
             a2.extend(argv.iter().cloned());
-            return self.builtin_dispatch(cl.func, &a2);
+            return if cl.func == 0xFFFF_FFDF {
+                self.dispatch_sentinel(cl, &a2)
+            } else {
+                self.builtin_dispatch(cl.func, &a2)
+            };
         }
         let mut a2: Vec<Value> = preset.to_vec();
         a2.extend(argv.iter().cloned());
@@ -6379,6 +6383,34 @@ impl<'m> DynVm<'m> {
         cl: &kiln_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if cl.func == 0xFFFF_FFDF {
+            // Batch NV: byte iterator methods share one code;
+            // capture[0] names values/keys/entries. Returns an
+            // Arr snapshot (iterator-object subset, recorded).
+            let kind = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .unwrap_or_else(|| "values".to_string());
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            let Some(bytes) = Self::byte_bytes(&recv) else {
+                return Err("TypeError: iterator on incompatible receiver".into());
+            };
+            return Ok(match kind.as_str() {
+                "keys" => Self::arr_value((0..bytes.len()).map(|i| Value::Num(i as f64)).collect()),
+                "entries" => Self::arr_value(
+                    bytes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| {
+                            Self::arr_value(vec![Value::Num(i as f64), Value::Num(*b as f64)])
+                        })
+                        .collect(),
+                ),
+                _ => Self::arr_value(bytes.into_iter().map(|b| Value::Num(b as f64)).collect()),
+            });
+        }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
             if let Some(k) = self.promise_key(&target) {
@@ -8819,6 +8851,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -8833,6 +8866,11 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
+                    if code == 0xFFFF_FFDF
+                        && let Value::Fn(fcl) = &fv
+                    {
+                        return self.dispatch_sentinel(fcl, &a2[1..]);
+                    }
                     return self.builtin_dispatch(code, &a2[1..]);
                 }
                 return self.call_fn_value(&fv, &arr);
@@ -8857,6 +8895,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -8871,6 +8910,11 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
+                    if code == 0xFFFF_FFDF
+                        && let Value::Fn(fcl) = &fv
+                    {
+                        return self.dispatch_sentinel(fcl, &a2);
+                    }
                     return self.builtin_dispatch(code, &a2);
                 }
                 let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
@@ -9228,7 +9272,14 @@ impl<'m> DynVm<'m> {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FFAE) {
             return v.clone();
         }
-        let m = self.empty_obj();
+        let ctor = self.buffer_ctor();
+        // Batch NV: link the ctor's ensured proto itself so
+        // `buf instanceof Buffer` identity holds (was a fresh
+        // empty_obj, never matching ensure_proto).
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
         for (name, code) in [
             ("toString", 0xFFFF_FFA0u32),
             ("slice", 0xFFFF_FFA1),
@@ -9236,8 +9287,21 @@ impl<'m> DynVm<'m> {
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
-        let ctor = self.buffer_ctor();
+        for name in ["values", "keys", "entries"] {
+            let _ = self.dyn_field_set(
+                &m,
+                name,
+                Self::fn_with_captures(0xFFFF_FFDF, vec![Value::Str(name.to_string())]),
+            );
+        }
         let _ = self.dyn_field_set(&m, "constructor", ctor);
+        // Batch NV: Buffer inherits Uint8Array.prototype in
+        // Node — chain the buffer proto to the u8 proto so
+        // `buf instanceof Uint8Array` holds.
+        let up = self.uint8_proto();
+        if let Some(k) = Self::obj_key(&m) {
+            self.proto_links.insert(k, up);
+        }
         self.closure_cache0.insert(0xFFFF_FFAE, m.clone());
         m
     }
@@ -9277,6 +9341,13 @@ impl<'m> DynVm<'m> {
             ("toString", 0xFFFF_FFDC),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        for name in ["values", "keys", "entries"] {
+            let _ = self.dyn_field_set(
+                &m,
+                name,
+                Self::fn_with_captures(0xFFFF_FFDF, vec![Value::Str(name.to_string())]),
+            );
         }
         self.closure_cache0.insert(0xFFFF_FFDE, m.clone());
         m
@@ -13839,6 +13910,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FFDC
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
@@ -13868,7 +13940,11 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            self.builtin_dispatch(cl.func, &a2)
+                            if cl.func == 0xFFFF_FFDF {
+                                self.dispatch_sentinel(cl, &a2)
+                            } else {
+                                self.builtin_dispatch(cl.func, &a2)
+                            }
                         } else {
                             self.dispatch_sentinel(cl, &argv)
                         };
@@ -13943,6 +14019,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FFDC
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
@@ -13969,7 +14046,11 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            self.builtin_dispatch(cl.func, &a2)
+                            if cl.func == 0xFFFF_FFDF {
+                                self.dispatch_sentinel(cl, &a2)
+                            } else {
+                                self.builtin_dispatch(cl.func, &a2)
+                            }
                         } else {
                             self.dispatch_sentinel(cl, &argv)
                         };
