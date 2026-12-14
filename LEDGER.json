@@ -4749,6 +4749,18 @@
       "value": "String search methods (Batch ON): D0 gains startsWith/endsWith (converter StrCall list + str_method_value arms, JS clamped positions) and a fix to lastIndexOf which ignored its position argument (now JS last-occurrence-at-or-before-pos, NaN pos -> 0). D1 gains startsWith/endsWith/lastIndexOf via StrCall and indexOf via ArrCall-on-Str-receiver, over new LIR ops STR_INDEX_OF/111, STR_LAST_INDEX_OF/112, STR_STARTS_WITH/113, STR_ENDS_WITH/114 with byte-indexed host fns registered on RefVm/Clif/both stencils/wasm/driver (mirroring STR_INCLUDES; non-ASCII byte-vs-code-unit divergence recorded). Sealed tier still rejects these method calls (agent9 probe mapping follow-up); D1 string parameters remain Num-kind in probe (pre-existing subset, locals work).",
       "unit": "bool",
       "source": "strsearch3 cjs byte-identical d0 vs Node; strsearch5 ts byte-identical d1 vs Node"
+    },
+    {
+      "name": "string_undefined_display_fix",
+      "value": "String(undefined) display fix (Batch OP): arg_display mapped an explicit Void/undefined argument to empty string (conflating it with String() no-arg). Found via corpus scout 9 (lodash.zipwith iteratee String(b) with missing arg printed empty instead of undefined through the FF48 builtin-call path; the ToString-bytecode path was already correct). Now Void displays as undefined; String()/util.format() no-arg cases preserved at their arms (encodeURI family also corrected by the same change).",
+      "unit": "bool",
+      "source": "strundef5 zip-shape probe identical vs Node; zipwith scout probe last line now [\"1:undefined\"]"
+    },
+    {
+      "name": "corpus_expansion_round9",
+      "value": "Corpus round 9 (agent9 scout): 4 vendored to 248 libs, 154 pinned-run: lodash.tonumber/zipwith run (zipwith after the String(undefined) fix); lodash.truncate pinned Err (lookahead regex); lodash.parseint pinned Err (D0 call of non-function value). chunk/compact/nth/once/object-assign were already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (248 libs); integrity verified vs npm view at integration"
     }
   ],
   "perf": {

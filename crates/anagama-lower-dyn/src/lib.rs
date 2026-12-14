@@ -3812,8 +3812,11 @@ fn num_to_string_radix(n: f64, radix: u32) -> String {
 }
 
 fn arg_display(argv: &[Value]) -> String {
+    // Batch OP fix: an explicit undefined/Void argument displays
+    // as "undefined" (JS ToString); only String()/util.format()
+    // with NO argument at all are "" (handled at their arms).
     match argv.first() {
-        None | Some(Value::Void) => String::new(),
+        None | Some(Value::Void) => "undefined".to_string(),
         Some(v) => match symbol_desc(v) {
             Some(desc) => format!("Symbol({desc})"),
             None => v.to_display(),
@@ -10905,7 +10908,12 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF97 => {
                 // util.format subset (Batch GI): %s %d %j %% only.
-                let fmt_s = arg_display(argv);
+                // util.format() with no args is "" in Node.
+                let fmt_s = if argv.is_empty() {
+                    String::new()
+                } else {
+                    arg_display(argv)
+                };
                 let mut out = String::new();
                 let mut argi = 1usize;
                 let mut chars = fmt_s.chars().peekable();
@@ -10972,7 +10980,13 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
             0xFFFF_FF46 => Value::Str(encode_uri_js(&arg_display(argv), false)),
             0xFFFF_FF47 => Value::Str(decode_uri_js(&arg_display(argv), false)?),
-            0xFFFF_FF48 => Value::Str(arg_display(argv)),
+            // Batch OP: String() with no args is "" (spec);
+            // String(undefined) is "undefined".
+            0xFFFF_FF48 => Value::Str(if argv.is_empty() {
+                String::new()
+            } else {
+                arg_display(argv)
+            }),
             0xFFFF_FF42 => Value::Num(parse_float_js(
                 &argv.first().cloned().unwrap_or(Value::Void),
             )),

@@ -4379,6 +4379,112 @@
         "D0 call of non-function value"
       ],
       "losses": "Err: D0 call of non-function value on the ESM data module probe (scouted round 8)."
+    },
+    {
+      "name": "lodash.tonumber",
+      "version": "4.18.0",
+      "integrity_sha512": "sha512-PkALeiwNy9OSroDoTOqa//Yy28OzQctxhp9AGdpn53JVt9oZX1IxBSbAN0C68rg6FFpfmtVRA4QGI/YyPvUyZw==",
+      "entry": "vendor/lodash.tonumber/index.js",
+      "entry_bytes": 6724,
+      "entry_sha256": "7f4ad934223edd154b13d1164328ba87d636d598a9a95052ebe706e3c6fc9586",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(String(module.exports('3.2')));\nconsole.log(String(module.exports(42)));\nconsole.log(String(module.exports('')));\nconsole.log(String(module.exports()));\nconsole.log(String(module.exports(null)));\nconsole.log(String(module.exports(true)));\nconsole.log(String(module.exports(false)));\nconsole.log(String(module.exports([])));\nconsole.log(String(module.exports([1, 2])));\nconsole.log(String(module.exports('0x10')));\nconsole.log(String(module.exports('  2.5 ')));\nconsole.log(String(module.exports('1e3')));\nconsole.log(String(module.exports('x')));\nconsole.log(String(module.exports({valueOf: function() { return 7; }})));\n",
+      "expected_node_output": [
+        "3.2",
+        "42",
+        "0",
+        "NaN",
+        "0",
+        "1",
+        "0",
+        "0",
+        "NaN",
+        "16",
+        "2.5",
+        "1000",
+        "NaN",
+        "7"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 9). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.zipwith",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-CbmO4780a7/p1XUHiIL/v0JoxBMZfvq5+qAjK9PDdVnKnsEJN0i88bPZ9dXr72l108K/EWdJFtk/5HBAby4R5Q==",
+      "entry": "vendor/lodash.zipwith/index.js",
+      "entry_bytes": 11076,
+      "entry_sha256": "1fb51b1359dfb6ab8cf456f876d4242932a35efc5f6c75fcd51bb8c386979e6b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports(['a', 'b'], [1, 2], function(a, b) { return a + b; })));\nconsole.log(JSON.stringify(module.exports([1, 2], [3, 4], [5, 6], function(a, b, c) { return a + b + c; })));\nconsole.log(JSON.stringify(module.exports([], [], function(a, b) { return a + b; })));\nconsole.log(JSON.stringify(module.exports()));\nconsole.log(JSON.stringify(module.exports(['x', 'y'])));\nconsole.log(JSON.stringify(module.exports([1, 2], [10, 20, 30], function(a, b) { return a + b; }).map(String)));\nconsole.log(JSON.stringify(module.exports(null, [1], function(a, b) { return String(a) + \":\" + String(b); })));\n",
+      "expected_node_output": [
+        "[\"a1\",\"b2\"]",
+        "[9,12]",
+        "[]",
+        "[]",
+        "[[\"x\"],[\"y\"]]",
+        "[\"11\",\"22\",\"NaN\"]",
+        "[\"1:undefined\"]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Scouted round 9 initially diverged on String(undefined) inside the iteratee (missing-arg Void displayed as empty); fixed in Batch OP (arg_display Void -> undefined). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.truncate",
+      "version": "4.4.2",
+      "integrity_sha512": "sha512-jttmRe7bRse52OsWIMDLaXxWqRAmtIUccAQ3garviCqJjafXOfNMO0yMfNpdD6zbGaTU0P5Nz7e7gAT6cKmJRw==",
+      "entry": "vendor/lodash.truncate/index.js",
+      "entry_bytes": 16655,
+      "entry_sha256": "0a6e0ecff28f80b5080cfd38af90bd86b50a925c8293c79b10a56912e2d51fb3",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports('hi there world, this is a long string for testing'));\nconsole.log(module.exports('hello world', {length: 5}));\nconsole.log(\"[\" + module.exports('') + \"]\");\nconsole.log(\"[\" + module.exports() + \"]\");\nconsole.log(\"[\" + module.exports(null) + \"]\");\nconsole.log(module.exports('hi', {length: 10}));\nconsole.log(module.exports('hello world foo', {length: 8, separator: ' '}));\nconsole.log(module.exports('hello world', {length: 0}));\nconsole.log(module.exports(12345, {length: 3}));\n",
+      "expected_node_output": [
+        "hi there world, this is a l...",
+        "he...",
+        "[]",
+        "[]",
+        "[]",
+        "hi",
+        "hello...",
+        "...",
+        "..."
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Load-time Err: unicode-words regex uses lookahead (scouted round 9)."
+    },
+    {
+      "name": "lodash.parseint",
+      "version": "4.0.2",
+      "integrity_sha512": "sha512-egndwOZPA9sJx3zT22B85GGPEtFZ2HXYCernK2wkEp8iU7CM2KyrtULU/pJlE/jsxCosHKJ1dmsAmi8Dswp8mQ==",
+      "entry": "vendor/lodash.parseint/index.js",
+      "entry_bytes": 5040,
+      "entry_sha256": "6688b5e66c43d46b76118fbab8ba987b5761efe0b96f4c2512093288f0cc78d1",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(String(module.exports('8', 10)));\nconsole.log(String(module.exports('08')));\nconsole.log(String(module.exports('0x10')));\nconsole.log(String(module.exports('  -10px', 10)));\nconsole.log(String(module.exports('')));\nconsole.log(String(module.exports()));\nconsole.log(String(module.exports('ff', 16)));\nconsole.log(String(module.exports('10', 2)));\nconsole.log(String(module.exports(null)));\nconsole.log(String(module.exports('10.9', 10)));\nconsole.log(String(module.exports('x', 10)));\nconsole.log(String(module.exports(42.7, 10)));\n",
+      "expected_node_output": [
+        "8",
+        "8",
+        "16",
+        "-10",
+        "NaN",
+        "NaN",
+        "255",
+        "2",
+        "NaN",
+        "10",
+        "NaN",
+        "42"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0 call of non-function value"
+      ],
+      "losses": "Err: D0 call of non-function value at load/call (scouted round 9)."
     }
   ]
 }
