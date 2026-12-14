@@ -4581,6 +4581,12 @@
       "value": "Object.groupBy sentinel (FFA5, null-prototype result via null_proto marker, string-coerced keys, callback (item,index)); String.prototype.replaceAll for string patterns (per-match $$/$&/$`/$' expansion, empty-needle char-boundary inserts, $n patterns explicit Err mirroring replace) and regex patterns in both StrCall sites (non-global regex TypeError, function replacers via existing callback path); crypto global (LoadBuiltin kind 43 + globalThis field + require('crypto')) with randomUUID (FFA6, v4 UUIDs from the Math.random splitmix source). Recorded subsets: Map.groupBy not done; groupBy symbol keys coerce via display; replaceAll $n capture patterns Err in string form.",
       "unit": "bool",
       "source": "CLI nm1/nm3 probes byte-identical to Node (UUID checked by shape: length/version nibble/distinctness); kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "corpus_expansion_round3_unzipwith",
+      "value": "Corpus expanded to 195 pristine libs (scout round 3, Batch NN); lodash.unzipwith/lodash.invert run in kiln D0 with Node-identical probe output (135/195 pinned-run; invert flipped to run at integration after the Batch NJ numeric-key fix postdated the scout binary); lodash.xor/lodash.union pinned Err (array holes in source), lodash.intersection/lodash.differenceby/lodash.toarray/lodash.clonedeep/lodash.merge/lodash.zipobjectdeep pinned Err on bundled lookahead regexes (60 pinned Errs remain)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
