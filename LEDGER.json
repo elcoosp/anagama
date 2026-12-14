@@ -4305,6 +4305,12 @@
       "value": "MemberLength bytecode handles function receivers (arity = params minus this slot, mirroring FieldGet; sentinel fns read undefined) instead of erroring, unblocking baseRest-style func.length reads",
       "unit": "bool",
       "source": "CLI z67/z70 probes vs Node byte-identical; kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_ly",
+      "value": "Close-out at Batch LY: 712 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 110 pristine corpus libs (91 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind pinned Errs), cold-target check green (6.8s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch LY row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
