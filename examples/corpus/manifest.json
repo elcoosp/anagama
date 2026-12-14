@@ -2138,6 +2138,38 @@
       "expected_err_substrings": [],
       "losses": "Multi-file package (mode/windows cores vendored). Needs fs.statSync/stat + process.getuid/getgid (Batch MJ).",
       "multi_file": true
+    },
+    {
+      "name": "lodash.assign",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-hFuH8TY+Yji7Eja3mGiuAxBqLagejScbG8GbG0j6o9vzn0YL14My+ktnqtZgFTosKymC9/44wP6s7xyuLfnClw==",
+      "entry": "vendor/lodash.assign/index.js",
+      "entry_bytes": 16738,
+      "entry_sha256": "65dfbbe15a92c1a289fe433ae5f5e50b9e354da0a7a0f526f96eea5feeba976a",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = module.exports({}, {a: 1}, {b: 2});\nconsole.log(o.a + \",\" + o.b);\n",
+      "expected_node_output": [
+        "1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.defaults",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-qjxPLHd3r5DnsdGacqOMU6pb/avJzdh9tFX2ymgoZE27BmjXrNy/y4LoaiTeAb+O3gL8AfpJGtqfX/ae2leYYQ==",
+      "entry": "vendor/lodash.defaults/index.js",
+      "entry_bytes": 17907,
+      "entry_sha256": "4395e2bf908357746d6a724b8081fa832abd27495470f911b4d263aec3beb176",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst d = module.exports({a: 1}, {a: 9, b: 2});\nconsole.log(d.a + \",\" + d.b);\n",
+      "expected_node_output": [
+        "1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
     }
   ]
 }
