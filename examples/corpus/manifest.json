@@ -1177,6 +1177,62 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.iserror",
+      "version": "3.1.1",
+      "integrity_sha512": "sha512-eT/VeNns9hS7vAj1NKW/rRX6b+C3UX3/IAAqEE7aC4Oo2C0iD82NaP5IS4bSlQsammTii4qBJ8G1zd1LTL8hCw==",
+      "entry": "vendor/lodash.iserror/index.js",
+      "entry_bytes": 1939,
+      "entry_sha256": "c05ac4c351f927bbac642b5de6c9f6e862a64873bd95af54478f96630472a4e8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(new Error(\"x\")));\nconsole.log(module.exports(new TypeError(\"y\")));\nconsole.log(module.exports({}));\nconsole.log(module.exports(null));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.isregexp",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-rw9+95tYcUa9nQ1FgdtKvO+hReLGNqnNMHfLq8SwK5Mo6D0R0tIsnRHGHaTHSKeYBaLCJ1JvXWdz4UmpPZ2bag==",
+      "entry": "vendor/lodash.isregexp/index.js",
+      "entry_bytes": 3385,
+      "entry_sha256": "06d32532531789440693e8b71c8c9a65d01ab3fc788406e45d33d4edaf1ee3db",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(/x/));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(new RegExp(\"y\")));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.isdate",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-hg5B1GD+R9egsBgMwmAhk+V53Us03TVvXT4dnyKugEfsD4QKuG9Wlyvxq8OGy2nu7qVGsh4DRSnMk33hoWBq/Q==",
+      "entry": "vendor/lodash.isdate/index.js",
+      "entry_bytes": 3261,
+      "entry_sha256": "fc7576430b5e48870ae807740c4363793fdd6989375b572c3838cce903adc7f4",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(new Date(0)));\nconsole.log(module.exports({}));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "Date constructor not supported"
+      ],
+      "losses": "Date is a sentinel global for instanceof only; Date construction is an explicit Err (no Date value representation yet)."
     }
   ]
 }

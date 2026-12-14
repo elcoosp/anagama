@@ -3855,6 +3855,12 @@
       "value": "Array.prototype.find/findIndex join findLast/findLastIndex in D0 (forward vs reverse callback search sharing one branch; not-found reads undefined / -1; thisArg ignored recorded)",
       "unit": "bool",
       "source": "CLI fd1/at1 probes vs Node byte-identical"
+    },
+    {
+      "name": "corpus_expansion_xxiv",
+      "value": "Corpus expanded to 69 pristine libs; lodash.iserror/lodash.isregexp run in kiln D0 with Node-identical probe output (63/69 pinned-run); lodash.isdate pinned Err on Date construction (plus prior regex/array-hole Errs)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {
