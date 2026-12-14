@@ -3945,6 +3945,12 @@
       "value": "Close-out at Batch IZ: 651 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 75 pristine corpus libs (69 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate pinned Errs), cold-target check green (8.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch IZ row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_string_matchall",
+      "value": "String.prototype.matchAll in D0: global RegExp required (explicit TypeError otherwise), returns an Arr of match-result Arrs with captures/index/input (iterator-object subset like Map keys; .next() on the result is not provided, recorded); empty matches advance one char",
+      "unit": "bool",
+      "source": "CLI ma1/ma3 probes vs Node byte-identical; ma2 non-global TypeError parity"
     }
   ],
   "perf": {

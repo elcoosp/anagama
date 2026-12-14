@@ -1207,6 +1207,7 @@ impl Lower {
                             | "substring"
                             | "replace"
                             | "match"
+                            | "matchAll"
                             | "split"
                             | "charCodeAt"
                             | "lastIndexOf"
@@ -3863,6 +3864,43 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         };
         return DynVm::regex_exec_value(&pattern, &flags, s, flags.contains('g'), 0, false)
             .map(|(v, _)| v);
+    }
+    // Batch JA: String.matchAll(regex) -> Arr of match-result
+    // Arrs (iterator-object subset, like Map keys): global flag
+    // required; empty matches advance one char.
+    if method == "matchAll" {
+        let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
+            return Err("TypeError: String.matchAll arg must be a RegExp (subset)".into());
+        };
+        if !flags.contains('g') {
+            return Err(
+                "TypeError: String.prototype.matchAll called with a non-global RegExp argument"
+                    .into(),
+            );
+        }
+        let mut out: Vec<Value> = Vec::new();
+        let mut start = 0usize;
+        loop {
+            if start > s.len() {
+                break;
+            }
+            let (m, next) = DynVm::regex_exec_value(&pattern, &flags, s, true, start, true)?;
+            if matches!(m, Value::Null) {
+                break;
+            }
+            out.push(m);
+            if next <= start {
+                match s[next..].chars().next() {
+                    Some(c) => start = next + c.len_utf8(),
+                    None => break,
+                }
+            } else {
+                start = next;
+            }
+        }
+        return Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+            kiln_interp::ArrVal::new(out),
+        ))));
     }
     if matches!(method, "replace" | "search")
         && args
