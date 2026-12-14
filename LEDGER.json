@@ -4005,6 +4005,12 @@
       "value": "Close-out at Batch JI: 661 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 80 pristine corpus libs (73 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate + lodash.isnative pinned Errs), cold-target check green (8.0s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch JI row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_date_minimal_values",
+      "value": "Minimal Date in D0: new Date() holders tagged __kiln_time reading [object Date] (instanceof works via shared date_proto); numeric/multi-arg UTC construction, getTime/valueOf, UTC getters, toISOString/toJSON/toString (UTC-fixed zone name), Date.now/parse/UTC statics (numeric-string parse subset); string date parsing beyond numeric/invalid is not modeled (recorded). Corpus lodash.isdate flips pinned-Err -> pinned-run.",
+      "unit": "bool",
+      "source": "CLI dt1/dt2/dt3 probes vs Node (TZ=UTC) identical modulo recorded string-parse/TZ-name divergences; corpus lodash.isdate entry"
     }
   ],
   "perf": {

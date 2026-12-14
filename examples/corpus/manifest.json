@@ -1228,11 +1228,9 @@
         "true",
         "false"
       ],
-      "expected_kiln": "err",
-      "expected_err_substrings": [
-        "Date constructor not supported"
-      ],
-      "losses": "Date is a sentinel global for instanceof only; Date construction is an explicit Err (no Date value representation yet)."
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Minimal Date subset (Batch JJ): ms-epoch holders with UTC getters; string date parsing is numeric-only and toString zone naming is UTC-fixed (recorded)."
     },
     {
       "name": "lodash.isarguments",

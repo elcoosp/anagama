@@ -2904,6 +2904,10 @@ pub struct DynVm<'m> {
     object_proto: Option<Value>,
 }
 
+/// Date decomposition tuple (Batch JJ): (year, month0, day,
+/// weekday0Sun, hour, minute, second, millis).
+type DateParts = (i64, u32, u32, u32, u32, u32, u32, u32);
+
 fn truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
@@ -5365,6 +5369,7 @@ impl<'m> DynVm<'m> {
                         let names = self.shape_names(shape.get());
                         let n = names.len();
                         let is_bool_wrapper = n == 1 && names[0] == "__kiln_bool";
+                        let is_date_wrapper = n == 1 && names[0] == "__kiln_time";
                         let is_num_wrapper = n == 1 && names[0] == "__kiln_number";
                         let is_str_wrapper = n >= 1
                             && names.last().map(|s| s == "length").unwrap_or(false)
@@ -5373,7 +5378,9 @@ impl<'m> DynVm<'m> {
                                 fields.borrow().get(n - 1),
                                 Some(Value::Num(v)) if *v == (n - 1) as f64
                             );
-                        if is_bool_wrapper {
+                        if is_date_wrapper {
+                            "[object Date]"
+                        } else if is_bool_wrapper {
                             "[object Boolean]"
                         } else if is_num_wrapper {
                             "[object Number]"
@@ -5717,7 +5724,90 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Bool(true));
             }
             0xFFFF_FF4F => {
-                return Err("TypeError: Date constructor not supported in subset".into());
+                // Date() plain call: current-date string (UTC
+                // rendering subset, recorded).
+                return Ok(Value::Str(Self::date_string(Self::now_ms())));
+            }
+            0xFFFF_FF3E => {
+                return Ok(Value::Num(Self::now_ms()));
+            }
+            0xFFFF_FF3F => {
+                // Date.parse subset: numeric strings trunc-parse,
+                // anything else NaN (ISO parsing not modeled).
+                let arg0 = match argv.first() {
+                    Some(Value::Fn(cl)) if cl.func == 0xFFFF_FF4F => argv.get(1),
+                    other => other,
+                };
+                let n = match arg0 {
+                    Some(Value::Str(s)) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
+                    Some(v) => to_number_js(v),
+                    None => f64::NAN,
+                };
+                return Ok(Value::Num(n));
+            }
+            0xFFFF_FF0B => {
+                // Date.UTC(y, m, d?, ...) in UTC (Batch JJ).
+                let argv: &[Value] = match argv.first() {
+                    Some(Value::Fn(cl)) if cl.func == 0xFFFF_FF4F => &argv[1..],
+                    _ => argv,
+                };
+                let g = |i: usize, def: f64| argv.get(i).map(to_number_js).unwrap_or(def);
+                let y = g(0, f64::NAN);
+                let mo = g(1, f64::NAN);
+                if y.is_nan() || mo.is_nan() {
+                    return Ok(Value::Num(f64::NAN));
+                }
+                let ms = Self::days_from_civil(
+                    y.trunc() as i64,
+                    (mo.trunc() as i64).rem_euclid(12) + 1,
+                    g(2, 1.0).trunc() as i64,
+                ) as f64
+                    * 86_400_000.0
+                    + g(3, 0.0) * 3_600_000.0
+                    + g(4, 0.0) * 60_000.0
+                    + g(5, 0.0) * 1000.0
+                    + g(6, 0.0);
+                return Ok(Value::Num(ms));
+            }
+            0xFFFF_FF31..=0xFFFF_FF3D => {
+                // Date.prototype methods (Batch JJ): recv-prefixed,
+                // UTC getters (local-time getters recorded subset).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(ms) = self.date_time_of(&recv) else {
+                    return Err("TypeError: Date method called on non-Date".into());
+                };
+                if code == 0xFFFF_FF31 || code == 0xFFFF_FF32 {
+                    return Ok(Value::Num(ms));
+                }
+                if code == 0xFFFF_FF3C {
+                    return Ok(Value::Str(Self::date_string(ms)));
+                }
+                let parts = Self::date_parts(ms);
+                if code == 0xFFFF_FF33 {
+                    return Ok(match parts {
+                        Some(_) => Value::Str(Self::date_iso(ms)),
+                        None => return Err("RangeError: Invalid time value".into()),
+                    });
+                }
+                if code == 0xFFFF_FF3D {
+                    return Ok(match parts {
+                        Some(_) => Value::Str(Self::date_iso(ms)),
+                        None => Value::Null,
+                    });
+                }
+                return Ok(match parts {
+                    None => Value::Num(f64::NAN),
+                    Some((y, mo, d, wd, h, mi, s, milli)) => Value::Num(match code {
+                        0xFFFF_FF34 => y as f64,
+                        0xFFFF_FF35 => mo as f64,
+                        0xFFFF_FF36 => d as f64,
+                        0xFFFF_FF37 => wd as f64,
+                        0xFFFF_FF38 => h as f64,
+                        0xFFFF_FF39 => mi as f64,
+                        0xFFFF_FF3A => s as f64,
+                        _ => milli as f64,
+                    }),
+                });
             }
             0xFFFF_FFEB | 0xFFFF_FFEC => {
                 let name = if code == 0xFFFF_FFEB { "Map" } else { "Set" };
@@ -6670,7 +6760,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -6706,7 +6796,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -8165,6 +8255,12 @@ impl<'m> DynVm<'m> {
         if let Value::Obj { shape, fields } = v {
             let names = self.shape_names(shape.get());
             if names.len() == 1
+                && names[0] == "__kiln_time"
+                && let Some(Value::Num(n)) = fields.borrow().first()
+            {
+                return Self::date_string(*n);
+            }
+            if names.len() == 1
                 && names[0] == "__kiln_number"
                 && let Some(Value::Num(n)) = fields.borrow().first()
             {
@@ -8450,6 +8546,195 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
         o
+    }
+
+    /// Date constructor epoch-ml computation (Batch JJ).
+    fn date_ctor_ms(vm: &DynVm, argv: &[Value]) -> f64 {
+        match argv.len() {
+            0 => Self::now_ms(),
+            1 => {
+                let a = &argv[0];
+                if let Some(t) = vm.date_time_of(a) {
+                    t
+                } else {
+                    match a {
+                        Value::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
+                        v => to_number_js(v),
+                    }
+                }
+            }
+            _ => {
+                let g = |i: usize, def: f64| argv.get(i).map(to_number_js).unwrap_or(def);
+                let y = g(0, f64::NAN);
+                let mo = g(1, f64::NAN);
+                if y.is_nan() || mo.is_nan() {
+                    return f64::NAN;
+                }
+                Self::days_from_civil(
+                    y.trunc() as i64,
+                    (mo.trunc() as i64).rem_euclid(12) + 1,
+                    g(2, 1.0).trunc() as i64,
+                ) as f64
+                    * 86_400_000.0
+                    + g(3, 0.0) * 3_600_000.0
+                    + g(4, 0.0) * 60_000.0
+                    + g(5, 0.0) * 1000.0
+                    + g(6, 0.0)
+            }
+        }
+    }
+
+    /// Days-from-civil (Hinnant), m in 1..=12 (Batch JJ Date math).
+    fn days_from_civil(mut y: i64, m: i64, d: i64) -> i64 {
+        if m <= 2 {
+            y -= 1;
+        }
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    }
+
+    /// Civil-from-days (Hinnant): (year, month 1..12, day).
+    fn civil_from_days(z0: i64) -> (i64, u32, u32) {
+        let z = z0 + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = (z - era * 146097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    fn now_ms() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Decompose epoch ms (UTC): (year, month0, day, weekday0Sun,
+    /// hour, minute, second, millis) or None for invalid dates.
+    fn date_parts(ms: f64) -> Option<DateParts> {
+        if ms.is_nan() || !ms.is_finite() || ms.abs() > 8.64e15 {
+            return None;
+        }
+        let total_ms = ms.trunc() as i64;
+        let days = total_ms.div_euclid(86_400_000);
+        let rem = total_ms.rem_euclid(86_400_000);
+        let (y, mo, d) = Self::civil_from_days(days);
+        let wd = (days + 4).rem_euclid(7) as u32;
+        Some((
+            y,
+            mo - 1,
+            d,
+            wd,
+            (rem / 3_600_000) as u32,
+            ((rem / 60_000) % 60) as u32,
+            ((rem / 1000) % 60) as u32,
+            (rem % 1000) as u32,
+        ))
+    }
+
+    /// ISO-8601 UTC string for a Date ms value (Batch JJ subset:
+    /// 4-digit years only; out-of-range reads Invalid Date).
+    fn date_iso(ms: f64) -> String {
+        match Self::date_parts(ms) {
+            None => "Invalid Date".to_string(),
+            Some((y, mo, d, _, h, mi, s, milli)) => {
+                format!(
+                    "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{milli:03}Z",
+                    y = y,
+                    mo = mo + 1
+                )
+            }
+        }
+    }
+
+    /// JS Date.prototype.toString form (UTC rendering subset).
+    fn date_string(ms: f64) -> String {
+        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        match Self::date_parts(ms) {
+            None => "Invalid Date".to_string(),
+            Some((y, mo, d, wd, h, mi, s, _)) => format!(
+                "{} {} {:02} {} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
+                WDAYS[wd as usize], MONS[mo as usize], d, y, h, mi, s
+            ),
+        }
+    }
+
+    /// Date constructor sentinel (memoized, Batch JJ).
+    fn date_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF4F) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF4F);
+        self.closure_cache0.insert(0xFFFF_FF4F, v.clone());
+        v
+    }
+
+    /// Date.prototype (the ctor's ensured prototype, Batch JJ):
+    /// method fields installed once (cache key FE01).
+    fn date_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE01) {
+            return v.clone();
+        }
+        let ctor = self.date_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        for (name, code) in [
+            ("getTime", 0xFFFF_FF31u32),
+            ("valueOf", 0xFFFF_FF32),
+            ("toISOString", 0xFFFF_FF33),
+            ("getFullYear", 0xFFFF_FF34),
+            ("getMonth", 0xFFFF_FF35),
+            ("getDate", 0xFFFF_FF36),
+            ("getDay", 0xFFFF_FF37),
+            ("getHours", 0xFFFF_FF38),
+            ("getMinutes", 0xFFFF_FF39),
+            ("getSeconds", 0xFFFF_FF3A),
+            ("getMilliseconds", 0xFFFF_FF3B),
+            ("toString", 0xFFFF_FF3C),
+            ("toJSON", 0xFFFF_FF3D),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FE01, proto.clone());
+        proto
+    }
+
+    /// Build a Date holder from epoch ms (Batch JJ).
+    fn make_date(&mut self, ms: f64) -> Value {
+        let obj = self.empty_obj();
+        let _ = self.dyn_field_set(&obj, "__kiln_time", Value::Num(ms));
+        let proto = self.date_proto();
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        obj
+    }
+
+    /// Read __kiln_time from a Date holder (Batch JJ).
+    fn date_time_of(&self, v: &Value) -> Option<f64> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let i = names.iter().position(|n| n == "__kiln_time")?;
+        match fields.borrow().get(i) {
+            Some(Value::Num(n)) => Some(*n),
+            _ => None,
+        }
     }
 
     /// Reflect namespace sentinel (memoized, Batch HK):
@@ -9984,7 +10269,7 @@ impl<'m> DynVm<'m> {
                         27 => Self::sentinel_fn(0xFFFF_FFFD),
                         28 => Self::sentinel_fn(0xFFFF_FFFE),
                         29 => self.function_ctor(),
-                        30 => Self::sentinel_fn(0xFFFF_FF4F),
+                        30 => self.date_ctor(),
                         31 => self.builtin_reflect(),
                         32 => self.global_object(),
                         33 => Self::sentinel_fn(0xFFFF_FF0C),
@@ -10188,7 +10473,11 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FF4F {
-                        return Err("TypeError: Date constructor not supported in subset".into());
+                        // Batch JJ: minimal Date construction.
+                        let ms = Self::date_ctor_ms(self, &argv);
+                        let inst = self.make_date(ms);
+                        stack.push(inst);
+                        continue;
                     }
                     if cl.func == 0xFFFF_FFEB {
                         let inst = self.new_map(argv.first())?;
@@ -10435,6 +10724,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF0F
+                            || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -10516,6 +10807,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF0F
+                            || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
+                            || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
@@ -11718,6 +12011,19 @@ impl<'m> DynVm<'m> {
                         if name == "call" {
                             stack.push(Self::sentinel_fn(0xFFFF_FF71));
                             continue;
+                        }
+                        // Batch JJ: Date.now/parse/UTC statics.
+                        if cl.func == 0xFFFF_FF4F {
+                            let code = match name.as_str() {
+                                "now" => Some(0xFFFF_FF3Eu32),
+                                "parse" => Some(0xFFFF_FF3F),
+                                "UTC" => Some(0xFFFF_FF0B),
+                                _ => None,
+                            };
+                            if let Some(code) = code {
+                                stack.push(Self::sentinel_fn(code));
+                                continue;
+                            }
                         }
                         if name == "bind" {
                             // Batch HF: bound-function sentinel.
