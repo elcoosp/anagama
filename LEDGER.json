@@ -4815,6 +4815,12 @@
       "value": "Close-out at Batch OY: 796 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 252 pristine corpus libs (156 pinned-run, 96 pinned Errs), cold-target check green (8.7s fresh dev check). Rows OW/OX added charCodeAt+repeat and corpus round 10 after the OV refresh; this row supersedes OV's counts.",
       "unit": "bool",
       "source": "STATUS.md Batch OY row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d1_bool_call_result_kind",
+      "value": "D1 Bool call-result kinds (Batch OZ): unanimous_lenient_ret now infers Bool (was Obj-only), so a Bool-returning call gets Kind::Bool at the call site; the call boundary slot is F64 per the param/return mapping, so print emits TO_INT_F + PRINT_BOOL (true/false instead of 1/0), typeof reports boolean, and conditions/ternary/arithmetic/stringify paths stay correct (verified edge probes). This lifts the previously recorded subset 'Bool-returning CALL result prints 1/0 at D1 toplevel'. Mixed Void/Bool returns stay Num. Recorded remaining: JSON.stringify of an array literal of Bools is still unsupported in D1 (array stringify subset, pre-existing).",
+      "unit": "bool",
+      "source": "boolret/bool2/booledge/numpred/strsealed/parse2/strsearch5 probes all byte-identical on d1 vs Node; full gate green"
     }
   ],
   "perf": {

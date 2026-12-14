@@ -651,6 +651,12 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         if matches!(first, Kind::Obj { .. }) && live.iter().all(|k| *k == first) {
             return Some(first);
         }
+        // Batch OZ: unanimous Bool returns too (the call boundary slot is
+        // F64 per the param/return mapping, so consumers dispatch as Bool
+        // and print true/false instead of 1/0). Mixed Void/Bool stays Num.
+        if first == Kind::Bool && live.iter().all(|k| *k == Kind::Bool) {
+            return Some(Kind::Bool);
+        }
     }
     None
 }
