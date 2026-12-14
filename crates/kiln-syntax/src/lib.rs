@@ -913,10 +913,161 @@ fn stmt_contains_await(s: &Stmt) -> bool {
 /// Async desugar (Batch GS): straight-line segments chained via
 /// Promise.resolve().then(fn) segments. Await in control flow or
 /// multiple awaits per statement are explicit Errs.
-fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>> {
+/// Does this statement contain a Return outside nested fns?
+fn stmt_contains_return(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::If { then, els, .. } => {
+            then.iter().any(stmt_contains_return) || els.iter().any(stmt_contains_return)
+        }
+        StmtKind::While { body, .. } => body.iter().any(stmt_contains_return),
+        StmtKind::For {
+            init, update, body, ..
+        } => {
+            stmt_contains_return(init)
+                || stmt_contains_return(update)
+                || body.iter().any(stmt_contains_return)
+        }
+        StmtKind::ForIn { body, .. } => body.iter().any(stmt_contains_return),
+        StmtKind::Block(ss) => ss.iter().any(stmt_contains_return),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => body.iter().any(stmt_contains_return) || catch_body.iter().any(stmt_contains_return),
+        StmtKind::FnDecl { .. } => false,
+        _ => false,
+    }
+}
+
+/// Build the segment chain (Batch HA sync-start fix): segment 0
+/// runs synchronously inside a Promise executor (try/catch ->
+/// resolve/reject), later segments chain via .then.
+fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<String>) -> Expr {
+    let mut iter = segments.into_iter();
+    let seg0 = iter.next().unwrap_or_default();
+    let res_name = format!("__await_res_{}", ctx.id());
+    let rej_name = format!("__await_rej_{}", ctx.id());
+    let err_name = format!("__await_err_{}", ctx.id());
+    let seg0_arrow = Expr::FnExpr {
+        params: Vec::new(),
+        body: seg0,
+        rest: None,
+        defaults: Vec::new(),
+        arrow: true,
+    };
+    let executor = Expr::FnExpr {
+        params: vec![res_name.clone(), rej_name.clone()],
+        body: vec![Stmt {
+            id: ctx.id(),
+            kind: StmtKind::TryCatch {
+                body: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(Expr::Call(
+                        Box::new(Expr::Ident(res_name)),
+                        vec![Expr::Call(Box::new(seg0_arrow), vec![])],
+                    )),
+                }],
+                param: Some(err_name.clone()),
+                catch_body: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(Expr::Call(
+                        Box::new(Expr::Ident(rej_name)),
+                        vec![Expr::Ident(err_name)],
+                    )),
+                }],
+            },
+        }],
+        rest: None,
+        defaults: vec![None, None],
+        arrow: true,
+    };
+    let mut acc = Expr::New(Box::new(Expr::Ident("Promise".to_string())), vec![executor]);
+    for (i, seg) in iter.enumerate() {
+        let arrow = Expr::FnExpr {
+            params: vec![temps[i].clone()],
+            body: seg,
+            rest: None,
+            defaults: vec![None],
+            arrow: true,
+        };
+        acc = Expr::Call(
+            Box::new(Expr::Member(Box::new(acc), "then".to_string())),
+            vec![arrow],
+        );
+    }
+    acc
+}
+
+/// Chain expression executing a statement list (Batch HA).
+fn chain_from_stmts(ctx: &mut Ctx, name: &str, stmts: Vec<Stmt>) -> Option<Expr> {
+    let (segments, temps) = build_segments(ctx, name, stmts)?;
+    Some(chain_from_segments(ctx, segments, temps))
+}
+
+/// Split a statement list into async segments at await points.
+/// If/Block statements containing await become nested chains
+/// (Batch HA); loops/try with await remain explicit Errs.
+fn build_segments(
+    ctx: &mut Ctx,
+    name: &str,
+    body: Vec<Stmt>,
+) -> Option<(Vec<Vec<Stmt>>, Vec<String>)> {
     let mut segments: Vec<Vec<Stmt>> = vec![Vec::new()];
     let mut temps: Vec<String> = Vec::new();
     for stmt in body {
+        // If/Block with nested awaits: whole statement becomes
+        // the segment's awaited expression (Batch HA).
+        let nested_chain = match &stmt.kind {
+            StmtKind::If { cond, then, els } if stmt_contains_await(&stmt) => {
+                if expr_contains_await(cond) {
+                    ctx.err(format!(
+                        "await in if condition unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                if then.iter().any(stmt_contains_return) || els.iter().any(stmt_contains_return) {
+                    ctx.err(format!(
+                        "return in awaited branch unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                let then_chain = chain_from_stmts(ctx, name, then.clone())?;
+                let else_chain = if els.is_empty() {
+                    Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident("Promise".to_string())),
+                            "resolve".to_string(),
+                        )),
+                        vec![],
+                    )
+                } else {
+                    chain_from_stmts(ctx, name, els.clone())?
+                };
+                Some(Expr::Ternary(
+                    Box::new(cond.clone()),
+                    Box::new(then_chain),
+                    Box::new(else_chain),
+                ))
+            }
+            StmtKind::Block(inner) if stmt_contains_await(&stmt) => {
+                if inner.iter().any(stmt_contains_return) {
+                    ctx.err(format!(
+                        "return in awaited branch unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                Some(chain_from_stmts(ctx, name, inner.clone())?)
+            }
+            _ => None,
+        };
+        if let Some(awaited) = nested_chain {
+            segments.last_mut().unwrap().push(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::Return(Some(awaited)),
+            });
+            temps.push(format!("__await_{}", ctx.id()));
+            segments.push(Vec::new());
+            continue;
+        }
         let temp = format!("__await_{}", ctx.id());
         let mut found: Vec<Expr> = Vec::new();
         let new_stmt = match &stmt.kind {
@@ -976,32 +1127,16 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
             segments.push(vec![new_stmt]);
         }
     }
-    let mut acc = Expr::Call(
-        Box::new(Expr::Member(
-            Box::new(Expr::Ident("Promise".to_string())),
-            "resolve".to_string(),
-        )),
-        vec![],
-    );
-    for (i, seg) in segments.into_iter().enumerate() {
-        let params: Vec<String> = if i == 0 {
-            Vec::new()
-        } else {
-            vec![temps[i - 1].clone()]
-        };
-        let defaults = vec![None; params.len()];
-        let arrow = Expr::FnExpr {
-            params,
-            body: seg,
-            rest: None,
-            defaults,
-            arrow: true,
-        };
-        acc = Expr::Call(
-            Box::new(Expr::Member(Box::new(acc), "then".to_string())),
-            vec![arrow],
-        );
-    }
+    Some((segments, temps))
+}
+
+/// Async desugar (Batch GS/HA): segment chains via
+/// Promise.resolve().then(fn); straight-line, If, and Block
+/// awaits supported; loops/try/conditions/returns-in-branches
+/// remain explicit Errs.
+fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>> {
+    let (segments, temps) = build_segments(ctx, name, body)?;
+    let acc = chain_from_segments(ctx, segments, temps);
     Some(vec![Stmt {
         id: ctx.id(),
         kind: StmtKind::Return(Some(acc)),

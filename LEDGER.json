@@ -3507,6 +3507,18 @@
       "value": "Close-out at Batch GZ: 578 claims (0 dupes), 25 crates kiln-*, 126 D0 + 47 typed skeleton cases vs Node, 33 pristine corpus libs (32 pinned-run, lodash.pickby pinned Err), cold-target check green (11.7s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch GZ row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "async_control_flow_if_block",
+      "value": "Await inside If branches (ternary of nested chains) and Block statements desugars in async functions; await in conditions/loops/try and return-in-awaited-branch remain explicit Errs; first segment runs synchronously inside a Promise executor (try/catch -> resolve/reject)",
+      "unit": "bool",
+      "source": "CLI ha1/ha3/af1-af4 probes vs Node; D0_CASES d0-async-straightline still green"
+    },
+    {
+      "name": "free_vars_trycatch_walk_fix",
+      "value": "fn_free_vars walker now descends into TryCatch (binding catch param) and Throw \u2014 captures referenced only inside try bodies were previously missed (async executor wrapping exposed it)",
+      "unit": "bool",
+      "source": "test:d0_subset_vs_node (kiln-driver test262) green after fix"
     }
   ],
   "perf": {

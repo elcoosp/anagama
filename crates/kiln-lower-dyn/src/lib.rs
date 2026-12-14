@@ -2503,6 +2503,18 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                     walk_stmts(std::slice::from_ref(update.as_ref()), bound, free, fn_index);
                 }
                 StmtKind::Block(ss) => walk_stmts(ss, bound, free, fn_index),
+                StmtKind::Throw(e) => walk_expr(e, bound, free, fn_index),
+                StmtKind::TryCatch {
+                    body,
+                    param,
+                    catch_body,
+                } => {
+                    walk_stmts(body, bound, free, fn_index);
+                    if let Some(p) = param {
+                        bound.push(p.clone());
+                    }
+                    walk_stmts(catch_body, bound, free, fn_index);
+                }
                 _ => {}
             }
         }
