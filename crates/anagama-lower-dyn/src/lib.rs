@@ -83,6 +83,10 @@ pub enum ByteInst {
     /// ReferenceError class).
     TdzThrow,
     Intrinsic(u8),
+    /// Batch OQ numeric predicate: 0-3 strict Number.*
+    /// (mirrors anagama-tir NUMPRED_*), 4/5 coercing global
+    /// isNaN/isFinite. D0 delegates to the existing sentinels.
+    NumPred(u8),
     HostIo(u8),
     ArrCallSpread {
         method: String,
@@ -1251,6 +1255,16 @@ impl Lower {
                         }
                         return;
                     }
+                    // Batch OQ: Number.is* predicates.
+                    if matches!(&**obj, Expr::Ident(n) if n == "Number")
+                        && spread_counts.is_none()
+                        && args.len() == 1
+                        && let Some(pred) = number_pred_code(m)
+                    {
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::NumPred(pred));
+                        return;
+                    }
                     if matches!(
                         m.as_str(),
                         "push"
@@ -1436,6 +1450,15 @@ impl Lower {
                         self.errors
                             .push("D0: spread in String() calls unsupported".into());
                         self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    // Batch OQ: coercing global predicates.
+                    if spread_counts.is_none()
+                        && args.len() == 1
+                        && matches!(name.as_str(), "isNaN" | "isFinite")
+                    {
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::NumPred(if name == "isNaN" { 4 } else { 5 }));
                         return;
                     }
                     if name == "String" {
@@ -4216,6 +4239,18 @@ fn arr_method_value(
             Ok(Value::Arr(a.clone()))
         }
         other => Err(format!("D0 unsupported array method {other}")),
+    }
+}
+
+/// Batch OQ: strict Number.* predicate codes (mirror
+/// anagama-tir NUMPRED_*; lower-dyn has no tir dependency).
+fn number_pred_code(name: &str) -> Option<u8> {
+    match name {
+        "isNaN" => Some(0),
+        "isFinite" => Some(1),
+        "isInteger" => Some(2),
+        "isSafeInteger" => Some(3),
+        _ => None,
     }
 }
 
@@ -13456,6 +13491,21 @@ impl<'m> DynVm<'m> {
                         _ => return Err(DynFlow::Error("bad host io kind".into())),
                     };
                     stack.push(v);
+                }
+                ByteInst::NumPred(pred) => {
+                    // Batch OQ: delegate to the existing sentinel
+                    // arms (strict FFBD/FF01/FF02/FF03, coercing
+                    // globals FF41/FF40).
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let code = match pred {
+                        0 => 0xFFFF_FFBD,
+                        1 => 0xFFFF_FF01,
+                        2 => 0xFFFF_FF02,
+                        3 => 0xFFFF_FF03,
+                        4 => 0xFFFF_FF41,
+                        _ => 0xFFFF_FF40,
+                    };
+                    stack.push(Self::builtin_call(code, &[v])?);
                 }
                 ByteInst::Intrinsic(code) => {
                     let kind = anagama_std::IntrinsicKind::from_code(code)

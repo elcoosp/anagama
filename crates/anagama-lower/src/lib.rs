@@ -384,7 +384,22 @@ impl<'a> FnLower<'a> {
                 es.first().map(|x| self.infer(env, x)).unwrap_or(Ty::Num),
             )),
             Expr::Call(callee, _) => match &**callee {
+                // Batch OQ: global isNaN/isFinite predicates -> Bool.
+                Expr::Ident(n)
+                    if matches!(n.as_str(), "isNaN" | "isFinite")
+                        && !self.sigs.contains_key(n)
+                        && env_get(env, n).is_none() =>
+                {
+                    Ty::Bool
+                }
                 Expr::Ident(n) => self.sigs.get(n).map(|(_, r)| r.clone()).unwrap_or(Ty::Any),
+                // Batch OQ: Number.is* predicates -> Bool.
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Number")
+                        && anagama_tir::num_pred_code(m).is_some() =>
+                {
+                    Ty::Bool
+                }
                 // Batch OJ: Math intrinsic calls return Num, so
                 // nested Math (floor(abs(x))) passes the outer
                 // gate's exact-Num check.
@@ -1115,6 +1130,23 @@ impl<'a> FnLower<'a> {
                 }
                 return Err("Object.is on union/any operands unsupported in sealed tier".into());
             }
+            // Batch OQ: Number.is* predicates (strict; the
+            // sealed tier never coerces — Str/Bool args Err).
+            if matches!(&**obj, Expr::Ident(n) if n == "Number")
+                && let Some(pred) = anagama_tir::num_pred_code(m)
+            {
+                if args.len() != 1 {
+                    return Err(format!("Number.{m} expects 1 arg"));
+                }
+                let t = self.infer(env, &args[0]);
+                if t != Ty::Num {
+                    return Err(format!(
+                        "Number.{m} expects number args, got {t:?} (no coercion in sealed tier)"
+                    ));
+                }
+                let v = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                return Ok(self.emit(Op::NumPred(v, pred), true));
+            }
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }
         if let Expr::Ident(name) = callee {
@@ -1157,6 +1189,26 @@ impl<'a> FnLower<'a> {
                     },
                     true,
                 ));
+            }
+            // Batch OQ: global isNaN/isFinite (Num args only in
+            // the sealed subset; JS coercion of Str/Bool is D0/D1).
+            if matches!(name.as_str(), "isNaN" | "isFinite") && !self.sigs.contains_key(name) {
+                if args.len() != 1 {
+                    return Err(format!("{name} expects 1 arg"));
+                }
+                let t = self.infer(env, &args[0]);
+                if t != Ty::Num {
+                    return Err(format!(
+                        "{name} expects number args, got {t:?} (sealed subset: no coercion)"
+                    ));
+                }
+                let v = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                let pred = if name == "isNaN" {
+                    anagama_tir::NUMPRED_IS_NAN
+                } else {
+                    anagama_tir::NUMPRED_IS_FINITE
+                };
+                return Ok(self.emit(Op::NumPred(v, pred), true));
             }
             let Some((ptys, _)) = self.sigs.get(name).cloned() else {
                 return Err(format!("call to unknown function {name}"));

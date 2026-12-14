@@ -2350,9 +2350,18 @@ fn lower_fn_full(
                         if lo.probe_obj {
                             // Probe pass (Batch ER): a Str param looks
                             // Num until call sites are collected.
+                            // Batch OQ: dummy carries the method's
+                            // RESULT kind (was always Str, which
+                            // poisoned return-kind inference for
+                            // typed numeric/bool string methods).
                             lo.probe_used = true;
                             let dummy = lo.alloc();
-                            lo.push_k(dummy, Kind::Str);
+                            let dk = match method.as_str() {
+                                "indexOf" | "lastIndexOf" => Kind::Num,
+                                "startsWith" | "endsWith" | "includes" => Kind::Bool,
+                                _ => Kind::Str,
+                            };
+                            lo.push_k(dummy, dk);
                             continue;
                         }
                         return Err(format!(
@@ -2967,6 +2976,76 @@ fn lower_fn_full(
                         kind.code() as u32,
                     );
                     lo.push_k(v, Kind::Num);
+                }
+                ByteInst::NumPred(pred) => {
+                    // Batch OQ: predicate decomposition (mirrors
+                    // the LIR conversion of TIR NumPred). Strict
+                    // codes 0-3 take Num/ArrIdx; coercing globals
+                    // 4/5 also accept Bool via TO_NUM_I. Str args
+                    // are an explicit Err (documented divergence).
+                    let (v, k) = lo.pop_k()?;
+                    let coerce = *pred >= 4;
+                    let x = match k {
+                        Kind::Num => v,
+                        Kind::ArrIdx => lo.materialize_arridx(v, &f.name)?,
+                        Kind::Bool if coerce => lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0),
+                        // Strict predicates on non-numbers are
+                        // false in JS (no coercion) — no Err.
+                        // (Coercing globals on Str stay an Err
+                        // until parse support lands.)
+                        Kind::Bool => {
+                            let z = lo.const_f(0.0);
+                            lo.push_k(z, Kind::Bool);
+                            continue;
+                        }
+                        Kind::Str | Kind::IdxStr if !coerce => {
+                            let z = lo.const_f(0.0);
+                            lo.push_k(z, Kind::Bool);
+                            continue;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: numeric predicate arg kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    };
+                    // Coercing globals 4/5 map to strict 0/1
+                    // (arg already coerced above when Bool).
+                    let r = match match *pred {
+                        4 => 0,
+                        5 => 1,
+                        p => p,
+                    } {
+                        0 => lo.fresh(op::CMP_F, LTy::I64, x, x, 0, 0, 1),
+                        1 => {
+                            let mx = lo.const_f(f64::MAX);
+                            let le = lo.fresh(op::CMP_F, LTy::I64, x, mx, 0, 0, 3);
+                            let nmx = lo.const_f(-f64::MAX);
+                            let ge = lo.fresh(op::CMP_F, LTy::I64, x, nmx, 0, 0, 5);
+                            lo.fresh(op::AND_I, LTy::I64, le, ge, 0, 0, 0)
+                        }
+                        2 => {
+                            let t = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
+                            let fv = lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0);
+                            lo.fresh(op::CMP_F, LTy::I64, fv, x, 0, 0, 0)
+                        }
+                        _ => {
+                            let t = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
+                            let fv = lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0);
+                            let ii = lo.fresh(op::CMP_F, LTy::I64, fv, x, 0, 0, 0);
+                            let mx = lo.const_f(9_007_199_254_740_991.0);
+                            let le = lo.fresh(op::CMP_F, LTy::I64, x, mx, 0, 0, 3);
+                            let nmx = lo.const_f(-9_007_199_254_740_991.0);
+                            let ge = lo.fresh(op::CMP_F, LTy::I64, x, nmx, 0, 0, 5);
+                            let bnd = lo.fresh(op::AND_I, LTy::I64, le, ge, 0, 0, 0);
+                            lo.fresh(op::AND_I, LTy::I64, ii, bnd, 0, 0, 0)
+                        }
+                    };
+                    // Bool slots are F64 0.0/1.0 (includes arm
+                    // convention): convert the i64 compare result.
+                    let bf = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
+                    lo.push_k(bf, Kind::Bool);
                 }
                 ByteInst::HostIo(kind) => match *kind {
                     anagama_host::HOST_NOW_MS | anagama_host::HOST_RANDOM => {
@@ -4027,35 +4106,44 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (recv, rkind) = lo.pop_k()?;
-                    if method != "indexOf" || !matches!(rkind, Kind::Str | Kind::IdxStr) {
+                    // Batch OQ: probe-pass dummy for a Str param
+                    // (looks Num until call sites are collected).
+                    let probe_dummy = method == "indexOf" && rkind == Kind::Num && lo.probe_obj;
+                    if probe_dummy {
+                        lo.probe_used = true;
+                        let dummy = lo.alloc();
+                        lo.push_k(dummy, Kind::Num);
+                    } else if method != "indexOf" || !matches!(rkind, Kind::Str | Kind::IdxStr) {
                         return Err(format!(
                             "D1 v0 unsupported bytecode in {}: ArrCall {method} on {rkind:?}",
                             f.name
                         ));
                     }
-                    if !(1..=2).contains(argc) {
+                    if !probe_dummy && !(1..=2).contains(argc) {
                         return Err(format!(
                             "D1 v0: indexOf arity {argc} unsupported in {}",
                             f.name
                         ));
                     }
-                    let (sarg, sk) = argvk[0];
-                    if !matches!(sk, Kind::Str | Kind::IdxStr) {
-                        return Err(format!(
-                            "D1 v0: indexOf arg kind {sk:?} unsupported in {}",
-                            f.name
-                        ));
+                    if !probe_dummy {
+                        let (sarg, sk) = argvk[0];
+                        if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                            return Err(format!(
+                                "D1 v0: indexOf arg kind {sk:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let pos = if *argc == 2 {
+                            let (parg, pk) = argvk[1];
+                            lo.no_str("indexOf position", pk)?;
+                            lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0)
+                        } else {
+                            lo.const_i(0)
+                        };
+                        let e = lo.fresh(op::STR_INDEX_OF, LTy::I64, recv, sarg, pos, 0, 0);
+                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
+                        lo.push_k(v, Kind::Num);
                     }
-                    let pos = if *argc == 2 {
-                        let (parg, pk) = argvk[1];
-                        lo.no_str("indexOf position", pk)?;
-                        lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0)
-                    } else {
-                        lo.const_i(0)
-                    };
-                    let e = lo.fresh(op::STR_INDEX_OF, LTy::I64, recv, sarg, pos, 0, 0);
-                    let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
-                    lo.push_k(v, Kind::Num);
                 }
                 other => {
                     return Err(format!(

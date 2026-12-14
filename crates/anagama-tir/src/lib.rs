@@ -115,6 +115,9 @@ pub enum Op {
     StrEq(u32, u32),
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
+    /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
+    /// Decomposed to CMP_F/TO_INT_F at LIR conversion + in D1.
+    NumPred(u32, u8),
     /// Reference identity for objects (Obj === Obj).
     PtrEq(u32, u32),
     /// Runtime guard at a trust boundary (ADR-49): kind = expected type name.
@@ -353,6 +356,24 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
+/// Batch OQ: numeric-predicate codes (strict Number.* forms).
+/// Codes 4/5 (coercing global isNaN/isFinite) exist only in the
+/// dyn ByteInst encoding (anagama-lower-dyn), never in TIR.
+pub const NUMPRED_IS_NAN: u8 = 0;
+pub const NUMPRED_IS_FINITE: u8 = 1;
+pub const NUMPRED_IS_INTEGER: u8 = 2;
+pub const NUMPRED_IS_SAFE_INTEGER: u8 = 3;
+
+pub fn num_pred_code(name: &str) -> Option<u8> {
+    match name {
+        "isNaN" => Some(NUMPRED_IS_NAN),
+        "isFinite" => Some(NUMPRED_IS_FINITE),
+        "isInteger" => Some(NUMPRED_IS_INTEGER),
+        "isSafeInteger" => Some(NUMPRED_IS_SAFE_INTEGER),
+        _ => None,
+    }
+}
+
 fn collect_used(op: &Op, out: &mut Vec<u32>) {
     match op {
         Op::ConstNull | Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
@@ -365,9 +386,12 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*a);
             out.push(*b);
         }
-        Op::Neg(a) | Op::Not(a) | Op::ToInt(a) | Op::ArrayLen(a) | Op::Print { value: a, .. } => {
-            out.push(*a)
-        }
+        Op::Neg(a)
+        | Op::Not(a)
+        | Op::ToInt(a)
+        | Op::ArrayLen(a)
+        | Op::NumPred(a, _)
+        | Op::Print { value: a, .. } => out.push(*a),
         Op::Call { args, .. } => out.extend(args.iter().copied()),
         Op::FieldGet { obj, .. } => out.push(*obj),
         Op::FieldSet { obj, val, .. } => out.extend([*obj, *val]),

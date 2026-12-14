@@ -974,6 +974,48 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             em.emit(Inst::new(op::STR_EQ, LTy::I64, d, lx, ly, 0, 0, 0));
         }
+        T::NumPred(x, pred) => {
+            // Batch OQ: decomposition mirroring the ObjectIsNum
+            // arm below (CMP_F aux: 0 Eq, 1 Ne, 3 Le, 5 Ge).
+            // isInteger via saturating TO_INT_F: NaN->0, ±Inf and
+            // overflow saturate — all compare unequal, correctly.
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            let mk = |em: &mut LirEmitter, ty: LTy, opcode: u8, a0: u32, b0: u32, aux: u32| {
+                let dst = em.alloc_id();
+                em.emit(Inst::new(opcode, ty, dst, a0, b0, 0, 0, aux));
+                dst
+            };
+            let is_int = |em: &mut LirEmitter| {
+                let t = mk(em, LTy::I64, op::TO_INT_F, lx, 0, 0);
+                let f = mk(em, LTy::F64, op::TO_NUM_I, t, 0, 0);
+                mk(em, LTy::I64, op::CMP_F, f, lx, 0)
+            };
+            let res = match *pred {
+                anagama_tir::NUMPRED_IS_NAN => mk(em, LTy::I64, op::CMP_F, lx, lx, 1),
+                anagama_tir::NUMPRED_IS_FINITE => {
+                    let mx = em.const_num(f64::MAX).plain().0;
+                    let le = mk(em, LTy::I64, op::CMP_F, lx, mx, 3);
+                    let nmx = em.const_num(-f64::MAX).plain().0;
+                    let ge = mk(em, LTy::I64, op::CMP_F, lx, nmx, 5);
+                    mk(em, LTy::I64, op::AND_I, le, ge, 0)
+                }
+                anagama_tir::NUMPRED_IS_INTEGER => is_int(em),
+                _ => {
+                    let ii = is_int(em);
+                    let mx = em.const_num(9_007_199_254_740_991.0).plain().0;
+                    let le = mk(em, LTy::I64, op::CMP_F, lx, mx, 3);
+                    let nmx = em.const_num(-9_007_199_254_740_991.0).plain().0;
+                    let ge = mk(em, LTy::I64, op::CMP_F, lx, nmx, 5);
+                    let bnd = mk(em, LTy::I64, op::AND_I, le, ge, 0);
+                    mk(em, LTy::I64, op::AND_I, ii, bnd, 0)
+                }
+            };
+            em.emit(Inst::new(op::COPY, LTy::I64, d, res, 0, 0, 0, 0));
+            if inst.dst.is_some() {
+                tymap.insert(d, LTy::I64);
+            }
+        }
         T::ObjectIsNum(x, y) => {
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::I64);

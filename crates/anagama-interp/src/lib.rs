@@ -683,6 +683,18 @@ impl<'m> Vm<'m> {
                     || (x == y && (x != 0.0 || x.is_sign_positive() == y.is_sign_positive()));
                 set(Value::Bool(r), vals);
             }
+            // Batch OQ: numeric predicates on the f64 operand
+            // (strict forms; TIR NumPred only carries codes 0-3).
+            Op::NumPred(a, pred) => {
+                let x = vals[*a as usize].as_num()?;
+                let r = match *pred {
+                    anagama_tir::NUMPRED_IS_NAN => x.is_nan(),
+                    anagama_tir::NUMPRED_IS_FINITE => x.is_finite(),
+                    anagama_tir::NUMPRED_IS_INTEGER => x.is_finite() && x.trunc() == x,
+                    _ => x.is_finite() && x.trunc() == x && x.abs() <= 9_007_199_254_740_991.0,
+                };
+                set(Value::Bool(r), vals);
+            }
             Op::PtrEq(a, b) => {
                 let (x, y) = (&vals[*a as usize], &vals[*b as usize]);
                 let r = match (x, y) {
