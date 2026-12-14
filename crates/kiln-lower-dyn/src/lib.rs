@@ -687,6 +687,7 @@ impl Lower {
                     || n == "Promise"
                     || n == "queueMicrotask"
                     || n == "crypto"
+                    || n == "structuredClone"
                     || n == "setTimeout"
                     || n == "setImmediate"
                     || n == "clearImmediate"
@@ -746,6 +747,7 @@ impl Lower {
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "crypto" => 43,
+                            "structuredClone" => 44,
                             "setTimeout" => 36,
                             "setImmediate" => 40,
                             "clearImmediate" => 41,
@@ -1557,6 +1559,7 @@ impl Lower {
                             | "WeakSet"
                             | "queueMicrotask"
                             | "crypto"
+                            | "structuredClone"
                             | "__kiln_iter_array__"
                             | "setTimeout"
                             | "setImmediate"
@@ -2360,6 +2363,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "globalThis",
             "queueMicrotask",
             "crypto",
+            "structuredClone",
             "setTimeout",
             "setImmediate",
             "clearImmediate",
@@ -4526,6 +4530,12 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                             Some('&') => repl.push_str(&needle),
                             Some('`') => repl.push_str(prefix),
                             Some('\'') => repl.push_str(suffix),
+                            // Batch NR: $n with no capture groups
+                            // stays literal, as in JS.
+                            Some(d) if d.is_ascii_digit() => {
+                                repl.push('$');
+                                repl.push(d);
+                            }
                             _ => return Err("D0 string replace: unsupported $-pattern".into()),
                         }
                     }
@@ -4574,6 +4584,11 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                         Some('&') => out.push_str(whole),
                         Some('`') => out.push_str(prefix),
                         Some('\'') => out.push_str(suffix),
+                        // Batch NR: $n stays literal (no groups).
+                        Some(d) if d.is_ascii_digit() => {
+                            out.push('$');
+                            out.push(d);
+                        }
                         _ => return Err("D0 string replaceAll: unsupported $-pattern".into()),
                     }
                 }
@@ -5455,6 +5470,208 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// structuredClone subset (Batch NR): deep clone with
+    /// cycle/shared-reference preservation via a seen map
+    /// keyed by allocation identity. Dates, RegExps, Buffers,
+    /// Maps, Sets, and Errors rebuild through their makers;
+    /// functions and symbols are DataCloneError throws
+    /// (catchable). Prototype links are NOT copied for plain
+    /// objects (Node drops prototypes; recorded subset for
+    /// wrapper tags, which survive as plain fields).
+    fn data_clone_err(&mut self, what: &str) -> DynFlow {
+        let e = self.make_error(
+            0xFFFF_FF90,
+            &[Value::Str(format!(
+                "DataCloneError: value could not be cloned ({what})"
+            ))],
+        );
+        let _ = self.dyn_field_set(&e, "name", Value::Str("DataCloneError".to_string()));
+        DynFlow::Throw(e)
+    }
+
+    fn clone_value(
+        &mut self,
+        v: &Value,
+        seen: &mut std::collections::HashMap<usize, Value>,
+    ) -> Result<Value, DynFlow> {
+        match v {
+            Value::Num(_) | Value::Bool(_) | Value::Str(_) | Value::Null => Ok(v.clone()),
+            Value::Void | Value::Tdz => Ok(Value::Void),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                self.clone_value(&inner, seen)
+            }
+            Value::Fn(_) => Err(self.data_clone_err("function")),
+            Value::ObjRt { .. } => Err(self.data_clone_err("host object")),
+            Value::Arr(a) => {
+                let key = Self::obj_key(v).unwrap_or(0);
+                if let Some(prev) = seen.get(&key) {
+                    return Ok(prev.clone());
+                }
+                if matches!(a.borrow().prop("__kiln_symbol"), Some(Value::Bool(true))) {
+                    return Err(self.data_clone_err("symbol"));
+                }
+                if let Some(bytes) = Self::buffer_bytes(v) {
+                    let cloned = self.make_buffer(&bytes);
+                    seen.insert(key, cloned.clone());
+                    return Ok(cloned);
+                }
+                if let Some((pat, flags)) = Self::regex_of(v) {
+                    let cloned = self.make_regex_value(&pat, &flags);
+                    seen.insert(key, cloned.clone());
+                    return Ok(cloned);
+                }
+                let elems: Vec<Value> = a.borrow().elems.clone();
+                let props: Vec<(String, Value)> = a.borrow().props.clone();
+                let holder = Rc::new(RefCell::new(kiln_interp::ArrVal::new(Vec::new())));
+                let out = Value::Arr(holder.clone());
+                seen.insert(key, out.clone());
+                let mut new_elems = Vec::with_capacity(elems.len());
+                for e in &elems {
+                    new_elems.push(self.clone_value(e, seen)?);
+                }
+                holder.borrow_mut().elems = new_elems;
+                for (n, pv) in &props {
+                    // Batch NR (design G3): symbol-keyed props drop.
+                    if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    // Batch NR (design G1): getters invoke once,
+                    // result clones as plain data.
+                    let cp = match accessor_parts(pv) {
+                        Some((g, _)) if matches!(g, Value::Fn(_)) => {
+                            let got = self.call_accessor(&g, v, &[])?;
+                            self.clone_value(&got, seen)?
+                        }
+                        _ => self.clone_value(pv, seen)?,
+                    };
+                    holder.borrow_mut().set_prop(n, cp);
+                }
+                Ok(out)
+            }
+            Value::Obj { shape, fields } => {
+                let key = Self::obj_key(v).unwrap_or(0);
+                if let Some(prev) = seen.get(&key) {
+                    return Ok(prev.clone());
+                }
+                // Batch NR (design G2): Promises and weak
+                // collections are not cloneable.
+                if self.promise_key(v).is_some() {
+                    return Err(self.data_clone_err("promise"));
+                }
+                if self.coll_key(v, "__kiln_weakmap_id").is_some()
+                    || self.coll_key(v, "__kiln_weakset_id").is_some()
+                {
+                    return Err(self.data_clone_err("weak collection"));
+                }
+                if let Some(ms) = self.date_time_of(v) {
+                    let cloned = self.make_date(ms);
+                    seen.insert(key, cloned.clone());
+                    return Ok(cloned);
+                }
+                if let Some(id) = self.coll_key(v, "__kiln_map_id") {
+                    let cloned = self.new_map(None)?;
+                    seen.insert(key, cloned.clone());
+                    let entries = self.map_states.get(&id).cloned().unwrap_or_default();
+                    let new_id = self.coll_key(&cloned, "__kiln_map_id").unwrap_or(0);
+                    let mut new_entries = Vec::with_capacity(entries.len());
+                    for (k, val) in &entries {
+                        new_entries
+                            .push((self.clone_value(k, seen)?, self.clone_value(val, seen)?));
+                    }
+                    self.map_states.insert(new_id, new_entries);
+                    return Ok(cloned);
+                }
+                if let Some(id) = self.coll_key(v, "__kiln_set_id") {
+                    let cloned = self.new_set(None)?;
+                    seen.insert(key, cloned.clone());
+                    let vals = self.set_states.get(&id).cloned().unwrap_or_default();
+                    let mut new_vals = Vec::with_capacity(vals.len());
+                    for val in &vals {
+                        new_vals.push(self.clone_value(val, seen)?);
+                    }
+                    let new_id = self.coll_key(&cloned, "__kiln_set_id").unwrap_or(0);
+                    self.set_states.insert(new_id, new_vals);
+                    return Ok(cloned);
+                }
+                // Error holders: proto link to an Error ctor
+                // prototype + message/name fields.
+                let names = self.shape_names(shape.get());
+                let proto_v = self.proto_links.get(&key).cloned();
+                let is_error = names.iter().any(|n| n == "message")
+                    && names.iter().any(|n| n == "name")
+                    && proto_v
+                        .as_ref()
+                        .map(|p| {
+                            (0xFFFF_FF90u32..=0xFFFF_FF95u32).any(|code| {
+                                let ctor = self.error_ctor((code - 0xFFFF_FF90u32) as u8);
+                                match &ctor {
+                                    Value::Fn(cl) => {
+                                        let ep = self.ensure_proto(cl);
+                                        dyn_eq(p, &ep)
+                                    }
+                                    _ => false,
+                                }
+                            })
+                        })
+                        .unwrap_or(false);
+                if is_error {
+                    let get = |n: &str| {
+                        names
+                            .iter()
+                            .position(|x| x == n)
+                            .and_then(|i| fields.borrow().get(i).cloned())
+                            .unwrap_or(Value::Void)
+                    };
+                    let ename = get("name").to_display();
+                    let code = match ename.as_str() {
+                        "TypeError" => 0xFFFF_FF91,
+                        "RangeError" => 0xFFFF_FF92,
+                        "SyntaxError" => 0xFFFF_FF93,
+                        "ReferenceError" => 0xFFFF_FF94,
+                        "URIError" => 0xFFFF_FF95,
+                        _ => 0xFFFF_FF90,
+                    };
+                    let cloned = self.make_error(code, &[get("message")]);
+                    seen.insert(key, cloned.clone());
+                    let has_cause = names.iter().any(|n| n == "cause");
+                    if has_cause {
+                        let cause = get("cause");
+                        let cc = self.clone_value(&cause, seen)?;
+                        let _ = self.dyn_field_set(&cloned, "cause", cc);
+                    }
+                    return Ok(cloned);
+                }
+                let n = fields.borrow().len();
+                let out = Value::Obj {
+                    shape: shape.clone(),
+                    fields: Rc::new(RefCell::new(vec![Value::Void; n])),
+                };
+                seen.insert(key, out.clone());
+                let snapshot: Vec<Value> = fields.borrow().clone();
+                for (i, fv) in snapshot.iter().enumerate() {
+                    // Batch NR (design G3): symbol-keyed fields
+                    // drop (placeholder Void stays).
+                    if names[i].starts_with("__sym_") {
+                        continue;
+                    }
+                    // Batch NR (design G1): getters invoke once.
+                    let cv = match accessor_parts(fv) {
+                        Some((g, _)) if matches!(g, Value::Fn(_)) => {
+                            let got = self.call_accessor(&g, v, &[])?;
+                            self.clone_value(&got, seen)?
+                        }
+                        _ => self.clone_value(fv, seen)?,
+                    };
+                    if let Value::Obj { fields: nf, .. } = &out {
+                        nf.borrow_mut()[i] = cv;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
         // Batch LB: computed symbol keys use synthesized names.
         if let Some(k) = symbol_key(idx) {
@@ -5826,14 +6043,57 @@ impl<'m> DynVm<'m> {
     }
 
     /// Box a regex as an Arr tagged __kiln_regex (Batch FT).
-    fn make_regex_value(pattern: &str, flags: &str) -> Value {
+    /// Memoized RegExp ctor sentinel (Batch NR): LoadBuiltin
+    /// must return the same Rc so ensure_proto identity (and
+    /// instanceof) is stable across loads.
+    fn regexp_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF87) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF87);
+        self.closure_cache0.insert(0xFFFF_FF87, v.clone());
+        v
+    }
+
+    fn regexp_proto(&mut self) -> Value {
+        // Batch NR: cached RegExp.prototype (instanceof anchor),
+        // mirroring map_proto.
+        if let Some(v) = self.closure_cache0.get(&(0xFFFF_FF87 ^ 0x1111_1111)) {
+            return v.clone();
+        }
+        let ctor = match self.closure_cache0.get(&0xFFFF_FF87) {
+            Some(v) => v.clone(),
+            None => {
+                let v = Self::sentinel_fn(0xFFFF_FF87);
+                self.closure_cache0.insert(0xFFFF_FF87, v.clone());
+                v
+            }
+        };
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        self.closure_cache0
+            .insert(0xFFFF_FF87 ^ 0x1111_1111, m.clone());
+        m
+    }
+
+    fn make_regex_value(&mut self, pattern: &str, flags: &str) -> Value {
         let mut av = kiln_interp::ArrVal::new(vec![
             Value::Str(pattern.to_string()),
             Value::Str(flags.to_string()),
         ]);
         av.set_prop("__kiln_regex", Value::Bool(true));
         av.set_prop("lastIndex", Value::Num(0.0));
-        Value::Arr(Rc::new(RefCell::new(av)))
+        let v = Value::Arr(Rc::new(RefCell::new(av)));
+        // Batch NR: link RegExp.prototype so instanceof works
+        // for literals, ctor results, and clones alike.
+        let proto = self.regexp_proto();
+        if let Some(k) = Self::obj_key(&v) {
+            self.proto_links.insert(k, proto);
+        }
+        v
     }
 
     /// Extract (pattern, flags) if `v` is a boxed regex.
@@ -7582,7 +7842,7 @@ impl<'m> DynVm<'m> {
                 // RegExp(pattern[, flags]) callable form.
                 let (pattern, flags) = Self::regexp_ctor_parts(argv);
                 Self::compile_js_regex(&pattern, &flags)?;
-                return Ok(Self::make_regex_value(&pattern, &flags));
+                return Ok(self.make_regex_value(&pattern, &flags));
             }
             0xFFFF_FF88 => {
                 // Object.getOwnPropertyNames subset.
@@ -7756,6 +8016,13 @@ impl<'m> DynVm<'m> {
                 // __kiln_iter_array__ spread conversion (Batch NK).
                 let elems = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
                 return Ok(Self::arr_value(elems));
+            }
+            0xFFFF_FFA8 => {
+                // structuredClone subset (Batch NR).
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let mut seen: std::collections::HashMap<usize, Value> =
+                    std::collections::HashMap::new();
+                return self.clone_value(&v, &mut seen);
             }
             0xFFFF_FFA7 => {
                 // Map.groupBy(items, cb) subset (Batch NP):
@@ -10274,6 +10541,7 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "queueMicrotask", Self::sentinel_fn(0xFFFF_FFD0));
         let crypto_v = self.builtin_crypto();
         let _ = self.dyn_field_set(&o, "crypto", crypto_v);
+        let _ = self.dyn_field_set(&o, "structuredClone", Self::sentinel_fn(0xFFFF_FFA8));
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
@@ -12046,8 +12314,15 @@ impl<'m> DynVm<'m> {
                     return Err("D0 method field is not a function".into());
                 };
                 if cl.func >= 0xFFFF_FF00 {
-                    let r = $slf.dispatch_sentinel(cl, &$argv)?;
-                    $stack.push(r);
+                    // Batch NR: sentinel JS-throws unwind to
+                    // handlers like user-function throws.
+                    match $slf.dispatch_sentinel(cl, &$argv) {
+                        Ok(r) => $stack.push(r),
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut $handlers, &mut $stack, &mut $pc, tv)?
+                        }
+                        Err(e) => return Err(e),
+                    }
                     continue;
                 }
                 let tmpl = $slf
@@ -12485,7 +12760,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::MakeRegExp { pattern, flags } => {
                     // Validate now (JS SyntaxError at literal eval).
                     Self::compile_js_regex(&pattern, &flags)?;
-                    stack.push(Self::make_regex_value(&pattern, &flags));
+                    stack.push(self.make_regex_value(&pattern, &flags));
                 }
                 ByteInst::BuiltinMethod { method, argc } => {
                     let mut argv = Vec::new();
@@ -12559,11 +12834,12 @@ impl<'m> DynVm<'m> {
                         41 => Self::sentinel_fn(0xFFFF_FFB9),
                         42 => Self::sentinel_fn(0xFFFF_FFBF),
                         43 => self.builtin_crypto(),
+                        44 => Self::sentinel_fn(0xFFFF_FFA8),
                         37 => Self::sentinel_fn(0xFFFF_FFB5),
                         38 => Self::sentinel_fn(0xFFFF_FFB6),
                         39 => Self::sentinel_fn(0xFFFF_FFB7),
                         20 => self.buffer_ctor(),
-                        24 => Self::sentinel_fn(0xFFFF_FF87),
+                        24 => self.regexp_ctor(),
                         25 => self.map_ctor(),
                         26 => self.set_ctor(),
                         27 => self.weakmap_ctor(),
@@ -12875,7 +13151,7 @@ impl<'m> DynVm<'m> {
                     if cl.func == 0xFFFF_FF87 {
                         let (pattern, flags) = Self::regexp_ctor_parts(&argv);
                         Self::compile_js_regex(&pattern, &flags)?;
-                        stack.push(Self::make_regex_value(&pattern, &flags));
+                        stack.push(self.make_regex_value(&pattern, &flags));
                         continue;
                     }
                     if cl.func == u32::MAX {
@@ -13071,11 +13347,18 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            self.builtin_dispatch(cl.func, &a2)?
+                            self.builtin_dispatch(cl.func, &a2)
                         } else {
-                            self.dispatch_sentinel(cl, &argv)?
+                            self.dispatch_sentinel(cl, &argv)
                         };
-                        stack.push(r);
+                        // Batch NR: sentinel JS-throws unwind.
+                        match r {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
                         continue;
                     }
                     let tmpl = self
@@ -13163,11 +13446,18 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            self.builtin_dispatch(cl.func, &a2)?
+                            self.builtin_dispatch(cl.func, &a2)
                         } else {
-                            self.dispatch_sentinel(cl, &argv)?
+                            self.dispatch_sentinel(cl, &argv)
                         };
-                        stack.push(r);
+                        // Batch NR: sentinel JS-throws unwind.
+                        match r {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
                         continue;
                     }
                     let tmpl = self
@@ -13208,8 +13498,14 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = self.dispatch_sentinel(cl, &argv)?;
-                        stack.push(r);
+                        // Batch NR: sentinel JS-throws unwind.
+                        match self.dispatch_sentinel(cl, &argv) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
                         continue;
                     }
                     let tmpl = self
@@ -13252,8 +13548,14 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
-                        let r = self.dispatch_sentinel(cl, &argv)?;
-                        stack.push(r);
+                        // Batch NR: sentinel JS-throws unwind.
+                        match self.dispatch_sentinel(cl, &argv) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
                         continue;
                     }
                     let tmpl = self

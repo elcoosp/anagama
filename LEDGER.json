@@ -4605,6 +4605,12 @@
       "value": "Close-out at Batch NQ: 761 claims (0 dupes), 25 crates kiln-*, 141 D0 + 47 typed skeleton cases vs Node, 195 pristine corpus libs (135 pinned-run, 60 pinned Errs), cold-target check green (fresh dev check). Swarm round 3: corpus scout (NN), seg0 design study + trampoline (NO), surface round 2 + residuals (NM/NP).",
       "unit": "bool",
       "source": "STATUS.md Batch NQ row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "structuredclone_subset",
+      "value": "structuredClone global (Batch NR, agent4 design study): deep clone with cycle/diamond preservation via seen-map; Dates/RegExps/Buffers/Maps/Sets/Errors rebuild through their makers (Map keys+values cloned, Error cause cloned, lastIndex reset); getters invoked once and stored as data; symbol-keyed props dropped; functions/symbols/Promises/WeakMap/WeakSet throw catchable DataCloneError (name overridden on the Error object); sentinel JS-throws now unwind at all generic/method call sites (macro + CallValue + CallValueSpread + method-call sites get unwind-on-Throw). Also: RegExp ctor memoized (LoadBuiltin 24) and regex values proto-linked, fixing instanceof RegExp for literals/ctor/clones; String.replace/replaceAll string forms leave $n literal when no capture groups exist. Recorded subsets: Buffer clones stay Buffers (Node: Uint8Array), subclass Error/custom fields, stack, transfer option, array holes, wrappers dropped to plain fields for String wrappers.",
+      "unit": "bool",
+      "source": "CLI nr1/nrdbg5/reinst probes byte-identical to Node; kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {
