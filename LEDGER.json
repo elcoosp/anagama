@@ -3867,6 +3867,12 @@
       "value": "Close-out at Batch IP: 638 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 69 pristine corpus libs (63 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isdate pinned Errs), cold-target check green (3.3s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch IP row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_array_some_every",
+      "value": "Array.prototype.some/every in D0 via ArrCall branches (short-circuit callback search; empty-array identities false/true; thisArg ignored recorded)",
+      "unit": "bool",
+      "source": "CLI se1 probe vs Node byte-identical incl. short-circuit counts"
     }
   ],
   "perf": {

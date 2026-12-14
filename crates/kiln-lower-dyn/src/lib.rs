@@ -1160,6 +1160,8 @@ impl Lower {
                             | "concat"
                             | "flat"
                             | "flatMap"
+                            | "some"
+                            | "every"
                             | "find"
                             | "findIndex"
                             | "findLast"
@@ -10861,6 +10863,34 @@ impl<'m> DynVm<'m> {
                         stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
                             out,
                         )))));
+                        continue;
+                    }
+                    // Batch IQ: Array.some/every (short-circuit).
+                    if method == "some" || method == "every" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err(format!("D0 {method} on non-array").into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        let is_some = method == "some";
+                        let mut result = !is_some;
+                        for (i, el) in elems.iter().enumerate() {
+                            let r = self.call_fn_value(
+                                &cb,
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                            if truthy(&r) == is_some {
+                                result = truthy(&r);
+                                break;
+                            }
+                        }
+                        stack.push(Value::Bool(result));
                         continue;
                     }
                     // Batch IK/IN: Array.find/findIndex and
