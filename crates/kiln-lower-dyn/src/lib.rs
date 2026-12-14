@@ -5217,6 +5217,25 @@ impl<'m> DynVm<'m> {
     }
 
     /// Extract (pattern, flags) if `v` is a boxed regex.
+    /// RegExp constructor (pattern, flags) resolution (Batch KQ):
+    /// a RegExp source copies its pattern (and flags unless
+    /// overridden) instead of display-coercing the tagged Arr.
+    fn regexp_ctor_parts(argv: &[Value]) -> (String, String) {
+        if let Some(first) = argv.first()
+            && let Some((pat, src_flags)) = Self::regex_of(first)
+        {
+            let flags = argv.get(1).map(|v| v.to_display()).unwrap_or(src_flags);
+            return (pat, flags);
+        }
+        let pattern = match argv.first() {
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => other.to_display(),
+            None => String::new(),
+        };
+        let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
+        (pattern, flags)
+    }
+
     fn regex_of(v: &Value) -> Option<(String, String)> {
         let Value::Arr(a) = v else { return None };
         let b = a.borrow();
@@ -6472,12 +6491,7 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF87 => {
                 // RegExp(pattern[, flags]) callable form.
-                let pattern = match argv.first() {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(other) => other.to_display(),
-                    None => String::new(),
-                };
-                let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
+                let (pattern, flags) = Self::regexp_ctor_parts(argv);
                 Self::compile_js_regex(&pattern, &flags)?;
                 return Ok(Self::make_regex_value(&pattern, &flags));
             }
@@ -10786,12 +10800,7 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FF87 {
-                        let pattern = match argv.first() {
-                            Some(Value::Str(s)) => s.clone(),
-                            Some(other) => other.to_display(),
-                            None => String::new(),
-                        };
-                        let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
+                        let (pattern, flags) = Self::regexp_ctor_parts(&argv);
                         Self::compile_js_regex(&pattern, &flags)?;
                         stack.push(Self::make_regex_value(&pattern, &flags));
                         continue;
@@ -12151,6 +12160,23 @@ impl<'m> DynVm<'m> {
                                 Value::Arr(_) => self.builtin_array(),
                                 Value::Str(_) => self.string_ctor(),
                                 _ => v,
+                            }
+                        } else if matches!(v, Value::Void) {
+                            // Batch KQ: RegExp source/flags accessors
+                            // on tagged regex values.
+                            match Self::regex_of(&obj) {
+                                Some((pat, flags)) => match name.as_str() {
+                                    "source" => Value::Str(pat),
+                                    "flags" => Value::Str(flags),
+                                    "global" => Value::Bool(flags.contains('g')),
+                                    "ignoreCase" => Value::Bool(flags.contains('i')),
+                                    "multiline" => Value::Bool(flags.contains('m')),
+                                    "sticky" => Value::Bool(flags.contains('y')),
+                                    "unicode" => Value::Bool(flags.contains('u')),
+                                    "dotAll" => Value::Bool(flags.contains('s')),
+                                    _ => v,
+                                },
+                                None => v,
                             }
                         } else {
                             v

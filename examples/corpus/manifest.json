@@ -1477,6 +1477,40 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative."
+    },
+    {
+      "name": "lodash.escaperegexp",
+      "version": "4.1.2",
+      "integrity_sha512": "sha512-TM9YBvyC84ZxE3rgfefxUWiQKLilstD6k7PTGt6wfbtXF8ixIJLOL3VYyV/z+ZiPLsVxAsKAFVwWlWeb2Y8Yyw==",
+      "entry": "vendor/lodash.escaperegexp/index.js",
+      "entry_bytes": 4398,
+      "entry_sha256": "584de6ec78e35344eaef8291338a671f223ec225c4df4220b6f91d8f0c004d8d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"a.b*c\"));\nconsole.log(module.exports(\"hello\"));\n",
+      "expected_node_output": [
+        "a\\.b\\*c",
+        "hello"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs RegExp source copying + source/flags accessors (Batch KQ)."
+    },
+    {
+      "name": "lodash.escape",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-nXEOnb/jK9g0DYMr1/Xvq6l5xMD7GDG55+GSYIYmS0G4tBk/hURD4JR9WCavs04t33WmJx9kCyp9vJ+mr4BOUw==",
+      "entry": "vendor/lodash.escape/index.js",
+      "entry_bytes": 5999,
+      "entry_sha256": "043f1b711c9390d3ceefcda758765d5679bcba12f482dc77106e584d14894a8d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"<a> & 'x'\"));\nconsole.log(module.exports(\"plain\"));\n",
+      "expected_node_output": [
+        "&lt;a&gt; &amp; &#39;x&#39;",
+        "plain"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs RegExp source copying (Batch KQ)."
     }
   ]
 }
