@@ -4209,6 +4209,18 @@
       "value": "Close-out at Batch LM: 695 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 98 pristine corpus libs (82 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart pinned Errs), cold-target check green (7.8s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LM row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xli",
+      "value": "Corpus expanded to 100 pristine libs; lodash.max/lodash.sum run in kiln D0 with Node-identical probe output (84/100 pinned-run; pinned Errs: lodash.pickby, lodash.uniq, lodash.isarray, lodash.isequal, lodash.camelcase, lodash.isnative, lodash.isempty, lodash.memoize, lodash.ismap, lodash.isset, lodash.ismatch, lodash.isweakmap, lodash.capitalize, lodash.upperfirst, lodash.trim, lodash.trimstart)",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_var_hoisted_undefined_init",
+      "value": "var-declared locals initialize to undefined at function entry (before param defaults) in dyn lowering: reads before the declaration statement yield undefined instead of TDZ, per StmtKind::VarDecl.is_var semantics; let/const TDZ behavior unchanged",
+      "unit": "bool",
+      "source": "CLI z43/z44 probes vs Node byte-identical; z45 let-TDZ still Errs; kiln-lower-dyn lib tests green"
     }
   ],
   "perf": {

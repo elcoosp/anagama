@@ -1771,6 +1771,40 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file. Needs WeakSet holders + tags (Batches LK/LC)."
+    },
+    {
+      "name": "lodash.max",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-iykTDTb7PK33HSQmKy34zv+hh4WEu7WonJPXQcgODzUbbtradtNs8RsD/GI7XV++60KaKR1xhW56N4ISqHesfQ==",
+      "entry": "vendor/lodash.max/index.js",
+      "entry_bytes": 3821,
+      "entry_sha256": "dba2e5f2ec8d2f0222fc1e3d86b1a2f9e387a95337420cb65aac0451edb91a80",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 5, 3]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "5",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Needs var-hoisted reads (Batch LN)."
+    },
+    {
+      "name": "lodash.sum",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-dDF+OTteggNC416B2s3v+DxfSzKpCOux/jHlLxYJArbboFj2R5HgL0GpOzZDTLrHJC47Q7faY+4amQyneElCdQ==",
+      "entry": "vendor/lodash.sum/index.js",
+      "entry_bytes": 1653,
+      "entry_sha256": "1e414cbc5f6b4b8ba1d168ad3ee28ee1a44f465983291c93561521c90e5400de",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "6",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
     }
   ]
 }

@@ -348,6 +348,61 @@ impl Lower {
         self.locals.push(name.to_string());
         (self.locals.len() - 1) as u32
     }
+    /// Collect `var`-declared names in a function body (Batch LM):
+    /// descended statement lists only (nested fns excluded).
+    fn collect_var_names(stmts: &[Stmt], out: &mut Vec<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl {
+                    name, is_var: true, ..
+                } => {
+                    if !out.contains(name) {
+                        out.push(name.clone());
+                    }
+                }
+                StmtKind::If { then, els, .. } => {
+                    Self::collect_var_names(then, out);
+                    Self::collect_var_names(els, out);
+                }
+                StmtKind::While { body, .. } => Self::collect_var_names(body, out),
+                StmtKind::For {
+                    init, update, body, ..
+                } => {
+                    Self::collect_var_names(std::slice::from_ref(init.as_ref()), out);
+                    Self::collect_var_names(std::slice::from_ref(update.as_ref()), out);
+                    Self::collect_var_names(body, out);
+                }
+                StmtKind::ForIn { body, .. } => Self::collect_var_names(body, out),
+                StmtKind::Block(inner) => Self::collect_var_names(inner, out),
+                StmtKind::TryCatch {
+                    body, catch_body, ..
+                } => {
+                    Self::collect_var_names(body, out);
+                    Self::collect_var_names(catch_body, out);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    Self::collect_var_names(std::slice::from_ref(body.as_ref()), out)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Emit `var` undefined-inits at fn entry (Batch LM),
+    /// skipping params/captures/globals already handled.
+    fn emit_var_inits(&mut self, body: &[Stmt], skip: &[String]) {
+        let mut names: Vec<String> = Vec::new();
+        Self::collect_var_names(body, &mut names);
+        for name in names {
+            if skip.contains(&name) || self.global_slot(&name).is_some() {
+                continue;
+            }
+            let i = self.local(&name);
+            self.emit(ByteInst::ConstVoid);
+            self.emit(ByteInst::StoreLocalDecl(i));
+        }
+    }
+
     fn collect_locals(stmts: &[Stmt], locals: &mut Vec<String>) {
         for s in stmts {
             match &s.kind {
@@ -494,6 +549,11 @@ impl Lower {
             errors: Vec::new(),
             try_depth: 0,
         };
+        // Batch LM: var inits before defaults (hoisted reads
+        // yield undefined); params/captures excluded.
+        let mut skip: Vec<String> = tmpl_params.clone();
+        skip.extend(captures.iter().cloned());
+        sub.emit_var_inits(body, &skip);
         sub.emit_defaults(defaults, params, this_offset);
         sub.stmts(body);
         sub.emit(ByteInst::ConstVoid);
@@ -2385,6 +2445,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             errors: Vec::new(),
             try_depth: 0,
         };
+        // Batch LM: var inits before defaults.
+        lo.emit_var_inits(body, &tmpl_params);
         lo.emit_defaults(&defaults, &params, this_offset);
         lo.stmts(body);
         all_shapes = lo.shapes.clone();
