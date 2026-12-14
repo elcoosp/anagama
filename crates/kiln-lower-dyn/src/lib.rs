@@ -1160,6 +1160,8 @@ impl Lower {
                             | "concat"
                             | "flat"
                             | "flatMap"
+                            | "findLast"
+                            | "findLastIndex"
                             | "map"
                             | "sort"
                             | "forEach"
@@ -1203,6 +1205,7 @@ impl Lower {
                             | "substr"
                             | "repeat"
                             | "codePointAt"
+                            | "at"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -3635,6 +3638,21 @@ fn arr_method_value(
                 None => -1.0,
             }))
         }
+        "at" => {
+            // Batch IK: Array.prototype.at (negative from end).
+            if args.len() > 1 {
+                return Err("D0 array at bad arity".into());
+            }
+            let b = a.borrow();
+            let len = b.elems.len() as i64;
+            let raw = args.first().map(to_number_js).unwrap_or(0.0);
+            let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+            let i = if idx < 0 { len + idx } else { idx };
+            if i < 0 || i >= len {
+                return Ok(Value::Void);
+            }
+            Ok(b.elems[i as usize].clone())
+        }
         "includes" => {
             // Batch IH: optional fromIndex (negative counts back).
             if args.len() > 2 {
@@ -3902,6 +3920,23 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 return Err("RangeError: Invalid count value".into());
             }
             Value::Str(s.repeat(count as usize))
+        }
+        "at" => {
+            // Batch IK: String.prototype.at (char-indexed subset).
+            arity(1..=1)?;
+            let raw = arg_num(0)?;
+            let len = s.chars().count() as i64;
+            let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+            let i = if idx < 0 { len + idx } else { idx };
+            if i < 0 || i >= len {
+                return Ok(Value::Void);
+            }
+            let ch = s
+                .chars()
+                .nth(i as usize)
+                .map(|c| Value::Str(c.to_string()))
+                .unwrap_or(Value::Void);
+            return Ok(ch);
         }
         "charAt" => {
             arity(1..=1)?;
@@ -10536,7 +10571,10 @@ impl<'m> DynVm<'m> {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
                         Value::Arr(a)
-                            if method == "includes" || method == "indexOf" || method == "slice" =>
+                            if method == "includes"
+                                || method == "indexOf"
+                                || method == "slice"
+                                || method == "at" =>
                         {
                             stack.push(arr_method_value(a, &method, &argv)?);
                         }
@@ -10652,7 +10690,10 @@ impl<'m> DynVm<'m> {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
                         Value::Arr(a)
-                            if method == "includes" || method == "indexOf" || method == "slice" =>
+                            if method == "includes"
+                                || method == "indexOf"
+                                || method == "slice"
+                                || method == "at" =>
                         {
                             stack.push(arr_method_value(a, &method, &argv)?);
                         }
@@ -10805,6 +10846,39 @@ impl<'m> DynVm<'m> {
                         stack.push(Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(
                             out,
                         )))));
+                        continue;
+                    }
+                    // Batch IK: Array.findLast/findLastIndex.
+                    if method == "findLast" || method == "findLastIndex" {
+                        let mut argv0 = Vec::new();
+                        for _ in 0..argc {
+                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv0.reverse();
+                        let recv = stack.pop().ok_or("D0 stack underflow")?;
+                        let Value::Arr(a) = &recv else {
+                            return Err(format!("D0 {method} on non-array").into());
+                        };
+                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        let elems = a.borrow().elems.clone();
+                        let mut found: Option<(usize, Value)> = None;
+                        for (i, el) in elems.iter().enumerate().rev() {
+                            let r = self.call_fn_value(
+                                &cb,
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                            )?;
+                            if truthy(&r) {
+                                found = Some((i, el.clone()));
+                                break;
+                            }
+                        }
+                        let out = match (method.as_str(), found) {
+                            ("findLast", Some((_, el))) => el,
+                            ("findLast", None) => Value::Void,
+                            (_, Some((i, _))) => Value::Num(i as f64),
+                            (_, None) => Value::Num(-1.0),
+                        };
+                        stack.push(out);
                         continue;
                     }
                     // Batch FX: Array.map(callback) via call_fn_value.
