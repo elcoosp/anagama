@@ -2622,6 +2622,107 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.initial",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-/eZXy8y0IGQTuCKScq32mU+O/Qc160EfYPrAD7y4oXPAgWdQvyxxhTOIpl+tDfP86yT7jrMtUA8noSqYUdKWQg==",
+      "entry": "vendor/lodash.initial/index.js",
+      "entry_bytes": 1528,
+      "entry_sha256": "62742b136ded226504ee0daec462f1fabfaf91cdcd112af1a41f83f36d11d369",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3]).join(','));\n",
+      "expected_node_output": [
+        "1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.sample",
+      "version": "4.2.1",
+      "integrity_sha512": "sha512-odCZufa8jYDBZQ+JOSePWRs+iApPdvIp3qAiKc9F22RdSCMLuUu60Jvgs2M6qMisKAeBZoumAkqDiGr9HDym/Q==",
+      "entry": "vendor/lodash.sample/index.js",
+      "entry_bytes": 12639,
+      "entry_sha256": "ca0fd13853b9efbd37b515adcdc0dfe35311192ba84b7866222d3e21e2909875",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([7]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "7",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file. Probe uses singleton/empty arrays so the random pick is deterministic."
+    },
+    {
+      "name": "lodash.head",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-cw2auMZNAJp4bAAbG0CITl68eE0j4SkbIPEskppHhIyQ2SFQWSrcoH6mnpcFPgsOqSI/lcrnCHKlz8r54D4jCA==",
+      "entry": "vendor/lodash.head/index.js",
+      "entry_bytes": 810,
+      "entry_sha256": "35cf3aa9187f0e4c9409b2a9ec1fe2985b1ba3b0729879ce413cb7bacdca3aae",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([9, 8]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "9",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.tail",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-+7y6zfkH4TqgS5DYKIqJuxmL5xT3WUUumVMZVRpDUo0UqJREwZqKmGo9wluj12FbPGl1UjRf2TnAImbw/bKtdw==",
+      "entry": "vendor/lodash.tail/index.js",
+      "entry_bytes": 1524,
+      "entry_sha256": "b3bb2b0b1efbd18695823b8161e59a72cc43ee40449392f849ac3fed5a4ccca7",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3]).join(','));\n",
+      "expected_node_output": [
+        "2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.pull",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-EM7CVTzXfkTyusQdN7mgGPh2ZfkKfQ5lA9U+X7NNDeEgKEaO65dB5Kh8+Ppap0X1wQOndPjKP/VVTis7hFvkzg==",
+      "entry": "vendor/lodash.pull/index.js",
+      "entry_bytes": 8069,
+      "entry_sha256": "2e02d41c3417faec153e41c303d3db3c3d93c5c4384f110dc6c86cc6feda144d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst a = [1, 2, 3, 2];\nconsole.log(module.exports(a, 2).join(','));\nconsole.log(a.join(','));\n",
+      "expected_node_output": [
+        "1,3",
+        "1,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.without",
+      "version": "4.4.0",
+      "integrity_sha512": "sha512-M3MefBwfDhgKgINVuBJCO1YR3+gf6s9HNJsIiZ/Ru77Ws6uTb9eBuvrkpzO+9iLoAaRodGuq7tyrPCx+74QYGQ==",
+      "entry": "vendor/lodash.without/index.js",
+      "entry_bytes": 26241,
+      "entry_sha256": "613eb7418aa493e1559741e00836ff07c196d4128dcf4e30a8eba9c4a5d27005",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3, 2], 2).join(','));\n",
+      "expected_node_output": [
+        "1,3"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
     }
   ]
 }

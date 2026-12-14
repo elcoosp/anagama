@@ -48,7 +48,7 @@ fn node_bin() -> Option<String> {
 #[test]
 fn pristine_corpus_outcomes_pinned() {
     let libs = parse_manifest();
-    assert_eq!(libs.len(), 147, "skeleton pins exactly 147 libs");
+    assert_eq!(libs.len(), 153, "skeleton pins exactly 153 libs");
     let node = node_bin();
     let dir = std::env::temp_dir().join(format!("kiln-corpus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
