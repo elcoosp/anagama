@@ -4035,6 +4035,12 @@
       "value": "Corpus expanded to 82 pristine libs; lodash.isempty pinned Err on its bundled load-time lookahead regex (75/82 pinned-run; pinned Err classes: regex lookahead/backreferences, array holes)",
       "unit": "bool",
       "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "continuation_closeout_counts_jo",
+      "value": "Close-out at Batch JO: 667 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 82 pristine corpus libs (75 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty pinned Errs), cold-target check green (6.7s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch JO row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
