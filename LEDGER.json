@@ -3801,6 +3801,12 @@
       "value": "new Boolean(x) creates a tagged wrapper object ([object Boolean] via __kiln_bool field shape); plain Boolean(x) still returns the primitive",
       "unit": "bool",
       "source": "CLI y2/y3 probes vs Node byte-identical; corpus lodash.isboolean entry"
+    },
+    {
+      "name": "continuation_closeout_counts_ig",
+      "value": "Close-out at Batch IG: 628 claims (0 dupes), 25 crates kiln-*, 135 D0 + 47 typed skeleton cases vs Node, 62 pristine corpus libs (57 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase pinned Errs), cold-target check green (8.0s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch IG row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
