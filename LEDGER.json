@@ -4335,6 +4335,12 @@
       "value": "Close-out at Batch MC: 716 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 114 pristine corpus libs (92 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart + lodash.difference + lodash.shuffle + lodash.bind + lodash.partial + lodash.get + lodash.omit pinned Errs), cold-target check green (3.9s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch MC row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "corpus_expansion_xlix",
+      "value": "Corpus expanded to 116 pristine libs; lodash.zipobject runs in kiln D0 with Node-identical probe output (93/116 pinned-run); lodash.mapvalues pinned Err on bundled stringToPath lookahead regex",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
     }
   ],
   "perf": {

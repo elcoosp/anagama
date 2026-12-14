@@ -2050,6 +2050,40 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get's stringToPath."
+    },
+    {
+      "name": "lodash.zipobject",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-QFgdfm1YgeM9zHglgGfxYmm6GzSG9ve3qIKLyvUhCK88XLM9yL93KcqbRhQ3UV+0EPzjOSaJuOFiaRAvhrf39Q==",
+      "entry": "vendor/lodash.zipobject/index.js",
+      "entry_bytes": 3142,
+      "entry_sha256": "d310ca8fbaef60bf26cbe55fb81c5f6dd0d2afbcb3df55353518ff9683edd4a3",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = module.exports([\"a\", \"b\"], [1, 2]);\nconsole.log(o.a + \",\" + o.b);\n",
+      "expected_node_output": [
+        "1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.mapvalues",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-JPFqXFeZQ7BfS00H58kClY7SPVeHertPE0lNuCyZ26/XlN8TvakYD7b9bGyNmXbT/D3BbtPAAmq90gPWqLkxlQ==",
+      "entry": "vendor/lodash.mapvalues/index.js",
+      "entry_bytes": 61574,
+      "entry_sha256": "c8fa6c071ecd31f2ee5ec9c92e0168938b0b028a34d8a41309727234c7f15a14",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({a: 1}, (x) => x + 1).a);\n",
+      "expected_node_output": [
+        "2"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
     }
   ]
 }
