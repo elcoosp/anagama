@@ -4243,6 +4243,32 @@ fn same_value_zero(a: &Value, b: &Value) -> bool {
     dyn_eq(a, b)
 }
 
+/// Symbol value constructor (Batch LB): tagged Arr with
+/// [description, unique-id] elems; identity via Rc.
+fn make_symbol_value(desc: &str) -> Value {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut av =
+        kiln_interp::ArrVal::new(vec![Value::Str(desc.to_string()), Value::Num(id as f64)]);
+    av.set_prop("__kiln_symbol", Value::Bool(true));
+    Value::Arr(Rc::new(RefCell::new(av)))
+}
+
+/// Synthesized shape/prop key for a symbol value (Batch LB).
+fn symbol_key(v: &Value) -> Option<String> {
+    let Value::Arr(a) = v else {
+        return None;
+    };
+    let b = a.borrow();
+    if !matches!(b.prop("__kiln_symbol"), Some(Value::Bool(true))) {
+        return None;
+    }
+    match b.elems.get(1) {
+        Some(Value::Num(n)) => Some(format!("__sym_{}", *n as u64)),
+        _ => None,
+    }
+}
+
 /// Accessor field parts (Batch HY): (getter, setter) when the
 /// value is an Arr tagged __kiln_accessor.
 fn accessor_parts(v: &Value) -> Option<(Value, Value)> {
@@ -4856,6 +4882,10 @@ impl<'m> DynVm<'m> {
         }
     }
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        // Batch LB: computed symbol keys use synthesized names.
+        if let Some(k) = symbol_key(idx) {
+            return self.dyn_array_set(arr, &Value::Str(k), val);
+        }
         // Batch GL: string-index assignment on functions sets
         // props (copyProps idiom in safe-buffer).
         if let Value::Fn(cl) = arr {
@@ -5536,9 +5566,7 @@ impl<'m> DynVm<'m> {
                     Some(v) => v.to_display(),
                     None => String::new(),
                 };
-                let mut av = kiln_interp::ArrVal::new(vec![Value::Str(desc)]);
-                av.set_prop("__kiln_symbol", Value::Bool(true));
-                return Ok(Value::Arr(Rc::new(RefCell::new(av))));
+                return Ok(make_symbol_value(&desc));
             }
             0xFFFF_FF0D => {
                 // Object.prototype.isPrototypeOf(other) (Batch HZ):
@@ -6760,6 +6788,10 @@ impl<'m> DynVm<'m> {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
+                    Some(other) => match symbol_key(other) {
+                        Some(k) => k,
+                        None => return Err("TypeError: property name must be a string".into()),
+                    },
                     _ => return Err("TypeError: property name must be a string".into()),
                 };
                 let has = match &recv {
@@ -6845,6 +6877,11 @@ impl<'m> DynVm<'m> {
                     Value::Obj { shape, fields } => {
                         let names = self.shape_names(shape.get());
                         for (i, n) in names.iter().enumerate() {
+                            // Batch LB: symbol-keyed fields are not
+                            // string keys (JS Object.keys excludes them).
+                            if n.starts_with("__sym_") {
+                                continue;
+                            }
                             keys.push(Value::Str(n.clone()));
                             vals.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void));
                         }
@@ -6856,6 +6893,9 @@ impl<'m> DynVm<'m> {
                             vals.push(v.clone());
                         }
                         for (n, v) in &b.props {
+                            if n.starts_with("__sym_") {
+                                continue;
+                            }
                             keys.push(Value::Str(n.clone()));
                             vals.push(v.clone());
                         }
@@ -8163,6 +8203,33 @@ impl<'m> DynVm<'m> {
     }
 
     /// String constructor sentinel (memoized, Batch GV).
+    /// Symbol constructor sentinel (memoized, Batch LB) with
+    /// well-known symbol singleton props.
+    fn symbol_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF10) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF10);
+        for ws in [
+            "iterator",
+            "toStringTag",
+            "hasInstance",
+            "toPrimitive",
+            "species",
+            "match",
+            "matchAll",
+            "replace",
+            "search",
+            "split",
+            "unscopables",
+        ] {
+            let sv = make_symbol_value(&format!("Symbol.{ws}"));
+            let _ = self.dyn_field_set(&v, ws, sv);
+        }
+        self.closure_cache0.insert(0xFFFF_FF10, v.clone());
+        v
+    }
+
     /// Boolean constructor sentinel (memoized, Batch IY2).
     fn boolean_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC6) {
@@ -8621,8 +8688,21 @@ impl<'m> DynVm<'m> {
 
     /// `key in obj` (Batch GI): own or inherited field presence.
     fn in_op(&mut self, key: &Value, obj: &Value) -> Result<bool, DynFlow> {
-        let Value::Str(name) = key else {
-            return Err("TypeError: invalid 'in' operand (subset: string keys only)".into());
+        // Batch LB: symbol keys synthesize __sym_N names.
+        let sym_owned: String;
+        let name: &str = match key {
+            Value::Str(s) => s.as_str(),
+            other => match symbol_key(other) {
+                Some(k) => {
+                    sym_owned = k;
+                    &sym_owned
+                }
+                None => {
+                    return Err(
+                        "TypeError: invalid 'in' operand (subset: string/symbol keys only)".into(),
+                    );
+                }
+            },
         };
         Ok(match obj {
             Value::Obj { shape, .. } => {
@@ -10966,7 +11046,7 @@ impl<'m> DynVm<'m> {
                         31 => self.builtin_reflect(),
                         32 => self.global_object(),
                         33 => Self::sentinel_fn(0xFFFF_FF0C),
-                        34 => Self::sentinel_fn(0xFFFF_FF10),
+                        34 => self.symbol_ctor(),
                         35 => Self::sentinel_fn(0xFFFF_FF0A),
                         _ => self.builtin_math(),
                     };
@@ -11754,8 +11834,17 @@ impl<'m> DynVm<'m> {
                         // Computed member access on objects: o[k]
                         // with a string key reads the named field
                         // (missing reads undefined, as FieldGet).
-                        let Value::Str(name) = &idx else {
-                            return Err("D0 object index with non-string key".into());
+                        // Batch LB: symbol keys synthesize __sym_N.
+                        let name_owned: String;
+                        let name: &str = match &idx {
+                            Value::Str(s) => s.as_str(),
+                            other => match symbol_key(other) {
+                                Some(k) => {
+                                    name_owned = k;
+                                    &name_owned
+                                }
+                                None => return Err("D0 object index with non-string key".into()),
+                            },
                         };
                         let names = self.shape_names(shape.get());
                         match names.iter().position(|n| n == name) {
