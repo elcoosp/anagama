@@ -2899,6 +2899,13 @@ pub struct DynVm<'m> {
     /// instances link here so implicit Object.prototype
     /// fallbacks (constructor/hasOwnProperty) do not apply.
     null_proto: Option<Value>,
+    /// WeakMap/WeakSet states (Batch LK): strong side tables
+    /// keyed by hidden ids (ephemeron/GC semantics recorded as
+    /// not modeled — entries are held strongly).
+    weakmap_states: std::collections::HashMap<usize, Vec<(Value, Value)>>,
+    weakset_states: std::collections::HashMap<usize, Vec<Value>>,
+    next_weakmap_id: usize,
+    next_weakset_id: usize,
     /// Symbol.for global registry (Batch LH): key -> symbol value.
     symbol_registry: std::collections::HashMap<String, Value>,
     /// Shared Object.prototype anchor (Batch FP): every
@@ -4610,6 +4617,10 @@ impl<'m> DynVm<'m> {
             object_proto: None,
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
+            weakmap_states: std::collections::HashMap::new(),
+            weakset_states: std::collections::HashMap::new(),
+            next_weakmap_id: 1,
+            next_weakset_id: 1,
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
@@ -5453,6 +5464,8 @@ impl<'m> DynVm<'m> {
                         let names = self.shape_names(shape.get());
                         let n = names.len();
                         let is_bool_wrapper = n == 1 && names[0] == "__kiln_bool";
+                        let is_weakmap_wrapper = n == 1 && names[0] == "__kiln_weakmap_id";
+                        let is_weakset_wrapper = n == 1 && names[0] == "__kiln_weakset_id";
                         let is_map_wrapper = n == 1 && names[0] == "__kiln_map_id";
                         let is_set_wrapper = n == 1 && names[0] == "__kiln_set_id";
                         let is_date_wrapper = n == 1 && names[0] == "__kiln_time";
@@ -5466,6 +5479,10 @@ impl<'m> DynVm<'m> {
                             );
                         if is_date_wrapper {
                             "[object Date]"
+                        } else if is_weakmap_wrapper {
+                            "[object WeakMap]"
+                        } else if is_weakset_wrapper {
+                            "[object WeakSet]"
                         } else if is_map_wrapper {
                             "[object Map]"
                         } else if is_set_wrapper {
@@ -6188,7 +6205,117 @@ impl<'m> DynVm<'m> {
                 } else {
                     "WeakSet"
                 };
-                return Err(format!("TypeError: {name} not supported in subset").into());
+                return Err(format!("TypeError: {name} constructor requires 'new'").into());
+            }
+            0xFFFF_FF2A..=0xFFFF_FF2F => {
+                // WeakMap/WeakSet methods (Batch LK): recv-prefixed.
+                // get/set are WeakMap-only codes; add is WeakSet-only;
+                // has/delete dispatch by holder kind via hidden id.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let is_obj_key = matches!(
+                    key,
+                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                );
+                if code == 0xFFFF_FF2A || code == 0xFFFF_FF2B {
+                    let Some(id) = self.coll_key(&recv, "__kiln_weakmap_id") else {
+                        let nm = if code == 0xFFFF_FF2A { "get" } else { "set" };
+                        return Err(format!(
+                            "TypeError: WeakMap.prototype.{nm} called on incompatible receiver"
+                        )
+                        .into());
+                    };
+                    if code == 0xFFFF_FF2A {
+                        if !is_obj_key {
+                            return Ok(Value::Void);
+                        }
+                        let found = self
+                            .weakmap_states
+                            .get(&id)
+                            .and_then(|es| {
+                                es.iter()
+                                    .find(|(k, _)| dyn_eq(k, &key))
+                                    .map(|(_, v)| v.clone())
+                            })
+                            .unwrap_or(Value::Void);
+                        return Ok(found);
+                    }
+                    if !is_obj_key {
+                        return Err("TypeError: Invalid value used as weak map key".into());
+                    }
+                    let val = argv.get(2).cloned().unwrap_or(Value::Void);
+                    if let Some(es) = self.weakmap_states.get_mut(&id) {
+                        if let Some(e) = es.iter_mut().find(|(k, _)| dyn_eq(k, &key)) {
+                            e.1 = val;
+                        } else {
+                            es.push((key, val));
+                        }
+                    }
+                    return Ok(recv);
+                }
+                if code == 0xFFFF_FF2E {
+                    let Some(id) = self.coll_key(&recv, "__kiln_weakset_id") else {
+                        return Err(
+                            "TypeError: WeakSet.prototype.add called on incompatible receiver"
+                                .into(),
+                        );
+                    };
+                    if !is_obj_key {
+                        return Err("TypeError: Invalid value used in weak set".into());
+                    }
+                    if let Some(st) = self.weakset_states.get_mut(&id)
+                        && !st.iter().any(|e| dyn_eq(e, &key))
+                    {
+                        st.push(key);
+                    }
+                    return Ok(recv);
+                }
+                // Shared has (FF2C) / delete (FF2D).
+                if let Some(id) = self.coll_key(&recv, "__kiln_weakmap_id") {
+                    if !is_obj_key {
+                        return Ok(Value::Bool(false));
+                    }
+                    if code == 0xFFFF_FF2C {
+                        let has = self
+                            .weakmap_states
+                            .get(&id)
+                            .map(|es| es.iter().any(|(k, _)| dyn_eq(k, &key)))
+                            .unwrap_or(false);
+                        return Ok(Value::Bool(has));
+                    }
+                    let mut removed = false;
+                    if let Some(es) = self.weakmap_states.get_mut(&id)
+                        && let Some(pos) = es.iter().position(|(k, _)| dyn_eq(k, &key))
+                    {
+                        es.remove(pos);
+                        removed = true;
+                    }
+                    return Ok(Value::Bool(removed));
+                }
+                if let Some(id) = self.coll_key(&recv, "__kiln_weakset_id") {
+                    if !is_obj_key {
+                        return Ok(Value::Bool(false));
+                    }
+                    if code == 0xFFFF_FF2C {
+                        let has = self
+                            .weakset_states
+                            .get(&id)
+                            .map(|st| st.iter().any(|e| dyn_eq(e, &key)))
+                            .unwrap_or(false);
+                        return Ok(Value::Bool(has));
+                    }
+                    let mut removed = false;
+                    if let Some(st) = self.weakset_states.get_mut(&id)
+                        && let Some(pos) = st.iter().position(|e| dyn_eq(e, &key))
+                    {
+                        st.remove(pos);
+                        removed = true;
+                    }
+                    return Ok(Value::Bool(removed));
+                }
+                return Err(
+                    "TypeError: WeakMap/WeakSet method called on incompatible receiver".into(),
+                );
             }
             0xFFFF_FFED => {
                 // Map.get(key); argv = [recv, key].
@@ -7133,7 +7260,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -7169,7 +7296,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -8299,6 +8426,97 @@ impl<'m> DynVm<'m> {
     }
 
     /// String constructor sentinel (memoized, Batch GV).
+    /// WeakMap constructor sentinel (memoized, Batch LK).
+    fn weakmap_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFFD) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFFD);
+        self.closure_cache0.insert(0xFFFF_FFFD, v.clone());
+        v
+    }
+
+    /// WeakSet constructor sentinel (memoized, Batch LK).
+    fn weakset_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FFFE) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FFFE);
+        self.closure_cache0.insert(0xFFFF_FFFE, v.clone());
+        v
+    }
+
+    /// WeakMap.prototype (ctor's ensured proto, Batch LK).
+    fn weakmap_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE02) {
+            return v.clone();
+        }
+        let ctor = self.weakmap_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        for (name, code) in [
+            ("get", 0xFFFF_FF2Au32),
+            ("set", 0xFFFF_FF2B),
+            ("has", 0xFFFF_FF2C),
+            ("delete", 0xFFFF_FF2D),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FE02, proto.clone());
+        proto
+    }
+
+    /// WeakSet.prototype (ctor's ensured proto, Batch LK).
+    fn weakset_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE03) {
+            return v.clone();
+        }
+        let ctor = self.weakset_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        for (name, code) in [
+            ("add", 0xFFFF_FF2Eu32),
+            ("has", 0xFFFF_FF2C),
+            ("delete", 0xFFFF_FF2D),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FE03, proto.clone());
+        proto
+    }
+
+    /// Allocate a WeakMap holder (Batch LK).
+    fn new_weakmap(&mut self) -> Value {
+        let proto = self.weakmap_proto();
+        let obj = self.empty_obj();
+        let id = self.next_weakmap_id;
+        self.next_weakmap_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__kiln_weakmap_id", Value::Num(id as f64));
+        self.weakmap_states.insert(id, Vec::new());
+        obj
+    }
+
+    /// Allocate a WeakSet holder (Batch LK).
+    fn new_weakset(&mut self) -> Value {
+        let proto = self.weakset_proto();
+        let obj = self.empty_obj();
+        let id = self.next_weakset_id;
+        self.next_weakset_id += 1;
+        if let Some(k) = Self::obj_key(&obj) {
+            self.proto_links.insert(k, proto);
+        }
+        let _ = self.dyn_field_set(&obj, "__kiln_weakset_id", Value::Num(id as f64));
+        self.weakset_states.insert(id, Vec::new());
+        obj
+    }
+
     /// Symbol constructor sentinel (memoized, Batch LB) with
     /// well-known symbol singleton props.
     fn symbol_ctor(&mut self) -> Value {
@@ -11138,8 +11356,8 @@ impl<'m> DynVm<'m> {
                         24 => Self::sentinel_fn(0xFFFF_FF87),
                         25 => self.map_ctor(),
                         26 => self.set_ctor(),
-                        27 => Self::sentinel_fn(0xFFFF_FFFD),
-                        28 => Self::sentinel_fn(0xFFFF_FFFE),
+                        27 => self.weakmap_ctor(),
+                        28 => self.weakset_ctor(),
                         29 => self.function_ctor(),
                         30 => self.date_ctor(),
                         31 => self.builtin_reflect(),
@@ -11361,16 +11579,15 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
-                    if cl.func == 0xFFFF_FFFD || cl.func == 0xFFFF_FFFE {
-                        return Err(format!(
-                            "TypeError: {} not supported in subset",
-                            if cl.func == 0xFFFF_FFFD {
-                                "WeakMap"
-                            } else {
-                                "WeakSet"
-                            }
-                        )
-                        .into());
+                    if cl.func == 0xFFFF_FFFD {
+                        let inst = self.new_weakmap();
+                        stack.push(inst);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FFFE {
+                        let inst = self.new_weakset();
+                        stack.push(inst);
+                        continue;
                     }
                     if cl.func == 0xFFFF_FFAF {
                         let b = self.buffer_alloc_dispatch(&argv);
@@ -11592,6 +11809,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF1D
                             || cl.func == 0xFFFF_FF1E
+                            || (0xFFFF_FF2A..=0xFFFF_FF2F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
@@ -11684,6 +11902,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF1D
                             || cl.func == 0xFFFF_FF1E
+                            || (0xFFFF_FF2A..=0xFFFF_FF2F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)

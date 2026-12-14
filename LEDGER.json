@@ -4185,6 +4185,12 @@
       "value": "Close-out at Batch LJ: 691 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 96 pristine corpus libs (80 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize + lodash.ismap + lodash.isset + lodash.ismatch + lodash.isweakmap + lodash.capitalize + lodash.upperfirst + lodash.trim + lodash.trimstart pinned Errs), cold-target check green (7.2s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch LJ row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_weakmap_weakset_holders",
+      "value": "WeakMap/WeakSet minimal holders in D0: new WeakMap()/WeakSet() create hidden-id holders linked to memoized prototypes (get/set/has/delete and add/has/delete; object-only keys with TypeErrors on primitive set/add; tags [object WeakMap]/[object WeakSet]; plain calls require new). Entries are held strongly (ephemeron/GC reachability not modeled, recorded).",
+      "unit": "bool",
+      "source": "CLI wm1/wm2 probes vs Node byte-identical (primitive-key TypeError parity)"
     }
   ],
   "perf": {
