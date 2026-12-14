@@ -3777,6 +3777,12 @@
       "value": "Bare `module` identifier loads the CJS exports value (LoadExports) instead of a TDZ local slot, unblocking freeModule detection chains in loaded modules; recorded divergence: bare module is the exports value, not a {exports} wrapper object",
       "unit": "bool",
       "source": "CLI x4 probe (isequal load reaches its regex Err instead of TDZ); kiln-lower-dyn lib tests green"
+    },
+    {
+      "name": "continuation_closeout_counts_id",
+      "value": "Close-out at Batch ID: 624 claims (0 dupes), 25 crates kiln-*, 134 D0 + 47 typed skeleton cases vs Node, 60 pristine corpus libs (56 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal pinned Errs), cold-target check green (8.4s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch ID row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
