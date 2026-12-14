@@ -4083,6 +4083,12 @@
       "value": "Missing-argument parameters initialize to undefined at frame entry instead of leaking TDZ sentinel values into cell boxing (createRange() with no arg captured Cell(Tdz) before); let/const TDZ semantics for declared locals unchanged",
       "unit": "bool",
       "source": "CLI z30/z32 probes vs Node byte-identical; kiln-lower-dyn lib tests green (TDZ pins intact)"
+    },
+    {
+      "name": "continuation_closeout_counts_ku",
+      "value": "Close-out at Batch KU: 675 claims (0 dupes), 25 crates kiln-*, 136 D0 + 47 typed skeleton cases vs Node, 86 pristine corpus libs (78 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal + lodash.camelcase + lodash.isnative + lodash.isempty + lodash.memoize pinned Errs), cold-target check green (7.7s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch KU row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
