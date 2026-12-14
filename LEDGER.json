@@ -3723,6 +3723,12 @@
       "value": "Object.prototype.toString (FFC3) returns [object RegExp] for tagged regex Arr values (was [object Array])",
       "unit": "bool",
       "source": "CLI u1/u2 probes vs Node byte-identical; corpus is-regexp entry"
+    },
+    {
+      "name": "continuation_closeout_counts_hx",
+      "value": "Close-out at Batch HX: 615 claims (0 dupes), 25 crates kiln-*, 133 D0 + 47 typed skeleton cases vs Node, 55 pristine corpus libs (53 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (12.8s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch HX row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
