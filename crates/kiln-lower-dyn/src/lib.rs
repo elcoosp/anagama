@@ -684,6 +684,8 @@ impl Lower {
                     || n == "Promise"
                     || n == "queueMicrotask"
                     || n == "setTimeout"
+                    || n == "setImmediate"
+                    || n == "clearImmediate"
                     || n == "clearTimeout"
                     || n == "setInterval"
                     || n == "clearInterval"
@@ -740,6 +742,8 @@ impl Lower {
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "setTimeout" => 36,
+                            "setImmediate" => 40,
+                            "clearImmediate" => 41,
                             "clearTimeout" => 37,
                             "setInterval" => 38,
                             "clearInterval" => 39,
@@ -1538,6 +1542,8 @@ impl Lower {
                             | "WeakSet"
                             | "queueMicrotask"
                             | "setTimeout"
+                            | "setImmediate"
+                            | "clearImmediate"
                             | "clearTimeout"
                             | "setInterval"
                             | "clearInterval"
@@ -2337,6 +2343,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "globalThis",
             "queueMicrotask",
             "setTimeout",
+            "setImmediate",
+            "clearImmediate",
             "clearTimeout",
             "setInterval",
             "clearInterval",
@@ -4671,6 +4679,8 @@ struct TimerState {
     interval: Option<i64>,
     cb: Value,
     args: Vec<Value>,
+    /// Batch ND: immediates sort before timers at equal due.
+    immediate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -6861,6 +6871,34 @@ impl<'m> DynVm<'m> {
                 self.next_ticks.push_back(Job::Call(f, rest));
                 return Ok(Value::Void);
             }
+            0xFFFF_FFB8 => {
+                // setImmediate (Batch ND): same virtual-clock
+                // timer list at delay 0; args follow the callback.
+                let cb = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(cb, Value::Fn(_)) {
+                    return Err(DynFlow::Error(
+                        "TypeError: setImmediate callback must be a function (string form unsupported)"
+                            .into(),
+                    ));
+                }
+                let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                let id = self.next_timer_id;
+                self.next_timer_id += 1;
+                let seq = self.next_timer_seq;
+                self.next_timer_seq += 1;
+                self.timers.push(TimerState {
+                    id,
+                    due: self.timer_clock,
+                    seq,
+                    interval: None,
+                    cb,
+                    args: rest,
+                    immediate: true,
+                });
+                let o = self.empty_obj();
+                let _ = self.dyn_field_set(&o, "__kiln_timer_id", Value::Num(id as f64));
+                return Ok(o);
+            }
             0xFFFF_FFB4 | 0xFFFF_FFB6 => {
                 // setTimeout/setInterval (Batch MP): virtual-clock
                 // macrotasks; string callbacks unsupported.
@@ -6895,13 +6933,24 @@ impl<'m> DynVm<'m> {
                     interval,
                     cb,
                     args: rest,
+                    immediate: false,
                 });
-                return Ok(Value::Num(id as f64));
+                let o = self.empty_obj();
+                let _ = self.dyn_field_set(&o, "__kiln_timer_id", Value::Num(id as f64));
+                return Ok(o);
             }
-            0xFFFF_FFB5 | 0xFFFF_FFB7 => {
-                // clearTimeout/clearInterval (Batch MP).
-                if let Some(id) = argv.first().map(to_number_js) {
-                    self.timers.retain(|t| t.id != id as u64);
+            0xFFFF_FFB5 | 0xFFFF_FFB7 | 0xFFFF_FFB9 => {
+                // clearTimeout/clearInterval (Batch MP);
+                // Batch ND: accepts the tagged timer object
+                // or a bare numeric id.
+                if let Some(v) = argv.first() {
+                    let id = match v {
+                        Value::Num(n) => *n,
+                        other => to_number_js(&self.field_get_value(other, "__kiln_timer_id")),
+                    };
+                    if !id.is_nan() {
+                        self.timers.retain(|t| t.id != id as u64);
+                    }
                 }
                 return Ok(Value::Void);
             }
@@ -9501,6 +9550,8 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "Buffer", buf);
         let _ = self.dyn_field_set(&o, "isNaN", Self::sentinel_fn(0xFFFF_FF41));
         let _ = self.dyn_field_set(&o, "setTimeout", Self::sentinel_fn(0xFFFF_FFB4));
+        let _ = self.dyn_field_set(&o, "setImmediate", Self::sentinel_fn(0xFFFF_FFB8));
+        let _ = self.dyn_field_set(&o, "clearImmediate", Self::sentinel_fn(0xFFFF_FFB9));
         let _ = self.dyn_field_set(&o, "clearTimeout", Self::sentinel_fn(0xFFFF_FFB5));
         let _ = self.dyn_field_set(&o, "setInterval", Self::sentinel_fn(0xFFFF_FFB6));
         let _ = self.dyn_field_set(&o, "clearInterval", Self::sentinel_fn(0xFFFF_FFB7));
@@ -10637,7 +10688,7 @@ impl<'m> DynVm<'m> {
                     .timers
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, t)| (t.due, t.seq))
+                    .min_by_key(|(_, t)| (t.due, if t.immediate { 0 } else { 1 }, t.seq))
                     .map(|(i, _)| i)
                     .unwrap();
                 let t = self.timers.remove(idx);
@@ -11728,6 +11779,8 @@ impl<'m> DynVm<'m> {
                         22 => self.promise_ctor(),
                         23 => Self::sentinel_fn(0xFFFF_FFD0),
                         36 => Self::sentinel_fn(0xFFFF_FFB4),
+                        40 => Self::sentinel_fn(0xFFFF_FFB8),
+                        41 => Self::sentinel_fn(0xFFFF_FFB9),
                         37 => Self::sentinel_fn(0xFFFF_FFB5),
                         38 => Self::sentinel_fn(0xFFFF_FFB6),
                         39 => Self::sentinel_fn(0xFFFF_FFB7),

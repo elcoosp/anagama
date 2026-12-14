@@ -433,6 +433,8 @@ impl Ctx {
             || name == "ArrayBuffer"
             || name == "queueMicrotask"
             || name == "setTimeout"
+            || name == "setImmediate"
+            || name == "clearImmediate"
             || name == "clearTimeout"
             || name == "setInterval"
             || name == "clearInterval"
@@ -2869,6 +2871,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "Symbol",
                         "ArrayBuffer",
                         "setTimeout",
+                        "setImmediate",
+                        "clearImmediate",
                         "clearTimeout",
                         "setInterval",
                         "clearInterval",
