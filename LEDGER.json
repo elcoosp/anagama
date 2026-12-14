@@ -3639,6 +3639,12 @@
       "value": "global/globalThis builtin globals resolve to a memoized global-object singleton (Object/global/globalThis fields); Function('return this') compiles to a sentinel returning that singleton on call (sloppy Function-body this semantics); typeof global/globalThis read object",
       "unit": "bool",
       "source": "CLI r1/r4 probes vs Node byte-identical; corpus lodash.add entry"
+    },
+    {
+      "name": "continuation_closeout_counts_ho",
+      "value": "Close-out at Batch HO: 601 claims (0 dupes), 25 crates kiln-*, 130 D0 + 47 typed skeleton cases vs Node, 47 pristine corpus libs (45 pinned-run, lodash.pickby + lodash.uniq pinned Errs), cold-target check green (8.7s fresh dev check)",
+      "unit": "bool",
+      "source": "STATUS.md Batch HO row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
