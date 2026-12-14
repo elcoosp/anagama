@@ -94,6 +94,10 @@ fn movk_x(rd: u32, imm16: u32, hw: u32) -> u32 {
 fn b_word(off_bytes: i64) -> u32 {
     0x1400_0000 | (((off_bytes / 4) as u32) & 0x03FF_FFFF)
 }
+fn fmov_d_x(rd: u32, rn: u32) -> u32 {
+    // fmov d<rd>, x<rn> (Batch OF bounds sentinel).
+    0x9E67_0000 | (rn << 5) | rd
+}
 fn bcond_word(cond: u32, off_bytes: i64) -> u32 {
     0x5400_0000 | ((((off_bytes / 4) as u32) & 0x7FFFF) << 5) | cond
 }
@@ -180,7 +184,16 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
-        op::STORE_ARR | op::LOAD_ARR => 7,
+        op::STORE_ARR => 10,
+        // Batch OF: LOAD_ARR guard is 13 words for F64
+        // (NaN sentinel movz+fmov) and 12 otherwise.
+        op::LOAD_ARR => {
+            if inst.ty() == LTy::F64 {
+                13
+            } else {
+                12
+            }
+        }
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
         op::PRINT_PHIBOOL => 6,
@@ -1094,9 +1107,14 @@ fn emit_inst(
             push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::STORE_ARR => {
+            // Batch OF (agent7 design): unsigned bounds guard —
+            // cmp idx,len; b.hs skips the store entirely.
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);
             load_val(words, cur, LTy::I64, 2, inst.c);
+            push(words, cur, ldr_x(3, 0, 0));
+            push(words, cur, subs_xzr(1, 3));
+            push(words, cur, bcond_word(2, 20));
             push(words, cur, lsl_x_imm(1, 1, 3));
             push(words, cur, add_x(0, 0, 1));
             push(words, cur, add_imm(0, 0, 8));
@@ -1109,14 +1127,32 @@ fn emit_inst(
             push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::LOAD_ARR => {
+            // Batch OF (agent7 design): unsigned bounds guard —
+            // cmp idx,len; b.hs to the sentinel block (NaN bits
+            // for F64, 0 otherwise), matching RefVm/Clif.
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);
+            push(words, cur, ldr_x(2, 0, 0));
+            push(words, cur, subs_xzr(1, 2));
+            push(words, cur, bcond_word(2, 24));
             push(words, cur, lsl_x_imm(1, 1, 3));
             push(words, cur, add_x(0, 0, 1));
             push(words, cur, add_imm(0, 0, 8));
             match inst.ty() {
                 LTy::F64 => push(words, cur, ldr_d(0, 0, 0)),
                 _ => push(words, cur, ldr_x(0, 0, 0)),
+            }
+            push(
+                words,
+                cur,
+                b_word(if inst.ty() == LTy::F64 { 12 } else { 8 }),
+            );
+            match inst.ty() {
+                LTy::F64 => {
+                    push(words, cur, movz_x(0, 0x7ff8, 3));
+                    push(words, cur, fmov_d_x(0, 0));
+                }
+                _ => push(words, cur, movz_x(0, 0, 0)),
             }
             match inst.ty() {
                 LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),

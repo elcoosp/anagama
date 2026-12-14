@@ -1178,8 +1178,26 @@ impl<'m> Emitter<'m> {
                 set_dst!();
             }
             op::LOAD_ARR => {
-                // Address: base + idx*8 + 8 (8-byte slots past the header).
+                // Batch OF (agent7 design): unsigned bounds
+                // guard — idx_u < len_u via the header slot;
+                // OOB yields the NaN sentinel (F64) or 0.
+                let memarg = MemArg {
+                    offset: 0,
+                    align: 3,
+                    target: MemArgTarget::Memory(0),
+                    ordering: None,
+                };
+                let result_ty = match inst.ty() {
+                    LTy::F64 => ValType::F64,
+                    _ => ValType::I64,
+                };
                 insts.extend([
+                    get!(inst.b),
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::I64Load(memarg),
+                    Instruction::I64LtU,
+                    Instruction::If(BlockType::Result(result_ty)),
                     get!(inst.a),
                     get!(inst.b),
                     Instruction::I64Const(8),
@@ -1189,16 +1207,18 @@ impl<'m> Emitter<'m> {
                     Instruction::I64Add,
                     Instruction::I32WrapI64,
                 ]);
-                let memarg = MemArg {
-                    offset: 0,
-                    align: 3,
-                    target: MemArgTarget::Memory(0),
-                    ordering: None,
-                };
                 match inst.ty() {
                     LTy::F64 => insts.extend([Instruction::F64Load(memarg)]),
                     _ => insts.extend([Instruction::I64Load(memarg)]),
                 }
+                insts.extend([
+                    Instruction::Else,
+                    match inst.ty() {
+                        LTy::F64 => Instruction::F64Const(wasm_encoder::Ieee64::from(f64::NAN)),
+                        _ => Instruction::I64Const(0),
+                    },
+                    Instruction::End,
+                ]);
                 set_dst!();
             }
             op::STORE_ARR
@@ -1217,7 +1237,21 @@ impl<'m> Emitter<'m> {
                 ]);
             }
             op::STORE_ARR => {
+                // Batch OF (agent7 design): If(Empty) skip when
+                // idx_u >= len_u.
+                let memarg = MemArg {
+                    offset: 0,
+                    align: 3,
+                    target: MemArgTarget::Memory(0),
+                    ordering: None,
+                };
                 insts.extend([
+                    get!(inst.b),
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::I64Load(memarg),
+                    Instruction::I64LtU,
+                    Instruction::If(BlockType::Empty),
                     get!(inst.a),
                     get!(inst.b),
                     Instruction::I64Const(8),
@@ -1228,17 +1262,12 @@ impl<'m> Emitter<'m> {
                     Instruction::I32WrapI64,
                     get!(inst.c),
                 ]);
-                let memarg = MemArg {
-                    offset: 0,
-                    align: 3,
-                    target: MemArgTarget::Memory(0),
-                    ordering: None,
-                };
                 let vt = ctx.local_tys.get(ctx.locals[&inst.c] as usize).copied();
                 match vt {
                     Some(ValType::F64) => insts.extend([Instruction::F64Store(memarg)]),
                     _ => insts.extend([Instruction::I64Store(memarg)]),
                 }
+                insts.extend([Instruction::End]);
             }
             op::LOAD_GLOBAL => {
                 let name = if inst.ty() == LTy::F64 {
