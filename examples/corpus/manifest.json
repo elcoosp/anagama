@@ -2723,6 +2723,104 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.first",
+      "version": "3.0.0",
+      "integrity_sha512": "sha512-FnBs6c5eWZY1P88K2+NHiLZjp+pBRbLbt9kDGBCtiY+tfRGhR7LmIxTphpspmRXxyQeJXM5LHoq62yVjcBjcCw==",
+      "entry": "vendor/lodash.first/index.js",
+      "entry_bytes": 793,
+      "entry_sha256": "7cf42c8ba289a7b86b076b1acf75327f443239edb93517acc4210a8ef765e518",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([9, 8]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "9",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line; head alias origin)."
+    },
+    {
+      "name": "lodash.last",
+      "version": "3.0.0",
+      "integrity_sha512": "sha512-14mq7rSkCxG4XMy9lF2FbIOqqgF0aH0NfPuQ3LPR3vIh0kHnUvIYP70dqa1Hf47zyXfQ8FzAg0MYOQeSuE1R7A==",
+      "entry": "vendor/lodash.last/index.js",
+      "entry_bytes": 786,
+      "entry_sha256": "6b542903c05724bee45eff47479aa265fbfec7f839633a2728140b438a260d3d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([9, 8]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "8",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (3.x line)."
+    },
+    {
+      "name": "lodash.drop",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-1mWKAt1IKL7D0Mtmzr1/15ynBr2D2AfgFkdurZwG/B45qvj4xtT10LFfhoMYfb46aB0GWmfz8eBEz7ddZCKTXw==",
+      "entry": "vendor/lodash.drop/index.js",
+      "entry_bytes": 6936,
+      "entry_sha256": "22dec9c77a61b50c2e5e08addf37988c108c22d04d9bed06ca1ec7863c3ac595",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3], 2).join(','));\n",
+      "expected_node_output": [
+        "3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.take",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-3T118EQjnhr9c0aBKCCMhQn0OBwRMz/O2WaRU6VH0TSKoMCmFtUpr0iUp+eWKODEiRXtYOK7R7SiBneKHdk7og==",
+      "entry": "vendor/lodash.take/index.js",
+      "entry_bytes": 6905,
+      "entry_sha256": "1b9434541ccebb2967025bacaeda23c90cfc7e20859ebf584b5580903e666223",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3], 2).join(','));\n",
+      "expected_node_output": [
+        "1,2"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.dropright",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-y746j5VJPiu/8w583fU9HzoB71/PE+lmLdnc/gkbPjsQEMMZVjWIYV6cmlrZeCpgtckSnnDG7HdwS2ciHi8Mww==",
+      "entry": "vendor/lodash.dropright/index.js",
+      "entry_bytes": 6973,
+      "entry_sha256": "26935b5fadbd39500793148a897f807b9e42600ffd97048ae8793cf854c07594",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3], 2).join(','));\n",
+      "expected_node_output": [
+        "1"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "lodash.takeright",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-/I41i2h8VkHtv3PYD8z1P4dkLIco5Z3z35hT/FJl18AxwSdifcATaaiBOxuQOT3T/F1qfRTct3VWMFS1xCtAw==",
+      "entry": "vendor/lodash.takeright/index.js",
+      "entry_bytes": 6976,
+      "entry_sha256": "5fe7e09949361f177b735341199422befd330037b327b1ee6571d6863aef3e9d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3], 2).join(','));\n",
+      "expected_node_output": [
+        "2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file."
     }
   ]
 }
