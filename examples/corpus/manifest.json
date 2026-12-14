@@ -1383,6 +1383,25 @@
         "look-around"
       ],
       "losses": "Builds a lookahead regex at load time (host-constructor detection); regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase."
+    },
+    {
+      "name": "minimist",
+      "version": "1.2.8",
+      "integrity_sha512": "sha512-2yyAR8qBkN3YuheJanUpWC5U3bb5osDywNB8RzDVlDwDHbocAJveqqj1u8+SVD7jkWT4yvsHCpWqqWqAxb0zCA==",
+      "entry": "vendor/minimist/index.js",
+      "entry_bytes": 6196,
+      "entry_sha256": "9cf5e83d36697a92d8af11e000f513ac30a3464bbb024850f9ffdeb1edf59848",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst argv = module.exports(['--foo', 'bar', '-x', '42', 'plain']);\nconsole.log(argv.foo);\nconsole.log(argv.x);\nconsole.log(argv._.join(\",\"));\nconsole.log(argv.unknown);\n",
+      "expected_node_output": [
+        "bar",
+        "42",
+        "plain",
+        "undefined"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Single-file package; probe exercises flag values and positionals."
     }
   ]
 }
