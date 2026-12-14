@@ -2013,6 +2013,43 @@
         "look-around"
       ],
       "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart/difference/shuffle/bind."
+    },
+    {
+      "name": "lodash.get",
+      "version": "4.4.2",
+      "integrity_sha512": "sha512-z+Uw/vLuy6gQe8cfaFWD7p0wVv8fJl3mbzXh33RS+0oW2wvUqiRXiQ69gLWSLpgB5/6sU+r6BlQR0MBILadqTQ==",
+      "entry": "vendor/lodash.get/index.js",
+      "entry_bytes": 23398,
+      "entry_sha256": "7e6eda802e4079bf2345f03fd81430595fc80c4820e9983d7ac5a42377816648",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({a: {b: 2}}, \"a.b\"));\n",
+      "expected_node_output": [
+        "2"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles stringToPath regex with lookahead/backreference at load time; regex crate rejects look-around (explicit SyntaxError)."
+    },
+    {
+      "name": "lodash.omit",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-XeqSp49hNGmlkj2EJlfrQFIzQ6lXdNro9sddtQzcJY8QaoC2GO0DT7xaIokHeyM+mIT0mPMlPvkYzg2xCuHdZg==",
+      "entry": "vendor/lodash.omit/index.js",
+      "entry_bytes": 37758,
+      "entry_sha256": "70cf4b2d1ae78437b3eae8d2c5fb8b7d7e5a1e3d71a00da2e6b5212519ddb558",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = module.exports({a: 1, b: 2}, [\"a\"]);\nconsole.log(o.b);\nconsole.log(o.a);\n",
+      "expected_node_output": [
+        "2",
+        "undefined"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get's stringToPath."
     }
   ]
 }
