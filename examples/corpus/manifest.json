@@ -630,6 +630,76 @@
       "expected_kiln": "run",
       "expected_err_substrings": [],
       "losses": "Modular lodash standalone file."
+    },
+    {
+      "name": "array-unique",
+      "version": "0.3.2",
+      "integrity_sha512": "sha512-SleRWjh9JUud2wH1hPs9rZBZ33H6T9HOiL0uwGnGx9FpE6wKGyfWugmbkEOIs6qWrZhg0LWeLziLrEwQJhs5mQ==",
+      "entry": "vendor/array-unique/index.js",
+      "entry_bytes": 829,
+      "entry_sha256": "d410ca4ad30538690d81144f2b67f0b92db90482d3aea2a293446c559517ceb2",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 1, 2, 3, 3]).join(\",\"));\n",
+      "expected_node_output": [
+        "1,2,3"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Needs Array.prototype.splice (Batch HF)."
+    },
+    {
+      "name": "lodash.once",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-LyvEe4OlydF6z6FSmvb1SkLW7m6l3bfZRCoqCfv2pwEklgpbuSQSZwLao9y8YDxft0vYNSYK45YI7hGf9nhVNQ==",
+      "entry": "vendor/lodash.once/index.js",
+      "entry_bytes": 1062,
+      "entry_sha256": "aaa43ed35b4f231d29379995e579c997230012d5f42eedaa05cc75244a6aaf7b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nlet c = 0;\nconst f = module.exports((x) => { c = c + 1; return x * 2; });\nconsole.log(f(21));\nconsole.log(f(100));\nconsole.log(c);\n",
+      "expected_node_output": [
+        "42",
+        "42",
+        "1"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "Dep-only lodash.before vendored alongside (harness symlink). Modular lodash standalone file."
+    },
+    {
+      "name": "has",
+      "version": "1.0.4",
+      "integrity_sha512": "sha512-qdSAmqLF6209RFj4VVItywPMbm3vWylknmB3nvNiUIs72xAimcM8nVYxYr7ncvZq5qzk9MKIZR8ijqD/1QuYjQ==",
+      "entry": "vendor/has/src/index.js",
+      "entry_bytes": 212,
+      "entry_sha256": "fbbc9db8e2bb72e7f9509069fcc0a5f67507f99b82a7c4e30b8902ecc2e33d03",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports({a: 1}, \"a\"));\nconsole.log(module.exports({}, \"a\"));\nconsole.log(module.exports({a: 1}, \"toString\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_kiln": "run",
+      "expected_err_substrings": [],
+      "losses": "package.json main points at ./src directory (resolver index fallback, Batch HF); uses Function.prototype.call.bind."
+    },
+    {
+      "name": "lodash.uniq",
+      "version": "4.5.0",
+      "integrity_sha512": "sha512-xfBaXQd9ryd9dlSDvnvI0lvxfLJlYAZzXomUYzLKtUeOQvOP5piqAWuGtrhWeqaXK9hhoM/iyJc5AV+XfsX3HQ==",
+      "entry": "vendor/lodash.uniq/index.js",
+      "entry_bytes": 21885,
+      "entry_sha256": "30caabc4945cc4eaebaefd56c493c5e8fc885bb2cb0c08104c389006c7121b3b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 1, 2, 3, 3]).join(\",\"));\n",
+      "expected_node_output": [
+        "1,2,3"
+      ],
+      "expected_kiln": "err",
+      "expected_err_substrings": [
+        "array holes unsupported"
+      ],
+      "losses": "Array holes in source literals unsupported in converter (explicit SyntaxError)."
     }
   ]
 }

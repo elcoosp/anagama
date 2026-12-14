@@ -626,6 +626,7 @@ impl Lower {
                     || n == "Set"
                     || n == "WeakMap"
                     || n == "WeakSet"
+                    || n == "Function"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -657,6 +658,7 @@ impl Lower {
                             "Set" => 26,
                             "WeakMap" => 27,
                             "WeakSet" => 28,
+                            "Function" => 29,
                             "Promise" => 22,
                             "queueMicrotask" => 23,
                             "Boolean" => 21,
@@ -3654,6 +3656,84 @@ fn arr_method_value(
                 kiln_interp::ArrVal::new(out),
             ))))
         }
+        "splice" => {
+            // splice(start, deleteCount?, ...items) -> removed[].
+            let mut b = a.borrow_mut();
+            let len = b.elems.len() as i64;
+            let start = match args.first() {
+                None => 0,
+                Some(v) => {
+                    let s = to_number_js(v) as i64;
+                    if s < 0 { (len + s).max(0) } else { s.min(len) }
+                }
+            } as usize;
+            let delete_count = match args.get(1) {
+                None => {
+                    if args.is_empty() {
+                        0
+                    } else {
+                        len as usize - start
+                    }
+                }
+                Some(v) => (to_number_js(v) as i64).clamp(0, len - start as i64) as usize,
+            };
+            let items: Vec<Value> = args.iter().skip(2).cloned().collect();
+            let removed: Vec<Value> = b.elems.splice(start..start + delete_count, items).collect();
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+                kiln_interp::ArrVal::new(removed),
+            ))))
+        }
+        "slice" => {
+            if args.len() > 2 {
+                return Err("D0 array slice bad arity".into());
+            }
+            let b = a.borrow();
+            let len = b.elems.len() as i64;
+            let norm = |v: &Value, default: i64| -> usize {
+                let n = to_number_js(v) as i64;
+                let _ = default;
+                if n < 0 {
+                    (len + n).max(0) as usize
+                } else {
+                    n.min(len) as usize
+                }
+            };
+            let start = args.first().map(|v| norm(v, 0)).unwrap_or(0);
+            let end = args.get(1).map(|v| norm(v, len)).unwrap_or(len as usize);
+            let out: Vec<Value> = if start >= end {
+                Vec::new()
+            } else {
+                b.elems[start..end].to_vec()
+            };
+            Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
+                kiln_interp::ArrVal::new(out),
+            ))))
+        }
+        "shift" => {
+            if !args.is_empty() {
+                return Err("D0 array shift bad arity".into());
+            }
+            let mut b = a.borrow_mut();
+            if b.elems.is_empty() {
+                Ok(Value::Void)
+            } else {
+                Ok(b.elems.remove(0))
+            }
+        }
+        "unshift" => {
+            let mut b = a.borrow_mut();
+            for (i, v) in args.iter().enumerate() {
+                b.elems.insert(i, v.clone());
+            }
+            Ok(Value::Num(b.elems.len() as f64))
+        }
+        "reverse" => {
+            if !args.is_empty() {
+                return Err("D0 array reverse bad arity".into());
+            }
+            a.borrow_mut().elems.reverse();
+            Ok(Value::Arr(a.clone()))
+        }
         other => Err(format!("D0 unsupported array method {other}")),
     }
 }
@@ -4800,6 +4880,29 @@ impl<'m> DynVm<'m> {
     /// (url.parse needs the shape table; Batch FY).
     /// Sentinel dispatch with resolve/reject capture handling
     /// (Batch GQ): FFC9/FFCA carry the promise in captures.
+    /// Bound-function invocation (Batch HF): preset args follow
+    /// the target; Function.prototype.call/apply sentinels need
+    /// the thisArg preserved in dispatch position.
+    fn bound_call(
+        &mut self,
+        target: &Value,
+        this_arg: &Value,
+        preset: &[Value],
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        if let Value::Fn(cl) = target
+            && matches!(cl.func, 0xFFFF_FF70 | 0xFFFF_FF71)
+        {
+            let mut a2 = vec![target.clone(), this_arg.clone()];
+            a2.extend(preset.iter().cloned());
+            a2.extend(argv.iter().cloned());
+            return self.builtin_dispatch(cl.func, &a2);
+        }
+        let mut a2: Vec<Value> = preset.to_vec();
+        a2.extend(argv.iter().cloned());
+        self.call_fn_value(target, &a2)
+    }
+
     fn dispatch_sentinel(
         &mut self,
         cl: &kiln_interp::ClosureVal,
@@ -4817,11 +4920,47 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
+        if cl.func == 0xFFFF_FF4E {
+            // Bound-function call (Batch HF): captures =
+            // [target, thisArg(ignored), ...preset].
+            let caps = cl.captures.borrow().clone();
+            if caps.is_empty() {
+                return Err("TypeError: bind sentinel called without target".into());
+            }
+            let target = caps[0].clone();
+            let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
+            let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
+            return self.bound_call(&target, &this_arg, &preset, argv);
+        }
         self.builtin_dispatch(cl.func, argv)
     }
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FF4E => {
+                // f.bind(thisArg, ...preset) via CallValueThis
+                // (Batch HF): argv = [target, thisArg, ...preset];
+                // returns a bound-function sentinel capturing all.
+                return Ok(Self::fn_with_captures(0xFFFF_FF4E, argv.to_vec()));
+            }
+            0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C => {
+                // Array splice/slice/shift/unshift/reverse
+                // (Batch HF); argv = [recv, ...args].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Arr(a) = &recv else {
+                    return Err("TypeError: array method on non-array".into());
+                };
+                let a = a.clone();
+                let method = match code {
+                    0xFFFF_FF86 => "splice",
+                    0xFFFF_FF49 => "slice",
+                    0xFFFF_FF4A => "shift",
+                    0xFFFF_FF4B => "unshift",
+                    _ => "reverse",
+                };
+                let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                return Ok(arr_method_value(&a, method, &rest)?);
+            }
             0xFFFF_FFEB | 0xFFFF_FFEC => {
                 let name = if code == 0xFFFF_FFEB { "Map" } else { "Set" };
                 return Err(format!(
@@ -5662,16 +5801,81 @@ impl<'m> DynVm<'m> {
                 // argv[1]=thisArg (ignored — recorded limit),
                 // argv[2]=args array.
                 let fv = argv.first().cloned().unwrap_or(Value::Void);
+                // Nested (Function.prototype.apply).call(t, arr)
+                // (Batch HF bound_has path): target arrives in
+                // the thisArg slot.
+                if matches!(&fv, Value::Fn(cl) if cl.func == 0xFFFF_FF70) {
+                    let target = argv.get(1).cloned().unwrap_or(Value::Void);
+                    let arr = match argv.get(2) {
+                        Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                        _ => Vec::new(),
+                    };
+                    return self.call_fn_value(&target, &arr);
+                }
                 let arr = match argv.get(2) {
                     Some(Value::Arr(a)) => a.borrow().elems.clone(),
                     Some(Value::Void) | None => Vec::new(),
                     _ => return Err("TypeError: apply args must be array-like".into()),
                 };
+                // Recv-prefixed sentinels (hasOwnProperty,
+                // Map/Set methods, emitter/stream/Buffer methods,
+                // promise reactions) expect [recv, ...args] when
+                // reached via builtin_dispatch; reinsert thisArg
+                // (Batch HF `hop.call(obj, key)` composition).
+                let recv_prefixed = |fv: &Value| -> bool {
+                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                        || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                        || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
+                        || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
+                        || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
+                };
+                if recv_prefixed(&fv) {
+                    let mut a2 = vec![fv.clone(), argv.get(1).cloned().unwrap_or(Value::Void)];
+                    a2.extend(arr.iter().cloned());
+                    let code = match &fv {
+                        Value::Fn(cl) => cl.func,
+                        _ => unreachable!(),
+                    };
+                    return self.builtin_dispatch(code, &a2[1..]);
+                }
                 return self.call_fn_value(&fv, &arr);
             }
             0xFFFF_FF71 => {
                 // Function.prototype.call(thisArg, ...args)
                 let fv = argv.first().cloned().unwrap_or(Value::Void);
+                // Nested (Function.prototype.call).call(t, ...args)
+                // (Batch HF): the real target arrives in the
+                // thisArg slot (argv[1]).
+                if matches!(&fv, Value::Fn(cl) if cl.func == 0xFFFF_FF71) {
+                    let target = argv.get(1).cloned().unwrap_or(Value::Void);
+                    let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
+                    return self.call_fn_value(&target, &rest);
+                }
+                // Recv-prefixed sentinels (hasOwnProperty,
+                // Map/Set methods, emitter/stream/Buffer methods,
+                // promise reactions) expect [recv, ...args] when
+                // reached via builtin_dispatch; reinsert thisArg
+                // (Batch HF `hop.call(obj, key)` composition).
+                let recv_prefixed = |fv: &Value| -> bool {
+                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                        || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                        || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
+                        || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
+                        || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
+                };
+                if recv_prefixed(&fv) {
+                    let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
+                    a2.extend(argv.iter().skip(2).cloned());
+                    let code = match &fv {
+                        Value::Fn(cl) => cl.func,
+                        _ => unreachable!(),
+                    };
+                    return self.builtin_dispatch(code, &a2);
+                }
                 let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
                 return self.call_fn_value(&fv, &rest);
             }
@@ -7221,6 +7425,16 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
+        if cl.func == 0xFFFF_FF4E {
+            let caps = cl.captures.borrow().clone();
+            if caps.is_empty() {
+                return Err("TypeError: bind sentinel called without target".into());
+            }
+            let target = caps[0].clone();
+            let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
+            let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
+            return self.bound_call(&target, &this_arg, &preset, argv);
+        }
         if cl.func >= 0xFFFF_FF00 {
             let r = self.builtin_dispatch(cl.func, argv)?;
             return Ok(r);
@@ -7269,6 +7483,29 @@ impl<'m> DynVm<'m> {
 
     fn arr_value(elems: Vec<Value>) -> Value {
         Value::Arr(Rc::new(RefCell::new(kiln_interp::ArrVal::new(elems))))
+    }
+
+    /// Function constructor sentinel (memoized, Batch HF):
+    /// value-position `Function` (Function.prototype.call access);
+    /// direct calls still lower by name to FunctionCtor.
+    fn function_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF4D) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FF4D);
+        self.closure_cache0.insert(0xFFFF_FF4D, v.clone());
+        let proto = match &v {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        for (name, code) in [
+            ("call", 0xFFFF_FF71u32),
+            ("apply", 0xFFFF_FF70),
+            ("bind", 0xFFFF_FF4E),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        v
     }
 
     /// Map constructor sentinel (memoized, Batch HE).
@@ -7892,7 +8129,10 @@ impl<'m> DynVm<'m> {
                         if k == "main"
                             && let kiln_interp::Json::Str(m) = v
                         {
-                            mains.push(dir.join("node_modules").join(spec).join(m));
+                            let base = dir.join("node_modules").join(spec).join(m);
+                            mains.push(base.join("index.js"));
+                            mains.push(base.with_extension("js"));
+                            mains.push(base);
                         }
                     }
                 }
@@ -8672,6 +8912,7 @@ impl<'m> DynVm<'m> {
                         26 => self.set_ctor(),
                         27 => Self::sentinel_fn(0xFFFF_FFFD),
                         28 => Self::sentinel_fn(0xFFFF_FFFE),
+                        29 => self.function_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -9035,6 +9276,25 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
+                        // Batch HF: bind invocation (empty
+                        // captures, recv = target, argv =
+                        // [thisArg, ...preset]) vs bound-fn
+                        // method call (captures present).
+                        if cl.func == 0xFFFF_FF4E {
+                            let caps = cl.captures.borrow().clone();
+                            let r = if caps.is_empty() {
+                                let mut a2 = vec![recv.clone()];
+                                a2.extend(argv.iter().cloned());
+                                self.builtin_dispatch(0xFFFF_FF4E, &a2)?
+                            } else {
+                                let target = caps[0].clone();
+                                let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
+                                let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
+                                self.bound_call(&target, &this_arg, &preset, &argv)?
+                            };
+                            stack.push(r);
+                            continue;
+                        }
                         let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
@@ -9045,6 +9305,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF8C
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
+                            || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                         {
@@ -9096,6 +9357,23 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call of non-function value".into());
                     };
                     if cl.func >= 0xFFFF_FF00 {
+                        // Batch HF: bind special-case (see
+                        // CallValueThis).
+                        if cl.func == 0xFFFF_FF4E {
+                            let caps = cl.captures.borrow().clone();
+                            let r = if caps.is_empty() {
+                                let mut a2 = vec![recv.clone()];
+                                a2.extend(argv.iter().cloned());
+                                self.builtin_dispatch(0xFFFF_FF4E, &a2)?
+                            } else {
+                                let target = caps[0].clone();
+                                let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
+                                let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
+                                self.bound_call(&target, &this_arg, &preset, &argv)?
+                            };
+                            stack.push(r);
+                            continue;
+                        }
                         let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
@@ -9584,7 +9862,9 @@ impl<'m> DynVm<'m> {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
-                        Value::Arr(a) if method == "includes" || method == "indexOf" => {
+                        Value::Arr(a)
+                            if method == "includes" || method == "indexOf" || method == "slice" =>
+                        {
                             stack.push(arr_method_value(a, &method, &argv)?);
                         }
                         Value::Obj { shape, fields } => {
@@ -9698,7 +9978,9 @@ impl<'m> DynVm<'m> {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
-                        Value::Arr(a) if method == "includes" || method == "indexOf" => {
+                        Value::Arr(a)
+                            if method == "includes" || method == "indexOf" || method == "slice" =>
+                        {
                             stack.push(arr_method_value(a, &method, &argv)?);
                         }
                         Value::Obj { shape, fields } => {
@@ -9983,6 +10265,24 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FFC5));
                             continue;
                         }
+                        // Batch HF: splice/slice/shift/unshift/
+                        // reverse sentinels (own props win).
+                        if let Value::Arr(aa) = &obj
+                            && aa.borrow().prop(&name).is_none()
+                        {
+                            let code = match name.as_str() {
+                                "splice" => Some(0xFFFF_FF86u32),
+                                "slice" => Some(0xFFFF_FF49),
+                                "shift" => Some(0xFFFF_FF4A),
+                                "unshift" => Some(0xFFFF_FF4B),
+                                "reverse" => Some(0xFFFF_FF4C),
+                                _ => None,
+                            };
+                            if let Some(code) = code {
+                                stack.push(Self::sentinel_fn(code));
+                                continue;
+                            }
+                        }
                         let v = if let Value::Arr(a) = &obj {
                             match a.borrow().prop(&name) {
                                 Some(v) => v,
@@ -10088,6 +10388,11 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FF71));
                             continue;
                         }
+                        if name == "bind" {
+                            // Batch HF: bound-function sentinel.
+                            stack.push(Self::sentinel_fn(0xFFFF_FF4E));
+                            continue;
+                        }
                         let v = cl
                             .props
                             .borrow()
@@ -10124,7 +10429,20 @@ impl<'m> DynVm<'m> {
                         None => {
                             // JS: inherited prototype property, else
                             // missing property reads undefined.
+                            // Plain literals carry no Object.prototype
+                            // link (Batch HF): the anchor's
+                            // hasOwnProperty/toString still read
+                            // through (`{}.hasOwnProperty` idiom).
                             let v = self.proto_lookup(&obj, &name, 0);
+                            let v = if matches!(v, Value::Void) {
+                                match name.as_str() {
+                                    "hasOwnProperty" => Self::sentinel_fn(0xFFFF_FF8C),
+                                    "toString" => Self::sentinel_fn(0xFFFF_FFC3),
+                                    _ => v,
+                                }
+                            } else {
+                                v
+                            };
                             stack.push(v);
                         }
                     }

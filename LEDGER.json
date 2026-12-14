@@ -3549,6 +3549,24 @@
       "value": "Dyn lowering: function params are always frame-declared even when the name matches a top-level global (previously filtered out of `declared`, so an arrow param named like a popped-scope for-of local resolved to the global instead of the param slot)",
       "unit": "bool",
       "source": "CLI sc1/sc3/sc4/sc5 probes vs Node byte-identical; D0_CASE d0-map-set (kiln-driver test262)"
+    },
+    {
+      "name": "corpus_expansion_xii",
+      "value": "Corpus expanded to 40 pristine libs; array-unique/lodash.once/has run in kiln D0 with Node-identical probe output (38/40 pinned-run; lodash.uniq pinned Err on array holes, lodash.pickby pinned Err on regex backreferences); lodash.before vendored dep-only",
+      "unit": "bool",
+      "source": "test:pristine_corpus_outcomes_pinned (kiln-driver corpus)"
+    },
+    {
+      "name": "d0_array_splice_slice_family",
+      "value": "Array.prototype splice/slice/shift/unshift/reverse in D0 via sentinel methods (FF86/FF49-FF4C) over arr_method_value; slice also routes through StrCall receiver dispatch",
+      "unit": "bool",
+      "source": "CLI arr1 probe vs Node byte-identical"
+    },
+    {
+      "name": "d0_function_prototype_bind_call",
+      "value": "Function as a value-position builtin global (FF4D sentinel with call/apply/bind prototype); Function.prototype.bind bound-function sentinel (FF4E) with preset args and thisArg preservation for call/apply composition; nested Function.prototype.call/apply unwrap; recv-prefixed sentinels reinsert thisArg under .call/.apply; plain literals read Object.prototype hasOwnProperty/toString; package.json main directory index fallback in require()",
+      "unit": "bool",
+      "source": "CLI bd1/bd2/bd3/bd4 probes vs Node byte-identical; corpus has/lodash.once entries"
     }
   ],
   "perf": {
