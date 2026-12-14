@@ -3783,6 +3783,12 @@
       "value": "Close-out at Batch ID: 624 claims (0 dupes), 25 crates kiln-*, 134 D0 + 47 typed skeleton cases vs Node, 60 pristine corpus libs (56 pinned-run, lodash.pickby + lodash.uniq + lodash.isarray + lodash.isequal pinned Errs), cold-target check green (8.4s fresh dev check)",
       "unit": "bool",
       "source": "STATUS.md Batch ID row; cold-target spot check 2026-12-14"
+    },
+    {
+      "name": "d0_string_codepoint",
+      "value": "String.prototype.codePointAt (UTF-16 code-unit indexing with surrogate-pair combination, out-of-range reads undefined) and String.fromCodePoint (variadic, truncates, NaN -> U+0000, invalid points are RangeErrors) in D0",
+      "unit": "bool",
+      "source": "CLI cp1 probe vs Node byte-identical, cp2 RangeError; D0_CASE d0-codepoint (kiln-driver test262)"
     }
   ],
   "perf": {

@@ -1201,6 +1201,7 @@ impl Lower {
                             | "lastIndexOf"
                             | "substr"
                             | "repeat"
+                            | "codePointAt"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -3843,6 +3844,30 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 Value::Str(chars[start..end].iter().collect())
             }
         }
+        "codePointAt" => {
+            // Batch IE: UTF-16 code-unit indexing with
+            // surrogate-pair combination.
+            arity(1..=1)?;
+            let pos = arg_num(0)?.trunc();
+            if pos < 0.0 {
+                return Ok(Value::Void);
+            }
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let i = pos as usize;
+            if i >= units.len() {
+                return Ok(Value::Void);
+            }
+            let u = units[i];
+            let cp = if (0xD800..=0xDBFF).contains(&u)
+                && i + 1 < units.len()
+                && (0xDC00..=0xDFFF).contains(&units[i + 1])
+            {
+                0x10000u32 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00)
+            } else {
+                u as u32
+            };
+            Value::Num(cp as f64)
+        }
         "repeat" => {
             // Batch HT: String.prototype.repeat(count).
             arity(1..=1)?;
@@ -5177,6 +5202,22 @@ impl<'m> DynVm<'m> {
                 };
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
+            }
+            0xFFFF_FF0E => {
+                // String.fromCodePoint(...cps) (Batch IE).
+                let mut out = String::new();
+                for a in argv {
+                    let n = to_number_js(a);
+                    let cp = if n.is_nan() { 0.0 } else { n.trunc() };
+                    if cp < 0.0 || cp > 0x10FFFF as f64 {
+                        return Err("RangeError: Invalid code point".into());
+                    }
+                    match char::from_u32(cp as u32) {
+                        Some(c) => out.push(c),
+                        None => return Err("RangeError: Invalid code point".into()),
+                    }
+                }
+                return Ok(Value::Str(out));
             }
             0xFFFF_FF0D => {
                 // Object.prototype.isPrototypeOf(other) (Batch HZ):
@@ -10987,6 +11028,10 @@ impl<'m> DynVm<'m> {
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));
+                            continue;
+                        }
+                        if name == "fromCodePoint" && cl.func == 0xFFFF_FF48 {
+                            stack.push(Self::sentinel_fn(0xFFFF_FF0E));
                             continue;
                         }
                         if name == "fromCharCode" && cl.func == 0xFFFF_FF48 {
