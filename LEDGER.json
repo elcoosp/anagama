@@ -4791,6 +4791,12 @@
       "value": "Str->Num parse pipeline (Batch OU, agent9 slice 4): shared JS parse in anagama-interp (parse_str_to_num: mode 0 ToNumber, 1 parseFloat prefix, 2 parseInt radix) with anagama-lir delegating to it; new LIR op PARSE_NUM=115 (a=Str, b=radix i64, c=mode) implemented in RefVm, Clif host (anagama_parse_num), both stencils, wasm and driver registration; TIR ParseNum{mode,src,radix} with conversion; sealed gates for Number.parseInt/parseFloat, global parseInt/parseFloat/Number (Str args required; Number(x) Num identity, no-arg 0; Bool is an explicit Err in sealed and D1). D0 intercepts via ByteInst::ParseNum delegating to the existing dyn helpers (byte-identical). D1 parses Str/IdxStr with a probe-pass dummy; Bool stays an Err (slot convention is F64-or-I64 by provenance, no sound static coercion). Recorded: untyped D0-only patterns like Number(true) still Err on D1.",
       "unit": "bool",
       "source": "parse1.cjs identical on d0 vs Node; parse2.ts identical on clif/lir/patch/t0/d0/d1 vs Node"
+    },
+    {
+      "name": "continuation_closeout_counts_ov",
+      "value": "Close-out at Batch OV: 793 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 248 pristine corpus libs (154 pinned-run, 94 pinned Errs), cold-target check green (6.9s fresh dev check). Session span 2026-12-14 (Batches OH-OU): Math intrinsics all backends, sealed Math fixes, x86 stencil repair + bounds guards, WeakMap Stage 2a mark-prune, WeakRef/FinalizationRegistry Stage 2b (FE sentinel widening), sealed string search, Str->Num parse pipeline, full brand rename to anagama (repo + remote renamed).",
+      "unit": "bool",
+      "source": "STATUS.md Batch OV row; cold-target spot check 2026-12-14"
     }
   ],
   "perf": {
