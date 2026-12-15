@@ -4929,6 +4929,12 @@
       "value": "Cross-function ArrIdx/PhiBool globals (Batch PS, agent14-xfn recipe): pair-backed globals persist flag/elem into hidden host slots (flag=N+2i, elem=N+2i+1, N=module global count; exception-cell indices guarded <0xFFFE) on all backends through the existing LOAD/STORE_GLOBAL host stores \u2014 no DynModule/DynVm change; LoadGlobal always refreshes into tmp pair slots; concrete stores into pair-backed globals pair-convert (flag=1); ArrIdx/PhiBool markers win merges over concrete kinds (genuine concrete conflicts and ArrIdx-vs-PhiBool stay Errs); elem kinds plumbed via LowerSeeds/global_elem_kinds + a 9th LowerFullOut element with pass-A/probe/strict merges.",
       "unit": "bool",
       "source": "xfn1 (Num init + cross-fn ArrIdx stores, OOB undefined, NaN arith) and xfn2 (Str elem cross-fn) identical on d1 vs Node; fo1/fo4/arrw5/arrw6 regressions identical; full gate green"
+    },
+    {
+      "name": "d1_phibool_union_consumers",
+      "value": "D1 Num|Bool union consumers (Batch PT, agent14-union GO slice): PhiBool (flag/elem pair from ternary widening) now flows through ===/!== (flag+elem compare), arithmetic/relational ops (materialize_phi_num with OOB->NaN branch), !x, and straight-line Num<->Bool<->PhiBool local reassignment (pair-convert stores). One pin updated (PhiBool === true now computes correctly instead of Erring). Recorded remaining: String(x)/concat on PhiBool, cross-fn union returns/args, Num|Str unions (conditional slice), Obj|Null D1 folds.",
+      "unit": "bool",
+      "source": "pt1.ts probe (ternary Eq/arith/Not/typeof/reassign/loop-carried) byte-identical on d1 vs Node; 154 lower-dyn tests green; full gate green"
     }
   ],
   "perf": {

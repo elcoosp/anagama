@@ -417,6 +417,39 @@ impl FnLower {
         self.cur_block = join_b;
         Ok(self.load_local_typed(elem_slot, LTy::F64))
     }
+    /// Batch PT: materialize a PhiBool pair as a plain f64
+    /// (flag 0 = OOB undefined -> NaN, like materialize_arridx;
+    /// the elem slot is overwritten with NaN only on the OOB
+    /// branch, so later flag-gated consumers still work).
+    fn materialize_phi_num(&mut self, flag_slot: u32, elem_slot: u32) -> Result<u32, String> {
+        let flag = self.load_local_typed(flag_slot, LTy::I64);
+        let zero = self.const_i(0);
+        let cond = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 1);
+        let (in_b, oob_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond,
+            then_block: in_b,
+            then_args: vec![],
+            else_block: oob_b,
+            else_args: vec![],
+        };
+        self.cur_block = in_b;
+        self.blocks[in_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = oob_b;
+        let nan = self.const_f(f64::NAN);
+        self.store_local(elem_slot, nan);
+        self.blocks[oob_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(elem_slot, LTy::F64))
+    }
+
     fn alloc_tmp_n(&mut self, n: u32) -> Result<u32, String> {
         if self.tmp_used + n > TEMP_RESERVE {
             return Err("D1 v0: checked-get temp slots exhausted".into());
@@ -1577,14 +1610,35 @@ fn lower_fn_full(
                             (Kind::Str, Kind::IdxStr) | (Kind::IdxStr, Kind::Str)
                         )
                     };
+                    // Batch PT: Num|Bool|PhiBool is one slot family
+                    // (F64 elem + flag pair) — conversions below keep
+                    // the local in that family instead of Erring.
+                    let fam = |k: Kind| matches!(k, Kind::Num | Kind::Bool | Kind::PhiBool);
                     if let Some(prev) = lo.local_kinds.get(i).copied()
                         && prev != k
                         && !compatible(prev, k)
+                        && !(fam(prev) && fam(k))
                     {
                         return Err(format!(
                             "D1 v0: local {i} reassigned with different kind ({prev:?} -> {k:?}) (union local) unsupported in {}",
                             f.name
                         ));
+                    }
+                    if let Some(prev) = lo.local_kinds.get(i).copied()
+                        && prev == Kind::PhiBool
+                        && matches!(k, Kind::Num | Kind::Bool)
+                    {
+                        // Straight-line reassign back into the union:
+                        // flag 1 (Num) / 2 (Bool), elem = the value.
+                        let (nf, ne) = match lo.local_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
+                        let flag = lo.const_i(if k == Kind::Num { 1 } else { 2 });
+                        lo.store_local(nf, flag);
+                        lo.store_local(ne, v);
+                        lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Num));
+                        continue;
                     }
                     if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
                         // Persist the checked-get pair into fresh temp
@@ -1943,6 +1997,103 @@ fn lower_fn_full(
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
+                    // Batch PT: PhiBool (Num|Bool union) consumers.
+                    if kx == Kind::PhiBool || ky == Kind::PhiBool {
+                        // Side descriptors: (flag I64 SSA, elem F64 SSA).
+                        fn phi_side(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                            fname: &str,
+                        ) -> Result<(u32, u32), String> {
+                            match k {
+                                Kind::PhiBool => {
+                                    let (fs, es, _) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: PhiBool without slots")?;
+                                    Ok((
+                                        lo.load_local_typed(fs, LTy::I64),
+                                        lo.load_local_typed(es, LTy::F64),
+                                    ))
+                                }
+                                Kind::ArrIdx => {
+                                    let (fs, es, ek) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: ArrIdx without slots")?;
+                                    if ek != Kind::Num {
+                                        return Err(format!(
+                                            "D1 v0: PhiBool binop on ArrIdx elem {ek:?} unsupported in {fname}"
+                                        ));
+                                    }
+                                    Ok((
+                                        lo.load_local_typed(fs, LTy::I64),
+                                        lo.load_local_typed(es, LTy::F64),
+                                    ))
+                                }
+                                Kind::Bool => {
+                                    let f = lo.const_i(2);
+                                    Ok((f, v))
+                                }
+                                Kind::Num => {
+                                    let f = lo.const_i(1);
+                                    Ok((f, v))
+                                }
+                                _ => Err(format!(
+                                    "D1 v0: PhiBool binop operand kind {k:?} unsupported in {fname}"
+                                )),
+                            }
+                        }
+                        let (fx, ex) = phi_side(&mut lo, x, kx, &f.name)?;
+                        let (fy, ey) = phi_side(&mut lo, y, ky, &f.name)?;
+                        match binop {
+                            BinOpKind::Eq | BinOpKind::Ne => {
+                                let fe = lo.fresh(op::CMP_I, LTy::I64, fx, fy, 0, 0, 0);
+                                let ee = lo.fresh(op::CMP_F, LTy::I64, ex, ey, 0, 0, 0);
+                                let both = lo.fresh(op::AND_I, LTy::I64, fe, ee, 0, 0, 0);
+                                let mut res = lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0);
+                                if *binop == BinOpKind::Ne {
+                                    let one = lo.const_f(1.0);
+                                    res = lo.fresh(op::SUB_F, LTy::F64, one, res, 0, 0, 0);
+                                }
+                                lo.push_k(res, Kind::Bool);
+                            }
+                            _ => {
+                                // Arithmetic / relational: materialize
+                                // PhiBool sides (flag 0 -> NaN), other
+                                // sides already f64 (Bool slots are F64).
+                                let mx = if kx == Kind::PhiBool || kx == Kind::ArrIdx {
+                                    let (fs, es, _) = *lo
+                                        .idx_results
+                                        .get(&x)
+                                        .ok_or("D1 internal: PhiBool/ArrIdx without slots")?;
+                                    lo.materialize_phi_num(fs, es)?
+                                } else {
+                                    x
+                                };
+                                let my = if ky == Kind::PhiBool || ky == Kind::ArrIdx {
+                                    let (fs, es, _) = *lo
+                                        .idx_results
+                                        .get(&y)
+                                        .ok_or("D1 internal: PhiBool/ArrIdx without slots")?;
+                                    lo.materialize_phi_num(fs, es)?
+                                } else {
+                                    y
+                                };
+                                let v = emit_binop(&mut lo, *binop, mx, my)?;
+                                let rk = match binop {
+                                    BinOpKind::Lt
+                                    | BinOpKind::Le
+                                    | BinOpKind::Gt
+                                    | BinOpKind::Ge => Kind::Bool,
+                                    _ => Kind::Num,
+                                };
+                                lo.push_k(v, rk);
+                            }
+                        }
+                        continue;
+                    }
                     lo.no_str("binop operand", kx)?;
                     lo.no_str("binop operand", ky)?;
                     let v = emit_binop(&mut lo, *binop, x, y)?;
@@ -2290,7 +2441,13 @@ fn lower_fn_full(
                         lo.push_k(v, Kind::Bool);
                         continue;
                     }
-                    let x = if kx == Kind::ArrIdx {
+                    let x = if kx == Kind::PhiBool {
+                        let (fs, es, _) = *lo
+                            .idx_results
+                            .get(&x)
+                            .ok_or("D1 internal: PhiBool without slots")?;
+                        lo.materialize_phi_num(fs, es)?
+                    } else if kx == Kind::ArrIdx {
                         lo.materialize_arridx(x, &f.name)?
                     } else {
                         lo.no_str("not operand", kx)?;
@@ -7065,13 +7222,17 @@ mod tests {
         let _ = c.call("f", &[]);
         anagama_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "r\nt\nundefined\nf9\n");
-        // PhiBool compared with === true stays an explicit Err (merged
-        // operand identity is lost; value comparison would diverge).
+        // Batch PT: PhiBool === true now compares flag+elem
+        // (b is the number 20 here, so the branch is not taken).
         let out = anagama_syntax::parse_source(
-            "function f() { const a = [[10, 20]]; let i = 0; let b = i < 1 && a[i][1]; if (b === true) { console.log(\"y\"); } }\n",
+            "function f() { const a = [[10, 20]]; let i = 0; let b = i < 1 && a[i][1]; if (b === true) { console.log(\"y\"); } else { console.log(\"n\"); } console.log(b); }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        let got: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got, vec!["n", "20"]);
     }
 
     #[test]
