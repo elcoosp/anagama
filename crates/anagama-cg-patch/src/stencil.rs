@@ -220,6 +220,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STR_SUBSTRING => 9,
         op::STR_AT => 7,
         op::STR_SPLIT => 8,
+        op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => 9,
         op::STR_CHAR => 7,
         op::HOST_CALL => {
             let kind = anagama_std::IntrinsicKind::from_code(inst.aux as u8)
@@ -382,6 +383,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_str_substring",
         "anagama_str_at",
         "anagama_str_split",
+        "anagama_arr_index_of",
+        "anagama_arr_includes",
+        "anagama_arr_join",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -550,6 +554,15 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_SPLIT => {
                 needed.insert("anagama_str_split");
+            }
+            op::ARR_INDEX_OF => {
+                needed.insert("anagama_arr_index_of");
+            }
+            op::ARR_INCLUDES => {
+                needed.insert("anagama_arr_includes");
+            }
+            op::ARR_JOIN => {
+                needed.insert("anagama_arr_join");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -1222,6 +1235,26 @@ fn emit_inst(
             load_val(words, cur, LTy::I64, 1, inst.b);
             load_val(words, cur, LTy::I64, 2, inst.c);
             let addr = base + host_pool_off + host_offsets["anagama_str_split"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        // Batch PAA: aux chain code in x3 (movz); raw slot bits
+        // pass through x1 unchanged (no bitcast needed on slots).
+        op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            load_val(words, cur, LTy::I64, 1, inst.b);
+            load_val(words, cur, LTy::I64, 2, inst.c);
+            push(words, cur, movz_x(3, inst.aux, 0));
+            let host_name = match inst.op {
+                op::ARR_INDEX_OF => "anagama_arr_index_of",
+                op::ARR_INCLUDES => "anagama_arr_includes",
+                _ => "anagama_arr_join",
+            };
+            let addr = base + host_pool_off + host_offsets[host_name];
             let pc = at(cur);
             push(words, cur, adrp(16, pc, addr));
             push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));

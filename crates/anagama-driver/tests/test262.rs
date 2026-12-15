@@ -215,6 +215,14 @@ const CASES: &[Case] = &[
         ts: "export type P = {a: number, b: number};\nexport function calc(): number { const o: P = {a: 20, b: 22}; const ks = Object.keys(o); const vs = Object.values(o); const tag = ks[1] === \"b\" ? 1 : 0; return ks.length * 1000 + vs[0] + vs[1] + tag; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "array-search-typed",
+        ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const s: string[] = [\"x\", \"y\"]; return a.indexOf(20) * 1000 + a.indexOf(99) + a.indexOf(10, -99) + (a.includes(30) ? 100 : 0) + (s.includes(\"y\") ? 10 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "array-join-typed",
+        ts: "export function calc(): number { const a: number[][] = [[1, 2], [3]]; return a.join(\"-\") === \"1,2-3\" ? 1 : 0; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "member-incdec-typed",
         ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
     },
@@ -453,6 +461,29 @@ fn sealed_object_keys_pins() {
         "export type P = {a: number};\nexport function f(): number { const o: P = {a: 1}; return Object.keys(o, o).length; }\nconsole.log(f());\n",
     );
     assert!(r.is_err(), "sealed keys arity must Err");
+}
+
+#[test]
+fn sealed_array_search_pins() {
+    // Batch PAA: sealed indexOf/includes/join run on typed arrays;
+    // needle mismatch, non-string separator and arity Err.
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1, 2]; return a.indexOf(2) + (a.includes(1) ? 10 : 0); }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed indexOf/includes must run");
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1, 2]; return a.indexOf(\"2\"); }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed needle mismatch must Err");
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1, 2]; return a.join(0) === \"1\" ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed join non-string sep must Err");
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1, 2]; return a.join(\"-\", 2) === \"1\" ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed join arity must Err");
 }
 
 #[test]

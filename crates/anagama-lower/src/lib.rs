@@ -499,6 +499,17 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Num
                 }
+                // Batch PAA: sealed array search/join result types.
+                Expr::Member(obj, m)
+                    if matches!(self.infer(env, obj), Ty::Arr(_))
+                        && matches!(m.as_str(), "indexOf" | "includes" | "join") =>
+                {
+                    match m.as_str() {
+                        "indexOf" => Ty::Num,
+                        "includes" => Ty::Bool,
+                        _ => Ty::Str,
+                    }
+                }
                 // Batch OQ: Number.is* predicates -> Bool.
                 Expr::Member(obj, m)
                     if matches!(&**obj, Expr::Ident(x) if x == "Number")
@@ -1711,6 +1722,80 @@ impl<'a> FnLower<'a> {
                             needle: nv,
                             from,
                         },
+                    },
+                    true,
+                ));
+            }
+            // Batch PAA: sealed array indexOf/includes/join (host
+            // ops; exact-type gates like Str search — needle must
+            // match the element type, mismatch Errs instead of
+            // silently dropping needle evaluation).
+            if matches!(m.as_str(), "indexOf" | "includes" | "join")
+                && let Ty::Arr(elem) = self.infer(env, obj)
+            {
+                fn permitted(t: &Ty) -> bool {
+                    match t {
+                        Ty::Num | Ty::Bool | Ty::Str | Ty::Obj(_) => true,
+                        Ty::Arr(inner) => permitted(inner),
+                        _ => false,
+                    }
+                }
+                if !permitted(&elem) {
+                    return Err(format!(
+                        "Array.{m} on unsupported element type {elem:?} in sealed tier"
+                    ));
+                }
+                let arr_ty = Ty::Arr(elem.clone());
+                let rv = self.lower_expr(env, obj, Some(&arr_ty))?;
+                if m == "join" {
+                    if args.len() > 1 {
+                        return Err("Array.join expects 0..=1 args in sealed tier".into());
+                    }
+                    let sep = if args.len() == 1 {
+                        let st = self.infer(env, &args[0]);
+                        if st != Ty::Str {
+                            return Err(format!("Array.join expects string separator, got {st:?}"));
+                        }
+                        Some(self.lower_expr(env, &args[0], Some(&Ty::Str))?)
+                    } else {
+                        None
+                    };
+                    return Ok(self.emit(Op::ArrJoin { arr: rv, sep }, true));
+                }
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!("Array.{m} expects 1..=2 args in sealed tier"));
+                }
+                let nt = self.infer(env, &args[0]);
+                let needle_ok =
+                    nt == *elem || (matches!(*elem, Ty::Arr(_)) && matches!(nt, Ty::Arr(_)));
+                if !needle_ok {
+                    return Err(format!(
+                        "Array.{m} expects needle of element type {elem:?}, got {nt:?}"
+                    ));
+                }
+                let nv = self.lower_expr(env, &args[0], Some(&nt))?;
+                let from = if args.len() == 2 {
+                    let ft = self.infer(env, &args[1]);
+                    if ft != Ty::Num {
+                        return Err(format!("Array.{m} expects number fromIndex, got {ft:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(
+                    if m == "indexOf" {
+                        Op::ArrIndexOf {
+                            arr: rv,
+                            needle: nv,
+                            from,
+                        }
+                    } else {
+                        Op::ArrIncludes {
+                            arr: rv,
+                            needle: nv,
+                            from,
+                        }
                     },
                     true,
                 ));

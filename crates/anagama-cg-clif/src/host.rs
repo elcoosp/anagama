@@ -288,6 +288,99 @@ pub extern "C" fn anagama_str_split(ptr: i64, sep: i64, limit: i64) -> i64 {
     Box::leak(v.into_boxed_slice()).as_mut_ptr() as i64
 }
 
+/// Batch PAA: sealed array search/join host fns. Arrays are
+/// [len, slots...] i64 bits (Bool slots 0/1, Num f64 bits,
+/// Str/Obj/Arr pointers). aux = PRINT_ARR chain code.
+unsafe fn arr_slots(ptr: i64) -> &'static [i64] {
+    if ptr == 0 {
+        return &[];
+    }
+    unsafe {
+        let p = ptr as *const i64;
+        let len = *p as usize;
+        std::slice::from_raw_parts(p.add(1), len)
+    }
+}
+
+fn arr_slot_eq(slot: i64, needle: i64, digit: i64, svz: bool) -> bool {
+    match digit {
+        0 => {
+            let (x, y) = (f64::from_bits(slot as u64), f64::from_bits(needle as u64));
+            x == y || (svz && x.is_nan() && y.is_nan())
+        }
+        1 => (slot != 0) == (needle != 0),
+        2 => {
+            let x = unsafe { str_bytes(slot) };
+            let y = unsafe { str_bytes(needle) };
+            x == y
+        }
+        _ => slot == needle,
+    }
+}
+
+fn arr_search_start(len: i64, from: i64) -> usize {
+    (if from < 0 {
+        (len + from).max(0)
+    } else {
+        from.min(len)
+    }) as usize
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_arr_index_of(arr: i64, needle: i64, from: i64, aux: i64) -> i64 {
+    let slots = unsafe { arr_slots(arr) };
+    let start = arr_search_start(slots.len() as i64, from);
+    for (i, &slot) in slots.iter().enumerate().skip(start) {
+        if arr_slot_eq(slot, needle, aux & 7, false) {
+            return i as i64;
+        }
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_arr_includes(arr: i64, needle: i64, from: i64, aux: i64) -> i64 {
+    let slots = unsafe { arr_slots(arr) };
+    let start = arr_search_start(slots.len() as i64, from);
+    for &slot in slots.iter().skip(start) {
+        if arr_slot_eq(slot, needle, aux & 7, true) {
+            return 1;
+        }
+    }
+    0
+}
+
+fn arr_join_fmt(ptr: i64, sep: &[u8], aux: i64, top: bool) -> String {
+    let slots = unsafe { arr_slots(ptr) };
+    let level = aux & 7;
+    let rest = aux >> 3;
+    let use_sep: &[u8] = if top { sep } else { b"," };
+    slots
+        .iter()
+        .map(|&v| match level {
+            4 => arr_join_fmt(v, use_sep, rest, false),
+            1 => {
+                if v != 0 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            2 => String::from_utf8_lossy(&unsafe { str_bytes(v) }).into_owned(),
+            3 => "[object Object]".to_string(),
+            _ => anagama_lir::fmt_num(f64::from_bits(v as u64)),
+        })
+        .collect::<Vec<_>>()
+        .join(&String::from_utf8_lossy(use_sep))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_arr_join(arr: i64, sep: i64, _unused: i64, aux: i64) -> i64 {
+    let sep_bytes = unsafe { str_bytes(sep) };
+    let s = arr_join_fmt(arr, &sep_bytes, aux, true);
+    alloc_str_bytes(s.as_bytes())
+}
+
 /// Batch PO: substring/substr (mode 1 = substr) and at().
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_substring(ptr: i64, a: i64, b: i64, mode: i64) -> i64 {

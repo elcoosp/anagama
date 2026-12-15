@@ -5037,6 +5037,12 @@
       "value": "D1 Num|Str slice 2 (Batch PV3, agent19 design): arithmetic/relational via non-destructive split-block ToNumber materialization (numstr_num_value: Str leaf PARSE_NUM mode 0 \u2014 branchless select would break via 0*NaN on ptr-bits garbage); Add via per-operand (is3,num,str) triples \u2014 concrete-Str side forces STR_CONCAT with static Str result, otherwise one split on any_str into a fresh NumStr pair (runtime-dependent kind, reuses all slice-1 consumers incl. phi/global persist); Object.is flag+domain masked select reusing extracted object_is_num (NaN/+0/-0 SameValue); Neg via materialization. Err pins: ArrIdx x NumStr (was a Clif PANIC via undefined dummy SSA \u2014 now intercepted before the ArrIdx bridge, clean Err), Str-possible relational (no STR_CMP op exists; lexicographic loop deferred to slice 3), bitwise/shift, Object.is vs ArrIdx/PhiBool/ObjNull. Recorded: D0 sequence-dependently Errs q-1 after q+1-family ops in one probe (pre-existing D0-only divergence, D1 matches Node).",
       "unit": "bool",
       "source": "d1_numstr_arith_add_objectis test (RefVm+Clif+Patch); ns2p.ts d1==Node; updated d1_numstr_err_pins"
+    },
+    {
+      "name": "sealed_array_search_join_host_ops",
+      "value": "Sealed array indexOf/includes/join via new LIR host ops 126/127/128 (Batch PAA, agent19 recipe): uniform (a=arr,b=needle/sep,c=fromIndex,aux=PRINT_ARR chain code) layout; needle travels as raw slot bits (cg-clif bitcasts F64 Num needles with Little-endian MemFlags, wasm I64ReinterpretF64; indexOf wasm result sign-extends to preserve -1 instead of copying STR_INDEX_OF's unsigned-extend bug class). Host/RefVm/T0 compare per chain digit (Num f64 eq + SVZ both-NaN for includes, Bool !=0, Str bytes, Obj/Arr ptr eq; T0 also ObjRt CageRef identity \u2014 caught by probe). fromIndex normalized in conversion (TO_INT_F saturating) + host clamp (neg->max(len+from,0)); join recurses nested arrays with comma, Obj leaves [object Object], JS-correct Null/Void->\"\" in interp (D0's null-rendering divergence not replicated). Sealed gates exact-type: needle must match elem type (mismatch Errs rather than D0 -1/false \u2014 const-folding would drop needle evaluation), recursive elem allowlist, Str sep only, argc gates. Opcode test 78->81.",
+      "unit": "bool",
+      "source": "test262 CASES array-search-typed/array-join-typed + sealed_array_search_pins; ss1/ss2 probes identical on clif/lir/t0/patch vs Node; wasm-e2e green"
     }
   ],
   "perf": {

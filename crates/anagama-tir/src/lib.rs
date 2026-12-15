@@ -187,6 +187,22 @@ pub enum Op {
         sep: u32,
         limit: Option<u32>,
     },
+    /// Batch PAA: sealed array search/join (host ops 126/127/128;
+    /// conversion cannot split blocks, so these are single ops).
+    ArrIndexOf {
+        arr: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
+    ArrIncludes {
+        arr: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
+    ArrJoin {
+        arr: u32,
+        sep: Option<u32>,
+    },
     /// Batch PQ: legacy sealed string transforms (existing LIR ops).
     StrUpper(u32),
     StrLower(u32),
@@ -563,6 +579,19 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*sep);
             if let Some(x) = limit {
                 out.push(*x);
+            }
+        }
+        Op::ArrIndexOf { arr, needle, from } | Op::ArrIncludes { arr, needle, from } => {
+            out.push(*arr);
+            out.push(*needle);
+            if let Some(f) = from {
+                out.push(*f);
+            }
+        }
+        Op::ArrJoin { arr, sep } => {
+            out.push(*arr);
+            if let Some(s) = sep {
+                out.push(*s);
             }
         }
         Op::Neg(a)

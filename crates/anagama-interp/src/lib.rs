@@ -232,6 +232,42 @@ pub fn str_replace(s: &str, needle: &str, repl: &str, global: bool) -> String {
 /// Batch PO2: JS string split (char-based; empty sep -> chars;
 /// limit 0 -> [], negative/huge -> all; recorded code-unit
 /// divergence for empty-sep non-BMP, same class as D0).
+/// Batch PAA: sealed array search element equality (strict;
+/// includes adds SameValueZero both-NaN). Obj/Arr by identity.
+fn arr_search_hit(e: &Value, needle: &Value, svz: bool) -> bool {
+    match (e, needle) {
+        (Value::Num(x), Value::Num(y)) => x == y || (svz && x.is_nan() && y.is_nan()),
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
+        (Value::Obj { fields: f1, .. }, Value::Obj { fields: f2, .. }) => Rc::ptr_eq(f1, f2),
+        (Value::ObjRt { rref: r1, .. }, Value::ObjRt { rref: r2, .. }) => r1 == r2,
+        _ => false,
+    }
+}
+
+/// Batch PAA: JS join rendering (Null/Void -> "", nested Arr
+/// recurses with "," — NOT Value::to_display which renders
+/// Null as "null"; sealed follows JS, D0's join divergence is
+/// deliberately not replicated here).
+fn arr_join_render(v: &Value, sep: &str, top: bool) -> String {
+    match v {
+        Value::Null | Value::Void | Value::Tdz => String::new(),
+        Value::Arr(a) => {
+            let use_sep = if top { sep } else { "," };
+            a.borrow()
+                .elems
+                .iter()
+                .map(|e| arr_join_render(e, use_sep, false))
+                .collect::<Vec<_>>()
+                .join(use_sep)
+        }
+        Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".to_string(),
+        Value::Cell(c) => arr_join_render(&c.borrow().clone(), sep, top),
+        other => other.to_display(),
+    }
+}
+
 pub fn str_split(s: &str, sep: &str, limit: i64) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
@@ -1120,6 +1156,62 @@ impl<'m> Vm<'m> {
                 let n = vals[*needle as usize].to_display();
                 let r = vals[*repl as usize].to_display();
                 set(Value::Str(str_replace(&s, &n, &r, *global)), vals);
+            }
+            // Batch PAA: sealed array search/join (T0 exec).
+            Op::ArrIndexOf { arr, needle, from } => {
+                let elems = match &vals[*arr as usize] {
+                    Value::Arr(a) => a.borrow().elems.clone(),
+                    _ => return Err("array indexOf on non-array".into()),
+                };
+                let needle_v = vals[*needle as usize].clone();
+                let fpos = match from {
+                    Some(x) => vals[*x as usize].as_num()? as i64,
+                    None => 0,
+                };
+                let len = elems.len() as i64;
+                let start = if fpos < 0 {
+                    (len + fpos).max(0)
+                } else {
+                    fpos.min(len)
+                } as usize;
+                let mut found: i64 = -1;
+                for (i, e) in elems.iter().enumerate().skip(start) {
+                    if arr_search_hit(e, &needle_v, false) {
+                        found = i as i64;
+                        break;
+                    }
+                }
+                set(Value::Num(found as f64), vals);
+            }
+            Op::ArrIncludes { arr, needle, from } => {
+                let elems = match &vals[*arr as usize] {
+                    Value::Arr(a) => a.borrow().elems.clone(),
+                    _ => return Err("array includes on non-array".into()),
+                };
+                let needle_v = vals[*needle as usize].clone();
+                let fpos = match from {
+                    Some(x) => vals[*x as usize].as_num()? as i64,
+                    None => 0,
+                };
+                let len = elems.len() as i64;
+                let start = if fpos < 0 {
+                    (len + fpos).max(0)
+                } else {
+                    fpos.min(len)
+                } as usize;
+                let hit = elems
+                    .iter()
+                    .skip(start)
+                    .any(|e| arr_search_hit(e, &needle_v, true));
+                set(Value::Bool(hit), vals);
+            }
+            Op::ArrJoin { arr, sep } => {
+                let sep_s = match sep {
+                    Some(x) => vals[*x as usize].to_display(),
+                    None => ",".to_string(),
+                };
+                let s = arr_join_render(&vals[*arr as usize].clone(), &sep_s, true);
+                set(Value::Str(s), vals);
             }
             Op::StrSplit { src, sep, limit } => {
                 let s = vals[*src as usize].to_display();

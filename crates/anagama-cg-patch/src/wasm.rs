@@ -299,6 +299,9 @@ impl<'m> Emitter<'m> {
                         op::STR_SUBSTRING => needed.push("anagama_str_substring".into()),
                         op::STR_AT => needed.push("anagama_str_at".into()),
                         op::STR_SPLIT => needed.push("anagama_str_split".into()),
+                        op::ARR_INDEX_OF => needed.push("anagama_arr_index_of".into()),
+                        op::ARR_INCLUDES => needed.push("anagama_arr_includes".into()),
+                        op::ARR_JOIN => needed.push("anagama_arr_join".into()),
                         op::INT_TO_STR => needed.push("anagama_int_to_str".into()),
                         op::NUM_TO_STR => needed.push("anagama_num_to_str".into()),
                         op::BOOL_TO_STR => needed.push("anagama_bool_to_str".into()),
@@ -408,6 +411,20 @@ impl<'m> Emitter<'m> {
                 "anagama_str_at" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
                 "anagama_str_split" => (
                     vec![ValType::I32, ValType::I32, ValType::I64],
+                    vec![ValType::I32],
+                ),
+                // Batch PAA: needle always I64 (raw slot bits — a
+                // deliberate departure from str_index_of's I32).
+                "anagama_arr_index_of" => (
+                    vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+                    vec![ValType::I32],
+                ),
+                "anagama_arr_includes" => (
+                    vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+                    vec![ValType::I32],
+                ),
+                "anagama_arr_join" => (
+                    vec![ValType::I32, ValType::I32, ValType::I64, ValType::I64],
                     vec![ValType::I32],
                 ),
                 "anagama_int_to_str" => (vec![ValType::I64], vec![ValType::I32]),
@@ -1189,6 +1206,47 @@ impl<'m> Emitter<'m> {
                     Instruction::I32WrapI64,
                     get!(inst.c),
                     Instruction::Call(self.import_map["anagama_str_split"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            // Batch PAA: Num needle (aux digit 0) reinterprets the
+            // F64 local to I64 bits; indexOf result sign-extends
+            // (preserve -1; STR_INDEX_OF's I64ExtendI32U is a
+            // pre-existing wasm bug class, not copied here).
+            op::ARR_INDEX_OF | op::ARR_INCLUDES => {
+                let host = if inst.op == op::ARR_INDEX_OF {
+                    "anagama_arr_index_of"
+                } else {
+                    "anagama_arr_includes"
+                };
+                insts.extend([get!(inst.a), Instruction::I32WrapI64]);
+                if inst.aux & 7 == 0 {
+                    insts.extend([get!(inst.b), Instruction::I64ReinterpretF64]);
+                } else {
+                    insts.extend([get!(inst.b)]);
+                }
+                insts.extend([
+                    get!(inst.c),
+                    Instruction::I64Const(inst.aux as i64),
+                    Instruction::Call(self.import_map[host]),
+                ]);
+                if inst.op == op::ARR_INDEX_OF {
+                    insts.push(Instruction::I64ExtendI32S);
+                } else {
+                    insts.push(Instruction::I64ExtendI32U);
+                }
+                set_dst!();
+            }
+            op::ARR_JOIN => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    get!(inst.c),
+                    Instruction::I64Const(inst.aux as i64),
+                    Instruction::Call(self.import_map["anagama_arr_join"]),
                     Instruction::I64ExtendI32U,
                 ]);
                 set_dst!();

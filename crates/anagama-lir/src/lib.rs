@@ -151,6 +151,14 @@ pub mod op {
     /// Batch PO2: string split. a=str, b=sep, c=limit i64
     /// (i64::MAX = omitted).
     pub const STR_SPLIT: u8 = 125;
+    /// Batch PAA: sealed array search. a=arr, b=needle (raw slot
+    /// bits), c=fromIndex i64, aux = PRINT_ARR chain code.
+    pub const ARR_INDEX_OF: u8 = 126;
+    /// Batch PAA: sealed array includes (SameValueZero).
+    pub const ARR_INCLUDES: u8 = 127;
+    /// Batch PAA: sealed array join. a=arr, b=sep ptr,
+    /// c=unused 0, aux = PRINT_ARR chain code.
+    pub const ARR_JOIN: u8 = 128;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -461,6 +469,39 @@ fn ordered_field_indices_lir(names: &[String]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..names.len()).collect();
     idx.sort_by_key(|&i| canon(&names[i]).map(|n| (0, n)).unwrap_or((1, 0)));
     idx
+}
+
+/// Batch PAA: PRINT_ARR kind-chain code for an Arr-typed SSA
+/// (3 bits/level element kind; extracted mirror of the Print
+/// arm's local chain_code so search/join conversion can share it).
+fn arr_chain_code(ty: &anagama_tir::Ty) -> Option<u32> {
+    fn digit(ty: &anagama_tir::Ty) -> Option<u32> {
+        match ty {
+            anagama_tir::Ty::Num | anagama_tir::Ty::Any => Some(0),
+            anagama_tir::Ty::Bool => Some(1),
+            anagama_tir::Ty::Str => Some(2),
+            anagama_tir::Ty::Obj(_) => Some(3),
+            anagama_tir::Ty::Arr(_) => Some(4),
+            _ => None,
+        }
+    }
+    fn chain(ty: &anagama_tir::Ty, depth: u32) -> Option<u32> {
+        if depth > 10 {
+            return None;
+        }
+        match ty {
+            anagama_tir::Ty::Arr(elem) => {
+                let rest = if matches!(&**elem, anagama_tir::Ty::Arr(_)) {
+                    chain(elem, depth + 1)?
+                } else {
+                    0
+                };
+                Some(digit(elem)? | (rest << 3))
+            }
+            _ => None,
+        }
+    }
+    chain(ty, 0)
 }
 
 fn ty_chain(t: &anagama_tir::Ty) -> Vec<LTy> {
@@ -1373,6 +1414,69 @@ fn lower_inst(
             ));
             let d = dst_lid(em, idmap, tymap, LTy::F64);
             em.emit(Inst::new(op::TO_NUM_I, LTy::F64, d, tmp, 0, 0, 0, 0));
+        }
+        // Batch PAA: sealed array search/join (single host ops;
+        // conversion cannot split blocks). aux = PRINT_ARR chain
+        // code of the array operand's tir_ty (ArrayGet precedent).
+        T::ArrIndexOf { arr, needle, from } => {
+            let la = a(idmap, *arr);
+            let ln = a(idmap, *needle);
+            let lc = match from {
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(0).plain().0,
+            };
+            let aux = tir_ty.get(&la).and_then(arr_chain_code).unwrap_or(0);
+            let tmp = em.alloc_id();
+            em.emit(Inst::new(
+                op::ARR_INDEX_OF,
+                LTy::I64,
+                tmp,
+                la,
+                ln,
+                lc,
+                0,
+                aux,
+            ));
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            em.emit(Inst::new(op::TO_NUM_I, LTy::F64, d, tmp, 0, 0, 0, 0));
+        }
+        T::ArrIncludes { arr, needle, from } => {
+            let la = a(idmap, *arr);
+            let ln = a(idmap, *needle);
+            let lc = match from {
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(0).plain().0,
+            };
+            let aux = tir_ty.get(&la).and_then(arr_chain_code).unwrap_or(0);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(op::ARR_INCLUDES, LTy::I64, d, la, ln, lc, 0, aux));
+        }
+        T::ArrJoin { arr, sep } => {
+            let la = a(idmap, *arr);
+            let lb = match sep {
+                Some(s) => a(idmap, *s),
+                None => {
+                    if !em.strings.iter().any(|x| x == ",") {
+                        em.strings.push(",".into());
+                    }
+                    let idx = em.strings.iter().position(|x| x == ",").unwrap() as u32;
+                    em.const_str_plain(idx)
+                }
+            };
+            let lc = em.const_int(0).plain().0;
+            let aux = tir_ty.get(&la).and_then(arr_chain_code).unwrap_or(0);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::ARR_JOIN, LTy::Ptr, d, la, lb, lc, 0, aux));
         }
         T::StrStartsWith { recv, needle, from } => {
             let lr = a(idmap, *recv);
@@ -2348,6 +2452,80 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Arr(v));
                 set(vals, inst, id);
             }
+            // Batch PAA: sealed array search/join on raw slot bits.
+            op::ARR_INDEX_OF | op::ARR_INCLUDES => {
+                let arr_id = get(vals, inst.a);
+                let needle = get(vals, inst.b);
+                let from = get(vals, inst.c);
+                let digit = inst.aux & 7;
+                let slots: Vec<i64> = match self.heap.get(&arr_id) {
+                    Some(HeapObj::Arr(v)) => v[1..].to_vec(),
+                    _ => Vec::new(),
+                };
+                let len = slots.len() as i64;
+                let start = if from < 0 {
+                    (len + from).max(0)
+                } else {
+                    from.min(len)
+                } as usize;
+                let svz = inst.op == op::ARR_INCLUDES;
+                let mut found: Option<usize> = None;
+                for (i, &slot) in slots.iter().enumerate().skip(start) {
+                    let hit = match digit {
+                        0 => {
+                            let (x, y) = (frombits(slot), frombits(needle));
+                            x == y || (svz && x.is_nan() && y.is_nan())
+                        }
+                        1 => (slot != 0) == (needle != 0),
+                        2 => self.str_of(slot) == self.str_of(needle),
+                        _ => slot == needle,
+                    };
+                    if hit {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let r = match (inst.op == op::ARR_INDEX_OF, found) {
+                    (true, Some(i)) => i as i64,
+                    (true, None) => -1,
+                    (false, Some(_)) => 1,
+                    (false, None) => 0,
+                };
+                set(vals, inst, r);
+            }
+            op::ARR_JOIN => {
+                fn fmt_join(vm: &RefVm, id: i64, aux: u32, sep: &str, top: bool) -> String {
+                    let kind = aux & 7;
+                    let rest = aux >> 3;
+                    match vm.heap.get(&id) {
+                        Some(HeapObj::Arr(a)) => {
+                            let use_sep = if top { sep } else { "," };
+                            a[1..]
+                                .iter()
+                                .map(|v| match kind {
+                                    4 => fmt_join(vm, *v, rest, use_sep, false),
+                                    1 => {
+                                        if *v != 0 {
+                                            "true".to_string()
+                                        } else {
+                                            "false".to_string()
+                                        }
+                                    }
+                                    2 => vm.str_of(*v),
+                                    3 => "[object Object]".to_string(),
+                                    _ => fmt_num(frombits(*v)),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(use_sep)
+                        }
+                        _ => String::new(),
+                    }
+                }
+                let sep = self.str_of(get(vals, inst.b));
+                let s = fmt_join(self, get(vals, inst.a), inst.aux, &sep, true);
+                let id = self.alloc(HeapObj::Str(s));
+                set(vals, inst, id);
+            }
             op::STR_SUBSTRING => {
                 let s = self.str_of(get(vals, inst.a));
                 let x = get(vals, inst.b);
@@ -2855,6 +3033,9 @@ mod tests {
             ("STR_SUBSTRING", op::STR_SUBSTRING),
             ("STR_AT", op::STR_AT),
             ("STR_SPLIT", op::STR_SPLIT),
+            ("ARR_INDEX_OF", op::ARR_INDEX_OF),
+            ("ARR_INCLUDES", op::ARR_INCLUDES),
+            ("ARR_JOIN", op::ARR_JOIN),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2876,7 +3057,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 78, "op const added/removed: update this list");
+        assert_eq!(all.len(), 81, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

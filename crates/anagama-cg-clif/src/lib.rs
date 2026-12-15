@@ -102,6 +102,21 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::Ptr, LTy::I64],
         LTy::Ptr,
     ),
+    (
+        "anagama_arr_index_of",
+        &[LTy::Ptr, LTy::I64, LTy::I64, LTy::I64],
+        LTy::I64,
+    ),
+    (
+        "anagama_arr_includes",
+        &[LTy::Ptr, LTy::I64, LTy::I64, LTy::I64],
+        LTy::I64,
+    ),
+    (
+        "anagama_arr_join",
+        &[LTy::Ptr, LTy::Ptr, LTy::I64, LTy::I64],
+        LTy::Ptr,
+    ),
     ("anagama_str_repeat", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     ("anagama_int_to_str", &[LTy::I64], LTy::Ptr),
     ("anagama_num_to_str", &[LTy::F64], LTy::Ptr),
@@ -194,6 +209,9 @@ fn host_ptr(name: &str) -> usize {
         "anagama_str_substring" => host::anagama_str_substring as *const () as usize,
         "anagama_str_at" => host::anagama_str_at as *const () as usize,
         "anagama_str_split" => host::anagama_str_split as *const () as usize,
+        "anagama_arr_index_of" => host::anagama_arr_index_of as *const () as usize,
+        "anagama_arr_includes" => host::anagama_arr_includes as *const () as usize,
+        "anagama_arr_join" => host::anagama_arr_join as *const () as usize,
         "anagama_str_repeat" => host::anagama_str_repeat as *const () as usize,
         "anagama_int_to_str" => host::anagama_int_to_str as *const () as usize,
         "anagama_num_to_str" => host::anagama_num_to_str as *const () as usize,
@@ -837,6 +855,38 @@ fn emit_inst<M: ClifModule>(
             let r = host_call!(
                 "anagama_str_split",
                 &[va.unwrap(), vb.unwrap(), vc.unwrap()]
+            );
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        // Batch PAA: sealed array search — Num needles arrive as
+        // F64 Cranelift vars and must bitcast to i64 slot bits.
+        op::ARR_INDEX_OF | op::ARR_INCLUDES => {
+            let aux_c = builder.ins().iconst(i64t, inst.aux as i64);
+            let needle = if inst.aux & 7 == 0 {
+                builder.ins().bitcast(
+                    i64t,
+                    cranelift_codegen::ir::MemFlagsData::new()
+                        .with_endianness(cranelift_codegen::ir::Endianness::Little),
+                    vb.unwrap(),
+                )
+            } else {
+                vb.unwrap()
+            };
+            let name = if inst.op == op::ARR_INDEX_OF {
+                "anagama_arr_index_of"
+            } else {
+                "anagama_arr_includes"
+            };
+            let r = host_call!(name, &[va.unwrap(), needle, vc.unwrap(), aux_c]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::ARR_JOIN => {
+            let aux_c = builder.ins().iconst(i64t, inst.aux as i64);
+            let r = host_call!(
+                "anagama_arr_join",
+                &[va.unwrap(), vb.unwrap(), vc.unwrap(), aux_c]
             );
             let v = builder.inst_results(r)[0];
             def!(v, i64t);

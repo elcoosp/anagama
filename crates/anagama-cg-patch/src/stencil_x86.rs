@@ -203,6 +203,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::STR_SUBSTRING => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
         op::STR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_SPLIT => 7 + 7 + 7 + 10 + 3 + 2 + 7,
+        op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         // (ARR_LEN sized at its arm below; a stray emit fragment
         // here broke the x86_64 build — removed Batch OK.)
@@ -340,6 +341,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_substring",
         "anagama_str_at",
         "anagama_str_split",
+        "anagama_arr_index_of",
+        "anagama_arr_includes",
+        "anagama_arr_join",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -513,6 +517,15 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_SPLIT => {
                 needed.insert("anagama_str_split");
+            }
+            op::ARR_INDEX_OF => {
+                needed.insert("anagama_arr_index_of");
+            }
+            op::ARR_INCLUDES => {
+                needed.insert("anagama_arr_includes");
+            }
+            op::ARR_JOIN => {
+                needed.insert("anagama_arr_join");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -862,6 +875,22 @@ fn emit_inst(
             put!(&load_reg(6, inst.b));
             put!(&load_reg(2, inst.c)); // rdx = limit (SysV)
             host_call!("anagama_str_split");
+            put!(&store_reg(0, dst));
+        }
+        // Batch PAA: rcx = aux chain code (SysV 4th arg).
+        op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            put!(&load_reg(2, inst.c));
+            put!(&[0xB9]);
+            out[*cur..*cur + 4].copy_from_slice(&(inst.aux as i32).to_le_bytes());
+            *cur += 4;
+            let host_name = match inst.op {
+                op::ARR_INDEX_OF => "anagama_arr_index_of",
+                op::ARR_INCLUDES => "anagama_arr_includes",
+                _ => "anagama_arr_join",
+            };
+            host_call!(host_name);
             put!(&store_reg(0, dst));
         }
         op::STR_REPLACE => {
