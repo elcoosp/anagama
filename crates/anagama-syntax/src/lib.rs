@@ -130,6 +130,9 @@ pub enum Expr {
     AssignVal(Box<Expr>, Box<Expr>),
     /// Array-literal elision hole `[1,,3]` (Batch PAF).
     Hole,
+    /// Template substitution with string-hint coercion
+    /// (Batch PAH; only from convert_template, never tagged).
+    TemplateString(Box<Expr>),
     /// `await expr` (Batch GS): only inside async functions,
     /// desugared at conversion; dyn lowering Errs leftovers.
     Await(Box<Expr>),
@@ -861,6 +864,9 @@ fn replace_awaits_expr(e: &Expr, temp: &str, found: &mut Vec<Expr>) -> Expr {
             value: Box::new(replace_awaits_expr(value, temp, found)),
         },
         Expr::Typeof(x) => Expr::Typeof(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::TemplateString(x) => {
+            Expr::TemplateString(Box::new(replace_awaits_expr(x, temp, found)))
+        }
         Expr::Member(o, f) => {
             Expr::Member(Box::new(replace_awaits_expr(o, temp, found)), f.clone())
         }
@@ -918,6 +924,7 @@ fn expr_await_in_branch(e: &Expr) -> bool {
         | Expr::UnaryPlus(x)
         | Expr::UnaryNot(x)
         | Expr::Typeof(x)
+        | Expr::TemplateString(x)
         | Expr::Delete(x)
         | Expr::Spread(x) => expr_await_in_branch(x),
         Expr::IncDecMember { obj, key, .. } => {
@@ -2823,6 +2830,9 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
     let mut acc = Expr::Str(quasis.first().cloned().unwrap_or_default());
     for (i, sub) in t.expressions.iter().enumerate() {
         let v = convert_expr(ctx, sub)?;
+        // Batch PAH: substitutions coerce with the STRING hint
+        // (JS template semantics), unlike the surrounding Add chain.
+        let v = Expr::TemplateString(Box::new(v));
         acc = Expr::BinOp(BinOpKind::Add, Box::new(acc), Box::new(v));
         let tail = quasis.get(i + 1).cloned().unwrap_or_default();
         if !tail.is_empty() {

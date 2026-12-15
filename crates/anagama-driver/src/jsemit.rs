@@ -47,6 +47,8 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ident(n) => n.clone(),
         Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
         Expr::Await(e) => format!("await {}", emit_expr(e)),
+        // Batch PAH: template substitution round-trips as `${e}`.
+        Expr::TemplateString(e) => format!("`${{{}}}`", emit_expr(e)),
         // Batch PAF: elision emits empty (hole in the literal).
         Expr::Hole => String::new(),
         Expr::RegExp { pattern, flags } => format!("/{pattern}/{flags}"),
@@ -292,6 +294,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             Expr::TypeCast(_, _) => true,
             Expr::BinOp(_, a, b) | Expr::Index(a, b) => expr(a) || expr(b),
             Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) => expr(a),
+            Expr::TemplateString(a) => expr(a),
             Expr::Call(c, args) => expr(c) || args.iter().any(expr),
             Expr::Member(o, _) => expr(o),
             Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),

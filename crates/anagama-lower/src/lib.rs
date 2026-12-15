@@ -308,6 +308,8 @@ impl<'a> FnLower<'a> {
             Expr::RegExp { .. } => Ty::Any,
             // Batch PAF: literal holes have no sealed representation.
             Expr::Hole => Ty::Any,
+            // Batch PAH: template substitution infers Str.
+            Expr::TemplateString(_) => Ty::Str,
             Expr::Await(_) => Ty::Any,
             Expr::Num(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
@@ -605,6 +607,24 @@ impl<'a> FnLower<'a> {
             }
             // Batch PAF: literal holes have no sealed representation.
             Expr::Hole => Err("array literal holes unsupported in sealed tier (D0 only)".into()),
+            // Batch PAH: template substitution mirrors String(x)
+            // (Num/Bool via existing ops, Str identity, else Err).
+            Expr::TemplateString(inner) => {
+                match self.infer(env, inner) {
+                    Ty::Num => {
+                        let v = self.lower_expr(env, inner, Some(&Ty::Num))?;
+                        Ok(self.emit(Op::NumToStr(v), true))
+                    }
+                    Ty::Bool => {
+                        let v = self.lower_expr(env, inner, Some(&Ty::Bool))?;
+                        Ok(self.emit(Op::BoolToStr(v), true))
+                    }
+                    Ty::Str => self.lower_expr(env, inner, Some(&Ty::Str)),
+                    t => Err(format!(
+                        "template substitution of {t:?} unsupported in sealed tier (D0 only)"
+                    )),
+                }
+            }
             Expr::Sequence(_) => {
                 Err("sequence expressions unsupported in sealed tier (D0 only, Batch FT)".into())
             }
@@ -2321,6 +2341,7 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
                 }
             }
             Expr::Member(o, _) => expr(o, out),
+            Expr::TemplateString(inner) => expr(inner, out),
             Expr::Index(o, i) => {
                 expr(o, out);
                 expr(i, out);

@@ -59,6 +59,8 @@ fn expr_has_json_parse(e: &Expr, guards: &mut Vec<String>) -> Option<TyExpr> {
             expr_has_json_parse(a, guards);
             expr_has_json_parse(b, guards)
         }
+        // Batch PAH: JSON casts hide inside template substitutions.
+        Expr::TemplateString(inner) => expr_has_json_parse(inner, guards),
         _ => None,
     }
 }
@@ -132,6 +134,7 @@ fn collect_casts(e: &Expr, casts: &mut Vec<String>) {
             collect_casts(b, casts);
         }
         Expr::Member(o, _) => collect_casts(o, casts),
+        Expr::TemplateString(inner) => collect_casts(inner, casts),
         Expr::Ternary(a, b, c) => {
             collect_casts(a, casts);
             collect_casts(b, casts);

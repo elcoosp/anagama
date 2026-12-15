@@ -5193,6 +5193,12 @@
       "value": "Corpus round 25 (Batch PR10, agent25 scout): 287 libs, 176 pinned-run \u2014 is-absolute-url vendored pinned Err (unsupported destructuring binding pattern in its ESM entry). Five candidates do not exist on npm (404).",
       "unit": "bool",
       "source": "pristine corpus harness green (287 libs); integrity re-verified via npm view"
+    },
+    {
+      "name": "template_hint_and_catchable_tranche_pah",
+      "value": "Template string-hint + catchable spec-error tranche (Batch PAH, agent25 designs): syntax Expr::TemplateString wraps only untagged-template substitutions (tagged raw untouched); dyn lowers to new ByteInst::ToStringHint (symbol-contains pre-check throws catchable string-wording TypeError, else to_string_vm string-hint OrdinaryToPrimitive \u2014 both-methods objects now call toString in templates, valueOf-only falls to inherited toString, @@toPrimitive receives \"string\"); D1 shares the ToString arm; sealed mirrors String() Num/Bool/Str ops with other types clean Err; seal/jsemit/walkers recurse. Catchable tranche: field/index/length access on null/undefined, call/new of non-function (incl. invoke_obj_method macro), JSON.parse (SyntaxError class FF93 probe-verified instanceof, TypeError on non-string arg), TDZ reads/writes (ReferenceError FF94) all unwind catchable TypeErrors via make_error; top-level uncaught format renders \"Name: message\" for error-shaped throws. Corpus repins: color-name/lodash.parseint (is not a function), lodash.reverse (Cannot read properties of undefined), has-values (poisoned accessor \u2014 execution now passes the former TDZ fatal). Recorded residuals: message wording (JSON parser text, TDZ phrasing, quoted-string call display), builtin_dispatch/builtin_call String-channel sites (Phase B/C), compile-time unknown-callee skeleton errors.",
+      "unit": "bool",
+      "source": "d0_catchable_spec_errors test; th1/catch1 probes vs Node (remaining diffs are message wording only); corpus green after repins"
     }
   ],
   "perf": {

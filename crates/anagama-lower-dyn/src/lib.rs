@@ -160,6 +160,9 @@ pub enum ByteInst {
     ToNumber,
     /// JS ToString(x) via Value::to_display (the `String()` builtin).
     ToString,
+    /// Batch PAH: template substitution (string-hint ToString;
+    /// Symbol operands throw — distinct from ToString builtin).
+    ToStringHint,
     /// Jump if popped value is undefined (Void) — default-param prologue.
     JumpIfUndefined(u32),
     /// Jump if popped value is nullish (Void/Tdz) — logical assign.
@@ -885,6 +888,10 @@ impl Lower {
             Expr::Typeof(inner) => {
                 self.expr(inner);
                 self.emit(ByteInst::Typeof);
+            }
+            Expr::TemplateString(inner) => {
+                self.expr(inner);
+                self.emit(ByteInst::ToStringHint);
             }
             Expr::LogicalAssign { target, op, value } => {
                 use anagama_syntax::LogAssignOp;
@@ -2762,7 +2769,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             }
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
             Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
-            Expr::Typeof(e) => walk_expr(e, bound, free, fn_index),
+            Expr::Typeof(e) | Expr::TemplateString(e) => walk_expr(e, bound, free, fn_index),
             Expr::LogicalAssign { target, value, .. } => {
                 walk_expr(target, bound, free, fn_index);
                 walk_expr(value, bound, free, fn_index);
@@ -2967,7 +2974,7 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
             Expr::Delete(e) => walk_expr(e, acc, fn_index),
-            Expr::Typeof(e) => walk_expr(e, acc, fn_index),
+            Expr::Typeof(e) | Expr::TemplateString(e) => walk_expr(e, acc, fn_index),
             Expr::LogicalAssign { target, value, .. } => {
                 walk_expr(target, acc, fn_index);
                 walk_expr(value, acc, fn_index);
@@ -12403,6 +12410,11 @@ impl<'m> DynVm<'m> {
             Value::Hole => return Ok(Value::Void),
             other => other,
         };
+        // Batch PAG: symbol-tagged Arrs are already primitives
+        // (pass through — loose-eq/strict compare them directly).
+        if symbol_desc(v).is_some() {
+            return Ok(v.clone());
+        }
         let is_obj_like = matches!(
             v,
             Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
@@ -14499,15 +14511,43 @@ impl<'m> DynVm<'m> {
         Ok(tmpl)
     }
 
-    pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
-        let fmt = |f: DynFlow| match f {
-            DynFlow::Throw(v) => format!("uncaught throw: {}", v.to_display()),
+    /// Batch PAH2: top-level flow formatting — thrown error
+    /// objects (own name+message strings) render "Name: message"
+    /// instead of "[object Object]".
+    fn fmt_flow(&self, f: DynFlow) -> String {
+        match f {
+            DynFlow::Throw(v) => {
+                let err_disp = if let Value::Obj { shape, fields } = &v {
+                    let names = self.shape_names(shape.get());
+                    let get = |want: &str| {
+                        names.iter().position(|n| n == want).and_then(|i| {
+                            match fields.borrow().get(i) {
+                                Some(Value::Str(s)) => Some(s.clone()),
+                                _ => None,
+                            }
+                        })
+                    };
+                    match (get("name"), get("message")) {
+                        (Some(n), Some(m)) => Some(format!("{n}: {m}")),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match err_disp {
+                    Some(s) => s,
+                    None => format!("uncaught throw: {}", v.to_display()),
+                }
+            }
             DynFlow::Error(e) => e,
-        };
-        let v = self.call_dyn(name, args).map_err(fmt)?;
+        }
+    }
+
+    pub fn call(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let v = self.call_dyn(name, args).map_err(|f| self.fmt_flow(f))?;
         // Batch GQ scheduler: drain tick/microtask queues
         // before returning to the caller (CLI prints after).
-        self.drain_jobs().map_err(fmt)?;
+        self.drain_jobs().map_err(|f| self.fmt_flow(f))?;
         Ok(v)
     }
 
@@ -14642,7 +14682,18 @@ impl<'m> DynVm<'m> {
                     .cloned()
                     .ok_or("D0 method field missing")?;
                 let Value::Fn(cl) = &fv else {
-                    return Err("D0 method field is not a function".into());
+                    // Batch PAH2: catchable TypeError (macro sites
+                    // have handlers/pc in scope).
+                    unwind(
+                        &mut $handlers,
+                        &mut $stack,
+                        &mut $pc,
+                        $slf.make_error(
+                            0xFFFF_FF91,
+                            &[Value::Str(format!("{} is not a function", fv.to_display()))],
+                        ),
+                    )?;
+                    continue;
                 };
                 if cl.func >= 0xFFFF_FE00 {
                     // Batch NR: sentinel JS-throws unwind to
@@ -14717,10 +14768,18 @@ impl<'m> DynVm<'m> {
                         v
                     };
                     if matches!(v, Value::Tdz) && (i as usize) >= f.params.len() {
-                        return Err(
-                            "ReferenceError: cannot access before initialization (local TDZ)"
-                                .into(),
-                        );
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF94,
+                                &[Value::Str(
+                                    "cannot access before initialization (local TDZ)".to_string(),
+                                )],
+                            ),
+                        )?;
+                        continue;
                     }
                     stack.push(v);
                 }
@@ -14787,10 +14846,18 @@ impl<'m> DynVm<'m> {
                         .cloned()
                         .ok_or("D0 global index out of bounds")?;
                     if matches!(v, Value::Tdz) {
-                        return Err(
-                            "ReferenceError: cannot access before initialization (global TDZ)"
-                                .into(),
-                        );
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF94,
+                                &[Value::Str(
+                                    "cannot access before initialization (global TDZ)".to_string(),
+                                )],
+                            ),
+                        )?;
+                        continue;
                     }
                     stack.push(v);
                 }
@@ -14867,10 +14934,19 @@ impl<'m> DynVm<'m> {
                             _ => false,
                         };
                         if cur_tdz {
-                            return Err(
-                                "ReferenceError: cannot assign before initialization (TDZ write)"
-                                    .into(),
-                            );
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF94,
+                                    &[Value::Str(
+                                        "cannot assign before initialization (TDZ write)"
+                                            .to_string(),
+                                    )],
+                                ),
+                            )?;
+                            continue;
                         }
                     }
                     if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
@@ -15007,8 +15083,17 @@ impl<'m> DynVm<'m> {
                             (px, py)
                         };
                         // Post-conversion symbol prims (valueOf returning
-                        // a symbol) throw with domain wording.
-                        if symbol_direct(&px) || symbol_direct(&py) {
+                        // a symbol) throw with domain wording — only in
+                        // converting domains (strict/loose equality on
+                        // symbol prims is false, never a throw).
+                        if !matches!(
+                            op,
+                            anagama_syntax::BinOpKind::Eq
+                                | anagama_syntax::BinOpKind::Ne
+                                | anagama_syntax::BinOpKind::LooseEq
+                                | anagama_syntax::BinOpKind::LooseNe
+                        ) && (symbol_direct(&px) || symbol_direct(&py))
+                        {
                             let domain = if matches!(op, anagama_syntax::BinOpKind::Add)
                                 && (symbol_prim_is_str(&px) || symbol_prim_is_str(&py))
                             {
@@ -15281,11 +15366,33 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::JsonParse | ByteInst::JsonParseShape { .. } => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAH2: JSON.parse errors are catchable
+                    // (TypeError on non-string arg — coercion is a
+                    // recorded divergence; SyntaxError on bad input).
                     let Value::Str(text) = &v else {
-                        return Err("D0 JSON.parse arg must be string".into());
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("D0 JSON.parse arg must be string".to_string())],
+                            ),
+                        )?;
+                        continue;
                     };
-                    let parsed = anagama_interp::parse_json(text)
-                        .map_err(|e| DynFlow::Error(format!("SyntaxError: {e}")))?;
+                    let parsed = match anagama_interp::parse_json(text) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(0xFFFF_FF93, &[Value::Str(e)]),
+                            )?;
+                            continue;
+                        }
+                    };
                     stack.push(self.dyn_json_to_value(&parsed));
                 }
                 ByteInst::HostIoSpread { kind, counts } => {
@@ -15650,7 +15757,15 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     let Value::Fn(cl) = &fv else {
-                        return Err("D0 new on non-function value".into());
+                        // Batch PAH2: catchable TypeError.
+                        let msg = format!("{} is not a constructor", fv.to_display());
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
+                        )?;
+                        continue;
                     };
                     // Batch FY: `new Url()` sentinel constructor.
                     if (0xFFFF_FF90..=0xFFFF_FF95).contains(&cl.func) {
@@ -16004,7 +16119,15 @@ impl<'m> DynVm<'m> {
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
-                        return Err("D0 call of non-function value".into());
+                        // Batch PAH2: catchable TypeError.
+                        let msg = format!("{} is not a function", fv.to_display());
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
+                        )?;
+                        continue;
                     };
                     if cl.func >= 0xFFFF_FE00 {
                         // Batch HF: bind invocation (empty
@@ -16118,7 +16241,15 @@ impl<'m> DynVm<'m> {
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
-                        return Err("D0 call of non-function value".into());
+                        // Batch PAH2: catchable TypeError.
+                        let msg = format!("{} is not a function", fv.to_display());
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
+                        )?;
+                        continue;
                     };
                     if cl.func >= 0xFFFF_FE00 {
                         // Batch HF: bind special-case (see
@@ -16226,7 +16357,15 @@ impl<'m> DynVm<'m> {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
-                        return Err("D0 call of non-function value".into());
+                        // Batch PAH2: catchable TypeError.
+                        let msg = format!("{} is not a function", fv.to_display());
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
+                        )?;
+                        continue;
                     };
                     if cl.func >= 0xFFFF_FE00 {
                         // Batch NR: sentinel JS-throws unwind.
@@ -16276,7 +16415,15 @@ impl<'m> DynVm<'m> {
                     argv.reverse();
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Fn(cl) = &fv else {
-                        return Err("D0 call of non-function value".into());
+                        // Batch PAH2: catchable TypeError.
+                        let msg = format!("{} is not a function", fv.to_display());
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
+                        )?;
+                        continue;
                     };
                     if cl.func >= 0xFFFF_FE00 {
                         // Batch NR: sentinel JS-throws unwind.
@@ -16352,7 +16499,18 @@ impl<'m> DynVm<'m> {
                     );
                 }
                 ByteInst::TdzThrow => {
-                    return Err("ReferenceError: cannot access before initialization (TDZ)".into());
+                    unwind(
+                        &mut handlers,
+                        &mut stack,
+                        &mut pc,
+                        self.make_error(
+                            0xFFFF_FF94,
+                            &[Value::Str(
+                                "cannot access before initialization (TDZ)".to_string(),
+                            )],
+                        ),
+                    )?;
+                    continue;
                 }
                 ByteInst::Print { argc } => {
                     let mut vals = Vec::new();
@@ -16531,6 +16689,31 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     let Value::Arr(a) = &arr else {
+                        // Batch PAH2: null/undefined index reads throw.
+                        if matches!(arr, Value::Null | Value::Void | Value::Tdz) {
+                            let word = if matches!(arr, Value::Null) {
+                                "null"
+                            } else {
+                                "undefined"
+                            };
+                            let key_disp = match &idx {
+                                Value::Str(s) => s.clone(),
+                                Value::Num(n) => anagama_interp::js_num_to_string(*n),
+                                other => other.to_display(),
+                            };
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(format!(
+                                        "Cannot read properties of {word} (reading '{key_disp}')"
+                                    ))],
+                                ),
+                            )?;
+                            continue;
+                        }
                         return Err("D0 index on non-array".into());
                     };
                     // Batch PAE (G4): computed reads on a symbol
@@ -16711,6 +16894,26 @@ impl<'m> DynVm<'m> {
                                 None => stack.push(Value::Void),
                             }
                         }
+                        // Batch PAH2: null/undefined .length throws.
+                        Value::Null | Value::Void | Value::Tdz => {
+                            let word = if matches!(v, Value::Null) {
+                                "null"
+                            } else {
+                                "undefined"
+                            };
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(format!(
+                                        "Cannot read properties of {word} (reading 'length')"
+                                    ))],
+                                ),
+                            )?;
+                            continue;
+                        }
                         _ => return Err("D0 .length on unsupported value".into()),
                     }
                 }
@@ -16746,6 +16949,33 @@ impl<'m> DynVm<'m> {
                         },
                     };
                     stack.push(Value::Str(s));
+                }
+                // Batch PAH: template substitution — symbols throw
+                // (string wording), everything else via to_string_vm.
+                ByteInst::ToStringHint => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if symbol_contains(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a string".to_string(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
+                    match self.to_string_vm(&v) {
+                        Ok(s) => stack.push(Value::Str(s)),
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::IntToStr => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -18057,6 +18287,28 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     let Value::Obj { shape, fields } = &obj else {
+                        // Batch PAH2: null/undefined field reads throw
+                        // catchable TypeErrors (other kinds keep the
+                        // fatal subset Err).
+                        if matches!(obj, Value::Null | Value::Void | Value::Tdz) {
+                            let word = if matches!(obj, Value::Null) {
+                                "null"
+                            } else {
+                                "undefined"
+                            };
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(format!(
+                                        "Cannot read properties of {word} (reading '{name}')"
+                                    ))],
+                                ),
+                            )?;
+                            continue;
+                        }
                         return Err("D0 field access on non-object".into());
                     };
                     let names = self.shape_names(shape.get());
@@ -18252,6 +18504,30 @@ mod tests {
                 "-2--",
                 "0",
                 "-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_catchable_spec_errors() {
+        // Batch PAH2: field/index/length on nullish, call/new of
+        // non-function, JSON.parse SyntaxError class, TDZ reads —
+        // all catchable TypeErrors/ReferenceErrors with names.
+        let (_v, out) = run(
+            "function show(label, fn) { try { console.log(label + ':' + String(fn())); } catch (e) { console.log(label + ':CAUGHT:' + e.name); } }\nshow('nullfoo', () => null.foo);\nshow('undfoo', () => undefined.foo);\nshow('nullidx', () => null['foo']);\nshow('nulllen', () => null.length);\nshow('callnum', () => (123)());\nshow('newnum', () => new (123)());\nshow('jsonbad', () => JSON.parse('{bad'));\nshow('tdz', () => { return x; let x = 1; });\nconsole.log('done');\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "nullfoo:CAUGHT:TypeError",
+                "undfoo:CAUGHT:TypeError",
+                "nullidx:CAUGHT:TypeError",
+                "nulllen:CAUGHT:TypeError",
+                "callnum:CAUGHT:TypeError",
+                "newnum:CAUGHT:TypeError",
+                "jsonbad:CAUGHT:SyntaxError",
+                "tdz:CAUGHT:ReferenceError",
+                "done"
             ]
         );
     }

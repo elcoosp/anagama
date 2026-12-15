@@ -4151,7 +4151,7 @@ fn lower_fn_full(
                     let s = lo.fresh(op::INT_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
                     lo.push_k(s, Kind::Str);
                 }
-                ByteInst::ToString => {
+                ByteInst::ToString | ByteInst::ToStringHint => {
                     let (v, k) = lo.pop_k()?;
                     match k {
                         Kind::Num => {

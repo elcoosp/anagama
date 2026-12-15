@@ -4376,9 +4376,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0 call of non-function value"
+        "is not a function"
       ],
-      "losses": "Err: D0 call of non-function value on the ESM data module probe (scouted round 8)."
+      "losses": "Load/call-time Err: TypeError undefined is not a function (catchable class since Batch PAH2; scouted earlier rounds)."
     },
     {
       "name": "lodash.tonumber",
@@ -4482,7 +4482,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0 call of non-function value"
+        "is not a function"
       ],
       "losses": "Err: D0 call of non-function value at load/call (scouted round 9)."
     },
@@ -4553,9 +4553,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0 field access on non-object"
+        "Cannot read properties of undefined"
       ],
-      "losses": "Err: D0 field access on non-object (scouted round 10)."
+      "losses": "Load/call-time Err: TypeError Cannot read properties of undefined (reading 'call') (catchable class since Batch PAH2)."
     },
     {
       "name": "lodash.pullat",
@@ -4815,9 +4815,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "poisoned accessor"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError via kind-of chain (scouted round 14)."
+      "losses": "Load-time Err: TypeError 'callee' is a poisoned accessor (strict) \u2014 execution now passes the former TDZ fatal via catchable TDZ throws (Batch PAH2) and reaches the poisoned-accessor site."
     },
     {
       "name": "is-integer",
