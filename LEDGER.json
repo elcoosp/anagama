@@ -5121,6 +5121,12 @@
       "value": "Runner-up bundle (Batch PAC, agent22 detail): (1) D0 Array.join renders Null/Void/Tdz elements as empty via shared arr_join_elem helper (nested arrays recurse with comma; Cell unwraps) \u2014 direct .join() previously rendered \"null\" and nested values via to_display. (2) D1 entry-module exports writes dropped: LoadExports pushes a provenance-tagged Void (exports_void set), FieldSet on it no-ops with keep/dup semantics preserved, StoreExports pops \u2014 unobservable since D1 has no Require; same-module exports reads still Err, exported function declarations still Err via closure-as-value (recorded). (3) Str.includes fromIndex on sealed + D1: TIR StrIncludes gains from: Option; sealed gates 1..=2; conversion routes Some(_) via STR_INDEX_OF>=0 (STR_INCLUDES is 2-operand on every backend \u2014 no host sig changes); interp mirrors via str_index_of helper (empty needle hits at clamped pos).",
       "unit": "bool",
       "source": "d0_array_join_null_elems + d1_exports_skip_and_includes_from tests; ru1/ru3 probes identical vs Node on d0/d1/clif/lir/t0/patch"
+    },
+    {
+      "name": "d0_sweep_s_fixes_pad",
+      "value": "D0 silent-divergence sweep S-fixes (Batch PAD, agent22 sweep): Error subtype prototypes now chain to Error.prototype (instanceof Error holds; getPrototypeOf(TypeError.prototype)===Error.prototype); accessor getters invoked in JSON.stringify Obj branch and Object.assign source snapshot (was raw tagged-pair leak / live-getter copy); setter-only accessor reads yield undefined at all three read sites; unary minus coerces via ToNumber; in_op ToString-coerces numeric/bool/null/undefined keys; StrNumeric radix prefixes 0b/0o plus f64-accumulated hex (no i64 overflow) in to_number_js, interp str_to_num, and parse_str_to_num; toFixed rounds magnitude with separate sign (negative ties away from zero), >=1e21 and non-finite use JS number-to-string; console.log(-0) prints -0 (String(-0) stays \"0\"); d0 CLI flushes buffered output before fatal errors. Recorded residuals: custom valueOf/toString coercion (S1, L), symbol tag leaks (S3, M), array holes vs undefined (S4, M), uncatchable spec errors generally (U1, L), inspect formatting (S7).",
+      "unit": "bool",
+      "source": "d0_sweep_s_fixes test; pad1.ts byte-identical d0 vs Node; pad2 output-flush probe"
     }
   ],
   "perf": {

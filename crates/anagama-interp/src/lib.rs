@@ -463,10 +463,28 @@ pub fn parse_str_to_num(s: &str, mode: u32, radix: i64) -> f64 {
     if t.is_empty() {
         return 0.0;
     }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16)
-            .map(|v| v as f64)
-            .unwrap_or(f64::NAN);
+    // Batch PAD: 0x/0b/0o via f64 accumulation (no i64 overflow).
+    let radix = if t.starts_with("0x") || t.starts_with("0X") {
+        Some((&t[2..], 16))
+    } else if t.starts_with("0b") || t.starts_with("0B") {
+        Some((&t[2..], 2))
+    } else if t.starts_with("0o") || t.starts_with("0O") {
+        Some((&t[2..], 8))
+    } else {
+        None
+    };
+    if let Some((digits, radix)) = radix {
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        let mut acc = 0.0f64;
+        for c in digits.chars() {
+            match c.to_digit(radix) {
+                Some(d) => acc = acc * radix as f64 + d as f64,
+                None => return f64::NAN,
+            }
+        }
+        return acc;
     }
     if t == "Infinity" || t == "+Infinity" {
         return f64::INFINITY;
@@ -1687,10 +1705,28 @@ pub fn to_int32_js(v: &Value) -> i32 {
         if t.is_empty() {
             return 0.0;
         }
-        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-            return i64::from_str_radix(hex, 16)
-                .map(|v| v as f64)
-                .unwrap_or(f64::NAN);
+        // Batch PAD: 0x/0b/0o via f64 accumulation (no i64 overflow).
+        let radix = if t.starts_with("0x") || t.starts_with("0X") {
+            Some((&t[2..], 16))
+        } else if t.starts_with("0b") || t.starts_with("0B") {
+            Some((&t[2..], 2))
+        } else if t.starts_with("0o") || t.starts_with("0O") {
+            Some((&t[2..], 8))
+        } else {
+            None
+        };
+        if let Some((digits, radix)) = radix {
+            if digits.is_empty() {
+                return f64::NAN;
+            }
+            let mut acc = 0.0f64;
+            for c in digits.chars() {
+                match c.to_digit(radix) {
+                    Some(d) => acc = acc * radix as f64 + d as f64,
+                    None => return f64::NAN,
+                }
+            }
+            return acc;
         }
         if t == "Infinity" || t == "+Infinity" {
             return f64::INFINITY;

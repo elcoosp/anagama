@@ -4165,10 +4165,29 @@ fn to_number_js(v: &Value) -> f64 {
             if t.is_empty() {
                 return 0.0;
             }
-            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                return i64::from_str_radix(hex, 16)
-                    .map(|v| v as f64)
-                    .unwrap_or(f64::NAN);
+            // Batch PAD: 0x/0b/0o integer literals via f64
+            // accumulation (no i64 overflow on huge hex).
+            let radix = if t.starts_with("0x") || t.starts_with("0X") {
+                Some((&t[2..], 16))
+            } else if t.starts_with("0b") || t.starts_with("0B") {
+                Some((&t[2..], 2))
+            } else if t.starts_with("0o") || t.starts_with("0O") {
+                Some((&t[2..], 8))
+            } else {
+                None
+            };
+            if let Some((digits, radix)) = radix {
+                if digits.is_empty() {
+                    return f64::NAN;
+                }
+                let mut acc = 0.0f64;
+                for c in digits.chars() {
+                    match c.to_digit(radix) {
+                        Some(d) => acc = acc * radix as f64 + d as f64,
+                        None => return f64::NAN,
+                    }
+                }
+                return acc;
             }
             if t == "Infinity" || t == "+Infinity" {
                 return f64::INFINITY;
@@ -5584,14 +5603,21 @@ impl<'m> DynVm<'m> {
                 // Batch NK: integer-like keys first (ascending),
                 // symbol-keyed fields excluded.
                 let order = ordered_field_indices(&names);
-                let b = fields.borrow();
+                // Batch PAD (S2): snapshot entries first (borrow
+                // ends), then invoke accessor getters (spec Get)
+                // instead of serializing the raw tagged pair.
+                let entries: Vec<(String, Value)> = {
+                    let b = fields.borrow();
+                    order
+                        .iter()
+                        .filter(|&&i| !names[i].starts_with("__sym_"))
+                        .map(|&i| (names[i].clone(), b.get(i).cloned().unwrap_or(Value::Void)))
+                        .collect()
+                };
                 let mut parts = Vec::new();
                 let mut ser_err: Option<DynFlow> = None;
-                for &i in &order {
-                    let name = &names[i];
-                    if name.starts_with("__sym_") {
-                        continue;
-                    }
+                for (name_s, fv0) in &entries {
+                    let name = name_s.as_str();
                     if let Value::Arr(wl) = replacer {
                         let allowed = wl
                             .borrow()
@@ -5602,7 +5628,18 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                     }
-                    let fv = b.get(i).cloned().unwrap_or(Value::Void);
+                    let fv = match accessor_parts(fv0) {
+                        Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                            match self.call_accessor(&getter, v, &[]) {
+                                Ok(out) => out,
+                                Err(e) => {
+                                    ser_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        _ => fv0.clone(),
+                    };
                     match self.json_ser_prop(v, name, &fv, replacer, depth + 1, indent, ancestors) {
                         Ok(Some(sv)) => {
                             let sep = if indent.is_empty() { ":" } else { ": " };
@@ -6283,11 +6320,22 @@ impl<'m> DynVm<'m> {
         // Batch HZ: F.prototype.constructor === F from creation.
         let _ = self.dyn_field_set(&v, "constructor", Value::Fn(cl.clone()));
         // Chain to the shared Object.prototype anchor (Batch FP).
+        // Batch PAD (S5): Error subtype prototypes chain to
+        // Error.prototype (whose own proto is the anchor), so
+        // `new TypeError() instanceof Error` holds.
         if self.object_proto.is_none() {
             let q = self.empty_obj();
             self.object_proto = Some(q);
         }
-        let anchor = self.object_proto.clone().unwrap();
+        let anchor = if (0xFFFF_FF91..=0xFFFF_FF95).contains(&cl.func) {
+            let ecl = match self.error_ctor(0) {
+                Value::Fn(ecl) => ecl,
+                _ => unreachable!("error_ctor returns sentinel Fn"),
+            };
+            self.ensure_proto(&ecl)
+        } else {
+            self.object_proto.clone().unwrap()
+        };
         if let Some(key) = Self::obj_key(&v) {
             self.proto_links.insert(key, anchor);
         }
@@ -9142,7 +9190,16 @@ impl<'m> DynVm<'m> {
                                     )
                                 })
                                 .collect();
-                            for (k, v) in snapshot {
+                            for (k, v0) in snapshot {
+                                // Batch PAD (S2): source getters are
+                                // invoked once (snapshot semantics),
+                                // not copied as live getters.
+                                let v = match accessor_parts(&v0) {
+                                    Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                        self.call_accessor(&getter, src, &[])?
+                                    }
+                                    _ => v0,
+                                };
                                 self.dyn_field_set(&target, &k, v)?;
                             }
                         }
@@ -9427,15 +9484,18 @@ impl<'m> DynVm<'m> {
                     return Err("RangeError: toFixed digits out of range (subset 0..=100)".into());
                 }
                 let d = digits as usize;
-                if !n.is_finite() {
-                    return Ok(Value::Str(n.to_string()));
+                // Batch PAD (S6): non-finite and >=1e21 use the
+                // JS number-to-string forms.
+                if !n.is_finite() || n.abs() >= 1e21 {
+                    return Ok(Value::Str(anagama_interp::js_num_to_string(n)));
                 }
-                // JS tie rule: choose the larger scaled integer
-                // (floor(x*10^d + 0.5) in exact arithmetic).
+                // JS tie rule on magnitude: separate sign, round
+                // |n| half-up (toward +inf on the signed value was
+                // wrong for negative ties: -2.5 -> "-2" not "-3").
+                let neg = n.is_sign_negative() && n != 0.0;
                 let scale = 10f64.powi(d as i32);
-                let rounded = (n * scale + 0.5).floor();
-                let neg = rounded.is_sign_negative() && rounded != 0.0;
-                let mag = rounded.abs() as u128;
+                let rounded = (n.abs() * scale + 0.5).floor();
+                let mag = rounded as u128;
                 let int_part = mag / (scale as u128);
                 let frac_part = mag % (scale as u128);
                 let mut s = String::new();
@@ -11840,6 +11900,14 @@ impl<'m> DynVm<'m> {
                 return format!("[Boolean: {b}]");
             }
         }
+        // Batch PAD (S6): console.log(-0) prints -0 (Node
+        // inspect style); the value itself is unchanged.
+        if let Value::Num(n) = v
+            && *n == 0.0
+            && n.is_sign_negative()
+        {
+            return "-0".to_string();
+        }
         v.to_display()
     }
 
@@ -12050,10 +12118,22 @@ impl<'m> DynVm<'m> {
     }
 
     fn in_op(&mut self, key: &Value, obj: &Value) -> Result<bool, DynFlow> {
-        // Batch LB: symbol keys synthesize __sym_N names.
+        // Batch LB/PAD: symbol keys synthesize __sym_N names;
+        // other keys ToString-coerce like JS (`0 in arr`).
         let sym_owned: String;
+        let name_owned: String;
         let name: &str = match key {
             Value::Str(s) => s.as_str(),
+            Value::Num(n) => {
+                name_owned = anagama_interp::js_num_to_string(*n);
+                &name_owned
+            }
+            Value::Bool(b) => {
+                name_owned = b.to_string();
+                &name_owned
+            }
+            Value::Null => "null",
+            Value::Void | Value::Tdz => "undefined",
             other => match symbol_key(other) {
                 Some(k) => {
                     sym_owned = k;
@@ -14344,9 +14424,11 @@ impl<'m> DynVm<'m> {
                         stack.push(binop(op, x, y)?);
                     }
                 }
+                // Batch PAD (U2): unary minus coerces via
+                // ToNumber like unary plus (was as_num-only).
                 ByteInst::Neg => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(Value::Num(-as_num(&v)?));
+                    stack.push(Value::Num(-to_number_js(&v)));
                 }
                 ByteInst::Not => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -15671,6 +15753,9 @@ impl<'m> DynVm<'m> {
                                     Err(e) => return Err(e),
                                 }
                             }
+                            // Batch PAD (S2): setter-only accessor
+                            // reads undefined (no raw pair leak).
+                            Some(_) => stack.push(Value::Void),
                             _ => stack.push(fv),
                         }
                         continue;
@@ -17016,6 +17101,8 @@ impl<'m> DynVm<'m> {
                                         Err(e) => return Err(e),
                                     }
                                 }
+                                // Batch PAD (S2): setter-only -> Void.
+                                Some(_) => stack.push(Value::Void),
                                 _ => stack.push(fv),
                             }
                         }
@@ -17034,7 +17121,8 @@ impl<'m> DynVm<'m> {
                             } else {
                                 v
                             };
-                            // Batch HY: inherited accessor getter.
+                            // Batch HY/PAD: inherited accessor getter;
+                            // setter-only inherited reads Void.
                             match accessor_parts(&v) {
                                 Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
                                     let recv = obj.clone();
@@ -17046,6 +17134,7 @@ impl<'m> DynVm<'m> {
                                         Err(e) => return Err(e),
                                     }
                                 }
+                                Some(_) => stack.push(Value::Void),
                                 _ => stack.push(v),
                             }
                         }
@@ -17162,6 +17251,37 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_sweep_s_fixes() {
+        // Batch PAD: Error proto chain, accessor leak fixes
+        // (JSON/assign/setter-only), Neg coercion, in_op numeric
+        // keys, radix number parsing, toFixed rounding, -0 print.
+        let (_v, out) = run(
+            "console.log(new TypeError('x') instanceof Error);\nconsole.log(Object.getPrototypeOf(TypeError.prototype) === Error.prototype);\nconst o = {get x() { return 42; }};\nconsole.log(JSON.stringify(o));\nlet cnt = 0;\nconst src = {get y() { cnt++; return 7; }};\nconst tgt = {};\nObject.assign(tgt, src);\nconsole.log(cnt);\nconsole.log(tgt.y);\nconsole.log(cnt);\nconst so = {};\nObject.defineProperty(so, 'x', {set: function(v) {}});\nconsole.log(so.x);\nconsole.log(-'3');\nconsole.log(-null);\nconsole.log(0 in [10, 20]);\nconsole.log(Number('0b11'));\nconsole.log(Number('0xFFFFFFFFFFFFFFFF'));\nconsole.log((-2.5).toFixed(0));\nconsole.log((1e21).toFixed(2));\nconsole.log(Infinity.toFixed(2));\nconsole.log(-0);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "true",
+                "true",
+                "{\"x\":42}",
+                "1",
+                "7",
+                "1",
+                "undefined",
+                "-3",
+                "-0",
+                "true",
+                "3",
+                "18446744073709552000",
+                "-3",
+                "1e+21",
+                "Infinity",
+                "-0"
+            ]
         );
     }
 

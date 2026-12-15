@@ -78,6 +78,11 @@ fn real_main() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
+                        // Batch PAD (U1): flush buffered output before
+                        // the fatal error (Node prints logs first).
+                        for l in &output {
+                            println!("{l}");
+                        }
                         eprintln!("anagama run (d0): {e}");
                         ExitCode::from(1)
                     }
