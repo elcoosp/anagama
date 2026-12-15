@@ -9848,6 +9848,52 @@ impl<'m> DynVm<'m> {
             };
             return Ok(self.url_parse(&input));
         }
+        // Batch PAG Phase B: sentinel targeting — listed codes
+        // coerce argv via ToPrimitive (number/string hint) before
+        // the static builtin_call. Number.is* (FF01/02/03/FFBD)
+        // excluded (no coercion, probe-verified).
+        let converted: Vec<Value>;
+        let argv: &[Value] = match code {
+            0xFFFF_FF00
+            | 0xFFFF_FF20..=0xFFFF_FF29
+            | 0xFFFF_FFBC
+            | 0xFFFF_FFE4
+            | 0xFFFF_FF09
+            | 0xFFFF_FFAE
+            | 0xFFFF_FFB3
+            | 0xFFFF_FFDE
+            | 0xFFFF_FF40
+            | 0xFFFF_FF41 => {
+                converted = argv
+                    .iter()
+                    .map(|a| self.to_number_vm(a).map(Value::Num))
+                    .collect::<Result<Vec<_>, _>>()?;
+                &converted
+            }
+            0xFFFF_FF42 | 0xFFFF_FF43 => {
+                converted = argv
+                    .iter()
+                    .map(|a| self.to_string_vm(a).map(Value::Str))
+                    .collect::<Result<Vec<_>, _>>()?;
+                &converted
+            }
+            // String() indirect: string-hint except direct symbols
+            // (String(sym) is "Symbol(desc)", never throws).
+            0xFFFF_FF48 => {
+                converted = argv
+                    .iter()
+                    .map(|a| {
+                        if symbol_direct(a) {
+                            Ok(a.clone())
+                        } else {
+                            self.to_string_vm(a).map(Value::Str)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                &converted
+            }
+            _ => argv,
+        };
         Ok(Self::builtin_call(code, argv)?)
     }
 
@@ -15131,6 +15177,20 @@ impl<'m> DynVm<'m> {
                     // arms (strict FFBD/FF01/FF02/FF03, coercing
                     // globals FF41/FF40).
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAG Phase B: coercing globals (4/5) run
+                    // ToNumber (custom valueOf); strict preds never call.
+                    let v = if pred >= 4 {
+                        match self.to_number_vm(&v) {
+                            Ok(n) => Value::Num(n),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        v
+                    };
                     let code = match pred {
                         0 => 0xFFFF_FFBD,
                         1 => 0xFFFF_FF01,
@@ -15144,9 +15204,24 @@ impl<'m> DynVm<'m> {
                 ByteInst::Intrinsic(code) => {
                     let kind = anagama_std::IntrinsicKind::from_code(code)
                         .ok_or("D0 bad intrinsic kind")?;
+                    // Batch PAG Phase B: operands coerce via
+                    // ToNumber (was as_num — fatal on objects/strings).
                     let mut argv = Vec::new();
+                    let mut thrown = false;
                     for _ in 0..kind.arity() {
-                        argv.push(as_num(&stack.pop().ok_or("D0 stack underflow")?)?);
+                        let raw = stack.pop().ok_or("D0 stack underflow")?;
+                        match self.to_number_vm(&raw) {
+                            Ok(n) => argv.push(n),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                thrown = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if thrown {
+                        continue;
                     }
                     argv.reverse();
                     stack.push(Value::Num(anagama_std::eval(kind, &argv)));
@@ -15155,9 +15230,23 @@ impl<'m> DynVm<'m> {
                     let kind = anagama_std::IntrinsicKind::from_code(code)
                         .ok_or("D0 bad intrinsic kind")?;
                     let raw = expand_spread_counts(self, &mut stack, &counts)?;
+                    // Batch PAG Phase B: spread operands coerce via
+                    // ToNumber (was as_num — fatal on objects).
                     let mut argv = Vec::new();
+                    let mut thrown = false;
                     for v in &raw {
-                        argv.push(as_num(v)?);
+                        match self.to_number_vm(v) {
+                            Ok(n) => argv.push(n),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                thrown = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if thrown {
+                        continue;
                     }
                     stack.push(Value::Num(anagama_std::eval(kind, &argv)));
                 }
@@ -17217,7 +17306,7 @@ impl<'m> DynVm<'m> {
                                             &cmp_fn,
                                             &[elems[j].clone(), elems[j - 1].clone()],
                                         )?;
-                                        if to_number_js(&r) < 0.0 {
+                                        if self.to_number_vm(&r)? < 0.0 {
                                             elems.swap(j - 1, j);
                                             j -= 1;
                                         } else {
@@ -17265,7 +17354,7 @@ impl<'m> DynVm<'m> {
                                             &cmp_fn,
                                             &[elems[j].clone(), elems[j - 1].clone()],
                                         )?;
-                                        let ord = to_number_js(&r);
+                                        let ord = self.to_number_vm(&r)?;
                                         if ord < 0.0 {
                                             elems.swap(j - 1, j);
                                             j -= 1;
@@ -18199,6 +18288,30 @@ mod tests {
                 "true",
                 "[object Object]1",
                 "true"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_valueof_sentinel_phase_b() {
+        // Batch PAG Phase B: sentinel-targeted coercion —
+        // Math intrinsics direct, Number/String indirect,
+        // coercing global predicates call valueOf, strict
+        // Number.isNaN never does.
+        let (_v, out) = run(
+            "const o = {valueOf: () => 42};\nconsole.log(Math.floor(o));\nconsole.log(Math.max(o, 1));\nconst S = String;\nconsole.log(S({toString: () => 'ind'}));\nconsole.log(S(Symbol('s')));\nlet called = false;\nconst th = {valueOf: () => { called = true; throw new TypeError('x'); }};\nconsole.log(Number.isNaN(th));\nconsole.log('called=' + called);\nconsole.log(isNaN(o));\nconsole.log(parseInt({toString: () => '42px'}));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "42",
+                "42",
+                "ind",
+                "Symbol(s)",
+                "false",
+                "called=false",
+                "false",
+                "42"
             ]
         );
     }

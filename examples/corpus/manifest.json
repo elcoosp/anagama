@@ -4743,11 +4743,9 @@
         "null:true",
         "nan:ERR:TypeError:expected a number"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "expected number, got string"
-      ],
-      "losses": "Err: expected number, got string on string inputs (scouted round 14; numeric inputs run fine)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Parity predicate over vendored is-odd dep. Runs byte-identical in D0 (Batch PAG2: Intrinsic operands coerce via ToNumber instead of fatal as_num on strings)."
     },
     {
       "name": "typeof",
