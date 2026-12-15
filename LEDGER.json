@@ -5187,6 +5187,12 @@
       "value": "Close-out at Batch PZ7: 858 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 286 pristine corpus libs (176 pinned-run, 110 pinned Errs), cold-target check green. Rows PAG/PAG2 landed after PZ6; supersedes PZ6.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ7 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round25",
+      "value": "Corpus round 25 (Batch PR10, agent25 scout): 287 libs, 176 pinned-run \u2014 is-absolute-url vendored pinned Err (unsupported destructuring binding pattern in its ESM entry). Five candidates do not exist on npm (404).",
+      "unit": "bool",
+      "source": "pristine corpus harness green (287 libs); integrity re-verified via npm view"
     }
   ],
   "perf": {
