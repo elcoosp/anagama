@@ -5133,6 +5133,12 @@
       "value": "Close-out at Batch PZ5: 849 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 280 pristine corpus libs (171 pinned-run, 109 pinned Errs), cold-target check green. Rows PR7/PAC/PAD landed after PZ4; supersedes PZ4.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ5 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round23",
+      "value": "Corpus round 23 (Batch PR8, agent23 scout): 284 libs, 174 pinned-run \u2014 is-fn, is-plain-obj (ESM) and is-relative run byte-identical in D0; is-path-cwd pinned Err (Cannot find module 'node:process'). is-obj already vendored; is-key-of/is-direct-or-ancestor do not exist on npm (404).",
+      "unit": "bool",
+      "source": "pristine corpus harness green (284 libs); integrities re-verified via npm view"
     }
   ],
   "perf": {
