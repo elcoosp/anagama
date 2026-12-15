@@ -4968,6 +4968,121 @@
         "cannot access before initialization"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 15; deps vendored)."
+    },
+    {
+      "name": "is-string",
+      "version": "1.1.1",
+      "integrity_sha512": "sha512-BtEeSsoaQjlSPBemMQIrY1MY0uM6vnS1g5fmufYOtnxLGUZM2178PKbhsk7Ffv58IX+ZtcvoGwccYsh0PglkAA==",
+      "entry": "vendor/is-string/index.js",
+      "entry_bytes": 1056,
+      "entry_sha256": "288745c9f4a47b111b256f99243d55120a85b1abcbac2b865d727e340a5546a3",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction p(label, v) { try { console.log(label + ':' + String(f(v))); } catch (e) { console.log(label + ':THROW:' + String(e && e.message ? e.message : e)); } }\np('prim-x', 'x');\np('prim-empty', '');\np('prim-long', 'hello world');\np('missing', undefined);\ntry { console.log('noarg:' + String(f())); } catch (e) { console.log('noarg:THROW:' + String(e && e.message ? e.message : e)); }\np('num42', 42);\np('num0', 0);\np('booltrue', true);\np('null', null);\np('arr', [1, 2]);\np('emptyarr', []);\np('obj', {a: 1});\np('emptyobj', {});\np('func', function() {});\np('regexp', /x/);\np('wrap-y', new String('y'));\np('wrap-empty', new String(''));\np('wrap-num', new String(42));\np('objwrap-str', Object('z'));\np('wrap-number-obj', new Number(5));\np('wrap-bool-obj', new Boolean(true));\np('symbol-prim', Symbol('s'));\np('symbol-obj', Object(Symbol('s')));\n}\n",
+      "expected_node_output": [
+        "prim-x:true",
+        "prim-empty:true",
+        "prim-long:true",
+        "missing:false",
+        "noarg:false",
+        "num42:false",
+        "num0:false",
+        "booltrue:false",
+        "null:false",
+        "arr:false",
+        "emptyarr:false",
+        "obj:false",
+        "emptyobj:false",
+        "func:false",
+        "regexp:false",
+        "wrap-y:true",
+        "wrap-empty:true",
+        "wrap-num:true",
+        "objwrap-str:true",
+        "wrap-number-obj:false",
+        "wrap-bool-obj:false",
+        "symbol-prim:false",
+        "symbol-obj:false"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "cannot access before initialization"
+      ],
+      "losses": "Load-time Err: TDZ ReferenceError through the get-intrinsic dep chain (scouted round 17; deps vendored)."
+    },
+    {
+      "name": "is-boolean",
+      "version": "0.0.2",
+      "integrity_sha512": "sha512-NB+rhMWvvrA8RkN4zQ2/EE7bXU7NnXZHIHNyNh5nlvIC0BzQzkQt13VjEVwXe6N4RbqWoANWa8EbemJszzSd2w==",
+      "entry": "vendor/is-boolean/is-boolean.js",
+      "entry_bytes": 516,
+      "entry_sha256": "fdb2199037abf533d7e4141e498db0407c271b0f6a90da0362425ffae1f2b904",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction p(label, v) { try { console.log(label + ':' + String(f(v))); } catch (e) { console.log(label + ':THROW:' + String(e && e.message ? e.message : e)); } }\np('true', true);\np('false', false);\np('missing', undefined);\ntry { console.log('noarg:' + String(f())); } catch (e) { console.log('noarg:THROW:' + String(e && e.message ? e.message : e)); }\np('num1', 1);\np('num0', 0);\np('str-true', 'true');\np('emptystr', '');\np('null', null);\np('arr', []);\np('obj', {});\np('func', function() {});\np('wrap-true', new Boolean(true));\np('wrap-false', new Boolean(false));\np('objwrap-true', Object(true));\np('wrap-number', new Number(1));\np('wrap-string', new String('x'));\np('symbol-prim', Symbol('s'));\np('symbol-obj', Object(Symbol('s')));\nconsole.log('type:' + typeof f);\nconsole.log('prop-isBoolean-eq:' + String(f.isBoolean === f));\n}\n",
+      "expected_node_output": [
+        "true:true",
+        "false:true",
+        "missing:false",
+        "noarg:false",
+        "num1:false",
+        "num0:false",
+        "str-true:false",
+        "emptystr:false",
+        "null:false",
+        "arr:false",
+        "obj:false",
+        "func:false",
+        "wrap-true:true",
+        "wrap-false:true",
+        "objwrap-true:true",
+        "wrap-number:false",
+        "wrap-string:false",
+        "symbol-prim:false",
+        "symbol-obj:false",
+        "type:function",
+        "prop-isBoolean-eq:true"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "cannot assign before initialization"
+      ],
+      "losses": "Load-time Err: TDZ write inside the UMD entry lede (scouted round 17)."
+    },
+    {
+      "name": "is-symbol",
+      "version": "1.1.1",
+      "integrity_sha512": "sha512-9gGx6GTtCQM73BgmHQXfDmLtfjjTUDSyoxTCbp5WtoixAhfgsDirWIcVQ/IHpvI5Vgd5i/J5F7B9cN/WlVbC/w==",
+      "entry": "vendor/is-symbol/index.js",
+      "entry_bytes": 1030,
+      "entry_sha256": "0c423694d5da3fd5390e461f5b00f46ec369854c814d2b80f36eca9f0909d2e6",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction p(label, v) { try { console.log(label + ':' + String(f(v))); } catch (e) { console.log(label + ':THROW:' + String(e && e.message ? e.message : e)); } }\np('sym-s', Symbol('s'));\np('sym-emptydesc', Symbol());\np('sym-iterator', Symbol.iterator);\np('missing', undefined);\ntry { console.log('noarg:' + String(f())); } catch (e) { console.log('noarg:THROW:' + String(e && e.message ? e.message : e)); }\np('str-sym', 'Symbol(s)');\np('emptystr', '');\np('num0', 0);\np('boolfalse', false);\np('null', null);\np('arr', []);\np('obj', {});\np('func', function() {});\np('regexp', /x/);\np('sym-obj', Object(Symbol('x')));\np('sym-obj-empty', Object(Symbol()));\np('wrap-string', new String('Symbol(x)'));\np('wrap-number', new Number(5));\np('wrap-bool', new Boolean(true));\nconst fake = {};\nfake[Symbol.toStringTag] = 'Symbol';\np('fake-toStringTag-sym', fake);\n}\n",
+      "expected_node_output": [
+        "sym-s:true",
+        "sym-emptydesc:true",
+        "sym-iterator:true",
+        "missing:false",
+        "noarg:false",
+        "str-sym:false",
+        "emptystr:false",
+        "num0:false",
+        "boolfalse:false",
+        "null:false",
+        "arr:false",
+        "obj:false",
+        "func:false",
+        "regexp:false",
+        "sym-obj:true",
+        "sym-obj-empty:true",
+        "wrap-string:false",
+        "wrap-number:false",
+        "wrap-bool:false",
+        "fake-toStringTag-sym:false"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "cannot access before initialization"
+      ],
+      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 17; deps vendored)."
     }
   ]
 }

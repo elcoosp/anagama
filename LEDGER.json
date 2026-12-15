@@ -4983,6 +4983,12 @@
       "value": "Sealed member inc/dec (Batch PU2): a[i]++/++a[i] on Num arrays and o.x++ on Obj Num fields, obj+idx lowered exactly once (SSA reuse, matches D0 single-eval \u2014 a[i++]++ counter probe identical); OOB flat read NaN + no-op store (recorded sealed checked-store divergence); Str/Bool elems, .length++, missing fields and non-Num fields Err explicitly (sealed never coerces, avoiding D0's string-concat divergence). infer returns elem/field type so inc/dec composes in typed positions.",
       "unit": "bool",
       "source": "test262 CASE member-incdec-typed (113 on t0/clif/patch/lir/d0 + Node); ia3 single-eval probe 123"
+    },
+    {
+      "name": "corpus_expansion_round17",
+      "value": "Corpus round 17 (Batch PR3, agent17 scout): 269 libs, 165 pinned-run \u2014 is-string and is-symbol pinned Err (TDZ ReferenceError through the get-intrinsic chain; dep dirs async-function/async-generator-function/generator-function/safe-regex-test vendored), is-boolean pinned Err (TDZ write in its UMD entry). is-function@1.0.2 probed DIVERGE (only the Symbol.toStringTag='Function' spoof line: Node true, anagama false via Object.prototype.toString) and NOT vendored per corpus discipline (divergent outcomes recorded, not pinned). 4 candidates already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (269 libs); integrities re-verified via npm view at integration; Node outputs captured in harness flat-vendor mode"
     }
   ],
   "perf": {
