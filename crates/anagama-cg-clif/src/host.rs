@@ -250,6 +250,14 @@ pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
     hay[..p].ends_with(ndl.as_slice()) as i64
 }
 
+/// Batch PF: charAt.
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_char(ptr: i64, idx: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(anagama_lir::str_char_at(&s, idx).as_bytes())
+}
+
 /// Batch PA: padStart/padEnd (mode 0 start, 1 end).
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_pad(ptr: i64, target: i64, pad: i64, mode: i64) -> i64 {

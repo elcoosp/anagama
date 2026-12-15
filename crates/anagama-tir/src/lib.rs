@@ -153,6 +153,11 @@ pub enum Op {
         src: u32,
         count: u32,
     },
+    /// Batch PF: charAt (Str result; "" out of range).
+    StrChar {
+        src: u32,
+        idx: u32,
+    },
     /// Batch PA: padStart/padEnd (start=true is padStart).
     StrPad {
         src: u32,
@@ -457,7 +462,9 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
                 out.push(*r);
             }
         }
-        Op::StrCharCode { src, idx } | Op::StrRepeat { src, count: idx } => {
+        Op::StrCharCode { src, idx }
+        | Op::StrRepeat { src, count: idx }
+        | Op::StrChar { src, idx } => {
             out.push(*src);
             out.push(*idx);
         }

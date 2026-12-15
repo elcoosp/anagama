@@ -135,6 +135,8 @@ pub mod op {
     /// Batch PA: pad string to a target char length.
     /// a=str, b=target i64, c=pad str, aux 0 start / 1 end.
     pub const STR_PAD: u8 = 118;
+    /// Batch PF: charAt (a=str, b=idx i64 -> char Str or "").
+    pub const STR_CHAR: u8 = 119;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -1024,6 +1026,14 @@ fn lower_inst(
                 0,
                 if *start { 0 } else { 1 },
             ));
+        }
+        T::StrChar { src, idx } => {
+            let ls = a(idmap, *src);
+            let li = a(idmap, *idx);
+            let ti = em.alloc_id();
+            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, li, 0, 0, 0, 0));
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_CHAR, LTy::Ptr, d, ls, ti, 0, 0, 0));
         }
         T::StrCharCode { src, idx } => {
             let ls = a(idmap, *src);
@@ -2051,6 +2061,13 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
+            op::STR_CHAR => {
+                let s = self.str_of(get(vals, inst.a));
+                let i = get(vals, inst.b);
+                let out = anagama_interp::str_char_at(&s, i);
+                let id = self.alloc(HeapObj::Str(out));
+                set(vals, inst, id);
+            }
             op::STR_PAD => {
                 let s = self.str_of(get(vals, inst.a));
                 let target = get(vals, inst.b);
@@ -2405,6 +2422,11 @@ pub fn str_repeat(s: &str, count: i64) -> String {
     anagama_interp::str_repeat(s, count)
 }
 
+/// Batch PF: charAt delegation (canonical in interp).
+pub fn str_char_at(s: &str, idx: i64) -> String {
+    anagama_interp::str_char_at(s, idx)
+}
+
 /// Batch PA: padStart/padEnd delegation (canonical in interp).
 pub fn pad_str(s: &str, target: i64, pad: &str, start: bool) -> String {
     anagama_interp::pad_str(s, target, pad, start)
@@ -2487,6 +2509,7 @@ mod tests {
             ("STR_CHAR_CODE", op::STR_CHAR_CODE),
             ("STR_REPEAT", op::STR_REPEAT),
             ("STR_PAD", op::STR_PAD),
+            ("STR_CHAR", op::STR_CHAR),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2508,7 +2531,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 71, "op const added/removed: update this list");
+        assert_eq!(all.len(), 72, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

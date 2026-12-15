@@ -152,6 +152,17 @@ pub fn str_repeat(s: &str, count: i64) -> String {
     }
 }
 
+/// Batch PF: JS charAt (char-indexed; NaN -> 0; OOB -> "").
+pub fn str_char_at(s: &str, idx: i64) -> String {
+    if idx < 0 {
+        return String::new();
+    }
+    s.chars()
+        .nth(idx as usize)
+        .map(|c| c.to_string())
+        .unwrap_or_default()
+}
+
 /// Batch PA: JS padStart/padEnd (char-indexed; target NaN -> 0).
 pub fn pad_str(s: &str, target: i64, pad: &str, start: bool) -> String {
     let cur = s.chars().count() as i64;
@@ -897,6 +908,11 @@ impl<'m> Vm<'m> {
                     Value::Str(if b { "true" } else { "false" }.to_string()),
                     vals,
                 );
+            }
+            Op::StrChar { src, idx } => {
+                let s = vals[*src as usize].to_display();
+                let i = vals[*idx as usize].as_num()? as i64;
+                set(Value::Str(str_char_at(&s, i)), vals);
             }
             Op::StrPad {
                 src,

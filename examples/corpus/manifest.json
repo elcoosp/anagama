@@ -4580,6 +4580,86 @@
         "look-around"
       ],
       "losses": "Load-time Err: string-path regex uses lookahead (scouted round 10)."
+    },
+    {
+      "name": "lodash.eq",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-vbrJpXL6kQNG6TkInxX12DZRfuYVllSxhwYqjYB78g2zF3UI15nFO/0AgmZnZRnaQ38sZtjCiVjGr2rnKt4v0g==",
+      "entry": "vendor/lodash.eq/index.js",
+      "entry_bytes": 1198,
+      "entry_sha256": "c7437e9981414b2edd20f2a1bb6aaef300ce4361ce566d771b3bc330f9b5d13f",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst eq = module.exports;\nconsole.log(JSON.stringify([\n  eq(NaN, NaN),\n  eq(0, -0),\n  eq('a', 'a'),\n  eq({}, {}),\n  eq(null, undefined),\n  eq(),\n  eq(1, '1')\n]));\n}\n",
+      "expected_node_output": [
+        "[true,true,true,false,false,true,false]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 11). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.tostring",
+      "version": "4.1.4",
+      "integrity_sha512": "sha512-xWHJ0LY7cSz/C/4ghNNiYA1Ong0VLdzAzrjDHvOzN+eJHzDEHme2+k+w/9Pk8dtdwcASMUbxN1/mtj6mFI25Ng==",
+      "entry": "vendor/lodash.tostring/index.js",
+      "entry_bytes": 3593,
+      "entry_sha256": "00543ef8e6518b79122ddb23db0ebc7b8fc9f1bac1b33b8ee309fe2d64002e05",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst toString = module.exports;\nconsole.log(JSON.stringify([\n  toString(null),\n  toString(undefined),\n  toString(-0),\n  toString([1, 2, 3]),\n  toString(123),\n  toString('abc'),\n  toString(NaN),\n  toString(true),\n  toString({ a: 1 })\n]));\n}\n",
+      "expected_node_output": [
+        "[\"\",\"\",\"-0\",\"1,2,3\",\"123\",\"abc\",\"NaN\",\"true\",\"[object Object]\"]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 11). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.ntharg",
+      "version": "4.2.1",
+      "integrity_sha512": "sha512-X7iqqhw7tmQRL8ABP8hi5eUI3BOq77YJJHW8HWnwYtrFH5C++Rqm1Z16e8m3W/Uth3Jnm68gIJW2V16r+WXPug==",
+      "entry": "vendor/lodash.ntharg/index.js",
+      "entry_bytes": 8719,
+      "entry_sha256": "8920a4298269f37cbb157dda655e2961bb592b31e37ac8998e2974fcea37d222",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst ntharg = module.exports;\nconst f1 = ntharg(1);\nconst f0 = ntharg(0);\nconst fm1 = ntharg(-1);\nconsole.log(JSON.stringify([\n  f1('a', 'b', 'c'),\n  f0('x'),\n  f0(),\n  fm1('a', 'b', 'c'),\n  fm1('only')\n]));\n}\n",
+      "expected_node_output": [
+        "[\"b\",\"x\",null,\"c\",\"only\"]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 11). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.tolower",
+      "version": "4.1.2",
+      "integrity_sha512": "sha512-EAf5fkSV1KLMOYoltkRt51fd68+/tLhzQjb8/OeDv1yuD1C9t94XlMnM1siAZjJlnzsE5I/i4htRuz2RVdVqTw==",
+      "entry": "vendor/lodash.tolower/index.js",
+      "entry_bytes": 4119,
+      "entry_sha256": "5a61e322b3c600d28b646238ee0d98153f503eeace9bff7b904ddf65e0ec44c8",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst toLower = module.exports;\nconsole.log(JSON.stringify([\n  toLower('--Foo-Bar--'),\n  toLower('FOO BAR'),\n  toLower(null),\n  toLower(123),\n  toLower('MiXeD')\n]));\n}\n",
+      "expected_node_output": [
+        "[\"--foo-bar--\",\"foo bar\",\"\",\"123\",\"mixed\"]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 11). Runs byte-identical in D0."
+    },
+    {
+      "name": "lodash.toupper",
+      "version": "4.1.2",
+      "integrity_sha512": "sha512-sFNqi1hGVbP6MMMSvaJjhY/KL6BxcbEUqRgQofEzfT6B2RUS0+I3FaTvPFTZlhpXHO9uqDF6VW9UIY27TqC0Aw==",
+      "entry": "vendor/lodash.toupper/index.js",
+      "entry_bytes": 4119,
+      "entry_sha256": "5178a32429d31e00bc1097c836db9b2bf8babda7871c799dcf81f58ada574426",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst toUpper = module.exports;\nconsole.log(JSON.stringify([\n  toUpper('--foo-bar--'),\n  toUpper('foo bar'),\n  toUpper(null),\n  toUpper(123),\n  toUpper('MiXeD')\n]));\n}\n",
+      "expected_node_output": [
+        "[\"--FOO-BAR--\",\"FOO BAR\",\"\",\"123\",\"MIXED\"]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Modular lodash standalone file (scouted by parallel agent round 11). Runs byte-identical in D0."
     }
   ]
 }

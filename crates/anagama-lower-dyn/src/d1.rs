@@ -2447,17 +2447,26 @@ fn lower_fn_full(
                             );
                             lo.push_k(v, Kind::Str);
                         }
-                        // Batch OW: charCodeAt (Num) and repeat (Str).
-                        "charCodeAt" | "repeat" if *argc == 1 => {
+                        // Batch OW/PF: charCodeAt (Num), repeat and
+                        // charAt (Str).
+                        "charCodeAt" | "repeat" | "charAt" if *argc == 1 => {
                             let (iarg, ik) = argvk[0];
                             lo.no_str("string method arg", ik)?;
                             let ii = lo.fresh(op::TO_INT_F, LTy::I64, iarg, 0, 0, 0, 0);
-                            if method == "charCodeAt" {
-                                let v = lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 0);
-                                lo.push_k(v, Kind::Num);
-                            } else {
-                                let v = lo.fresh(op::STR_REPEAT, LTy::Ptr, recv, ii, 0, 0, 0);
-                                lo.push_k(v, Kind::Str);
+                            match method.as_str() {
+                                "charCodeAt" => {
+                                    let v =
+                                        lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 0);
+                                    lo.push_k(v, Kind::Num);
+                                }
+                                "repeat" => {
+                                    let v = lo.fresh(op::STR_REPEAT, LTy::Ptr, recv, ii, 0, 0, 0);
+                                    lo.push_k(v, Kind::Str);
+                                }
+                                _ => {
+                                    let v = lo.fresh(op::STR_CHAR, LTy::Ptr, recv, ii, 0, 0, 0);
+                                    lo.push_k(v, Kind::Str);
+                                }
                             }
                         }
                         // Batch ON: startsWith/endsWith (Bool) and

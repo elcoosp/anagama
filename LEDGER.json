@@ -4845,6 +4845,18 @@
       "value": "Close-out at Batch PE: 801 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 252 pristine corpus libs (156 pinned-run, 96 pinned Errs), cold-target check green. Row PD lifted the D1 string-return gate; supersedes PC counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PE row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "str_char_at_method",
+      "value": "charAt across sealed/D0/D1 (Batch PF): LIR STR_CHAR=119 (a=str, b=idx i64 -> char Str or \"\" OOB, matching JS charAt rather than STR_CHAR_AT's \"undefined\") with the canonical str_char_at helper in anagama-interp, host fn on Clif (delegating via lir), both stencils, wasm and driver; TIR StrChar + conversion (TO_INT_F index); sealed gate (Str receiver, Num arg, Str result); D1 StrCall arm. All tiers byte-identical to Node on the probes.",
+      "unit": "bool",
+      "source": "pf1.cjs identical on d0/d1 vs Node; pf2.ts identical on clif/lir/patch/t0/d0/d1"
+    },
+    {
+      "name": "corpus_expansion_round11",
+      "value": "Corpus round 11 (agent11 scout): 5 vendored to 257 libs, 161 pinned-run: lodash.eq/tostring/ntharg/tolower/toupper all run byte-identical in D0. lt/gt/toarray/iteratee/isarguments were already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (257 libs); integrity verified vs npm view at integration"
     }
   ],
   "perf": {

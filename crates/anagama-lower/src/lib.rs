@@ -426,7 +426,7 @@ impl<'a> FnLower<'a> {
                     if self.infer(env, obj) == Ty::Str
                         && matches!(
                             m.as_str(),
-                            "charCodeAt" | "repeat" | "padStart" | "padEnd"
+                            "charCodeAt" | "repeat" | "padStart" | "padEnd" | "charAt"
                         ) =>
                 {
                     if m == "charCodeAt" {
@@ -1251,8 +1251,10 @@ impl<'a> FnLower<'a> {
                     true,
                 ));
             }
-            // Batch OW: charCodeAt / repeat (Str receiver, 1 Num arg).
-            if matches!(m.as_str(), "charCodeAt" | "repeat") && self.infer(env, obj) == Ty::Str {
+            // Batch OW/PF: charCodeAt / repeat / charAt (Str receiver, 1 Num arg).
+            if matches!(m.as_str(), "charCodeAt" | "repeat" | "charAt")
+                && self.infer(env, obj) == Ty::Str
+            {
                 if args.len() != 1 {
                     return Err(format!("String.{m} expects 1 arg in sealed tier"));
                 }
@@ -1263,10 +1265,10 @@ impl<'a> FnLower<'a> {
                 let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
                 let nv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
                 return Ok(self.emit(
-                    if m == "charCodeAt" {
-                        Op::StrCharCode { src: rv, idx: nv }
-                    } else {
-                        Op::StrRepeat { src: rv, count: nv }
+                    match m.as_str() {
+                        "charCodeAt" => Op::StrCharCode { src: rv, idx: nv },
+                        "repeat" => Op::StrRepeat { src: rv, count: nv },
+                        _ => Op::StrChar { src: rv, idx: nv },
                     },
                     true,
                 ));

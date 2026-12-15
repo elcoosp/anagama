@@ -196,6 +196,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::STR_CHAR_CODE => 7 + 7 + 10 + 3 + 2 + 8,
         op::STR_REPEAT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_PAD => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
+        op::STR_CHAR => 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         // (ARR_LEN sized at its arm below; a stray emit fragment
         // here broke the x86_64 build — removed Batch OK.)
@@ -326,6 +327,7 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_char_code",
         "anagama_str_repeat",
         "anagama_str_pad",
+        "anagama_str_char",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -478,6 +480,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_PAD => {
                 needed.insert("anagama_str_pad");
+            }
+            op::STR_CHAR => {
+                needed.insert("anagama_str_char");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -796,6 +801,12 @@ fn emit_inst(
             put!(&load_reg(7, inst.a));
             put!(&load_reg(6, inst.b));
             host_call!("anagama_str_repeat");
+            put!(&store_reg(0, dst));
+        }
+        op::STR_CHAR => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            host_call!("anagama_str_char");
             put!(&store_reg(0, dst));
         }
         op::STR_PAD => {
