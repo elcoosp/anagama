@@ -5975,6 +5975,173 @@
         "field access on non-object"
       ],
       "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26)."
+    },
+    {
+      "name": "big.js",
+      "version": "7.0.1",
+      "integrity_sha512": "sha512-iFgV784tD8kq4ccF1xtNMZnXeZzVuXWWM+ERFzKQjv+A5G9HC8CY3DuV45vgzFFcW+u2tIvmF95+AzWgs6BjCg==",
+      "entry": "vendor/big.js/big.js",
+      "entry_bytes": 26098,
+      "entry_sha256": "e285f166cd0e8287ae605a19bb83f251f3ba16c33e5260dcc2bb6dc9b37019c4",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('big:add:' + new __lib('123.456').plus('0.044').toString());\nconsole.log('big:times:' + new __lib('1.1').times('1.1').toString());\nconsole.log('big:div-round:' + new __lib(1).div(3).round(5).toString());\nconsole.log('big:cmp:' + new __lib('10').cmp('2'));\nconsole.log('big:sqrt:' + new __lib('2').sqrt().toString());\nconsole.log('big:toFixed:' + new __lib('1.005').toFixed(2));\n",
+      "expected_node_output": [
+        "big:add:123.5",
+        "big:times:1.21",
+        "big:div-round:0.33333",
+        "big:cmp:1",
+        "big:sqrt:1.4142135623730950488",
+        "big:toFixed:1.01"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "leven",
+      "version": "3.1.0",
+      "integrity_sha512": "sha512-qsda+H8jTaUaN/x5vzW2rzc+8Rw4TAQ/4KjB46IwK5VH+IlVeeeje/EoZRpiXvIqjFgK84QffqPztGI3VBLG1A==",
+      "entry": "vendor/leven/index.js",
+      "entry_bytes": 1764,
+      "entry_sha256": "1ca2641780f6e4124c5618864ba89b4d25f5d5d1d4c7f70cb2fd6c05cd25dadc",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('leven:kitten-sitting:' + __lib('kitten', 'sitting'));\nconsole.log('leven:empty-abc:' + __lib('', 'abc'));\nconsole.log('leven:same:' + __lib('hello', 'hello'));\nconsole.log('leven:unicode:' + __lib('h\u00e9llo', 'hello'));\n",
+      "expected_node_output": [
+        "leven:kitten-sitting:3",
+        "leven:empty-abc:3",
+        "leven:same:0",
+        "leven:unicode:1"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "strip-json-comments",
+      "version": "3.1.1",
+      "integrity_sha512": "sha512-6fPc+R4ihwqP6N/aIv2f1gMH8lOVtWQHoqC4yK6oSDVVocumAsfCqjkXnqiYMhmMwS/mEHLp7Vehlt3ql6lEig==",
+      "entry": "vendor/strip-json-comments/index.js",
+      "entry_bytes": 2219,
+      "entry_sha256": "ecdf1fe892b9e2373a30f230c3701fb005a89821c59527438e705e5efa3d447f",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconst input = '{\\n  // line comment\\n  \"a\": 1, /* block */\\n  \"b\": \"http://x\", // trailing\\n}';\nconsole.log('sjc:default:' + JSON.stringify(__lib(input)));\nconsole.log('sjc:no-whitespace:' + JSON.stringify(__lib('{/*c*/\"a\":1}', { whitespace: false })));\nconsole.log('sjc:string:' + JSON.stringify(__lib('{\"x\":\"// not comment\"}')));\n",
+      "expected_node_output": [
+        "sjc:default:\"{\\n                 \\n  \\\"a\\\": 1,            \\n  \\\"b\\\": \\\"http://x\\\",            \\n}\"",
+        "sjc:no-whitespace:\"{\\\"a\\\":1}\"",
+        "sjc:string:\"{\\\"x\\\":\\\"// not comment\\\"}\""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "left-pad",
+      "version": "1.3.0",
+      "integrity_sha512": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "entry": "vendor/left-pad/index.js",
+      "entry_bytes": 1469,
+      "entry_sha256": "32641b6b3c2bd800bcc8283205ee27426aed2559f1e8eb7d9377530f62292686",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('lp:zero:' + __lib('5', 3, '0'));\nconsole.log('lp:default:' + __lib('abc', 6));\nconsole.log('lp:longer:' + __lib('abcdef', 3, '-'));\nconsole.log('lp:unicode:' + __lib('x', 3, '\\u2603'));\n",
+      "expected_node_output": [
+        "lp:zero:005",
+        "lp:default:   abc",
+        "lp:longer:abcdef",
+        "lp:unicode:\u2603\u2603x"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "path-parse",
+      "version": "1.0.7",
+      "integrity_sha512": "sha512-LDJzPVEEEPR+y48z93A0Ed0yXb8pAByGWo/k5YYdYgpY2/2EsOsksJrq7lOHxryrVOn1ejG6oAp8ahvOIQD8sw==",
+      "entry": "vendor/path-parse/index.js",
+      "entry_bytes": 1893,
+      "entry_sha256": "6bd95b5d0cf6f3821cc8acf81c2f4d84b7a158f6fd284659884f9e3b44f34124",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('pp:file:' + JSON.stringify(__lib('/home/user/dir/file.txt')));\nconsole.log('pp:rel:' + JSON.stringify(__lib('a/b/c.js')));\nconsole.log('pp:dot:' + JSON.stringify(__lib('../x/y.')));\n",
+      "expected_node_output": [
+        "pp:file:{\"root\":\"/\",\"dir\":\"/home/user/dir\",\"base\":\"file.txt\",\"ext\":\".txt\",\"name\":\"file\"}",
+        "pp:rel:{\"root\":\"\",\"dir\":\"a/b\",\"base\":\"c.js\",\"ext\":\".js\",\"name\":\"c\"}",
+        "pp:dot:{\"root\":\"\",\"dir\":\"../x\",\"base\":\"y.\",\"ext\":\".\",\"name\":\"y\"}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "repeat-string",
+      "version": "1.6.1",
+      "integrity_sha512": "sha512-PV0dzCYDNfRi1jCDbJzpW7jNNDRuCOG/jI5ctQcGKt/clZD+YcPS3yIlWuTJMmESC8aevCFmWJy5wjAFgNqN6w==",
+      "entry": "vendor/repeat-string/index.js",
+      "entry_bytes": 1213,
+      "entry_sha256": "509a218c8ba3cce362766648edcc2f18d93fab95f960215410302ceb7f6103fa",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('rs:basic:' + __lib('ab', 3));\nconsole.log('rs:zero:' + JSON.stringify(__lib('x', 0)));\nconsole.log('rs:negative:' + JSON.stringify(__lib('x', -2)));\n",
+      "expected_node_output": [
+        "rs:basic:ababab",
+        "rs:zero:\"\"",
+        "rs:negative:\"\""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "word-wrap",
+      "version": "1.2.5",
+      "integrity_sha512": "sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA==",
+      "entry": "vendor/word-wrap/index.js",
+      "entry_bytes": 1455,
+      "entry_sha256": "10fa705ebcff5c8e724c457f9a94eff8f795cf09938c941debdd18df5fcd0309",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('ww:default:' + JSON.stringify(__lib('The quick brown fox jumps over the lazy dog', { width: 20 })));\nconsole.log('ww:indent:' + JSON.stringify(__lib('aaa bbb ccc ddd', { width: 8, indent: '  ', newline: '\\n' })));\nconsole.log('ww:trim:' + JSON.stringify(__lib('  a   b   c  ', { width: 3, trim: true })));\n",
+      "expected_node_output": [
+        "ww:default:\"  The quick brown fox \\n  jumps over the lazy \\n  dog\"",
+        "ww:indent:\"  aaa bbb \\nccc ddd\"",
+        "ww:trim:\"    a\\n  b\\n  c\""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "crc-32",
+      "version": "1.2.2",
+      "integrity_sha512": "sha512-ROmzCKrTnOwybPcJApAA6WBWij23HVfGVNKqqrZpuyZOHqK2CwHSvpGuyt/UNNvaIjEd8X5IFGp4Mh+Ie1IHJQ==",
+      "entry": "vendor/crc-32/crc32.js",
+      "entry_bytes": 3566,
+      "entry_sha256": "8450a98f18b8a24ed088d07d64c5134896e54079757f783945054167a9d2e75e",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('crc:str:' + __lib.str('hello'));\nconsole.log('crc:empty:' + __lib.str(''));\nconsole.log('crc:unicode:' + __lib.str('h\u00e9llo'));\n",
+      "expected_node_output": [
+        "crc:str:907060870",
+        "crc:empty:0",
+        "crc:unicode:-1640267210"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "parse-ms",
+      "version": "2.1.0",
+      "integrity_sha512": "sha512-kHt7kzLoS9VBZfUsiKjv43mr91ea+U05EyKkEtqp7vNbHxmaVuEqN7XxeEVnGrMtYOAxGrDElSi96K7EgO1zCA==",
+      "entry": "vendor/parse-ms/index.js",
+      "entry_bytes": 619,
+      "entry_sha256": "d240325cac3e5349724094da126c8b9b32b7ddb50162c3867a6575d9a2f940e9",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('pm:basic:' + JSON.stringify(__lib(1337000000)));\nconsole.log('pm:small:' + JSON.stringify(__lib(1000)));\nconsole.log('pm:days:' + JSON.stringify(__lib(86400000 * 2 + 5000)));\n",
+      "expected_node_output": [
+        "pm:basic:{\"days\":15,\"hours\":11,\"minutes\":23,\"seconds\":20,\"milliseconds\":0,\"microseconds\":0,\"nanoseconds\":0}",
+        "pm:small:{\"days\":0,\"hours\":0,\"minutes\":0,\"seconds\":1,\"milliseconds\":0,\"microseconds\":0,\"nanoseconds\":0}",
+        "pm:days:{\"days\":2,\"hours\":0,\"minutes\":0,\"seconds\":5,\"milliseconds\":0,\"microseconds\":0,\"nanoseconds\":0}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "postcss-value-parser",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-1NNCs6uurfkVbeXG4S8JFT9t19m45ICnif8zWLd5oPSZ50QnwMfK+H3jv408d4jw/7Bttv5axS5IiHoLaVNHeQ==",
+      "entry": "vendor/postcss-value-parser/lib/index.js",
+      "entry_bytes": 607,
+      "entry_sha256": "b72197f798b185efdd013e8d9b9b405e9a940dd9c5e9c53931684474f447af92",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "const ast = __lib('1px solid red');\nconsole.log('pvp:ast:' + JSON.stringify(ast));\nconsole.log('pvp:stringify:' + __lib.stringify(ast));\nconsole.log('pvp:unit:' + JSON.stringify(__lib.unit('10px')));\nconsole.log('pvp:url:' + JSON.stringify(__lib('url(foo.png)')));\n",
+      "expected_node_output": [
+        "pvp:ast:{\"nodes\":[{\"type\":\"word\",\"sourceIndex\":0,\"sourceEndIndex\":3,\"value\":\"1px\"},{\"type\":\"space\",\"sourceIndex\":3,\"sourceEndIndex\":4,\"value\":\" \"},{\"type\":\"word\",\"sourceIndex\":4,\"sourceEndIndex\":9,\"value\":\"solid\"},{\"type\":\"space\",\"sourceIndex\":9,\"sourceEndIndex\":10,\"value\":\" \"},{\"type\":\"word\",\"sourceIndex\":10,\"sourceEndIndex\":13,\"value\":\"red\"}]}",
+        "pvp:stringify:1px solid red",
+        "pvp:unit:{\"number\":\"10\",\"unit\":\"px\"}",
+        "pvp:url:{\"nodes\":[{\"type\":\"function\",\"sourceIndex\":0,\"value\":\"url\",\"before\":\"\",\"nodes\":[{\"type\":\"word\",\"sourceIndex\":4,\"sourceEndIndex\":11,\"value\":\"foo.png\"}],\"after\":\"\",\"sourceEndIndex\":12}]}"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

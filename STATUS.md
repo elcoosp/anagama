@@ -5900,6 +5900,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+810. **Corpus round 27** (scout27): 302 libs (289 run):
+    big.js/leven/strip-json-comments/left-pad/path-parse/
+    repeat-string/word-wrap/crc-32/parse-ms/
+    postcss-value-parser (multi-file) run with exact Node
+    parity, integrity re-verified from tarballs at
+    integration. Divergence recorded, not vendored: hash-sum
+    (object hashing differs from Node; plain strings match).
+    Rejected with reasons in the scout report (D0 unsupported
+    features, dep conflicts, one hang).
+
 809. **D8 static index check**: literal non-canonical
     indices (fractional, negative, NaN, >= 2^32-1, folded through
     unary +/-) Err in sealed reads, member inc/dec and index
