@@ -851,6 +851,22 @@ fn objnull_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
     Some(Kind::ObjNull { shape: s })
 }
 
+/// Batch PV (slice 1b): Num|Str family marker synthesis —
+/// Num x Str (either order) and NumStr x family yield NumStr.
+fn numstr_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
+    let fam = |k: Kind| matches!(k, Kind::Num | Kind::Str | Kind::NumStr);
+    if !fam(a) || !fam(b) {
+        return None;
+    }
+    let has_num = matches!(a, Kind::Num | Kind::NumStr) || matches!(b, Kind::Num | Kind::NumStr);
+    let has_str = matches!(a, Kind::Str | Kind::NumStr) || matches!(b, Kind::Str | Kind::NumStr);
+    if has_num && has_str {
+        Some(Kind::NumStr)
+    } else {
+        None
+    }
+}
+
 fn infer_param_assign(
     m: &DynModule,
     all_sites: &[(u32, Vec<Kind>, String)],
@@ -1009,6 +1025,12 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             // (stores convert into the pair); concrete-vs-concrete
             // and ArrIdx-vs-PhiBool conflicts stay errors.
             match merged_global_kinds.get(&gi) {
+                // Batch PV: Num x Str synthesizes the NumStr marker
+                // (elem kind Num placeholder; payload bits are I64).
+                Some(prev) if *prev != gk && numstr_marker_kind(*prev, gk).is_some() => {
+                    merged_global_kinds.insert(gi, Kind::NumStr);
+                    merged_global_elem_kinds.insert(gi, Kind::Num);
+                }
                 // Batch PT2: Obj x Null synthesizes the ObjNull marker.
                 Some(prev) if *prev != gk && objnull_marker_kind(*prev, gk).is_some() => {
                     let mk = objnull_marker_kind(*prev, gk).unwrap();
@@ -1321,6 +1343,16 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     // seeds refresh for the next probe round.
                     let before = merged_global_kinds.get(gi).copied();
                     match merged_global_kinds.get(gi) {
+                        // Batch PV: Num x Str synthesizes NumStr.
+                        Some(prev) if *prev != *gk && numstr_marker_kind(*prev, *gk).is_some() => {
+                            if *prev != Kind::NumStr {
+                                merged_global_kinds.insert(*gi, Kind::NumStr);
+                                merged_global_elem_kinds.insert(*gi, Kind::Num);
+                                if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                                    *slot = Kind::Num;
+                                }
+                            }
+                        }
                         // Batch PT2: Obj x Null synthesizes ObjNull.
                         Some(prev) if *prev != *gk && objnull_marker_kind(*prev, *gk).is_some() => {
                             let mk = objnull_marker_kind(*prev, *gk).unwrap();
@@ -2062,6 +2094,31 @@ fn lower_fn_full(
                                 ));
                             }
                         }
+                        continue;
+                    }
+                    // Batch PV1b: probe tolerance — a Str global loads
+                    // as a Num placeholder in pass A, so Str-vs-Num
+                    // binops must not Err there (results discarded;
+                    // the strict round re-lowers with seeded kinds).
+                    // This also fixes the pre-existing Str-global Eq
+                    // pass-A failure (`let y = "s"; y === "s"`).
+                    if lo.probe_obj
+                        && !matches!(binop, BinOpKind::Add)
+                        && ((kx == Kind::Num && matches!(ky, Kind::Str | Kind::IdxStr))
+                            || (ky == Kind::Num && matches!(kx, Kind::Str | Kind::IdxStr)))
+                    {
+                        lo.probe_used = true;
+                        let rk = match binop {
+                            BinOpKind::Eq
+                            | BinOpKind::Ne
+                            | BinOpKind::Lt
+                            | BinOpKind::Le
+                            | BinOpKind::Gt
+                            | BinOpKind::Ge => Kind::Bool,
+                            _ => Kind::Num,
+                        };
+                        let r = lo.const_f(0.0);
+                        lo.push_k(r, rk);
                         continue;
                     }
                     // Mixed Str+Num concat (Batch AW): JS coerces the
@@ -5714,7 +5771,10 @@ fn lower_fn_full(
                     // Batch PS: ArrIdx/PhiBool globals reload their
                     // pair from the hidden host slots (always-refresh:
                     // an intervening call may have stored since).
-                    if matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) {
+                    if matches!(
+                        k,
+                        Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                    ) {
                         let ek = lo
                             .global_idx_pairs
                             .get(i)
@@ -5737,7 +5797,10 @@ fn lower_fn_full(
                         let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
                         let flag_v = lo.fresh(op::LOAD_GLOBAL, LTy::I64, 0, 0, 0, 0, packed_flag);
                         lo.store_local(nf, flag_v);
-                        let ety = if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                        let ety = if k == Kind::NumStr {
+                            // Payload bits alternate F64/Ptr: I64 only.
+                            LTy::I64
+                        } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
                             LTy::Ptr
                         } else {
                             LTy::F64
@@ -5770,6 +5833,7 @@ fn lower_fn_full(
                             // Batch PT2: Obj x Null synthesizes ObjNull.
                             if !(lo.probe_obj && (*prev == Kind::Num || k == Kind::Num))
                                 && objnull_marker_kind(*prev, k).is_none()
+                                && numstr_marker_kind(*prev, k).is_none()
                             {
                                 return Err(format!(
                                     "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
@@ -5783,15 +5847,22 @@ fn lower_fn_full(
                     // Batch PT2: Obj x Null within one fn synthesizes
                     // the ObjNull marker (elem kind Obj{shape}).
                     let rec = match lo.global_store_kinds.get(i) {
-                        Some(prev) if *prev != Kind::Num => match objnull_marker_kind(*prev, k) {
-                            Some(mk) => mk,
-                            None => *prev,
-                        },
+                        Some(prev) if *prev != Kind::Num => {
+                            match objnull_marker_kind(*prev, k)
+                                .or_else(|| numstr_marker_kind(*prev, k))
+                            {
+                                Some(mk) => mk,
+                                None => *prev,
+                            }
+                        }
                         _ => k,
                     };
                     lo.global_store_kinds.insert(*i, rec);
                     if let Kind::ObjNull { shape } = rec {
                         lo.global_store_elem_kinds.insert(*i, Kind::Obj { shape });
+                    }
+                    if rec == Kind::NumStr {
+                        lo.global_store_elem_kinds.insert(*i, Kind::Num);
                     }
                     if lo.probe_obj && lo.global_kinds.is_empty() {
                         lo.probe_used = true;
@@ -5800,7 +5871,10 @@ fn lower_fn_full(
                     // Batch PL: ArrIdx/PhiBool globals persist their
                     // flag/elem pair into stable per-global temp slots
                     // (mirrors the StoreLocal persistence); no host emit.
-                    if matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) {
+                    if matches!(
+                        k,
+                        Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                    ) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
                             .get(&v)
@@ -5813,7 +5887,10 @@ fn lower_fn_full(
                         lo.store_local(nf, flag);
                         let elem = lo.load_local_typed(
                             elem_slot,
-                            if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                            if k == Kind::NumStr {
+                                LTy::I64
+                            } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
+                            {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -5845,7 +5922,9 @@ fn lower_fn_full(
                             0,
                             packed_flag,
                         ));
-                        let ety = if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                        let ety = if k == Kind::NumStr {
+                            LTy::I64
+                        } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
                             LTy::Ptr
                         } else {
                             LTy::F64
@@ -5873,9 +5952,15 @@ fn lower_fn_full(
                             .unwrap_or(Kind::Num);
                         if matches!(
                             seed_now,
-                            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }
-                        ) && !matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
-                        {
+                            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                        ) && !matches!(
+                            k,
+                            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                        ) {
+                            // Batch PV: NumStr seed — Str stores flag 3,
+                            // Num stores flag 1 (the hardcoded-1 trap);
+                            // elem kind stays the Num placeholder.
+                            let numstr_seed = seed_now == Kind::NumStr;
                             // Batch PT2: ObjNull seed — Null stores
                             // flag 0 + elem 0 (Ptr bits), Obj stores
                             // flag 1 + elem ptr; elem kind Obj{shape}.
@@ -5895,7 +5980,9 @@ fn lower_fn_full(
                                 Some((f, e, _)) => (*f, *e),
                                 None => lo.alloc_tmp_pair()?,
                             };
-                            let one = lo.const_i(if objnull_seed.is_some() && k == Kind::Null {
+                            let one = lo.const_i(if numstr_seed {
+                                if k == Kind::Str { 3 } else { 1 }
+                            } else if objnull_seed.is_some() && k == Kind::Null {
                                 0
                             } else {
                                 1
@@ -5907,24 +5994,13 @@ fn lower_fn_full(
                             };
                             lo.store_local(nf, one);
                             lo.store_local(ne, elem_v);
-                            lo.global_idx_pairs.insert(
-                                *i,
-                                (
-                                    nf,
-                                    ne,
-                                    match objnull_seed {
-                                        Some(shape) => Kind::Obj { shape },
-                                        None => k,
-                                    },
-                                ),
-                            );
-                            lo.global_store_elem_kinds.insert(
-                                *i,
-                                match objnull_seed {
-                                    Some(shape) => Kind::Obj { shape },
-                                    None => k,
-                                },
-                            );
+                            let elem_kind = match objnull_seed {
+                                Some(shape) => Kind::Obj { shape },
+                                None if numstr_seed => Kind::Num,
+                                None => k,
+                            };
+                            lo.global_idx_pairs.insert(*i, (nf, ne, elem_kind));
+                            lo.global_store_elem_kinds.insert(*i, elem_kind);
                             let packed_flag = (lo.globals_id << 16) | flag_idx as u32;
                             let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
                             lo.emit(LInst::new(
@@ -6780,6 +6856,48 @@ mod tests {
         let _ = c.call("main", &[]);
         anagama_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), expect);
+    }
+
+    #[test]
+    fn d1_numstr_globals() {
+        use anagama_cg::Backend as _;
+        // Batch PV slice 1b: NumStr globals via hidden pair slots —
+        // straight-line Num<->Str at toplevel, cross-fn stores,
+        // ternary stores; Str stores must write flag 3 (not the
+        // hardcoded 1). Also pins the pre-existing Str-global Eq
+        // pass-A fix (Num placeholder tolerance in BinOp).
+        let src = "let x = 1;\nx = 's';\nconsole.log(x);\nconsole.log(typeof x);\nx = 42;\nconsole.log(x);\nfunction setStr() { x = 'fromfn'; }\nsetStr();\nconsole.log(x);\nlet y = 'init';\nfunction setNum() { y = 7; }\nsetNum();\nconsole.log(y === 7);\nconsole.log(y === 'init');\nlet g = 0;\nfunction tern(c) { g = c ? 42 : 'hi'; }\ntern(true);\nconsole.log(g);\ntern(false);\nconsole.log(g);\nconsole.log(typeof g);\nlet sg = 's';\nconsole.log(sg === 's');\n";
+        let expect = "s\nstring\n42\nfromfn\ntrue\nfalse\n42\nhi\nstring\ntrue\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        // Null-init + NumStr stores: clean kind-conflict Err
+        // (no null code in the NumStr pair this slice).
+        let out = anagama_syntax::parse_source(
+            "let g = null;\nfunction tern(c) { g = c ? 42 : 'hi'; }\ntern(true);\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("kind conflict"), "got: {e}");
     }
 
     #[test]

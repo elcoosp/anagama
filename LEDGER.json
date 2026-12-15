@@ -5007,6 +5007,12 @@
       "value": "Object.keys/values/entries on every tier (Batch PW, agent16/17 designs): new ByteInst::ObjectKeys{mode} via converter intercept (arity-1/no-spread; other arities keep the D0 sentinel path byte-for-byte, PU2 fall-through precedent); D0 exec delegates to the FF80-82 body extracted into object_keys_values_entries (sentinel arm delegates identically \u2014 D0 behavior unchanged, probed byte-identical incl. integer-key canonical order). D1 decomposes over the static shape (probe dummy for Num params; canonical order + __sym_ filter; Bool slots I64->f64 convert back; values uniform-field-kinds only; entries Str-valued only -> Arr{2,Str}; ObjNull/ArrIdx/Arr/Str targets explicit Errs \u2014 recorded D1-only divergences vs D0). Sealed: TIR Op::ObjectKeys + shape-dependent infer + lower gates (mixed values / non-Str entries / any-operand / arity Errs are load-bearing: sealed ArrayLit and LIR ArrayNew type from element 0 only) + LIR decomposition (no new opcode; ordering helper duplicated in anagama-lir, documented) + T0 interp arm.",
       "unit": "bool",
       "source": "d1_object_keys_values_entries test (RefVm+Clif+Patch); test262 CASE object-keys-typed + sealed_object_keys_pins; okp2.ts d0==d1==Node; okp3.ts identical on clif/lir/t0/patch/d0"
+    },
+    {
+      "name": "d1_numstr_globals_slice1b",
+      "value": "D1 Num|Str globals (Batch PV2, slice 1b): NumStr marker synthesized in pass-A merges, probe-round merges and the within-fn record (numstr_marker_kind, mirroring ObjNull); hidden pair slots (flag=N+2i) with I64 payload loads/stores on reload/persist; concrete conversion into a NumStr-seeded global writes flag 3 for Str / 1 for Num (the hardcoded-1 trap) with elem kind Num placeholder. Null-init + NumStr stores are a clean kind-conflict Err (no null code in the pair this slice; recorded subset). Also fixes a pre-existing pass-A bug found by probe: Str globals load as Num placeholders, so Str-vs-Num comparisons Erroneously hit no_str in pass A (let y=\"s\"; y===\"s\" failed) \u2014 BinOp now probes a discarded dummy for non-Add Str/Num-placeholder comparisons (Add excluded: mixed concat handles it).",
+      "unit": "bool",
+      "source": "d1_numstr_globals test (RefVm+Clif+Patch, incl. Str-global Eq regression pin); ns1b.ts d1==Node"
     }
   ],
   "perf": {
