@@ -11699,13 +11699,23 @@ impl<'m> DynVm<'m> {
                 }
                 Value::Str(out)
             }
+            // Batch PAB: Array.isArray excludes every non-array
+            // Arr-tagged holder (Buffer/Uint8Array/ArrayBuffer/
+            // RegExp/Symbol markers) and arguments objects (callee
+            // prop) — is-array corpus divergence fix.
             0xFFFF_FF30 => Value::Bool(match argv.first() {
                 Some(Value::Arr(a)) => {
-                    !matches!(a.borrow().prop("__anagama_buffer"), Some(Value::Bool(true)))
-                        && !matches!(
-                            a.borrow().prop("__anagama_uint8array"),
-                            Some(Value::Bool(true))
-                        )
+                    let b = a.borrow();
+                    let tagged = [
+                        "__anagama_buffer",
+                        "__anagama_uint8array",
+                        "__anagama_arraybuffer",
+                        "__anagama_regex",
+                        "__anagama_symbol",
+                    ]
+                    .iter()
+                    .any(|n| matches!(b.prop(n), Some(Value::Bool(true))));
+                    !tagged && b.prop("callee").is_none()
                 }
                 _ => false,
             }),
@@ -17007,6 +17017,20 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+    #[test]
+    fn d0_array_isarray_exclusions() {
+        // Batch PAB: FF30 excludes every non-array Arr-tagged
+        // holder (RegExp/Buffer/Uint8Array/ArrayBuffer/Symbol)
+        // and arguments objects (is-array corpus divergence).
+        let (_v, out) = run(
+            "console.log(Array.isArray([1]));\nconsole.log(Array.isArray(/x/));\nconsole.log(Array.isArray(Buffer.from('a')));\nconsole.log(Array.isArray(new Uint8Array(2)));\nconsole.log(Array.isArray((function() { return arguments; })(1, 2)));\nconsole.log(Array.isArray(Symbol('s')));\n",
+        );
+        assert_eq!(
+            out,
+            vec!["true", "false", "false", "false", "false", "false"]
+        );
+    }
+
     #[test]
     fn d0_tostring_tag_spoof() {
         // Batch PX: Object.prototype.toString honors a string

@@ -5043,6 +5043,18 @@
       "value": "Sealed array indexOf/includes/join via new LIR host ops 126/127/128 (Batch PAA, agent19 recipe): uniform (a=arr,b=needle/sep,c=fromIndex,aux=PRINT_ARR chain code) layout; needle travels as raw slot bits (cg-clif bitcasts F64 Num needles with Little-endian MemFlags, wasm I64ReinterpretF64; indexOf wasm result sign-extends to preserve -1 instead of copying STR_INDEX_OF's unsigned-extend bug class). Host/RefVm/T0 compare per chain digit (Num f64 eq + SVZ both-NaN for includes, Bool !=0, Str bytes, Obj/Arr ptr eq; T0 also ObjRt CageRef identity \u2014 caught by probe). fromIndex normalized in conversion (TO_INT_F saturating) + host clamp (neg->max(len+from,0)); join recurses nested arrays with comma, Obj leaves [object Object], JS-correct Null/Void->\"\" in interp (D0's null-rendering divergence not replicated). Sealed gates exact-type: needle must match elem type (mismatch Errs rather than D0 -1/false \u2014 const-folding would drop needle evaluation), recursive elem allowlist, Str sep only, argc gates. Opcode test 78->81.",
       "unit": "bool",
       "source": "test262 CASES array-search-typed/array-join-typed + sealed_array_search_pins; ss1/ss2 probes identical on clif/lir/t0/patch vs Node; wasm-e2e green"
+    },
+    {
+      "name": "array_isarray_ff30_exclusions",
+      "value": "Array.isArray sentinel FF30 now excludes every non-array Arr-tagged holder (Batch PAB, corpus round 19): previously only Buffer/Uint8Array markers were excluded, so RegExp values, ArrayBuffer holders, Symbol values and arguments objects (callee prop) all answered true. FF30 now checks the __anagama_buffer/__anagama_uint8array/__anagama_arraybuffer/__anagama_regex/__anagama_symbol true-markers plus the arguments callee prop. D1/sealed folds unchanged (their Arr kinds cannot carry those holders).",
+      "unit": "bool",
+      "source": "d0_array_isarray_exclusions test; isarr.ts identical d0 vs Node"
+    },
+    {
+      "name": "corpus_expansion_round19",
+      "value": "Corpus round 19 (Batch PR4, agent19 scout): 271 libs, 167 pinned-run \u2014 is-array vendored RUN after the PAB FF30 fix; is-empty probed DIVERGE ({}/Map/Set empty cases) recorded not vendored; is-equal probed ERR (bind sentinel called without target in its 96-package dep load path) recorded not vendored (closure too large to pin, deep-equal precedent). 4 candidates already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (271 libs); integrity re-verified via npm view; scout probe re-run byte-identical post-fix"
     }
   ],
   "perf": {

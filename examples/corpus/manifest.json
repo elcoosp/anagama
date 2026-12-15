@@ -5117,6 +5117,43 @@
       "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Standalone predicate: Object.prototype.toString.call tag check (Batch PX @@toStringTag honoring landed the spoof line). Runs byte-identical in D0 (scouted round 17, vendored round 18 after the PX fix)."
+    },
+    {
+      "name": "is-array",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-gxiZ+y/u67AzpeFmAmo4CbtME/bs7J2C++su5zQzvQyaxUqVzkh69DI+jN+KZuSO6JaH6TIIU6M6LhqxMjxEpw==",
+      "entry": "vendor/is-array/index.js",
+      "entry_bytes": 470,
+      "entry_sha256": "6a01af80856f87ce1f97f7e08a68c623765151243899c092b1660f073f303ab5",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction mkArgs() { return arguments; }\nvar like = {};\nlike.length = 1;\nlike[0] = 'a';\nconsole.log(f([]));\nconsole.log(f([1,2]));\nconsole.log(f([[1]]));\nconsole.log(f());\nconsole.log(f(undefined));\nconsole.log(f(null));\nconsole.log(f(''));\nconsole.log(f('x'));\nconsole.log(f(0));\nconsole.log(f(1));\nconsole.log(f(false));\nconsole.log(f(true));\nconsole.log(f({}));\nconsole.log(f({length: 0}));\nconsole.log(f(like));\nconsole.log(f(function() {}));\nconsole.log(f(mkArgs(1,2)));\nconsole.log(f(Object.create(null)));\nconsole.log(f(Buffer.from('a')));\nconsole.log(f(/x/));\nconsole.log(f(new Array(3)));\nconsole.log(typeof f);\n}\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "true",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "false",
+        "true",
+        "function"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Standalone predicate over Array.isArray (Batch PAB: FF30 now excludes RegExp/ArrayBuffer/Symbol-tagged holders and arguments objects). Runs byte-identical in D0 (scouted round 19)."
     }
   ]
 }
