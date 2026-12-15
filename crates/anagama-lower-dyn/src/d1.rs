@@ -224,6 +224,8 @@ struct FnLower {
     /// lower far enough to collect call sites; results are
     /// discarded when inference fires (pass B strict).
     probe_obj: bool,
+    /// Batch PM: pass-A probe (strict collection in pass A).
+    pass_a: bool,
     probe_used: bool,
     /// (bytecode pc, kind) at Return sites (Batch EH inference).
     return_kinds: Vec<(usize, Kind)>,
@@ -630,6 +632,61 @@ impl FnLower {
 /// Unanimous Obj{shape} return kind over CFG-reachable Return sites
 /// (the synthetic trailing Void return is unreachable when every path
 /// returns explicitly and must not block inference, Batch EH).
+/// Batch PM (agent13-flows): unanimous param-kind inference from
+/// call sites (extracted so probe rounds can recollect it).
+fn infer_param_assign(
+    m: &DynModule,
+    all_sites: &[(u32, Vec<Kind>, String)],
+) -> (Vec<Vec<Kind>>, bool) {
+    let mut param_assign: Vec<Vec<Kind>> = m
+        .functions
+        .iter()
+        .map(|f| vec![Kind::Num; f.params.len()])
+        .collect();
+    let mut any_obj_param = false;
+    for (fi, slots) in param_assign.iter_mut().enumerate() {
+        for (pi, slot) in slots.iter_mut().enumerate() {
+            let mut want: Option<Kind> = None;
+            let mut ok = true;
+            let mut seen = false;
+            for (callee, ks, _caller) in all_sites {
+                if *callee as usize != fi {
+                    continue;
+                }
+                seen = true;
+                match ks.get(pi) {
+                    Some(Kind::ArrIdx | Kind::PhiBool) => {
+                        ok = false;
+                        break;
+                    }
+                    Some(k) => match want {
+                        None => want = Some(*k),
+                        Some(prev) if prev == *k => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok
+                && seen
+                && let Some(k) = want
+            {
+                if k != Kind::Num {
+                    any_obj_param = true;
+                }
+                *slot = k;
+            }
+        }
+    }
+    (param_assign, any_obj_param)
+}
+
 fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind> {
     let mut reachable = vec![false; f.code.len()];
     let mut work = vec![0usize];
@@ -718,17 +775,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 callee_param_kinds: &std::collections::HashMap::new(),
                 globals_id,
                 global_kinds: Vec::new(),
+                pass_a: true,
                 exc_kinds: std::collections::HashMap::new(),
                 exc_sets: std::collections::HashMap::new(),
                 exc_kind: None,
             },
         )?;
         for (gi, gk) in gsk {
+            // Batch PM: concrete kinds win over Num placeholders;
+            // concrete-vs-concrete conflicts stay errors.
             match merged_global_kinds.get(&gi) {
-                Some(prev) if *prev != gk => {
+                Some(prev) if *prev != gk && *prev != Kind::Num && gk != Kind::Num => {
                     return Err(format!(
                         "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
                     ));
+                }
+                Some(prev) if *prev == Kind::Num && gk != Kind::Num => {
+                    merged_global_kinds.insert(gi, gk);
                 }
                 Some(_) => {}
                 None => {
@@ -847,55 +910,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut functions: Vec<LirFunction>;
     let mut rounds = 0;
     loop {
-        let mut param_assign: Vec<Vec<Kind>> = m
-            .functions
-            .iter()
-            .map(|f| vec![Kind::Num; f.params.len()])
-            .collect();
-        let mut any_obj_param = false;
-        for (fi, slots) in param_assign.iter_mut().enumerate() {
-            for (pi, slot) in slots.iter_mut().enumerate() {
-                // Unanimous-kind inference (Batch EK generalization of
-                // EF Obj params): if every call site passes the same
-                // kind, the param takes it. Missing/mixed sites block.
-                let mut want: Option<Kind> = None;
-                let mut ok = true;
-                let mut seen = false;
-                for (callee, ks, _caller) in &all_sites {
-                    if *callee as usize != fi {
-                        continue;
-                    }
-                    seen = true;
-                    match ks.get(pi) {
-                        Some(Kind::ArrIdx | Kind::PhiBool) => {
-                            ok = false;
-                            break;
-                        }
-                        Some(k) => match want {
-                            None => want = Some(*k),
-                            Some(prev) if prev == *k => {}
-                            Some(_) => {
-                                ok = false;
-                                break;
-                            }
-                        },
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok
-                    && seen
-                    && let Some(k) = want
-                {
-                    if k != Kind::Num {
-                        any_obj_param = true;
-                    }
-                    *slot = k;
-                }
-            }
-        }
+        // Unanimous-kind inference (Batch EK): every call site must
+        // pass the same kind; missing/mixed sites block. (Batch PM:
+        // extracted to infer_param_assign for probe recollection.)
+        let (mut param_assign, any_obj_param) = infer_param_assign(m, &all_sites);
         let mut global_seed: Vec<Kind> = (0..m.globals.len())
             .map(|i| {
                 merged_global_kinds
@@ -924,7 +942,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         }
         // Strict relower with the current assignments; merges must
         // agree with pass A (same ObjectNew sites, identical kinds).
-        let callee_params: std::collections::HashMap<u32, Vec<Kind>> = param_assign
+        let mut callee_params: std::collections::HashMap<u32, Vec<Kind>> = param_assign
             .iter()
             .cloned()
             .enumerate()
@@ -938,29 +956,63 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // unanimous Obj return even in probe mode).
         // Batch PJ: iterate to a fixpoint (<=3 rounds) so reverse-order
         // probe-used chains settle before strict lowering.
+        // Batch PM (agent13-flows): recollect call sites, object
+        // field kinds, and param kinds every probe round (replace,
+        // never union) so call-result flows settle before strict.
+        let mut cur_params = param_assign.clone();
+        let mut converged = false;
         let mut _round = 0usize;
         loop {
             _round += 1;
             let mut changed = false;
+            let (new_params, _any) = infer_param_assign(m, &all_sites);
+            if new_params != cur_params {
+                cur_params = new_params;
+                callee_params = cur_params
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, ks)| (i as u32, ks))
+                    .collect();
+                changed = true;
+            }
+            let mut round_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
             for (fi, f) in m.functions.iter().enumerate() {
                 let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-                let (_func, _t, _kinds, _s, ret_kinds, _p, gsk2, _thr) = lower_fn_full(
+                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr) = lower_fn_full(
                     m,
                     f,
                     LowerSeeds {
                         seed_kinds: &merged,
-                        param_kinds: &param_assign[fi],
+                        param_kinds: &cur_params[fi],
                         probe: true,
                         call_ret_kinds: &ret_assign,
                         own_ret_kind: own_ret,
                         callee_param_kinds: &callee_params,
                         globals_id,
                         global_kinds: global_seed.clone(),
+                        pass_a: false,
                         exc_kinds: fn_exc_kinds.clone(),
                         exc_sets: fn_exc_sets.clone(),
                         exc_kind: module_exc_kind,
                     },
                 )?;
+                for (callee, ks) in psites {
+                    round_sites.push((callee, ks, f.name.clone()));
+                }
+                for (sid, ks) in pkinds {
+                    match merged.entry(sid) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(ks);
+                            changed = true;
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) if *e.get() != ks => {
+                            e.insert(ks);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
                     match ret_assign.entry(fi as u32) {
                         std::collections::hash_map::Entry::Vacant(e) => {
@@ -1006,10 +1058,29 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     }
                 }
             }
-            if !changed || _round >= 16 {
+            if round_sites != all_sites {
+                all_sites = round_sites;
+                changed = true;
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+            if _round >= 16 {
                 break;
             }
         }
+        if !converged {
+            return Err("D1 v0: kind inference did not converge (16 probe rounds)".into());
+        }
+        // Refresh strict seeds from the recollected assignments.
+        param_assign = cur_params.clone();
+        callee_params = cur_params
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, ks)| (i as u32, ks))
+            .collect();
         // Batch PL: rebuild the seed from the refreshed merge so
         // strict lowering sees probe-discovered global kinds.
         for (gi, gk) in merged_global_kinds.iter() {
@@ -1019,6 +1090,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         }
         let mut fns: Vec<LirFunction> = Vec::new();
         let mut new_rets: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
+        let merged_before_strict = merged.len();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
             let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr) = lower_fn_full(
@@ -1033,6 +1105,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     callee_param_kinds: &callee_params,
                     globals_id,
                     global_kinds: global_seed.clone(),
+                    pass_a: false,
                     exc_kinds: fn_exc_kinds.clone(),
                     exc_sets: fn_exc_sets.clone(),
                     exc_kind: module_exc_kind,
@@ -1059,7 +1132,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         }
         functions = fns;
         rounds += 1;
-        let mut changed = false;
+        let mut changed = merged.len() != merged_before_strict;
         for (k, v) in new_rets {
             if let std::collections::hash_map::Entry::Vacant(e) = ret_assign.entry(k) {
                 e.insert(v);
@@ -1153,6 +1226,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             callee_param_kinds: &std::collections::HashMap::new(),
             globals_id: 0,
             global_kinds: Vec::new(),
+            pass_a: false,
             exc_kinds: std::collections::HashMap::new(),
             exc_sets: std::collections::HashMap::new(),
             exc_kind: None,
@@ -1180,6 +1254,8 @@ struct LowerSeeds<'a> {
     globals_id: u32,
     /// Global kinds by index (empty in probe pass A).
     global_kinds: Vec<Kind>,
+    /// Batch PM: true only for the pass-A probe (tolerances off).
+    pass_a: bool,
 }
 
 fn lower_fn_full(
@@ -1232,6 +1308,7 @@ fn lower_fn_full(
         obj_kinds: seeds.seed_kinds.clone(),
         call_sites: Vec::new(),
         probe_obj: seeds.probe,
+        pass_a: seeds.pass_a,
         probe_used: false,
         return_kinds: Vec::new(),
         call_ret_kinds: seeds.call_ret_kinds.clone(),
@@ -2318,6 +2395,20 @@ fn lower_fn_full(
                             // discarded if inference fires.
                             lo.probe_used = true;
                             argv.push(a);
+                        } else if !lo.probe_obj
+                            && matches!(
+                                lo.callee_param_kinds.get(func).and_then(|ks| ks.get(pos)),
+                                Some(
+                                    Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. }
+                                )
+                            )
+                        {
+                            // Batch PM: f64 bits must not flow into a
+                            // Ptr param slot (convergence hole closure).
+                            return Err(format!(
+                                "D1 v0: call argument kind {ka:?} vs seeded param mismatch in {}",
+                                f.name
+                            ));
                         } else {
                             lo.no_str("call argument", ka)?;
                             argv.push(a);
@@ -2797,14 +2888,15 @@ fn lower_fn_full(
                     vals.reverse();
                     let kinds: Vec<Kind> = vals.iter().map(|(_, k)| *k).collect();
                     match lo.obj_kinds.get(shape) {
-                        Some(prev) if *prev != kinds => {
+                        // Batch PM: probe rounds overwrite (last site
+                        // wins); strict keeps the monomorphic Err.
+                        Some(prev) if *prev != kinds && !(lo.probe_obj && !lo.pass_a) => {
                             return Err(format!(
                                 "D1 v0: shape kind conflict at shape {shape} in {}",
                                 f.name
                             ));
                         }
-                        Some(_) => {}
-                        None => {
+                        _ => {
                             lo.obj_kinds.insert(*shape, kinds);
                         }
                     }
@@ -2994,6 +3086,9 @@ fn lower_fn_full(
                             val
                         } else if fk == Kind::Num && kval == Kind::ArrIdx {
                             lo.materialize_arridx(val, &f.name)?
+                        } else if lo.probe_obj && !lo.pass_a {
+                            lo.probe_used = true;
+                            val
                         } else {
                             return Err(format!(
                                 "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {}",
@@ -3052,6 +3147,9 @@ fn lower_fn_full(
                         val
                     } else if fk == Kind::Num && kval == Kind::ArrIdx {
                         lo.materialize_arridx(val, &f.name)?
+                    } else if lo.probe_obj && !lo.pass_a {
+                        lo.probe_used = true;
+                        val
                     } else {
                         return Err(format!(
                             "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {}",
@@ -4298,14 +4396,23 @@ fn lower_fn_full(
                     }
                     match lo.global_store_kinds.get(i) {
                         Some(prev) if *prev != k => {
-                            return Err(format!(
-                                "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
-                                f.name
-                            ));
+                            // Batch PM: probe rounds tolerate Num
+                            // placeholders against concrete kinds.
+                            if !(lo.probe_obj && (*prev == Kind::Num || k == Kind::Num)) {
+                                return Err(format!(
+                                    "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
+                                    f.name
+                                ));
+                            }
                         }
                         _ => {}
                     }
-                    lo.global_store_kinds.insert(*i, k);
+                    // Record the concrete kind when either side is Num.
+                    let rec = match lo.global_store_kinds.get(i) {
+                        Some(prev) if *prev != Kind::Num => *prev,
+                        _ => k,
+                    };
+                    lo.global_store_kinds.insert(*i, rec);
                     if lo.probe_obj && lo.global_kinds.is_empty() {
                         lo.probe_used = true;
                         continue;

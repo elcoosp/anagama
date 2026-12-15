@@ -4893,6 +4893,12 @@
       "value": "D1 ArrIdx/PhiBool globals + toplevel for-of (Batch PL, agent13-forof diagnosis): StoreGlobal/LoadGlobal gain pair persistence mirroring locals (per-global flag/elem temp slots in FnLower.global_idx_pairs; no host emit for the pair itself, seed kind stays ArrIdx/PhiBool), cross-fn ArrIdx global reads get a clean Err, and the probe fixpoint now tracks global-kind deltas as changed (seed rebuild before strict). This fixes toplevel for-of and straight-line `const x = a[i]` global stores (previously 'ArrIdx without slots', and unconsumed stores panicked Clif via a STORE_GLOBAL of an undefined dummy). Recorded remaining: cross-fn ArrIdx globals (needs hidden module-global slots) and call-result flows into globals/params/fields (agent13-flows recollection batch).",
       "unit": "bool",
       "source": "fo1/fo4/arrw5/arrw6 probes identical on d1 vs Node; full gate green (25 lib suites incl. 154 lower-dyn)"
+    },
+    {
+      "name": "d1_call_result_kind_flows",
+      "value": "D1 call-result kind flows (Batch PM, agent13-flows recipe): the probe loop now recollecets call sites (replace-per-round), object field kinds (last-round-wins), param kinds (infer_param_assign helper recomputed per round), global kinds (concrete-wins), and returns to a fixpoint (cap 16 rounds, clean Err on non-convergence); strict seeds refresh from recollected assignments. Probe tolerances (Num-placeholder relaxation) apply in probe rounds but NOT pass A (pass_a flag) so pass A keeps its strict collection pins. This lifts the recorded NO-GOs: h(g()) Arr/Obj params, id(g()) Str/Arr passthrough, chains a2(a1(g())), literal-init globals overwritten by call results (same-fn and cross-fn), object fields from call results. Genuinely mixed kinds stay clean Errs at the strict gates.",
+      "unit": "bool",
+      "source": "flows1/flows2 probes identical on d1 vs Node; flows5 negative Errs cleanly; 154 lower-dyn tests green; full gate green"
     }
   ],
   "perf": {
