@@ -372,14 +372,18 @@ fn sealed_optional_ternary_nogo() {
 
 #[test]
 fn sealed_string_method_err() {
-    // Sealed member calls are limited to console.log /
-    // JSON.parse(cast) / Math.* / Object.is — string methods
-    // Err explicitly (anagama-lower M1 subset surface, Batch DP).
+    // Batch PQ: sealed string transforms run (toUpperCase);
+    // still-unsupported sealed string methods (split) Err
+    // explicitly.
     unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
     let r = compile_source(
         "export function f(): number { const s: string = \"ab\"; const t = s.toUpperCase(); return t === \"AB\" ? 1 : 0; }\nconsole.log(f());\n",
     );
-    assert!(r.is_err(), "sealed string method must Err explicitly");
+    assert!(r.is_ok(), "sealed toUpperCase must run");
+    let r = compile_source(
+        "export function f(): number { const s: string = \"a,b\"; const t = s.split(\",\"); return t.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed split must Err explicitly");
 }
 
 #[test]

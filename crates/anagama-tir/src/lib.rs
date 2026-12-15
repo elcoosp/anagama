@@ -181,6 +181,16 @@ pub enum Op {
         src: u32,
         idx: u32,
     },
+    /// Batch PQ: legacy sealed string transforms (existing LIR ops).
+    StrUpper(u32),
+    StrLower(u32),
+    StrTrim(u32),
+    /// Batch PQ: sealed slice (start omitted = 0, end omitted = MAX).
+    StrSliceT {
+        src: u32,
+        start: Option<u32>,
+        end: Option<u32>,
+    },
     /// Batch PA: padStart/padEnd (start=true is padStart).
     StrPad {
         src: u32,
@@ -500,8 +510,21 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
                 out.push(*p);
             }
         }
-        Op::NumToStr(a) | Op::BoolToStr(a) | Op::StrTrimStart(a) | Op::StrTrimEnd(a) => {
-            out.push(*a)
+        Op::NumToStr(a)
+        | Op::BoolToStr(a)
+        | Op::StrTrimStart(a)
+        | Op::StrTrimEnd(a)
+        | Op::StrUpper(a)
+        | Op::StrLower(a)
+        | Op::StrTrim(a) => out.push(*a),
+        Op::StrSliceT { src, start, end } => {
+            out.push(*src);
+            if let Some(s) = start {
+                out.push(*s);
+            }
+            if let Some(e) = end {
+                out.push(*e);
+            }
         }
         Op::StrReplace {
             src, needle, repl, ..

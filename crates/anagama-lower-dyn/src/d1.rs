@@ -3312,6 +3312,9 @@ fn lower_fn_full(
                     }
                     let out = match (*mode, k) {
                         (0, Kind::Num) => v,
+                        // Batch PQ: Number(null) = 0, Number(undefined) = NaN.
+                        (0, Kind::Null) => lo.const_f(0.0),
+                        (0, Kind::Void) => lo.const_f(f64::NAN),
                         (_, Kind::ArrIdx) => {
                             let m = lo.materialize_arridx(v, &f.name)?;
                             let md = lo.const_i(*mode as i64);
@@ -3351,10 +3354,15 @@ fn lower_fn_full(
                                 f.name
                             ));
                         }
+                        // Batch PQ: coercing globals (isNaN/isFinite)
+                        // on Str/IdxStr parse via PARSE_NUM mode 0 first.
+                        Kind::Str | Kind::IdxStr if coerce => {
+                            let rd = lo.const_i(0);
+                            let md = lo.const_i(0);
+                            lo.fresh(op::PARSE_NUM, LTy::F64, v, rd, md, 0, 0)
+                        }
                         // Strict predicates on non-numbers are
                         // false in JS (no coercion) — no Err.
-                        // (Coercing globals on Str stay an Err
-                        // until parse support lands.)
                         Kind::Bool => {
                             let z = lo.const_f(0.0);
                             lo.push_k(z, Kind::Bool);

@@ -1072,6 +1072,52 @@ impl<'m> Vm<'m> {
                 let i = vals[*idx as usize].as_num()? as i64;
                 set(Value::Str(str_at(&s, i)), vals);
             }
+            Op::StrUpper(src) => {
+                let s = vals[*src as usize].to_display();
+                set(Value::Str(s.to_uppercase()), vals);
+            }
+            Op::StrLower(src) => {
+                let s = vals[*src as usize].to_display();
+                set(Value::Str(s.to_lowercase()), vals);
+            }
+            Op::StrTrim(src) => {
+                let s = vals[*src as usize].to_display();
+                set(Value::Str(s.trim().to_string()), vals);
+            }
+            Op::StrSliceT { src, start, end } => {
+                let s = vals[*src as usize].to_display();
+                let st = match start {
+                    Some(x) => vals[*x as usize].as_num()? as i64,
+                    None => 0,
+                };
+                let en = match end {
+                    Some(x) => vals[*x as usize].as_num()? as i64,
+                    None => i64::MAX,
+                };
+                set(
+                    Value::Str({
+                        // Mirror the STR_SLICE host semantics.
+                        let chars: Vec<char> = s.chars().collect();
+                        let len = chars.len() as i64;
+                        let norm = |v: i64| -> usize {
+                            let v = if v < 0 { len + v } else { v };
+                            v.clamp(0, len) as usize
+                        };
+                        let lo = norm(st);
+                        let hi = if en == i64::MAX {
+                            len as usize
+                        } else {
+                            norm(en)
+                        };
+                        if lo >= hi {
+                            String::new()
+                        } else {
+                            chars[lo..hi].iter().collect()
+                        }
+                    }),
+                    vals,
+                );
+            }
             Op::StrTrimStart(src) => {
                 let s = vals[*src as usize].to_display();
                 set(Value::Str(str_trim_start(&s)), vals);

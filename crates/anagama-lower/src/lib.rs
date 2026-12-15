@@ -367,6 +367,8 @@ impl<'a> FnLower<'a> {
             }
             Expr::Index(o, _) => match self.infer(env, o) {
                 Ty::Arr(t) => *t,
+                // Batch PQ: string indexing yields a 1-char Str.
+                Ty::Str => Ty::Str,
                 _ => Ty::Any,
             },
             Expr::ObjectLit(fields) => {
@@ -433,6 +435,10 @@ impl<'a> FnLower<'a> {
                                 | "charAt"
                                 | "trimStart"
                                 | "trimEnd"
+                                | "trim"
+                                | "toUpperCase"
+                                | "toLowerCase"
+                                | "slice"
                                 | "replace"
                                 | "replaceAll"
                                 | "substring"
@@ -703,6 +709,13 @@ impl<'a> FnLower<'a> {
             Expr::Index(obj, idx) => {
                 let oty = self.infer(env, obj);
                 let ov = self.lower_expr(env, obj, None)?;
+                // Batch PQ: string indexing goes through StrChar
+                // directly on the F64 index (its conversion applies
+                // TO_INT_F); arrays keep the TIR ToInt path.
+                if oty == Ty::Str {
+                    let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
+                    return Ok(self.emit(Op::StrChar { src: ov, idx: iv }, true));
+                }
                 let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                 let iv = self.emit(Op::ToInt(iv), true);
                 match oty {
@@ -1232,6 +1245,51 @@ impl<'a> FnLower<'a> {
                 };
                 return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
             }
+            // Batch PQ: legacy sealed string transforms + slice.
+            if matches!(m.as_str(), "trim" | "toUpperCase" | "toLowerCase")
+                && self.infer(env, obj) == Ty::Str
+            {
+                if !args.is_empty() {
+                    return Err(format!("String.{m} expects 0 args in sealed tier"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                return Ok(self.emit(
+                    match m.as_str() {
+                        "trim" => Op::StrTrim(rv),
+                        "toUpperCase" => Op::StrUpper(rv),
+                        _ => Op::StrLower(rv),
+                    },
+                    true,
+                ));
+            }
+            if m == "slice" && self.infer(env, obj) == Ty::Str {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("String.slice expects 1..=2 args in sealed tier".into());
+                }
+                let st = self.infer(env, &args[0]);
+                if st != Ty::Num {
+                    return Err(format!("String.slice expects number start, got {st:?}"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let sv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                let ev = if args.len() == 2 {
+                    let et = self.infer(env, &args[1]);
+                    if et != Ty::Num {
+                        return Err(format!("String.slice expects number end, got {et:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(
+                    Op::StrSliceT {
+                        src: rv,
+                        start: Some(sv),
+                        end: ev,
+                    },
+                    true,
+                ));
+            }
             // Batch PH: trimStart / trimEnd (Str receiver, 0 args).
             if matches!(m.as_str(), "trimStart" | "trimEnd") && self.infer(env, obj) == Ty::Str {
                 if !args.is_empty() {
@@ -1494,6 +1552,7 @@ impl<'a> FnLower<'a> {
                         let v = self.lower_expr(env, &args[0], Some(&Ty::Bool))?;
                         Ok(self.emit(Op::BoolToStr(v), true))
                     }
+                    Ty::Str => self.lower_expr(env, &args[0], Some(&Ty::Str)),
                     _ => Err(format!(
                         "String({at:?}) unsupported in sealed tier (D0 only)"
                     )),
@@ -1510,8 +1569,17 @@ impl<'a> FnLower<'a> {
                     let Some(arg) = args.first() else {
                         return Ok(self.emit(Op::ConstNum(0.0), true));
                     };
+                    // Batch PQ: Number(undefined) is NaN.
+                    if matches!(arg, Expr::Ident(n) if n == "undefined") {
+                        return Ok(self.emit(Op::ConstNum(f64::NAN), true));
+                    }
                     let at = self.infer(env, arg);
                     return match at {
+                        // Batch PQ: Number(null) = 0, Number(undefined) = NaN.
+                        Ty::Null => {
+                            let _ = self.lower_expr(env, arg, None)?;
+                            Ok(self.emit(Op::ConstNum(0.0), true))
+                        }
                         Ty::Num => self.lower_expr(env, arg, Some(&Ty::Num)),
                         Ty::Str => {
                             let src = self.lower_expr(env, arg, Some(&Ty::Str))?;

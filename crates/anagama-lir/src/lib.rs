@@ -1099,6 +1099,39 @@ fn lower_inst(
                 if *global { 1 } else { 0 },
             ));
         }
+        T::StrUpper(src) => {
+            let ls = a(idmap, *src);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_UPPER, LTy::Ptr, d, ls, 0, 0, 0, 0));
+        }
+        T::StrLower(src) => {
+            let ls = a(idmap, *src);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_LOWER, LTy::Ptr, d, ls, 0, 0, 0, 0));
+        }
+        T::StrTrim(src) => {
+            let ls = a(idmap, *src);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_TRIM, LTy::Ptr, d, ls, 0, 0, 0, 0));
+        }
+        T::StrSliceT { src, start, end } => {
+            let ls = a(idmap, *src);
+            let to_int = |em: &mut LirEmitter, v: u32| {
+                let d = em.alloc_id();
+                em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, v, 0, 0, 0, 0));
+                d
+            };
+            let lt = match start {
+                Some(s) => to_int(em, a(idmap, *s)),
+                None => em.const_int(0).plain().0,
+            };
+            let le = match end {
+                Some(e) => to_int(em, a(idmap, *e)),
+                None => em.const_int(i64::MAX).plain().0,
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_SLICE, LTy::Ptr, d, ls, lt, le, 0, 0));
+        }
         T::StrTrimStart(src) => {
             let ls = a(idmap, *src);
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);

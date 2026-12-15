@@ -4911,6 +4911,12 @@
       "value": "substring/substr/at/codePointAt (Batch PO): LIR STR_SUBSTRING=123 (aux mode) + STR_AT=124 with canonical helpers in interp (substring clamp+swap; substr negative-from-end; at OOB -> literal \"undefined\" text on compiled tiers, Kind::Str \u2014 typeof/=== on the OOB case is the recorded subset vs D0's true Void); codePointAt reuses STR_CHAR_CODE (BMP-exact, non-BMP correct for codePointAt). TIR StrSubstring/StrAt + conversion; sealed gates; D1 arms. Also fixes audit findings: str_substr i64 overflow panic on omitted length (saturating_add) and sealed String(Bool) Clif verifier crash from a spurious TO_INT_F in BoolToStr (sealed Bool SSA is already I64).",
       "unit": "bool",
       "source": "po1.cjs identical on d0/d1 vs Node; po2.ts identical on clif/lir/patch/t0/d0/d1; boolstr.ts correct on sealed tiers (P0 regression probe)"
+    },
+    {
+      "name": "sealed_legacy_string_methods_audit_small",
+      "value": "Audit small fixes (Batch PQ, agent14 audit): sealed legacy string transforms trim/toUpperCase/toLowerCase/slice via new TIR ops reusing existing LIR 73/74/75/77 (no backend work); sealed String(Str) identity; sealed s[i] indexing via StrChar (F64 index, no double TO_INT_F); sealed Number(null)=0 / Number(undefined)=NaN const folds; D1 Number(null/undefined) consts; D1 global isNaN/isFinite coerce Str args via PARSE_NUM. Recorded remaining from the audit: Array.isArray, split, array search/join/slice/concat, sealed s[i] (done here), a[i]++ sealed, Bool provenance for Number(Bool)/coercing predicates.",
+      "unit": "bool",
+      "source": "pq1.ts identical on clif/lir/patch/t0/d0/d1 vs Node; pq2.cjs identical on d0/d1 vs Node; sealed_string_method_err pin updated (toUpperCase runs, split still Errs)"
     }
   ],
   "perf": {
