@@ -5211,6 +5211,12 @@
       "value": "Corpus round 26 (Batch PR11, agent26 scout): 293 libs, 178 pinned-run \u2014 is-falsey and is-negative-zero run byte-identical in D0; is-truthy pinned Err (TDZ write in UMD lede), is-zero pinned Err (reading 'window' of undefined at load), is-upper-case/is-lower-case pinned Err (field-access fatal via locale case methods in splice mode; by-name resolution also fails). is-alphanum does not exist on npm (404).",
       "unit": "bool",
       "source": "pristine corpus harness green (293 libs); integrities re-verified via npm view"
+    },
+    {
+      "name": "continuation_closeout_counts_pah4",
+      "value": "Close-out after Batches PAH3/PAH4: 863 claims (0 dupes), 25 crates anagama-*, 144 D0 + 60 typed skeleton CASES vs Node, 292 pristine corpus libs (179 pinned-run, 113 pinned Errs), cold-target check green (3.4s). Supersedes PZ8 counts.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PAH4 wrap-up row; cold-target cargo check -p anagama-lir 2026-12-15"
     }
   ],
   "perf": {
