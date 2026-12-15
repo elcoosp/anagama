@@ -27,13 +27,20 @@ pub struct ClosureVal {
 /// objects; a.foo=1 creates a named prop invisible to length/JSON).
 #[derive(Debug, Clone)]
 pub struct ArrVal {
+    /// Batch PAG: process-monotone allocation identity (never
+    /// reused while the process lives) — proto_links keys on
+    /// this instead of the Rc address (ABA-safe).
+    pub id: u64,
     pub elems: Vec<Value>,
     pub props: Vec<(String, Value)>,
 }
 
+static NEXT_ARR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl ArrVal {
     pub fn new(elems: Vec<Value>) -> Self {
         Self {
+            id: NEXT_ARR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             elems,
             props: Vec::new(),
         }

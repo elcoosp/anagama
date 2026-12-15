@@ -3200,6 +3200,8 @@ pub struct DynVm<'m> {
     /// Synchronous Promise-executor nesting on the current
     /// native stack (Batch NO seg0 trampoline budget count).
     executor_depth: usize,
+    /// Batch PAG: OrdinaryToPrimitive recursion bound.
+    prim_depth: usize,
     /// Runtime shape table (cloned from the module; FieldSet may append
     /// fields — D0 skeleton transition model, see docs/test262-d0-decision.md).
     shapes: RefCell<Vec<Vec<String>>>,
@@ -4989,6 +4991,14 @@ fn make_symbol_value(desc: &str) -> Value {
 }
 
 /// Synthesized shape/prop key for a symbol value (Batch LB).
+/// Batch PAG: OrdinaryToPrimitive hint.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PrimHint {
+    Number,
+    String,
+    Default,
+}
+
 /// Batch PAE: direct-symbol test (Cell-unwrapped tag check),
 /// mirroring prim_value's unwrap discipline.
 fn symbol_direct(v: &Value) -> bool {
@@ -5383,6 +5393,7 @@ impl<'m> DynVm<'m> {
             depth: 0,
             depth_limit: MAX_CALL_DEPTH,
             executor_depth: 0,
+            prim_depth: 0,
             host: None,
             shapes: RefCell::new(module.shapes.clone()),
             globals: (0..module.globals.len())
@@ -6251,7 +6262,8 @@ impl<'m> DynVm<'m> {
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                     return Err("RangeError: Invalid array length".into());
                 }
-                a.borrow_mut().elems.resize(n as usize, Value::Void);
+                // Batch PAF: length-extension writes holes.
+                a.borrow_mut().elems.resize(n as usize, Value::Hole);
             } else {
                 a.borrow_mut().set_prop(name, val);
             }
@@ -6269,9 +6281,17 @@ impl<'m> DynVm<'m> {
                 return Ok(());
             }
             _ => {
-                let name = prim_display(&prim_value(idx));
-                a.borrow_mut().set_prop(&name, val);
-                return Ok(());
+                // Batch PAG: ToPropertyKey via string-hint
+                // ToPrimitive (custom toString keys work);
+                // canonical index keys are element writes.
+                let name = self.to_string_vm(idx)?;
+                match anagama_interp::array_index_of(&Value::Str(name.clone())) {
+                    Some(ci) => ci,
+                    None => {
+                        a.borrow_mut().set_prop(&name, val);
+                        return Ok(());
+                    }
+                }
             }
         };
         let mut b = a.borrow_mut();
@@ -6490,13 +6510,6 @@ impl<'m> DynVm<'m> {
     }
 
     /// Own-field presence on an Obj (Batch IY2 guard helper).
-    fn obj_has_own(&self, v: &Value, name: &str) -> bool {
-        let Value::Obj { shape, .. } = v else {
-            return false;
-        };
-        self.shape_names(shape.get()).iter().any(|n| n == name)
-    }
-
     /// Compile a JS regex (subset) via the regex crate (Batch FT).
     fn compile_js_regex(pattern: &str, flags: &str) -> Result<regex::Regex, String> {
         let mut pat = String::new();
@@ -12130,7 +12143,11 @@ impl<'m> DynVm<'m> {
     fn obj_key(v: &Value) -> Option<usize> {
         match v {
             Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
-            Value::Arr(a) => Some(Rc::as_ptr(a) as usize),
+            // Batch PAG: Arr allocation ids are process-monotone
+            // (never reused) — proto_links cannot alias a dead
+            // array's entry onto a new allocation at the same Rc
+            // address (ABA bug class).
+            Value::Arr(a) => Some(a.borrow().id as usize),
             Value::Fn(cl) => Some(Rc::as_ptr(cl) as usize),
             _ => None,
         }
@@ -12188,6 +12205,278 @@ impl<'m> DynVm<'m> {
             Value::Str(s) => Ok(Some(s.clone())),
             _ => Ok(None),
         }
+    }
+
+    /// Batch PAG: method lookup for OrdinaryToPrimitive —
+    /// own field, else proto chain; accessor getters invoked
+    /// once (mirrors tostring_tag_get). None = missing.
+    fn get_method(&mut self, recv: &Value, name: &str) -> Result<Option<Value>, DynFlow> {
+        let own: Option<Value> = match recv {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                names
+                    .iter()
+                    .position(|n| n == name)
+                    .map(|i| fields.borrow().get(i).cloned().unwrap_or(Value::Void))
+            }
+            Value::Arr(a) => a.borrow().prop(name),
+            Value::Fn(cl) => cl
+                .props
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone()),
+            _ => None,
+        };
+        let raw = match own {
+            Some(v) => Some(v),
+            None => {
+                let p = self.proto_lookup(recv, name, 0);
+                if matches!(p, Value::Void) {
+                    None
+                } else {
+                    Some(p)
+                }
+            }
+        };
+        let raw = match raw {
+            None => return Ok(None),
+            Some(v) => v,
+        };
+        if let Some((getter, _)) = accessor_parts(&raw)
+            && matches!(getter, Value::Fn(_))
+        {
+            let out = self.call_accessor(&getter, recv, &[])?;
+            return Ok(Some(out));
+        }
+        Ok(Some(raw))
+    }
+
+    fn symbol_type_error(&mut self, domain: &str) -> DynFlow {
+        DynFlow::Throw(self.make_error(
+            0xFFFF_FF91,
+            &[Value::Str(format!(
+                "Cannot convert a Symbol value to a {domain}"
+            ))],
+        ))
+    }
+
+    fn prim_convert_error(&mut self) -> DynFlow {
+        DynFlow::Throw(self.make_error(
+            0xFFFF_FF91,
+            &[Value::Str(
+                "Cannot convert object to primitive value".to_string(),
+            )],
+        ))
+    }
+
+    /// Batch PAG: slot-default for valueOf/toString when the
+    /// method is absent (or non-function): valueOf -> self
+    /// (continues), wrappers -> their primitive, toString ->
+    /// Arr join / Fn display / FFC3 tag (null-proto: none).
+    fn prim_slot_default(&mut self, v: &Value, name: &str) -> Option<Value> {
+        // Wrapper holders first (valueOf slot semantics).
+        if let Value::Obj { shape, fields } = v {
+            let names = self.shape_names(shape.get());
+            if let Some(i) = names.iter().position(|n| n == "__anagama_number") {
+                let fv = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                return Some(match name {
+                    "valueOf" => fv,
+                    _ => Value::Str(fv.to_display()),
+                });
+            }
+            if let Some(i) = names.iter().position(|n| n == "__anagama_bool") {
+                let fv = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                return Some(match name {
+                    "valueOf" => fv,
+                    _ => Value::Str(fv.to_display()),
+                });
+            }
+            // String wrapper: core names 0..n-1,length.
+            let core: Vec<usize> = (0..names.len())
+                .filter(|&i| !names[i].starts_with("__sym_"))
+                .collect();
+            let cn = core.len();
+            let is_str_wrap = cn >= 1
+                && names[core[cn - 1]] == "length"
+                && (0..cn - 1).all(|j| names[core[j]] == j.to_string());
+            if is_str_wrap {
+                let s: String = (0..cn - 1)
+                    .map(|j| {
+                        fields
+                            .borrow()
+                            .get(core[j])
+                            .map(|v| v.to_display())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                return Some(match name {
+                    "valueOf" => Value::Str(s.clone()),
+                    _ => Value::Str(s),
+                });
+            }
+        }
+        match name {
+            "valueOf" => Some(v.clone()),
+            _ => match v {
+                Value::Arr(a) => Some(Value::Str(arr_join_js(a))),
+                Value::Fn(_) => Some(Value::Str(v.to_display())),
+                Value::Obj { .. } | Value::ObjRt { .. } => {
+                    if self.chain_reaches_null_proto(v) {
+                        None
+                    } else {
+                        let ffc3 = Self::sentinel_fn(0xFFFF_FFC3);
+                        self.call_json_hook(&ffc3, v, vec![]).ok()
+                    }
+                }
+                _ => None,
+            },
+        }
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn to_primitive(&mut self, v: &Value, hint: PrimHint) -> Result<Value, DynFlow> {
+        if self.prim_depth > 256 {
+            return Err(self.prim_convert_error());
+        }
+        self.prim_depth += 1;
+        let r = self.to_primitive_inner(v, hint);
+        self.prim_depth -= 1;
+        r
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn to_primitive_inner(&mut self, v: &Value, hint: PrimHint) -> Result<Value, DynFlow> {
+        let owned: Value;
+        let v = match v {
+            Value::Cell(c) => {
+                owned = c.borrow().clone();
+                &owned
+            }
+            Value::Hole => return Ok(Value::Void),
+            other => other,
+        };
+        let is_obj_like = matches!(
+            v,
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+        );
+        if !is_obj_like {
+            return Ok(v.clone());
+        }
+        let hint_str = match hint {
+            PrimHint::Number => "number",
+            PrimHint::String => "string",
+            PrimHint::Default => "default",
+        };
+        // @@toPrimitive (well-known symbol key).
+        let ctor = self.symbol_ctor();
+        let tv = self.field_get_value(&ctor, "toPrimitive");
+        if let Some(key) = symbol_key(&tv)
+            && let Some(m) = self.get_method(v, &key)?
+        {
+            if matches!(m, Value::Fn(_)) {
+                // Batch PAG: sentinel receiver-mismatch (stale
+                // proto link by Rc-address reuse) counts as
+                // absent — fall through to ordinary conversion.
+                let r_opt = match self.call_json_hook(&m, v, vec![Value::Str(hint_str.to_string())])
+                {
+                    Ok(r) => Some(r),
+                    Err(DynFlow::Error(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(r0) = r_opt {
+                    let r = match &r0 {
+                        Value::Cell(c) => c.borrow().clone(),
+                        other => other.clone(),
+                    };
+                    if !matches!(
+                        r,
+                        Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                    ) {
+                        return Ok(r);
+                    }
+                    return Err(self.prim_convert_error());
+                }
+            }
+            if !matches!(m, Value::Void) {
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(format!("{} is not a function", m.to_display()))],
+                )));
+            }
+        }
+        // Date default hint remaps to string.
+        let eff_hint = if hint == PrimHint::Default {
+            let is_date = matches!(v, Value::Obj{shape, ..}
+                if self.shape_names(shape.get()) == ["__anagama_time"]);
+            if is_date { PrimHint::String } else { hint }
+        } else {
+            hint
+        };
+        let order: [&str; 2] = if eff_hint == PrimHint::String {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for name in order {
+            if let Some(m) = self.get_method(v, name)? {
+                if matches!(m, Value::Fn(_)) {
+                    // Batch PAG: sentinel receiver-mismatch (stale
+                    // proto link) counts as an absent method.
+                    let r = match self.call_json_hook(&m, v, vec![]) {
+                        Ok(r) => r,
+                        Err(DynFlow::Error(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let r = match &r {
+                        Value::Cell(c) => c.borrow().clone(),
+                        other => other.clone(),
+                    };
+                    if !matches!(
+                        r,
+                        Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                    ) {
+                        return Ok(r);
+                    }
+                }
+                continue;
+            }
+            if let Some(d) = self.prim_slot_default(v, name) {
+                let d = match &d {
+                    Value::Cell(c) => c.borrow().clone(),
+                    other => other.clone(),
+                };
+                if !matches!(
+                    d,
+                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                ) {
+                    return Ok(d);
+                }
+            }
+        }
+        Err(self.prim_convert_error())
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn to_number_vm(&mut self, v: &Value) -> Result<f64, DynFlow> {
+        let p = self.to_primitive(v, PrimHint::Number)?;
+        if symbol_direct(&p) {
+            return Err(self.symbol_type_error("number"));
+        }
+        Ok(to_number_js(&p))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn to_string_vm(&mut self, v: &Value) -> Result<String, DynFlow> {
+        let p = self.to_primitive(v, PrimHint::String)?;
+        if symbol_direct(&p) {
+            return Err(self.symbol_type_error("string"));
+        }
+        Ok(match &p {
+            Value::Str(s) => s.clone(),
+            other => other.to_display(),
+        })
     }
 
     fn proto_lookup(&self, obj: &Value, name: &str, depth: u32) -> Value {
@@ -12296,9 +12585,11 @@ impl<'m> DynVm<'m> {
                     &sym_owned
                 }
                 None => {
-                    return Err(
-                        "TypeError: invalid 'in' operand (subset: string/symbol keys only)".into(),
-                    );
+                    // Batch PAG: ToPropertyKey for object keys
+                    // (custom toString); Throw propagates catchably
+                    // via the BinOp In arm's local unwind.
+                    name_owned = self.to_string_vm(other)?;
+                    &name_owned
                 }
             },
         };
@@ -14620,32 +14911,75 @@ impl<'m> DynVm<'m> {
                     } else if op == anagama_syntax::BinOpKind::Instanceof {
                         let r = self.instance_of(&x, &y)?;
                         stack.push(Value::Bool(r));
-                    } else if op == anagama_syntax::BinOpKind::Add
-                        && ((matches!(x, Value::Obj { .. })
-                            && self.chain_reaches_null_proto(&x)
-                            && !self.obj_has_own(&x, "toString")
-                            && !self.obj_has_own(&x, "valueOf")
-                            && matches!(self.proto_lookup(&x, "toString", 0), Value::Void)
-                            && matches!(self.proto_lookup(&x, "valueOf", 0), Value::Void))
-                            || (matches!(y, Value::Obj { .. })
-                                && self.chain_reaches_null_proto(&y)
-                                && !self.obj_has_own(&y, "toString")
-                                && !self.obj_has_own(&y, "valueOf")
-                                && matches!(self.proto_lookup(&y, "toString", 0), Value::Void)
-                                && matches!(self.proto_lookup(&y, "valueOf", 0), Value::Void)))
-                    {
-                        // Batch IY2: ToPrimitive on a null-prototype
-                        // object without toString/valueOf throws.
-                        unwind(
-                            &mut handlers,
-                            &mut stack,
-                            &mut pc,
-                            Value::Str(
-                                "TypeError: Cannot convert object to primitive value".to_string(),
-                            ),
-                        )?
                     } else {
-                        stack.push(binop(op, x, y)?);
+                        // Batch PAG: OrdinaryToPrimitive pre-conversion
+                        // (strict Eq/Ne exempt; Add/LooseEq default
+                        // hint, arith/relational number hint). The
+                        // IY2 null-proto guard is subsumed (to_primitive
+                        // throws the same TypeError message).
+                        // Batch PAG: loose-eq against null/undefined
+                        // never converts (spec shortcut) — a
+                        // null-proto operand must not throw here.
+                        let undef_side =
+                            |v: &Value| matches!(v, Value::Null | Value::Void | Value::Tdz);
+                        let (px, py) = if matches!(
+                            op,
+                            anagama_syntax::BinOpKind::Eq | anagama_syntax::BinOpKind::Ne
+                        ) || (matches!(
+                            op,
+                            anagama_syntax::BinOpKind::LooseEq | anagama_syntax::BinOpKind::LooseNe
+                        ) && (undef_side(&x) || undef_side(&y)))
+                        {
+                            (x, y)
+                        } else {
+                            let hint = if matches!(
+                                op,
+                                anagama_syntax::BinOpKind::Add
+                                    | anagama_syntax::BinOpKind::LooseEq
+                                    | anagama_syntax::BinOpKind::LooseNe
+                            ) {
+                                PrimHint::Default
+                            } else {
+                                PrimHint::Number
+                            };
+                            let px = match self.to_primitive(&x, hint) {
+                                Ok(v) => v,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            let py = match self.to_primitive(&y, hint) {
+                                Ok(v) => v,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            (px, py)
+                        };
+                        // Post-conversion symbol prims (valueOf returning
+                        // a symbol) throw with domain wording.
+                        if symbol_direct(&px) || symbol_direct(&py) {
+                            let domain = if matches!(op, anagama_syntax::BinOpKind::Add)
+                                && (symbol_prim_is_str(&px) || symbol_prim_is_str(&py))
+                            {
+                                "string"
+                            } else {
+                                "number"
+                            };
+                            let e = self.symbol_type_error(domain);
+                            match e {
+                                DynFlow::Throw(tv) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                other => return Err(other),
+                            }
+                        }
+                        stack.push(binop(op, px, py)?);
                     }
                 }
                 // Batch PAD (U2): unary minus coerces via
@@ -14680,7 +15014,14 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     }
-                    stack.push(Value::Num(-to_number_js(&v)));
+                    match self.to_number_vm(&v) {
+                        Ok(n) => stack.push(Value::Num(-n)),
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::Not => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -14749,10 +15090,33 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     }
+                    // Batch PAG: mode 0 number-hint conversion;
+                    // modes 1/2 string-hint first (parseInt spec).
                     let n = match mode {
-                        0 => to_number_js(&v),
-                        1 => parse_float_js(&v),
-                        _ => parse_int_js(&v, radix_f),
+                        0 => match self.to_number_vm(&v) {
+                            Ok(n) => n,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        1 => match self.to_string_vm(&v) {
+                            Ok(s) => parse_float_js(&Value::Str(s)),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        _ => match self.to_string_vm(&v) {
+                            Ok(s) => parse_int_js(&Value::Str(s), radix_f),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                     };
                     stack.push(Value::Num(n));
                 }
@@ -16161,10 +16525,34 @@ impl<'m> DynVm<'m> {
                             .borrow()
                             .prop(&num_to_string_radix(*n, 10))
                             .unwrap_or(Value::Void),
-                        other => a
-                            .borrow()
-                            .prop(&prim_display(&prim_value(other)))
-                            .unwrap_or(Value::Void),
+                        other => {
+                            let key = match self.to_string_vm(other) {
+                                Ok(s) => s,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            // Batch PAG: canonical index keys read
+                            // elements (not props).
+                            match anagama_interp::array_index_of(&Value::Str(key.clone())) {
+                                Some(i) => a
+                                    .borrow()
+                                    .elems
+                                    .get(i)
+                                    .cloned()
+                                    .map(|v| {
+                                        if matches!(v, Value::Hole) {
+                                            Value::Void
+                                        } else {
+                                            v
+                                        }
+                                    })
+                                    .unwrap_or(Value::Void),
+                                None => a.borrow().prop(&key).unwrap_or(Value::Void),
+                            }
+                        }
                     };
                     stack.push(v);
                 }
@@ -16255,10 +16643,18 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     }
-                    // Batch LE: String(symbol) -> "Symbol(desc)".
+                    // Batch LE/PAG: String(symbol) -> "Symbol(desc)";
+                    // other values via ToPrimitive string hint.
                     let s = match symbol_desc(&v) {
                         Some(desc) => format!("Symbol({desc})"),
-                        None => v.to_display(),
+                        None => match self.to_string_vm(&v) {
+                            Ok(s) => s,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                     };
                     stack.push(Value::Str(s));
                 }
@@ -16297,7 +16693,14 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     }
-                    stack.push(Value::Num(to_number_js(&v)));
+                    match self.to_number_vm(&v) {
+                        Ok(n) => stack.push(Value::Num(n)),
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::CollLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -17760,6 +18163,42 @@ mod tests {
                 "-2--",
                 "0",
                 "-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_custom_valueof_tostring() {
+        // Batch PAG: OrdinaryToPrimitive at exec sites — hints,
+        // fallthrough, throwing methods (catchable), inherited
+        // methods with this, Date default->string, loose-eq
+        // null shortcut (no conversion), key conversion.
+        let (_v, out) = run(
+            "const o = {valueOf: () => 42};\nconsole.log(o + 1);\nconsole.log(Number(o));\nconsole.log(o == 42);\nconst p = {toString: () => 'hi'};\nconsole.log(p + '!');\nconsole.log(String(p));\nlet calls = '';\nconst b = {valueOf: () => { calls += 'v'; return 7; }, toString: () => { calls += 't'; return 'seven'; }};\nconsole.log(b + 1);\nconsole.log(calls);\nconsole.log(String(b));\nconsole.log(calls);\nconst f1 = {valueOf: () => ({}), toString: () => 'fb'};\nconsole.log(f1 + 1);\ntry { console.log(Number({valueOf: () => ({}), toString: () => ({})})); } catch (e) { console.log('E1:' + e.name); }\nconst d = new Date(0);\nconsole.log(d - 0);\nconsole.log(Number(d) === 0);\nconsole.log(d + 1 === String(d) + '1');\nlet cnt = 0;\nconst th = {valueOf: () => { cnt++; throw new TypeError('boom'); }};\ntry { console.log(th + 1); } catch (e) { console.log('caught:' + cnt); }\nconst ko = {toString: () => '1'};\nconst arr = [10, 20, 30];\nconsole.log(arr[ko]);\narr[ko] = 99;\nconsole.log(arr[1]);\nconst np = Object.create(null);\nconsole.log(np != null);\nconsole.log({} + 1);\nconsole.log([3] == 3);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "43",
+                "42",
+                "true",
+                "hi!",
+                "hi",
+                "8",
+                "v",
+                "seven",
+                "vt",
+                "fb1",
+                "E1:TypeError",
+                "0",
+                "true",
+                "true",
+                "caught:1",
+                "20",
+                "99",
+                "true",
+                "[object Object]1",
+                "true"
             ]
         );
     }
