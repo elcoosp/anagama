@@ -5229,6 +5229,12 @@
       "value": "Close-out after PAH8/PAH9: 865 claims (0 dupes), 25 crates anagama-*, 148 D0 + 61 typed skeleton CASES vs Node, 307 pristine corpus libs (194 pinned-run, 113 pinned Errs). Correction: the PR27/PR28 close-out strings said 289 pinned-run by a typo (179+10=189); the pinned-run counts are corrected in place. Supersedes the PAH4/PR28 counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PAH9 rows; corpus harness 2026-12-15"
+    },
+    {
+      "name": "continuation_closeout_counts_pah11",
+      "value": "Close-out after PAH10/PAH11: 866 claims (0 dupes), 25 crates anagama-*, 148 D0 + 61 typed skeleton CASES vs Node, 309 pristine corpus libs (196 pinned-run, 113 pinned Errs), cold-target check green (2.6s). Supersedes the PAH9 counts.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PAH11 rows; corpus harness + cold cargo check 2026-12-15"
     }
   ],
   "perf": {
