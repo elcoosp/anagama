@@ -870,6 +870,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "const g = function has(v) { return v === 0 ? 1 : has(v - 1) + 1; };\nconsole.log(g(3));\n",
     ),
     (
+        "d0-logical-chain",
+        "const a = 0 || \"x\" || \"y\";\nconst b = \"\" || 0 || 7;\nconst c = 1 && 2 && 3;\nconst d = 0 && 2;\nconsole.log(a + \"|\" + b + \"|\" + c + \"|\" + d);\n",
+    ),
+    (
+        "d0-arr-lastindexof",
+        "const a = [1, 2, 1, 3];\nconsole.log(a.lastIndexOf(1));\nconsole.log(a.lastIndexOf(1, 1));\nconsole.log(a.lastIndexOf(1, 0/0));\nconsole.log(a.lastIndexOf(9));\n",
+    ),
+    (
+        "d0-bind-this",
+        "const o = { x: 5, f: function () { return this.x; } };\nconst g = o.f.bind(o);\nconsole.log(g());\nconst h = (function () { return this.y; }).bind({ y: 9 });\nconsole.log(h());\n",
+    ),
+    (
         "d0-array-str-index",
         "const a = [10, 20];\nconst k = \"0\";\nconsole.log(a[k]);\nconsole.log(a[\"1\"]);\n",
     ),

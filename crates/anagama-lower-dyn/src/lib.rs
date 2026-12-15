@@ -4312,6 +4312,42 @@ fn arr_method_value(
                 None => -1.0,
             }))
         }
+        "lastIndexOf" => {
+            // Batch PAH8: Array.prototype.lastIndexOf (was routed to
+            // the string path and fatal for array receivers).
+            // fromIndex follows ToIntegerOrInfinity (NaN -> 0, so
+            // k = min(0, len-1) = 0; unlike String.lastIndexOf where
+            // NaN means +inf), holes skipped, strict equality.
+            if !(1..=2).contains(&args.len()) {
+                return Err("D0 array lastIndexOf bad arity".into());
+            }
+            let len = a.borrow().elems.len() as i64;
+            let n = if args.len() > 1 {
+                let f = to_number_js(&args[1]);
+                if f.is_nan() { 0.0 } else { f }
+            } else {
+                f64::INFINITY
+            };
+            let start = if n >= 0.0 {
+                n.min((len - 1) as f64)
+            } else {
+                len as f64 + n
+            };
+            let mut k = start as i64;
+            while k >= 0 {
+                let found = a
+                    .borrow()
+                    .elems
+                    .get(k as usize)
+                    .map(|v| !matches!(v, Value::Hole) && dyn_eq(v, &args[0]))
+                    .unwrap_or(false);
+                if found {
+                    return Ok(Value::Num(k as f64));
+                }
+                k -= 1;
+            }
+            Ok(Value::Num(-1.0))
+        }
         "with" => {
             // Array.prototype.with (Batch NF): immutable copy
             // with one element replaced.
@@ -6821,7 +6857,9 @@ impl<'m> DynVm<'m> {
         }
         let mut a2: Vec<Value> = preset.to_vec();
         a2.extend(argv.iter().cloned());
-        self.call_fn_value(target, &a2)
+        // Batch PAH8: seed the `this` slot (call_fn_value drops it, so
+        // `o.f.bind(o)` ran with this = undefined).
+        self.call_json_hook(target, this_arg, a2)
     }
 
     fn dispatch_sentinel(
@@ -17673,6 +17711,7 @@ impl<'m> DynVm<'m> {
                         Value::Arr(a)
                             if method == "includes"
                                 || method == "indexOf"
+                                || method == "lastIndexOf"
                                 || method == "slice"
                                 || method == "at" =>
                         {
@@ -17866,6 +17905,7 @@ impl<'m> DynVm<'m> {
                         Value::Arr(a)
                             if method == "includes"
                                 || method == "indexOf"
+                                || method == "lastIndexOf"
                                 || method == "slice"
                                 || method == "at" =>
                         {

@@ -5900,6 +5900,29 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+812. **Logical-chain linearization (hang fix)**: `&&`/`||`
+    were desugared bottom-up as `a ? b : a` / `!a ? b : a`,
+    duplicating the left operand so a left-nested chain doubled
+    the tree at every level (exponential: grapheme-splitter's
+    long `cp === a || cp === b || ...` chains took **63.5 s** to
+    load). `logical_chain` flattens same-operator chains and
+    folds right-associatively (both operators are associative on
+    values), keeping the tree linear: load **0.33 s**. Residual
+    (pre-existing): the leftmost operand is still evaluated twice
+    when truthy (`f() || 2`).
+813. **D0 array `lastIndexOf`**: `arr_method_value` arm with JS
+    fromIndex (ToIntegerOrInfinity: NaN -> 0, unlike String
+    lastIndexOf where NaN means +inf), holes skipped, strict
+    equality; added to the Arr dispatch guard (was routed to the
+    string path and fatal).
+814. **D0 `bind` this-binding**: `bound_call` used
+    `call_fn_value`, which drops the bound `this` (`o.f.bind(o)()`
+    ran with this = undefined); it now goes through
+    `call_json_hook` (seeds the template this slot).
+815. **Corpus**: grapheme-splitter 1.0.4 vendored (integrity
+    re-verified) now that the hang is fixed: 303 libs (290 run).
+    D0 cases d0-logical-chain / d0-arr-lastindexof / d0-bind-this.
+
 811. **Array/string boundary decisions**:
     `docs/array-string-boundaries.md` records D6 (OOB store: planned
     consistent Err, JS extension rejected as L-sized), D7 (OOB read

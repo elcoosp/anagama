@@ -6142,6 +6142,22 @@
         "pvp:url:{\"nodes\":[{\"type\":\"function\",\"sourceIndex\":0,\"value\":\"url\",\"before\":\"\",\"nodes\":[{\"type\":\"word\",\"sourceIndex\":4,\"sourceEndIndex\":11,\"value\":\"foo.png\"}],\"after\":\"\",\"sourceEndIndex\":12}]}"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "grapheme-splitter",
+      "version": "1.0.4",
+      "integrity_sha512": "sha512-bzh50DW9kTPM00T8y4o8vQg89Di9oLJVLW/KaOGIXJWP/iqCN6WKYkbNOF04vFLJhwcpYUh9ydh/+5vpOqV4YQ==",
+      "entry": "vendor/grapheme-splitter/index.js",
+      "entry_bytes": 116929,
+      "entry_sha256": "0291e8ce0fb6d8fd8e0008826d4572d76a16359c4008a0e194a39d9d91caec95",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconst splitter = new __lib();\nconst s = 'a\\u0301b\\u{1F469}\\u200D\\u{1F469}\\u{1F3FB}c';\nconst graphemes = splitter.splitGraphemes(s);\nconsole.log('gs:count:' + graphemes.length);\nconsole.log('gs:items:' + JSON.stringify(graphemes));\nconst it = splitter.iterateGraphemes('e\\u0301\\u{1F1EB}\\u{1F1F7}');\nconst collected = [];\nlet step;\nwhile (!(step = it.next()).done) { collected.push(step.value); }\nconsole.log('gs:iterate:' + JSON.stringify(collected));\n",
+      "expected_node_output": [
+        "gs:count:4",
+        "gs:items:[\"a\u0301\",\"b\",\"\ud83d\udc69\u200d\ud83d\udc69\ud83c\udffb\",\"c\"]",
+        "gs:iterate:[\"e\u0301\",\"\ud83c\uddeb\ud83c\uddf7\"]"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

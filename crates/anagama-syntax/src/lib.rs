@@ -2946,25 +2946,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             let r = convert_expr(ctx, &b.right)?;
             Some(Expr::BinOp(op, Box::new(l), Box::new(r)))
         }
-        Expression::LogicalExpression(l) => {
-            match l.operator {
-                LogicalOperator::And => ternary_and(ctx, &l.left, &l.right),
-                LogicalOperator::Or => {
-                    let a = convert_expr(ctx, &l.left)?;
-                    let b = convert_expr(ctx, &l.right)?;
-                    // `a || b` for booleans: !a ? b : a (value semantics)
-                    Some(Expr::Ternary(
-                        Box::new(Expr::UnaryNot(Box::new(clone_boolish(&a)))),
-                        Box::new(b),
-                        Box::new(a),
-                    ))
-                }
-                LogicalOperator::Coalesce => {
-                    ctx.err("?? unsupported in M1 subset");
-                    None
-                }
+        Expression::LogicalExpression(l) => match l.operator {
+            LogicalOperator::And | LogicalOperator::Or => logical_chain(ctx, l),
+            LogicalOperator::Coalesce => {
+                ctx.err("?? unsupported in M1 subset");
+                None
             }
-        }
+        },
         Expression::AwaitExpression(a) => {
             Some(Expr::Await(Box::new(convert_expr(ctx, &a.argument)?)))
         }
@@ -3545,11 +3533,47 @@ fn clone_boolish(e: &Expr) -> Expr {
     e.clone()
 }
 
-fn ternary_and(ctx: &mut Ctx, l: &Expression<'_>, r: &Expression<'_>) -> Option<Expr> {
-    let a = convert_expr(ctx, l)?;
-    let b = convert_expr(ctx, r)?;
-    // For boolean operands: a && b == a ? b : a. Type-correct for bool/num guards in subset.
-    Some(Expr::Ternary(Box::new(a.clone()), Box::new(b), Box::new(a)))
+/// `&&`/`||` chain conversion, folded from the RIGHT.
+///
+/// The direct desugars `a && b == a ? b : a` and `a || b == !a ? b : a`
+/// duplicate the left operand; applied bottom-up on a left-nested
+/// chain `((x1 op x2) op x3) op ...` the converted tree doubles in
+/// size at every level (exponential: grapheme-splitter's long
+/// `cp === a || cp === b || ...` chains took 63 s to load). Both
+/// operators are associative on values, so flattening the chain and
+/// folding `x1 op (x2 op (...))` right-associatively keeps the tree
+/// linear (each xi is duplicated exactly once).
+fn logical_chain(ctx: &mut Ctx, l: &LogicalExpression<'_>) -> Option<Expr> {
+    fn flatten<'a>(e: &'a Expression<'a>, op: LogicalOperator, out: &mut Vec<&'a Expression<'a>>) {
+        if let Expression::LogicalExpression(inner) = e
+            && inner.operator == op
+        {
+            flatten(&inner.left, op, out);
+            flatten(&inner.right, op, out);
+        } else {
+            out.push(e);
+        }
+    }
+    let op = l.operator;
+    let mut operands: Vec<&Expression> = Vec::new();
+    flatten(&l.left, op, &mut operands);
+    flatten(&l.right, op, &mut operands);
+    let mut converted = Vec::with_capacity(operands.len());
+    for e in operands {
+        converted.push(convert_expr(ctx, e)?);
+    }
+    let mut acc = converted.pop()?;
+    while let Some(x) = converted.pop() {
+        acc = match op {
+            LogicalOperator::And => Expr::Ternary(Box::new(x.clone()), Box::new(acc), Box::new(x)),
+            _ => Expr::Ternary(
+                Box::new(Expr::UnaryNot(Box::new(clone_boolish(&x)))),
+                Box::new(acc),
+                Box::new(x),
+            ),
+        };
+    }
+    Some(acc)
 }
 
 /// Statement-level assignment detection lives here: `x = e`, `o.f = e`, `a[i] = e`, `x++`
