@@ -5103,6 +5103,12 @@
       "value": "Sealed silent-divergence bundle from agent21 audit (Batch PAB4): S1 LIR Not on F64 used CMP_F Ne (inverted !0/!3 truthiness on clif/lir/patch) \u2014 now Eq||NaN logical falsiness; lower_ternary materializes Num (double-Not), Str (len Ne 0), Obj/Arr (const true) conditions instead of brif.f64 verifier dumps (Any/Union Err cleanly; Object.is infer Bool added so Object.is conds keep working). S2 StrSplit conversion now seeds tir_ty Arr(Str) + arr_chains [Ptr] (elements printed pointer bits as denormals, === verifier-dumped). S3 heterogeneous sealed array literals Err at lower instead of elem-0 typing (clif printed garbage, join segfaulted). S4 interp StrPad defaults omitted pad to \" \" (t0 panicked on padStart(4)). Plus pre-existing stencil NOT_I bug found while verifying S1: aarch64/x86 emitted bitwise NOT instead of logical not (patch !true branches all taken) \u2014 now cmp/cset and test/sete/movzx logical forms (wasm was already I64Eqz-correct).",
       "unit": "bool",
       "source": "test262 CASES not-num-typed/split-elems-typed + sealed_hetero_arraylit_err; cg-patch not_stencil; sb1/not1 probes identical on clif/lir/t0/patch"
+    },
+    {
+      "name": "continuation_closeout_counts_pz4",
+      "value": "Close-out at Batch PZ4: 845 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 276 pristine corpus libs (169 pinned-run, 107 pinned Errs), cold-target check green. Rows PAB3/PAB4 landed after PZ3; supersedes PZ3.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PZ4 row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
