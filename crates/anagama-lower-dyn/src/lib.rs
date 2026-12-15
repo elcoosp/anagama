@@ -1998,7 +1998,17 @@ impl Lower {
             {
                 let captures = self.closure_expr(params, body, *rest, defaults, false, Some(name));
                 let i = self.local(name);
-                self.emit(ByteInst::StoreLocalDecl(i));
+                // Batch PO fix: a block-scoped FnDecl at toplevel is
+                // global-backed (collect_globals recurses into blocks);
+                // store to BOTH the local (BindCapture bookkeeping)
+                // and the global slot (loads resolve via global_slot).
+                if let Some(gi) = self.global_slot(name) {
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::StoreLocalDecl(i));
+                    self.emit(ByteInst::StoreGlobal(gi));
+                } else {
+                    self.emit(ByteInst::StoreLocalDecl(i));
+                }
                 hoisted.push((name.clone(), i, captures));
             }
         }
@@ -2061,7 +2071,13 @@ impl Lower {
                     let captures =
                         self.closure_expr(params, body, *rest, defaults, false, Some(name));
                     let i = self.local(name);
-                    self.emit(ByteInst::StoreLocalDecl(i));
+                    if let Some(gi) = self.global_slot(name) {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreLocalDecl(i));
+                        self.emit(ByteInst::StoreGlobal(gi));
+                    } else {
+                        self.emit(ByteInst::StoreLocalDecl(i));
+                    }
                     if let Some(cap) = captures.iter().position(|c| c == name) {
                         self.emit(ByteInst::BindCapture {
                             target: i,

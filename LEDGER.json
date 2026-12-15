@@ -4917,6 +4917,12 @@
       "value": "Audit small fixes (Batch PQ, agent14 audit): sealed legacy string transforms trim/toUpperCase/toLowerCase/slice via new TIR ops reusing existing LIR 73/74/75/77 (no backend work); sealed String(Str) identity; sealed s[i] indexing via StrChar (F64 index, no double TO_INT_F); sealed Number(null)=0 / Number(undefined)=NaN const folds; D1 Number(null/undefined) consts; D1 global isNaN/isFinite coerce Str args via PARSE_NUM. Recorded remaining from the audit: Array.isArray, split, array search/join/slice/concat, sealed s[i] (done here), a[i]++ sealed, Bool provenance for Number(Bool)/coercing predicates.",
       "unit": "bool",
       "source": "pq1.ts identical on clif/lir/patch/t0/d0/d1 vs Node; pq2.cjs identical on d0/d1 vs Node; sealed_string_method_err pin updated (toUpperCase runs, split still Errs)"
+    },
+    {
+      "name": "corpus_expansion_round14_and_block_fndecl_hoist_fix",
+      "value": "Corpus round 14 (Batch PR, agent14 scout): 262 libs, 163 pinned-run \u2014 is-natural-number and is-absolute run byte-identical in D0 (is-absolute with vendored dep-only dirs is-relative/is-unc-path/unc-path-regex/is-windows); is-even pinned Err (Node sanity regenerated in flat-vendor mode: is-odd@3 coercion differs from scout's nested is-odd@0.1.2), typeof pinned Err (D0 field access on non-object), has-values pinned Err (TDZ). deep-equal not vendored (74-package closure); xtend/isobject divergences recorded not vendored. Engine fix found en route: block-scoped FnDecl at toplevel stored only to a local while loads resolve via the global slot (TDZ global; also broke harness spliced probes with block-wrapped suffixes) \u2014 hoist now stores to both (Dup + StoreLocalDecl + StoreGlobal).",
+      "unit": "bool",
+      "source": "corpus harness green (262 libs); tc3/tc5/inn5 minimal repros pass on d0 after the hoist fix"
     }
   ],
   "perf": {
