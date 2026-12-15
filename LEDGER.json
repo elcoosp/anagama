@@ -5127,6 +5127,12 @@
       "value": "D0 silent-divergence sweep S-fixes (Batch PAD, agent22 sweep): Error subtype prototypes now chain to Error.prototype (instanceof Error holds; getPrototypeOf(TypeError.prototype)===Error.prototype); accessor getters invoked in JSON.stringify Obj branch and Object.assign source snapshot (was raw tagged-pair leak / live-getter copy); setter-only accessor reads yield undefined at all three read sites; unary minus coerces via ToNumber; in_op ToString-coerces numeric/bool/null/undefined keys; StrNumeric radix prefixes 0b/0o plus f64-accumulated hex (no i64 overflow) in to_number_js, interp str_to_num, and parse_str_to_num; toFixed rounds magnitude with separate sign (negative ties away from zero), >=1e21 and non-finite use JS number-to-string; console.log(-0) prints -0 (String(-0) stays \"0\"); d0 CLI flushes buffered output before fatal errors. Recorded residuals: custom valueOf/toString coercion (S1, L), symbol tag leaks (S3, M), array holes vs undefined (S4, M), uncatchable spec errors generally (U1, L), inspect formatting (S7).",
       "unit": "bool",
       "source": "d0_sweep_s_fixes test; pad1.ts byte-identical d0 vs Node; pad2 output-flush probe"
+    },
+    {
+      "name": "continuation_closeout_counts_pz5",
+      "value": "Close-out at Batch PZ5: 849 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 280 pristine corpus libs (171 pinned-run, 109 pinned Errs), cold-target check green. Rows PR7/PAC/PAD landed after PZ4; supersedes PZ4.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PZ5 row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
