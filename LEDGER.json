@@ -4989,6 +4989,18 @@
       "value": "Corpus round 17 (Batch PR3, agent17 scout): 269 libs, 165 pinned-run \u2014 is-string and is-symbol pinned Err (TDZ ReferenceError through the get-intrinsic chain; dep dirs async-function/async-generator-function/generator-function/safe-regex-test vendored), is-boolean pinned Err (TDZ write in its UMD entry). is-function@1.0.2 probed DIVERGE (only the Symbol.toStringTag='Function' spoof line: Node true, anagama false via Object.prototype.toString) and NOT vendored per corpus discipline (divergent outcomes recorded, not pinned). 4 candidates already vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (269 libs); integrities re-verified via npm view at integration; Node outputs captured in harness flat-vendor mode"
+    },
+    {
+      "name": "d1_numstr_union_slice1",
+      "value": "D1 Num|Str union locals slice 1 (Batch PV, agent16/17-numstr): Kind::NumStr pair-backed (flag 1=num/3=str, 2 burned by TYPEOF_ARRIDX boolean), elem slot alternating F64/Ptr payload with I64 bits-copy (verified free: backends type slots per-instruction, D1 blocks have no params). Phi widening over {Num,Str,NumStr} (IdxStr excluded, stays Err); straight-line conversions both directions + eager pair init with sync-write on every plain Num/Str store (fixes the branchy first-switch stale-pair hazard found by probe: then-branch plain store under still-Num compiler kind). Consumers: split-block print, branchless typeof via TYPEOF_ARRIDX code, JumpIfFalse/!x via guarded-ptr select (empty string on the Num path so ARR_LEN/STR_EQ never deref f64 bits) + NaN-armed num falsy, ===/!== flag+domain compare, String() non-destructive split-block. Err pins: return/call-arg/throw/Object.is/object-field/arith (no_str)/array-index. Globals are slice 1b (queued). Probes: ns1.ts/ns2.ts byte-identical d1 vs Node.",
+      "unit": "bool",
+      "source": "d1_numstr_union_consumers + d1_numstr_err_pins tests (RefVm+Clif+Patch); ns1/ns2 probes d1==Node"
+    },
+    {
+      "name": "corpus_round18_whole_number_diverge",
+      "value": "Corpus round 18 scout (agent18): 6 of 7 candidates already vendored. is-whole-number@1.1.0 probed DIVERGE on one line (custom valueOf not invoked during % coercion in D0 \u2014 same recorded ToPrimitive subset as `+`) and NOT vendored per corpus discipline. Corpus stays 269 libs / 165 run.",
+      "unit": "bool",
+      "source": "agent18-corpus scratch probe (34 lines, sole divergence obj-valOf3)"
     }
   ],
   "perf": {
