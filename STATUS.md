@@ -5900,6 +5900,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+823. **Minimal `os` shim** (require('os')): platform() (new sentinel
+    code FE20) + EOL; other members read undefined (subset
+    recorded).
+824. **Corpus**: glob-parent 5.1.2 vendored after the os shim
+    (integrity re-verified, Node parity): 308 libs (195 run).
+
 816. **D0 primitive property access**: reads on Num/Bool/Str return
     undefined (methods still intercepted by name); writes are a no-op
     (sloppy semantics; strictness untracked, recorded) while

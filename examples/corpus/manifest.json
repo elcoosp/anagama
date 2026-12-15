@@ -6228,6 +6228,23 @@
         "fjss:cmp:{\"b\":2,\"a\":1}"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "glob-parent",
+      "version": "5.1.2",
+      "integrity_sha512": "sha512-AOIgSQCepiJYwP3ARnGx+5VnTu2HBYdzbGP45eLw1vr3zB3vZLeyed1sC9hnbcOc9/SrMyM5RPQrkGz4aS9Zow==",
+      "entry": "vendor/glob-parent/index.js",
+      "entry_bytes": 1120,
+      "entry_sha256": "8e482c70067850425183ae785f19614bb9c788cf22226db62243119e507384c4",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('gp:star:' + __lib('/foo/bar/*.js'));\nconsole.log('gp:dot:' + __lib('**'));\nconsole.log('gp:braces:' + __lib('a/{b,c}/d'));\nconsole.log('gp:rel:' + __lib('src/**/*.ts'));\n",
+      "expected_node_output": [
+        "gp:star:/foo/bar",
+        "gp:dot:.",
+        "gp:braces:a",
+        "gp:rel:src"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

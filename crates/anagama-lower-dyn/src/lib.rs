@@ -10535,6 +10535,15 @@ impl<'m> DynVm<'m> {
     }
 
     /// Node `path` builtin (posix subset, Batch GA).
+    /// Minimal `os` module shim (Batch PAH10): platform() plus
+    /// EOL; other members read undefined (subset recorded).
+    fn builtin_os(&mut self) -> Value {
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "platform", Self::sentinel_fn(0xFFFF_FE20));
+        let _ = self.dyn_field_set(&m, "EOL", Value::Str("\n".into()));
+        m
+    }
+
     fn builtin_path(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF13) {
             return v.clone();
@@ -12102,6 +12111,9 @@ impl<'m> DynVm<'m> {
     fn builtin_call(code: u32, argv: &[Value]) -> Result<Value, String> {
         let n0 = argv.first().map(to_number_js).unwrap_or(0.0);
         Ok(match code {
+            // Batch PAH10: minimal `os` shim (platform only; other
+            // properties read undefined).
+            0xFFFF_FE20 => Value::Str(std::env::consts::OS.to_string()),
             0xFFFF_FF00 => Value::Num(if argv.is_empty() { 0.0 } else { n0 }),
             0xFFFF_FFBD => {
                 // Number.isNaN (Batch NJ): no coercion.
@@ -14564,6 +14576,7 @@ impl<'m> DynVm<'m> {
         match spec.strip_prefix("node:").unwrap_or(spec) {
             "url" => return Ok(self.builtin_url()),
             "path" => return Ok(self.builtin_path()),
+            "os" => return Ok(self.builtin_os()),
             "util" => return Ok(self.builtin_util()),
             "events" => return Ok(self.builtin_events()),
             "buffer" => return Ok(self.builtin_buffer_module()),
