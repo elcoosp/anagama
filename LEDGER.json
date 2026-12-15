@@ -5061,6 +5061,12 @@
       "value": "Close-out at Batch PZ2: 837 claims (0 dupes), 25 crates anagama-*, 142 D0 + 52 typed skeleton CASES vs Node, 271 pristine corpus libs (167 pinned-run, 104 pinned Errs), cold-target check green. Rows PU2/PV/PV2/PW/PX/PY/PAA/PAB landed after PZ; supersedes PZ.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ2 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round20",
+      "value": "Corpus round 20 (Batch PR5, agent20 scout): 274 libs, 168 pinned-run \u2014 is-path runs byte-identical in D0; is-typed-array pinned Err (SyntaxError array holes unsupported in is-callable dep); is-date-object pinned Err (TDZ dep chain). 13 dep-only dirs vendored. 4 candidates already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (274 libs); integrities re-verified via npm view"
     }
   ],
   "perf": {
