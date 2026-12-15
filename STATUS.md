@@ -5900,6 +5900,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+811. **Array/string boundary decisions**:
+    `docs/array-string-boundaries.md` records D6 (OOB store: planned
+    consistent Err, JS extension rejected as L-sized), D7 (OOB read
+    NaN sentinel: subset, magic-NaN payload spreads to every numeric
+    consumer and cannot fix equality), D8 (static check landed;
+    dynamic canonicality is a per-access runtime cost, deferred),
+    D9 (UTF-16: representation project; options costed).
+
 810. **Corpus round 27** (scout27): 302 libs (289 run):
     big.js/leven/strip-json-comments/left-pad/path-parse/
     repeat-string/word-wrap/crc-32/parse-ms/
