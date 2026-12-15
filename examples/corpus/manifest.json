@@ -697,9 +697,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes unsupported"
+        "look-around"
       ],
-      "losses": "Array holes in source literals unsupported in converter (explicit SyntaxError)."
+      "losses": "Load-time/callee Err: literal array holes now parse (Batch PAF); execution reaches the lookahead regex SyntaxError (recorded no-lookahead subset). Scouted earlier rounds."
     },
     {
       "name": "kind-of",
@@ -3327,7 +3327,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes"
+        "look-around"
       ],
       "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
     },
@@ -3345,7 +3345,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes"
+        "look-around"
       ],
       "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
     },
@@ -3596,7 +3596,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes"
+        "look-around"
       ],
       "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
     },
@@ -3614,7 +3614,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes"
+        "look-around"
       ],
       "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
     },
@@ -3724,7 +3724,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes"
+        "look-around"
       ],
       "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
     },
@@ -3742,7 +3742,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes"
+        "look-around"
       ],
       "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
     },
@@ -5237,9 +5237,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "array holes unsupported"
+        "cannot access before initialization"
       ],
-      "losses": "Load-time Err: SyntaxError array holes unsupported in the is-callable dep (scouted round 20; deps vendored)."
+      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (literal holes in is-callable now parse, Batch PAF; scouted round 20, repinned round 23)."
     },
     {
       "name": "is-date-object",

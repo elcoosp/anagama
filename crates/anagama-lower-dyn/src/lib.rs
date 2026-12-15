@@ -19,6 +19,8 @@ pub enum ByteInst {
     ConstBool(bool),
     ConstStr(String),
     ConstVoid,
+    /// Batch PAF: array-literal elision hole.
+    ConstHole,
     ConstNull,
     LoadLocal(u32),
     StoreLocal(u32),
@@ -824,6 +826,9 @@ impl Lower {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
                 }
+            }
+            Expr::Hole => {
+                self.emit(ByteInst::ConstHole);
             }
             Expr::Await(_) => {
                 self.errors
@@ -3299,7 +3304,7 @@ fn truthy(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::Num(n) => *n != 0.0 && !n.is_nan(),
         Value::Str(s) => !s.is_empty(),
-        Value::Void | Value::Null => false,
+        Value::Void | Value::Null | Value::Hole => false,
         _ => true,
     }
 }
@@ -4104,7 +4109,7 @@ fn decode_uri_js(s: &str, component: bool) -> Result<String, String> {
 /// fixes Null rendering as "null" in direct .join().
 fn arr_join_elem(v: &Value, _sep: &str) -> String {
     match v {
-        Value::Null | Value::Void | Value::Tdz => String::new(),
+        Value::Null | Value::Void | Value::Tdz | Value::Hole => String::new(),
         Value::Arr(inner) => inner
             .borrow()
             .elems
@@ -4131,6 +4136,10 @@ fn arr_join_js(a: &Rc<std::cell::RefCell<anagama_interp::ArrVal>>) -> String {
 /// else passes through. Custom toString/valueOf methods are
 /// not invoked here (recorded subset, as before).
 fn prim_value(v: &Value) -> Value {
+    // Batch PAF: holes normalize to undefined at coercion reads.
+    if matches!(v, Value::Hole) {
+        return Value::Void;
+    }
     match v {
         Value::Cell(c) => prim_value(&c.borrow().clone()),
         Value::Arr(a) => Value::Str(arr_join_js(a)),
@@ -4158,7 +4167,7 @@ fn to_number_js(v: &Value) -> f64 {
             }
         }
         Value::Null => 0.0,
-        Value::Void | Value::Tdz => f64::NAN,
+        Value::Void | Value::Tdz | Value::Hole => f64::NAN,
         Value::Cell(c) => to_number_js(&c.borrow().clone()),
         Value::Str(s) => {
             let t = s.trim();
@@ -4230,7 +4239,11 @@ fn arr_method_value(
             if !args.is_empty() {
                 return Err("D0 array pop bad arity".into());
             }
-            Ok(a.borrow_mut().elems.pop().unwrap_or(Value::Void))
+            // Batch PAF: popping a hole yields undefined.
+            Ok(match a.borrow_mut().elems.pop() {
+                Some(Value::Hole) | None => Value::Void,
+                Some(v) => v,
+            })
         }
         "join" => {
             if args.len() > 1 {
@@ -4271,12 +4284,13 @@ fn arr_method_value(
             } else {
                 0
             };
+            // Batch PAF: indexOf skips holes (includes does not).
             let pos = a
                 .borrow()
                 .elems
                 .iter()
                 .skip(from)
-                .position(|v| dyn_eq(v, &args[0]))
+                .position(|v| !matches!(v, Value::Hole) && dyn_eq(v, &args[0]))
                 .map(|i| i + from);
             Ok(Value::Num(match pos {
                 Some(i) => i as f64,
@@ -4315,7 +4329,11 @@ fn arr_method_value(
             if i < 0 || i >= len {
                 return Ok(Value::Void);
             }
-            Ok(b.elems[i as usize].clone())
+            // Batch PAF: at() on a hole yields undefined.
+            match &b.elems[i as usize] {
+                Value::Hole => Ok(Value::Void),
+                v => Ok(v.clone()),
+            }
         }
         "includes" => {
             // Batch IH: optional fromIndex (negative counts back).
@@ -4334,7 +4352,13 @@ fn arr_method_value(
                 0
             };
             // SameValueZero: NaN matches NaN (unlike indexOf).
+            // Batch PAF: holes read as undefined here (spec).
             let found = a.borrow().elems.iter().skip(from).any(|v| {
+                let v = if matches!(v, Value::Hole) {
+                    &Value::Void
+                } else {
+                    v
+                };
                 matches!((v, &args[0]), (Value::Num(x), Value::Num(y)) if x.is_nan() && y.is_nan())
                     || dyn_eq(v, &args[0])
             });
@@ -4437,7 +4461,11 @@ fn arr_method_value(
             if b.elems.is_empty() {
                 Ok(Value::Void)
             } else {
-                Ok(b.elems.remove(0))
+                // Batch PAF: shifting a hole yields undefined.
+                match b.elems.remove(0) {
+                    Value::Hole => Ok(Value::Void),
+                    v => Ok(v),
+                }
             }
         }
         "unshift" => {
@@ -5555,7 +5583,7 @@ impl<'m> DynVm<'m> {
         }
         Ok(match v {
             Value::Null => Some("null".to_string()),
-            Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) => None,
+            Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) | Value::Hole => None,
             Value::Num(n) => {
                 if n.is_finite() {
                     Some(Value::Num(*n).to_display())
@@ -5792,7 +5820,8 @@ impl<'m> DynVm<'m> {
                 let i = *n as usize;
                 let mut b = a.borrow_mut();
                 if i < b.elems.len() && *n >= 0.0 && *n == n.trunc() {
-                    b.elems[i] = Value::Void;
+                    // Batch PAF: delete writes a hole, not undefined.
+                    b.elems[i] = Value::Hole;
                 }
                 Ok(())
             }
@@ -5812,7 +5841,19 @@ impl<'m> DynVm<'m> {
     /// strings (chars), Map entries, Set values.
     fn iterable_elems(&self, v: &Value) -> Result<Vec<Value>, DynFlow> {
         match v {
-            Value::Arr(a) => Ok(a.borrow().elems.clone()),
+            // Batch PAF: iteration materializes holes to undefined.
+            Value::Arr(a) => Ok(a
+                .borrow()
+                .elems
+                .iter()
+                .map(|v| {
+                    if matches!(v, Value::Hole) {
+                        Value::Void
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect()),
             Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
             Value::Cell(c) => {
                 let inner = c.borrow().clone();
@@ -5866,6 +5907,8 @@ impl<'m> DynVm<'m> {
         match v {
             Value::Num(_) | Value::Bool(_) | Value::Str(_) | Value::Null => Ok(v.clone()),
             Value::Void | Value::Tdz => Ok(Value::Void),
+            // Batch PAF: structuredClone preserves holes.
+            Value::Hole => Ok(Value::Hole),
             Value::Cell(c) => {
                 let inner = c.borrow().clone();
                 self.clone_value(&inner, seen)
@@ -6223,7 +6266,8 @@ impl<'m> DynVm<'m> {
             return Err(DynFlow::Error(format!("D0 array index {i} out of bounds")));
         }
         if i >= b.elems.len() {
-            b.elems.resize(i + 1, Value::Void);
+            // Batch PAF: sparse extension writes holes.
+            b.elems.resize(i + 1, Value::Hole);
         }
         b.elems[i] = val;
         Ok(())
@@ -6270,7 +6314,8 @@ impl<'m> DynVm<'m> {
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                     return Err("RangeError: Invalid array length".into());
                 }
-                a.borrow_mut().elems.resize(n as usize, Value::Void);
+                // Batch PAF: length-extension writes holes.
+                a.borrow_mut().elems.resize(n as usize, Value::Hole);
                 return Ok(());
             }
             a.borrow_mut().set_prop(name, val);
@@ -6833,7 +6878,11 @@ impl<'m> DynVm<'m> {
             }
             Value::Arr(a) => {
                 let b = a.borrow();
+                // Batch PAF: holes are not own keys.
                 for (i, v) in b.elems.iter().enumerate() {
+                    if matches!(v, Value::Hole) {
+                        continue;
+                    }
                     keys.push(Value::Str(i.to_string()));
                     vals.push(v.clone());
                 }
@@ -7292,7 +7341,8 @@ impl<'m> DynVm<'m> {
                     if *n > 1_000_000.0 {
                         return Err("RangeError: Invalid array length (subset cap 1000000)".into());
                     }
-                    return Ok(Self::arr_value(vec![Value::Void; *n as usize]));
+                    // Batch PAF: Array(n) is holey.
+                    return Ok(Self::arr_value(vec![Value::Hole; *n as usize]));
                 }
                 return Ok(Self::arr_value(argv.to_vec()));
             }
@@ -7322,8 +7372,13 @@ impl<'m> DynVm<'m> {
                     }
                     Value::Arr(a) => {
                         let b = a.borrow();
-                        let mut out: Vec<Value> = (0..b.elems.len())
-                            .map(|i| Value::Str(i.to_string()))
+                        // Batch PAF: holes are not own properties.
+                        let mut out: Vec<Value> = b
+                            .elems
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| !matches!(v, Value::Hole))
+                            .map(|(i, _)| Value::Str(i.to_string()))
                             .collect();
                         out.push(Value::Str("length".to_string()));
                         out
@@ -8605,8 +8660,11 @@ impl<'m> DynVm<'m> {
                     }
                     Value::Arr(a) => {
                         let b = a.borrow();
-                        for i in 0..b.elems.len() {
-                            names.push(Value::Str(i.to_string()));
+                        // Batch PAF: holes are not own properties.
+                        for (i, v) in b.elems.iter().enumerate() {
+                            if !matches!(v, Value::Hole) {
+                                names.push(Value::Str(i.to_string()));
+                            }
                         }
                         for (n, _) in &b.props {
                             names.push(Value::Str(n.clone()));
@@ -9108,7 +9166,21 @@ impl<'m> DynVm<'m> {
                     elems = self.set_states.get(&id).cloned().unwrap_or_default();
                 } else {
                     match &src {
-                        Value::Arr(a) => elems = a.borrow().elems.clone(),
+                        // Batch PAF: Array.from materializes holes.
+                        Value::Arr(a) => {
+                            elems = a
+                                .borrow()
+                                .elems
+                                .iter()
+                                .map(|v| {
+                                    if matches!(v, Value::Hole) {
+                                        Value::Void
+                                    } else {
+                                        v.clone()
+                                    }
+                                })
+                                .collect()
+                        }
                         Value::Str(s) => {
                             elems = s.chars().map(|c| Value::Str(c.to_string())).collect()
                         }
@@ -9161,10 +9233,16 @@ impl<'m> DynVm<'m> {
                     Value::Fn(cl) => cl.props.borrow().iter().any(|(n, _)| n == &name),
                     Value::Arr(a) => {
                         let b = a.borrow();
+                        // Batch PAF: holes are not own properties.
                         b.prop(&name).is_some()
                             || name
                                 .parse::<usize>()
-                                .map(|i| i < b.elems.len())
+                                .map(|i| {
+                                    b.elems
+                                        .get(i)
+                                        .map(|v| !matches!(v, Value::Hole))
+                                        .unwrap_or(false)
+                                })
                                 .unwrap_or(false)
                             || name == "length"
                     }
@@ -11973,7 +12051,9 @@ impl<'m> DynVm<'m> {
     /// and no-arg produce a fresh plain object.
     fn object_call(&mut self, argv: &[Value]) -> Value {
         match argv.first() {
-            None | Some(Value::Void) | Some(Value::Null) | Some(Value::Tdz) => self.empty_obj(),
+            None | Some(Value::Void) | Some(Value::Null) | Some(Value::Tdz) | Some(Value::Hole) => {
+                self.empty_obj()
+            }
             Some(v @ (Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))) => v.clone(),
             Some(Value::Str(s)) => {
                 let obj = self.empty_obj();
@@ -12231,7 +12311,12 @@ impl<'m> DynVm<'m> {
                     || self.obj_has_anchor_fallback(obj, name)
                     || name
                         .parse::<usize>()
-                        .map(|i| i < b.elems.len())
+                        .map(|i| {
+                            b.elems
+                                .get(i)
+                                .map(|v| !matches!(v, Value::Hole))
+                                .unwrap_or(false)
+                        })
                         .unwrap_or(false)
             }
             Value::Fn(cl) => {
@@ -14259,6 +14344,8 @@ impl<'m> DynVm<'m> {
                 ByteInst::ConstBool(b) => stack.push(Value::Bool(b)),
                 ByteInst::ConstStr(s) => stack.push(Value::Str(s)),
                 ByteInst::ConstVoid => stack.push(Value::Void),
+                // Batch PAF: literal elision hole.
+                ByteInst::ConstHole => stack.push(Value::Hole),
                 ByteInst::ConstNull => stack.push(Value::Null),
                 ByteInst::LoadLocal(i) => {
                     let v = locals
@@ -15080,7 +15167,8 @@ impl<'m> DynVm<'m> {
                                     "RangeError: Invalid array length (subset cap 1000000)".into(),
                                 );
                             }
-                            vec![Value::Void; nf as usize]
+                            // Batch PAF: new Array(n) is holey.
+                            vec![Value::Hole; nf as usize]
                         } else {
                             argv.clone()
                         };
@@ -15316,6 +15404,13 @@ impl<'m> DynVm<'m> {
                         let n = to_number_js(&argv.first().cloned().unwrap_or(Value::Void));
                         let obj = self.empty_obj();
                         let _ = self.dyn_field_set(&obj, "__anagama_number", Value::Num(n));
+                        // Batch PAF: link Number.prototype (was
+                        // missing — getPrototypeOf fell back to the
+                        // Object anchor; corpus is-plain-obj exposed).
+                        let proto = self.ensure_proto(cl);
+                        if let Some(k) = Self::obj_key(&obj) {
+                            self.proto_links.insert(k, proto);
+                        }
                         stack.push(obj);
                         continue;
                     }
@@ -15326,6 +15421,11 @@ impl<'m> DynVm<'m> {
                         let b = truthy(&argv.first().cloned().unwrap_or(Value::Void));
                         let obj = self.empty_obj();
                         let _ = self.dyn_field_set(&obj, "__anagama_bool", Value::Bool(b));
+                        // Batch PAF: link Boolean.prototype.
+                        let proto = self.ensure_proto(cl);
+                        if let Some(k) = Self::obj_key(&obj) {
+                            self.proto_links.insert(k, proto);
+                        }
                         stack.push(obj);
                         continue;
                     }
@@ -15350,6 +15450,13 @@ impl<'m> DynVm<'m> {
                             "length",
                             Value::Num(s.chars().count() as f64),
                         );
+                        // Batch PAF: link String.prototype (was
+                        // missing — getPrototypeOf fell back to the
+                        // Object anchor).
+                        let proto = self.ensure_proto(cl);
+                        if let Some(k) = Self::obj_key(&obj) {
+                            self.proto_links.insert(k, proto);
+                        }
                         stack.push(obj);
                         continue;
                     }
@@ -16017,11 +16124,19 @@ impl<'m> DynVm<'m> {
                     // Batch NB: non-index numeric keys read the
                     // named property, not a saturated usize cast.
                     let v = match &idx {
+                        // Batch PAF: hole reads normalize to undefined.
                         Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => a
                             .borrow()
                             .elems
                             .get(*n as usize)
                             .cloned()
+                            .map(|v| {
+                                if matches!(v, Value::Hole) {
+                                    Value::Void
+                                } else {
+                                    v
+                                }
+                            })
                             .unwrap_or(Value::Void),
                         Value::Num(n) => a
                             .borrow()
@@ -16171,7 +16286,14 @@ impl<'m> DynVm<'m> {
                         // Batch PAE (G4): for-in over a symbol
                         // enumerates nothing (CollLen 0).
                         Value::Arr(_) if symbol_desc(&v).is_some() => 0.0,
-                        Value::Arr(a) => a.borrow().elems.len() as f64,
+                        // Batch PAF: for-in bound = present count
+                        // (ForInKey maps nth-present -> index below).
+                        Value::Arr(a) => a
+                            .borrow()
+                            .elems
+                            .iter()
+                            .filter(|v| !matches!(v, Value::Hole))
+                            .count() as f64,
                         Value::Str(s) => s.chars().count() as f64,
                         // Batch NS: own + inherited enumerable keys.
                         Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
@@ -16190,7 +16312,22 @@ impl<'m> DynVm<'m> {
                     let coll = stack.pop().ok_or("D0 stack underflow")?;
                     let idx = as_num(&idxv)? as i64;
                     let key = match &coll {
-                        Value::Arr(_) | Value::Str(_) => idx.to_string(),
+                        // Batch PAF: nth PRESENT index for arrays.
+                        Value::Arr(a) => {
+                            let present: Vec<usize> = a
+                                .borrow()
+                                .elems
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, v)| !matches!(v, Value::Hole))
+                                .map(|(i, _)| i)
+                                .collect();
+                            match present.get(idx as usize) {
+                                Some(i) => i.to_string(),
+                                None => return Err("D0 for-in key index out of range".into()),
+                            }
+                        }
+                        Value::Str(_) => idx.to_string(),
                         Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
                             // Batch NS: own + inherited enumerable keys.
                             let names = self.forin_names(&coll);
@@ -17502,6 +17639,35 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_array_holes_presence() {
+        // Batch PAF: holes distinct from explicit undefined —
+        // indexOf/in/keys/for-in see presence; reads normalize.
+        let (_v, out) = run(
+            "const a = [1, , 3];\nconsole.log(a.length);\nconsole.log(Object.keys(a).join(','));\nconsole.log(1 in a);\nconsole.log(a[1]);\nconsole.log(a.indexOf(undefined));\nconsole.log(a.includes(undefined));\nconst b = [1, undefined, 3];\nconsole.log(b.indexOf(undefined));\nconst c = [1, 2];\nc.length = 4;\nconsole.log(Object.keys(c).join(','));\nconsole.log([...c].length);\nconsole.log(Object.keys([...c]).join(','));\nlet n = 0;\nfor (const k in c) { n++; }\nconsole.log(n);\ndelete c[0];\nconsole.log(Object.keys(c).join(','));\nconsole.log(c.join('-'));\nconst d = new Array(3);\nconsole.log(Object.keys(d).length);\nconsole.log(d.indexOf(undefined));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "3",
+                "0,2",
+                "false",
+                "undefined",
+                "-1",
+                "true",
+                "1",
+                "0,1",
+                "4",
+                "0,1,2,3",
+                "2",
+                "1",
+                "-2--",
+                "0",
+                "-1"
+            ]
         );
     }
 

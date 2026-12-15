@@ -1898,6 +1898,14 @@ fn lower_fn_full(
                     let v = lo.const_f(0.0);
                     lo.push_k(v, Kind::Void);
                 }
+                // Batch PAF: D1 arrays have no hole representation
+                // (checked-get pairs); literal holes Err cleanly.
+                ByteInst::ConstHole => {
+                    return Err(format!(
+                        "D1 v0: array literal hole unsupported in {}",
+                        f.name
+                    ));
+                }
                 // Batch PAC: entry-module exports writes are
                 // unobservable in D1 (single-module lowering; no
                 // Require), so LoadExports yields a provenance-

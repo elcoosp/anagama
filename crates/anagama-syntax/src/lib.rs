@@ -128,6 +128,8 @@ pub enum Expr {
     Delete(Box<Expr>),
     /// Assignment as an expression: target = value (value result).
     AssignVal(Box<Expr>, Box<Expr>),
+    /// Array-literal elision hole `[1,,3]` (Batch PAF).
+    Hole,
     /// `await expr` (Batch GS): only inside async functions,
     /// desugared at conversion; dyn lowering Errs leftovers.
     Await(Box<Expr>),
@@ -3423,10 +3425,7 @@ pub(crate) fn convert_array_element(
             ctx.err("spread in array literal unsupported");
             None
         }
-        ArrayExpressionElement::Elision(_) => {
-            ctx.err("array holes unsupported");
-            None
-        }
+        ArrayExpressionElement::Elision(_) => Some(Expr::Hole),
         other => match other.as_expression() {
             Some(e) => convert_expr(ctx, e),
             None => {

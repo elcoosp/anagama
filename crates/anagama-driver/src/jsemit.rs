@@ -47,6 +47,8 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ident(n) => n.clone(),
         Expr::BinOp(op, a, b) => format!("({} {} {})", emit_expr(a), op_str(*op), emit_expr(b)),
         Expr::Await(e) => format!("await {}", emit_expr(e)),
+        // Batch PAF: elision emits empty (hole in the literal).
+        Expr::Hole => String::new(),
         Expr::RegExp { pattern, flags } => format!("/{pattern}/{flags}"),
         Expr::Sequence(es) => format!(
             "({})",

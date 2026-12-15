@@ -306,6 +306,8 @@ impl<'a> FnLower<'a> {
         match e {
             Expr::Sequence(es) => es.last().map(|e| self.infer(env, e)).unwrap_or(Ty::Void),
             Expr::RegExp { .. } => Ty::Any,
+            // Batch PAF: literal holes have no sealed representation.
+            Expr::Hole => Ty::Any,
             Expr::Await(_) => Ty::Any,
             Expr::Num(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
@@ -601,6 +603,8 @@ impl<'a> FnLower<'a> {
             Expr::RegExp { .. } => {
                 Err("regex literals unsupported in sealed tier (D0 only, Batch FT)".into())
             }
+            // Batch PAF: literal holes have no sealed representation.
+            Expr::Hole => Err("array literal holes unsupported in sealed tier (D0 only)".into()),
             Expr::Sequence(_) => {
                 Err("sequence expressions unsupported in sealed tier (D0 only, Batch FT)".into())
             }

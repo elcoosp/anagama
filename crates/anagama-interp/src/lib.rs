@@ -79,6 +79,11 @@ pub enum Value {
     /// JS null (distinct from undefined/Void: === and typeof differ).
     Null,
     Void,
+    /// Batch PAF: array hole (length-extension, delete, sparse
+    /// assignment, literal elision, `new Array(n)`). Distinct
+    /// from Void (explicit undefined) for presence semantics;
+    /// normalized to Void at JS-visible reads.
+    Hole,
 }
 
 /// JS Number::toString (radix 10) subset (Batch NF):
@@ -526,7 +531,7 @@ impl Value {
                 .map(|v| v.to_display())
                 .collect::<Vec<_>>()
                 .join(","),
-            Value::Void => "undefined".into(),
+            Value::Void | Value::Hole => "undefined".into(),
             Value::Null => "null".into(),
             Value::Cell(c) => c.borrow().to_display(),
             Value::Tdz => "undefined".into(),
@@ -541,7 +546,7 @@ impl Value {
             Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) => "object",
             Value::Cell(_) => "cell",
             Value::Tdz => "undefined",
-            Value::Void => "undefined",
+            Value::Void | Value::Hole => "undefined",
             Value::Null => "object",
         }
     }
@@ -1125,7 +1130,8 @@ impl<'m> Vm<'m> {
                                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                                     return Err("RangeError: Invalid array length".into());
                                 }
-                                a.borrow_mut().elems.resize(n as usize, Value::Void);
+                                // Batch PAF: length-extension writes holes.
+                                a.borrow_mut().elems.resize(n as usize, Value::Hole);
                                 return Ok(());
                             }
                             Value::Str(s) => s.clone(),
