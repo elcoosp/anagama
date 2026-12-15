@@ -5181,6 +5181,12 @@
       "value": "valueOf Phase B sentinel targeting (Batch PAG2, agent24 design): builtin_call fallback pre-converts argv for Math.* (FF20-FF29/FFBC/FFE4/FF09/FFAE/FFB3/FFDE), Number() indirect (FF00) and coercing global predicates (FF40/FF41) via number-hint ToPrimitive, parseInt/parseFloat (FF42/FF43) via string-hint; String() indirect (FF48) string-hint except direct symbols (never throw); Number.is* excluded (no coercion, probe-verified: throwing valueOf not called). NumPred coercing preds convert via to_number_vm; Intrinsic/IntrinsicSpread operands convert via to_number_vm (direct Math.floor(obj) no longer fatal; string operands now coerce JS-correctly); sort comparator returns convert via to_number_vm. Corpus flip: is-even now runs byte-identical (was pinned Err on fatal as_num for string inputs).",
       "unit": "bool",
       "source": "d0_valueof_sentinel_phase_b test; vo2.ts direct cases match Node; corpus is-even flipped to run (176 run)"
+    },
+    {
+      "name": "continuation_closeout_counts_pz7",
+      "value": "Close-out at Batch PZ7: 858 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 286 pristine corpus libs (176 pinned-run, 110 pinned Errs), cold-target check green. Rows PAG/PAG2 landed after PZ6; supersedes PZ6.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PZ7 row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
