@@ -4833,6 +4833,12 @@
       "value": "Close-out at Batch PC: 799 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 252 pristine corpus libs (156 pinned-run, 96 pinned Errs), cold-target check green. Rows OZ/PB lifted the D1 Bool call-result print subset and added padStart/padEnd + sealed String(); supersedes OY counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PC row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "d1_string_returns",
+      "value": "D1 string returns (Batch PD): the v0 string-return gate is lifted for Str/IdxStr values when the function's return kind is Str (Ptr return slot): signature ret mapping Obj|Str|IdxStr -> Ptr, call-site result type Ptr for the same set, unanimous_lenient_ret infers Str for all-Str/IdxStr return sites, and ret_dummy returns a valid empty string (never a null Ptr) for fallthrough/exception dummies. Arr/PhiBool returns stay gated; a Str returned from a fn whose slot is not Str (mixed returns) keeps a clean Err; the probe pass still admits Str (it discovers the kinds). Seven D1 tests updated from old-gate pins to flow assertions.",
+      "unit": "bool",
+      "source": "pd1/pd2/pd4/pd5 probes: d1 identical to Node (string-returning repeat/pad/if-branch/identity); 154 lower-dyn tests green; full gate green"
     }
   ],
   "perf": {

@@ -287,6 +287,15 @@ impl FnLower {
         let ia = self.const_i(idx as i64);
         self.fresh(op::LOAD_ARR, ty, self.locals_arr, ia, 0, 0, 0)
     }
+    /// Dummy return value matching the function's return slot type
+    /// (Batch PD: Ptr slots need a valid empty string, never null).
+    fn ret_dummy(&mut self) -> u32 {
+        match self.own_ret_kind {
+            Kind::Str | Kind::IdxStr => self.const_str(""),
+            Kind::Obj { .. } | Kind::Arr { .. } => self.const_i(0),
+            _ => self.const_f(0.0),
+        }
+    }
     fn const_str(&mut self, s: &str) -> u32 {
         let idx = self.strings.len() as u32;
         self.strings.push(s.to_string());
@@ -656,6 +665,12 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         // and print true/false instead of 1/0). Mixed Void/Bool stays Num.
         if first == Kind::Bool && live.iter().all(|k| *k == Kind::Bool) {
             return Some(Kind::Bool);
+        }
+        // Batch PD: Str/IdxStr returns (both are string pointers).
+        if matches!(first, Kind::Str | Kind::IdxStr)
+            && live.iter().all(|k| matches!(k, Kind::Str | Kind::IdxStr))
+        {
+            return Some(Kind::Str);
         }
     }
     None
@@ -2236,7 +2251,7 @@ fn lower_fn_full(
                     let start = lo.pool.len() as i64;
                     lo.pool.extend(argv.iter().copied());
                     let rk = lo.call_ret_kinds.get(func).copied().unwrap_or(Kind::Num);
-                    let rty = if matches!(rk, Kind::Obj { .. }) {
+                    let rty = if matches!(rk, Kind::Obj { .. } | Kind::Str | Kind::IdxStr) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -2326,18 +2341,10 @@ fn lower_fn_full(
                         } else if f.name == "main" || f.name == "__anagama_toplevel__" {
                             let z = lo.const_i(0);
                             let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
-                            let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
-                                lo.const_i(0)
-                            } else {
-                                lo.const_f(0.0)
-                            };
+                            let dummy = lo.ret_dummy();
                             lo.blocks[disp_b].term = LTerm::Return(Some(dummy));
                         } else {
-                            let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
-                                lo.const_i(0)
-                            } else {
-                                lo.const_f(0.0)
-                            };
+                            let dummy = lo.ret_dummy();
                             lo.blocks[disp_b].term = LTerm::Return(Some(dummy));
                         }
                         lo.stack = saved_stack;
@@ -3986,11 +3993,7 @@ fn lower_fn_full(
                         Kind::Num | Kind::Bool => LTy::F64,
                         _ => LTy::Ptr,
                     };
-                    let dummy = if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
-                        lo.const_i(0)
-                    } else {
-                        lo.const_f(0.0)
-                    };
+                    let dummy = lo.ret_dummy();
                     if lo.probe_obj {
                         lo.probe_used = true;
                         // Probe: keep sim heights consistent for the
@@ -4170,31 +4173,43 @@ fn lower_fn_full(
                         // also unlocks global-array elements
                         // flowing through locals to returns.
                         Ok((v, Kind::ArrIdx)) => lo.materialize_arridx(v, &f.name)?,
-                        Ok((_v, Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::PhiBool)) => {
+                        // Batch PD: Str/IdxStr returns flow into the Ptr
+                        // return slot; Arr/PhiBool stay gated.
+                        Ok((v, Kind::Str | Kind::IdxStr))
+                            if lo.probe_obj
+                                || matches!(lo.own_ret_kind, Kind::Str | Kind::IdxStr) =>
+                        {
+                            v
+                        }
+                        Ok((_v, Kind::Arr { .. } | Kind::PhiBool)) => {
+                            return Err(format!(
+                                "D1 v0: string/array return unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        // Str returned from a fn whose return slot is
+                        // not Str (mixed returns): keep the clean Err.
+                        // (The probe pass is handled by the guarded arm.)
+                        Ok((_v, Kind::Str | Kind::IdxStr)) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
                                 f.name
                             ));
                         }
                         Ok((v, _)) => v,
-                        Err(_) => {
-                            if matches!(lo.own_ret_kind, Kind::Obj { .. }) {
-                                lo.const_i(0)
-                            } else {
-                                lo.const_f(0.0)
-                            }
-                        }
+                        Err(_) => lo.ret_dummy(),
                     };
                     // D1 numeric subset: return f64 (void becomes 0.0).
                     // Obj-returning fns (Ptr ret): a Void fallthrough
                     // return must be an i64 zero to typecheck (EH).
-                    let v = if matches!(lo.own_ret_kind, Kind::Obj { .. })
-                        && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
-                    {
-                        lo.const_i(0)
-                    } else {
-                        v
-                    };
+                    let v =
+                        if matches!(lo.own_ret_kind, Kind::Obj { .. } | Kind::Str | Kind::IdxStr)
+                            && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
+                        {
+                            lo.ret_dummy()
+                        } else {
+                            v
+                        };
                     lo.blocks[lo.cur_block].term = LTerm::Return(Some(v));
                     terminated = true;
                 }
@@ -4286,7 +4301,10 @@ fn lower_fn_full(
                     _ => LTy::F64,
                 })
                 .collect(),
-            ret: if matches!(seeds.own_ret_kind, Kind::Obj { .. }) {
+            ret: if matches!(
+                seeds.own_ret_kind,
+                Kind::Obj { .. } | Kind::Str | Kind::IdxStr
+            ) {
                 LTy::Ptr
             } else {
                 LTy::F64
@@ -4608,11 +4626,15 @@ mod tests {
         // transitions the shape).
         let e = err_of("function f() { const o = {x: 1, y: 2}; delete o.x; return o.y; }\n");
         assert!(e.contains("DeleteField"), "got: {e}");
-        // JSON.stringify of a static-shape object now lowers
-        // (Batch FC); returning the string still Errs (D1 returns
-        // are numeric).
-        let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o); }\n");
-        assert!(e.contains("return unsupported"), "got: {e}");
+        // JSON.stringify returns now flow (Batch PD).
+        let src = "function f() { const o = {x: 1}; return JSON.stringify(o); }\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        let _ = err_of;
         // Arr{leaf:Obj} param: reads xs[0].x through the chain.
         let src = "function first(xs) { return xs[0].x; }\nfunction f() { const a = [{x: 7}]; console.log(first(a)); }\n";
         let out = anagama_syntax::parse_source(src);
@@ -5106,10 +5128,15 @@ mod tests {
     }
 
     #[test]
-    fn d1_rejects_string_numeric_use() {
+    fn d1_string_concat_return_flows() {
+        // Batch PD: Str + Num concat lowers (STR_CONCAT) and
+        // its Str result crosses the return.
         let out = anagama_syntax::parse_source("function f() { return \"x\" + 1; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
     }
 
     #[test]
@@ -5300,13 +5327,16 @@ mod tests {
     }
 
     #[test]
-    fn d1_rejects_str_methods() {
-        // StrCall lowers, but returning its Str result is still an Err.
+    fn d1_str_method_return_flows() {
+        // Batch PD: a StrCall result now crosses the return.
         let out = anagama_syntax::parse_source(
             "function f() { const s = \"Route\"; return s.toLowerCase(); }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
     }
 
     #[test]
@@ -5540,15 +5570,18 @@ mod tests {
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
         assert!(lower_dyn_to_lir(&dynm).is_err());
-        // Plain Str and IdxStr call arguments: explicit Errs (params are
-        // f64-only in D1).
+        // Plain Str and IdxStr call arguments now flow (Batch PD:
+        // Str params are Ptr params, inferred from call sites).
         for src in [
             "function g(x) { return x; }\nfunction f() { return g(\"hi\"); }\n",
             "function g(x) { return x; }\nfunction f() { const s = \"hi\"; return g(s[0]); }\n",
         ] {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
-            assert!(lower_dyn_to_lir(&dynm).is_err(), "{src}");
+            let lir = lower_dyn_to_lir(&dynm).unwrap();
+            anagama_lir::validate(&lir).unwrap();
+            let mut vm = anagama_lir::RefVm::new(&lir);
+            vm.call("f", &[]).unwrap();
         }
     }
 
@@ -8047,10 +8080,16 @@ mod tests {
         };
         let e = err_of("function f() { const o = {x: 1}; return JSON.stringify(o, null, 2); }\n");
         assert!(e.contains("indent/replacer"), "got: {e}");
-        // Arr fields now compose too (Batch FF); returning the
-        // string still Errs (D1 returns are numeric).
-        let e = err_of("function f() { const o = {a: [1]}; return JSON.stringify(o); }\n");
-        assert!(e.contains("return unsupported"), "got: {e}");
+        // Arr fields compose too (Batch FF) and the string return
+        // now flows (Batch PD).
+        let src = "function f() { const o = {a: [1]}; return JSON.stringify(o); }\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        let _ = err_of;
     }
 
     #[test]
@@ -8728,19 +8767,25 @@ mod tests {
     }
 
     #[test]
-    fn d1_rejects_string_indexing() {
-        // s[0] lowers (IdxStr kind), but returning it is a string return,
-        // which D1 v0 rejects explicitly.
+    fn d1_string_index_return_flows() {
+        // Batch PD: an IdxStr return is a Ptr return.
         let out =
             anagama_syntax::parse_source("function f() { const s = \"route\"; return s[0]; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
     }
 
     #[test]
-    fn d1_rejects_strings() {
+    fn d1_string_return_flows() {
+        // Batch PD: string returns lower into the Ptr return slot.
         let out = anagama_syntax::parse_source("function f() { return \"x\"; }\n");
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
     }
 }
