@@ -1782,6 +1782,32 @@ impl Lower {
                     }
                     return;
                 }
+                // Batch PAB3: computed member callees `o[k](...)`
+                // keep the receiver for `this` (mirrors the dot
+                // Member shape above: obj, Dup, ArrayGet).
+                if let Expr::Index(obj2, idx2) = &**callee {
+                    self.expr(obj2);
+                    self.emit(ByteInst::Dup);
+                    self.expr(idx2);
+                    self.emit(ByteInst::ArrayGet);
+                    match &spread_counts {
+                        Some(counts) => {
+                            self.emit_spread_args(args);
+                            self.emit(ByteInst::CallValueThisSpread {
+                                counts: counts.clone(),
+                            });
+                        }
+                        None => {
+                            for a in args {
+                                self.expr(a);
+                            }
+                            self.emit(ByteInst::CallValueThis {
+                                argc: args.len() as u32,
+                            });
+                        }
+                    }
+                    return;
+                }
                 self.expr(callee);
                 match &spread_counts {
                     Some(counts) => {
@@ -11966,6 +11992,53 @@ impl<'m> DynVm<'m> {
     }
 
     /// `key in obj` (Batch GI): own or inherited field presence.
+    /// Batch PAB3: shared Map/Set `size` intercept value (side
+    /// tables; WeakMap/WeakSet have no size and fall through).
+    fn coll_size_value(&self, obj: &Value) -> Option<Value> {
+        if let Some(id) = self.coll_key(obj, "__anagama_map_id")
+            && let Some(entries) = self.map_states.get(&id)
+        {
+            return Some(Value::Num(entries.len() as f64));
+        }
+        if let Some(id) = self.coll_key(obj, "__anagama_set_id")
+            && let Some(vals) = self.set_states.get(&id)
+        {
+            return Some(Value::Num(vals.len() as f64));
+        }
+        None
+    }
+
+    /// Batch PAB3: anchor-name predicate (hasOwnProperty/toString/
+    /// isPrototypeOf/propertyIsEnumerable/constructor on a
+    /// non-null-proto chain) — single source for FieldGet,
+    /// IndexGet, and in_op.
+    fn obj_has_anchor_fallback(&self, obj: &Value, name: &str) -> bool {
+        matches!(
+            name,
+            "hasOwnProperty"
+                | "toString"
+                | "isPrototypeOf"
+                | "propertyIsEnumerable"
+                | "constructor"
+        ) && !self.chain_reaches_null_proto(obj)
+    }
+
+    /// Batch PAB3: synthesized Object.prototype fallback value
+    /// (PAB2 canonical singletons). Caller guarantees own+proto
+    /// miss; null-proto chains yield None.
+    fn obj_anchor_fallback(&mut self, obj: &Value, name: &str) -> Option<Value> {
+        if !self.obj_has_anchor_fallback(obj, name) {
+            return None;
+        }
+        Some(match name {
+            "hasOwnProperty" => self.sentinel_cached(0xFFFF_FF8C),
+            "toString" => self.sentinel_cached(0xFFFF_FFC3),
+            "isPrototypeOf" => self.sentinel_cached(0xFFFF_FF0D),
+            "propertyIsEnumerable" => self.sentinel_cached(0xFFFF_FF0F),
+            _ => self.builtin_object(),
+        })
+    }
+
     fn in_op(&mut self, key: &Value, obj: &Value) -> Result<bool, DynFlow> {
         // Batch LB: symbol keys synthesize __sym_N names.
         let sym_owned: String;
@@ -11988,10 +12061,14 @@ impl<'m> DynVm<'m> {
                 let names = self.shape_names(shape.get());
                 names.iter().any(|n| n == name)
                     || !matches!(self.proto_lookup(obj, name, 0), Value::Void)
+                    || (name == "size" && self.coll_size_value(obj).is_some())
+                    || self.obj_has_anchor_fallback(obj, name)
             }
             Value::Arr(a) => {
                 let b = a.borrow();
                 b.prop(name).is_some()
+                    || name == "length"
+                    || self.obj_has_anchor_fallback(obj, name)
                     || name
                         .parse::<usize>()
                         .map(|i| i < b.elems.len())
@@ -15467,6 +15544,14 @@ impl<'m> DynVm<'m> {
                         // reads the char count; other keys Void.
                         let ch = match &idx {
                             Value::Str(k) if k == "length" => Value::Num(s.chars().count() as f64),
+                            // Batch PAB3: computed Str fallbacks mirror
+                            // dot access (toString FFC5, hasOwnProperty,
+                            // constructor String).
+                            Value::Str(k) if k == "toString" => self.sentinel_cached(0xFFFF_FFC5),
+                            Value::Str(k) if k == "hasOwnProperty" => {
+                                self.sentinel_cached(0xFFFF_FF8C)
+                            }
+                            Value::Str(k) if k == "constructor" => self.string_ctor(),
                             Value::Str(k) => match k.trim().parse::<f64>() {
                                 // Batch NF: canonical index only
                                 // (trunc check; "1.5"/"-1" read Void).
@@ -15541,13 +15626,29 @@ impl<'m> DynVm<'m> {
                                 None => return Err("D0 object index with non-string key".into()),
                             },
                         };
+                        // Batch PAB3: size intercept BEFORE own
+                        // lookup (Map/Set proto accessor semantics,
+                        // mirrors FieldGet).
+                        if name == "size"
+                            && let Some(v) = self.coll_size_value(&arr)
+                        {
+                            stack.push(v);
+                            continue;
+                        }
                         let names = self.shape_names(shape.get());
-                        // Batch NS: computed reads fall back to
-                        // the prototype chain (and invoke
-                        // accessors), matching dot access.
+                        // Batch NS/PAB3: computed reads fall back to
+                        // the prototype chain, then the anchor
+                        // synthesis (accessors invoked below).
                         let fv = match names.iter().position(|n| n == name) {
                             Some(i) => fields.borrow().get(i).cloned().unwrap_or(Value::Void),
-                            None => self.proto_lookup(&arr, name, 0),
+                            None => {
+                                let v = self.proto_lookup(&arr, name, 0);
+                                if matches!(v, Value::Void) {
+                                    self.obj_anchor_fallback(&arr, name).unwrap_or(v)
+                                } else {
+                                    v
+                                }
+                            }
                         };
                         match accessor_parts(&fv) {
                             Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
@@ -15597,7 +15698,22 @@ impl<'m> DynVm<'m> {
                             stack.push(v);
                             continue;
                         }
-                        let v = a.borrow().prop(name).unwrap_or(Value::Void);
+                        // Batch PAB3: computed Arr fallbacks mirror
+                        // dot access (length MemberLength, hasOwnProperty
+                        // sentinel, constructor Array) — own props win.
+                        let (prop_v, elems_len) = {
+                            let b = a.borrow();
+                            (b.prop(name), b.elems.len())
+                        };
+                        let v = match prop_v {
+                            Some(v) => v,
+                            None => match name.as_str() {
+                                "length" => Value::Num(elems_len as f64),
+                                "hasOwnProperty" => self.sentinel_cached(0xFFFF_FF8C),
+                                "constructor" => self.builtin_array(),
+                                _ => Value::Void,
+                            },
+                        };
                         stack.push(v);
                         continue;
                     }
@@ -16865,19 +16981,12 @@ impl<'m> DynVm<'m> {
                         stack.push(v);
                         continue;
                     }
-                    if name == "size" {
-                        if let Some(id) = self.coll_key(&obj, "__anagama_map_id")
-                            && let Some(entries) = self.map_states.get(&id)
-                        {
-                            stack.push(Value::Num(entries.len() as f64));
-                            continue;
-                        }
-                        if let Some(id) = self.coll_key(&obj, "__anagama_set_id")
-                            && let Some(vals) = self.set_states.get(&id)
-                        {
-                            stack.push(Value::Num(vals.len() as f64));
-                            continue;
-                        }
+                    // Batch PAB3: shared size intercept (helper).
+                    if name == "size"
+                        && let Some(v) = self.coll_size_value(&obj)
+                    {
+                        stack.push(v);
+                        continue;
                     }
                     let Value::Obj { shape, fields } = &obj else {
                         return Err("D0 field access on non-object".into());
@@ -16908,21 +17017,10 @@ impl<'m> DynVm<'m> {
                             // hasOwnProperty/toString still read
                             // through (`{}.hasOwnProperty` idiom).
                             let v = self.proto_lookup(&obj, &name, 0);
-                            let v = if matches!(v, Value::Void)
-                                && !self.chain_reaches_null_proto(&obj)
-                            {
-                                match name.as_str() {
-                                    // Batch PAB2: canonical singletons so
-                                    // identity comparisons against the
-                                    // anchor's fields hold.
-                                    "hasOwnProperty" => self.sentinel_cached(0xFFFF_FF8C),
-                                    "toString" => self.sentinel_cached(0xFFFF_FFC3),
-                                    "isPrototypeOf" => self.sentinel_cached(0xFFFF_FF0D),
-                                    "propertyIsEnumerable" => self.sentinel_cached(0xFFFF_FF0F),
-                                    // Batch HZ: {}.constructor === Object.
-                                    "constructor" => self.builtin_object(),
-                                    _ => v,
-                                }
+                            // Batch PAB3: shared anchor fallback
+                            // (PAB2 canonical singletons).
+                            let v = if matches!(v, Value::Void) {
+                                self.obj_anchor_fallback(&obj, &name).unwrap_or(v)
                             } else {
                                 v
                             };

@@ -335,7 +335,7 @@ shape tables).
   stringify/parse slices all landed (Batches FC-FK).
 - **Tests (pre-rename counts)**: 25 lib suites; differential (11);
   test262 skeleton (22 tests: 47 typed + 123 D0 cases vs Node);
-  wasm-e2e cg-patch 33 / driver 15. LEDGER: 842 claims.
+  wasm-e2e cg-patch 33 / driver 15. LEDGER: 843 claims.
 - **Deferred/NO-GO unchanged**: Forge-IR, LLVM, prototypes/
   instanceof, tagged scalar unions, full test262/top-1000, PGO,
   Verus toolchain, self-hosting. D1 closures and dynamic
@@ -5685,12 +5685,19 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
 773. **Corpus round 21**: 276 libs (169 run):
     is-date pinned Err (lookahead in lib regex).
 
+## Batch PAB3 rows landed this session
+
+774. **Computed-access parity**: IndexGet size +
+    anchor fallbacks (shared helpers), in_op
+    size/anchor, computed-callee this-binding.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Computed-access parity**: agent21 detail
-   (m["size"], "size" in m, ({}).toString).
-2. **Audit-refresh shortlist** (agent21).
-3. **Wrap-up refresh**: counts.
+1. **Sealed silent-bug bundle S1-S4**: Not cop
+   inversion, StrSplit typing, hetero ArrayLit
+   guard, t0 padStart panic (agent21 audit).
+2. **Wrap-up refresh**: counts.
+3. **Corpus expansion**: next scout round.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -5716,6 +5723,11 @@ the two open requests above remain open and unacted-on.
 None locally. The GitHub matrix (ubuntu/macos/windows) has not run yet — first push
 will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find`
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
+
+## Handoff log
+
+- 2026-12-15 Batch PAB3 landed (continuation "until everything implemented"):
+  D0 computed-access parity (size/anchor/this).
 
 ## Handoff log
 

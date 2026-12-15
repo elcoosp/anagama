@@ -5091,6 +5091,12 @@
       "value": "Corpus round 21 (Batch PR6, agent21 scout): 276 libs, 169 pinned-run \u2014 is-date vendored pinned Err (lookahead (?=...) in its date regex, rejected by the regex crate on every call; recorded no-lookahead subset). 7 candidates already vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (276 libs); integrity re-verified via npm view"
+    },
+    {
+      "name": "d0_computed_access_parity",
+      "value": "D0 computed-access parity (Batch PAB3, agent21-compaccess): IndexGet (ArrayGet Obj arm) gains the pre-own Map/Set size intercept and post-proto Object.prototype anchor synthesis, sharing coll_size_value/obj_anchor_fallback helpers extracted from FieldGet; in_op Obj/Arr arms know size + anchor names (predicate avoids constructing singletons); computed callees o[k](...) lower with receiver (obj,Dup,ArrayGet -> CallValueThis/Spread) fixing sentinel dispatch this-binding (o[\"hasOwnProperty\"](\"x\"), m[\"get\"](\"a\")); computed Arr length/hasOwnProperty/constructor and Str toString/hasOwnProperty/constructor fallbacks mirror dot access. Recorded residuals: valueOf (both paths), Symbol.iterator proto fields, Fn computed arms, bool/null keys Err.",
+      "unit": "bool",
+      "source": "ca1.ts byte-identical d0 vs Node; probe matrix from agent21-compaccess"
     }
   ],
   "perf": {
