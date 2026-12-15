@@ -5083,6 +5083,40 @@
         "cannot access before initialization"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 17; deps vendored)."
+    },
+    {
+      "name": "is-function",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-lw7DUp0aWXYg+CBCN+JKkcE0Q2RayZnSvnZBlwgxHBQhqt5pZNVy4Ri7H9GmmXkdu7LUthszM+Tor1u/2iBcpQ==",
+      "entry": "vendor/is-function/index.js",
+      "entry_bytes": 460,
+      "entry_sha256": "398a62588d48cbfd9e2f3b54d79c86612d1c822ba7b0796839db7bcbe84bc3ea",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction p(label, v) { try { console.log(label + ':' + String(f(v))); } catch (e) { console.log(label + ':THROW:' + String(e && e.message ? e.message : e)); } }\np('funcdecl', function() {});\np('arrow', () => 1);\np('emptystr', '');\np('str-func', 'function');\np('num0', 0);\np('num42', 42);\np('booltrue', true);\np('missing', undefined);\ntry { console.log('noarg:' + String(f())); } catch (e) { console.log('noarg:THROW:' + String(e && e.message ? e.message : e)); }\np('null', null);\np('arr', []);\np('obj', {});\np('regexp', /x/);\np('bound', (function() { return 1; }).bind(null));\nconst holder = { m: function() { return 2; } };\np('method', holder.m);\np('wrap-string', new String('x'));\np('wrap-number', new Number(5));\np('symbol-prim', Symbol('s'));\nconst fake = {};\nfake[Symbol.toStringTag] = 'Function';\np('fake-toStringTag-func', fake);\n}\n",
+      "expected_node_output": [
+        "funcdecl:true",
+        "arrow:true",
+        "emptystr:false",
+        "str-func:false",
+        "num0:false",
+        "num42:false",
+        "booltrue:false",
+        "missing:false",
+        "noarg:false",
+        "null:false",
+        "arr:false",
+        "obj:false",
+        "regexp:false",
+        "bound:true",
+        "method:true",
+        "wrap-string:false",
+        "wrap-number:false",
+        "symbol-prim:false",
+        "fake-toStringTag-func:true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Standalone predicate: Object.prototype.toString.call tag check (Batch PX @@toStringTag honoring landed the spoof line). Runs byte-identical in D0 (scouted round 17, vendored round 18 after the PX fix)."
     }
   ]
 }

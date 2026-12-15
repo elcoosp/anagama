@@ -6732,29 +6732,54 @@ impl<'m> DynVm<'m> {
         match code {
             0xFFFF_FFC3 => {
                 // Object.prototype.toString with shape access
-                // (Batch HZ String-wrapper detection; mirrors the
-                // builtin_call fallthrough for other receivers).
-                let tag = match argv.first() {
-                    Some(Value::Obj { shape, fields }) => {
+                // (Batch HZ String-wrapper detection), plus Batch PX
+                // @@toStringTag override: a string tag (own or
+                // inherited, getter-invoking) replaces the builtin
+                // tag — except on intrinsic holders whose proto tag
+                // is non-writable (Map/Set/Weak*/Promise/typed
+                // arrays/Symbol wrappers), where assignment fails in
+                // JS so the builtin tag stands.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let (builtin, suppress): (&str, bool) = match &recv {
+                    Value::Obj { shape, fields } => {
                         let names = self.shape_names(shape.get());
-                        let n = names.len();
-                        let is_bool_wrapper = n == 1 && names[0] == "__anagama_bool";
-                        let is_weakmap_wrapper = n == 1 && names[0] == "__anagama_weakmap_id";
-                        let is_weakref_wrapper = n == 1 && names[0] == "__anagama_weakref_id";
-                        let is_fr_wrapper = n == 1 && names[0] == "__anagama_fr_id";
-                        let is_weakset_wrapper = n == 1 && names[0] == "__anagama_weakset_id";
-                        let is_map_wrapper = n == 1 && names[0] == "__anagama_map_id";
-                        let is_set_wrapper = n == 1 && names[0] == "__anagama_set_id";
-                        let is_date_wrapper = n == 1 && names[0] == "__anagama_time";
-                        let is_num_wrapper = n == 1 && names[0] == "__anagama_number";
-                        let is_str_wrapper = n >= 1
-                            && names.last().map(|s| s == "length").unwrap_or(false)
-                            && (0..n - 1).all(|i| names[i] == i.to_string())
+                        // Core fields exclude __sym_* tag fields so a
+                        // tag-bearing wrapper still detects (PX).
+                        let core: Vec<usize> = (0..names.len())
+                            .filter(|&i| !names[i].starts_with("__sym_"))
+                            .collect();
+                        let cn = core.len();
+                        let core_is = |k: usize, want: &str| cn > k && names[core[k]] == want;
+                        let is_bool_wrapper = cn == 1 && core_is(0, "__anagama_bool");
+                        let is_weakmap_wrapper = cn == 1 && core_is(0, "__anagama_weakmap_id");
+                        let is_weakref_wrapper = cn == 1 && core_is(0, "__anagama_weakref_id");
+                        let is_fr_wrapper = cn == 1 && core_is(0, "__anagama_fr_id");
+                        let is_weakset_wrapper = cn == 1 && core_is(0, "__anagama_weakset_id");
+                        let is_map_wrapper = cn == 1 && core_is(0, "__anagama_map_id");
+                        let is_set_wrapper = cn == 1 && core_is(0, "__anagama_set_id");
+                        let is_date_wrapper = cn == 1 && core_is(0, "__anagama_time");
+                        let is_num_wrapper = cn == 1 && core_is(0, "__anagama_number");
+                        let is_promise_wrapper = names.iter().any(|n| n == "__promise_id");
+                        let is_str_wrapper = cn >= 1
+                            && core_is(cn - 1, "length")
+                            && (0..cn - 1).all(|j| names[core[j]] == j.to_string())
                             && matches!(
-                                fields.borrow().get(n - 1),
-                                Some(Value::Num(v)) if *v == (n - 1) as f64
+                                fields.borrow().get(core[cn - 1]),
+                                Some(Value::Num(v)) if *v == (cn - 1) as f64
                             );
-                        if is_date_wrapper {
+                        let suppress = is_promise_wrapper
+                            || names.iter().any(|n| {
+                                matches!(
+                                    n.as_str(),
+                                    "__anagama_map_id"
+                                        | "__anagama_set_id"
+                                        | "__anagama_weakmap_id"
+                                        | "__anagama_weakset_id"
+                                        | "__anagama_weakref_id"
+                                        | "__anagama_fr_id"
+                                )
+                            });
+                        let tag = if is_date_wrapper {
                             "[object Date]"
                         } else if is_weakref_wrapper {
                             "[object WeakRef]"
@@ -6768,6 +6793,8 @@ impl<'m> DynVm<'m> {
                             "[object Map]"
                         } else if is_set_wrapper {
                             "[object Set]"
+                        } else if is_promise_wrapper {
+                            "[object Promise]"
                         } else if is_bool_wrapper {
                             "[object Boolean]"
                         } else if is_num_wrapper {
@@ -6776,45 +6803,56 @@ impl<'m> DynVm<'m> {
                             "[object String]"
                         } else {
                             "[object Object]"
-                        }
+                        };
+                        (tag, suppress)
                     }
-                    Some(Value::Arr(a)) => {
-                        if matches!(a.borrow().prop("__anagama_buffer"), Some(Value::Bool(true)))
-                            || matches!(
-                                a.borrow().prop("__anagama_uint8array"),
-                                Some(Value::Bool(true))
-                            )
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        let suppress =
+                            matches!(b.prop("__anagama_symbol"), Some(Value::Bool(true)))
+                                || matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
+                                || matches!(
+                                    b.prop("__anagama_uint8array"),
+                                    Some(Value::Bool(true))
+                                )
+                                || matches!(
+                                    b.prop("__anagama_arraybuffer"),
+                                    Some(Value::Bool(true))
+                                );
+                        let tag = if matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
+                            || matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true)))
                         {
                             "[object Uint8Array]"
-                        } else if matches!(
-                            a.borrow().prop("__anagama_arraybuffer"),
-                            Some(Value::Bool(true))
-                        ) {
+                        } else if matches!(b.prop("__anagama_arraybuffer"), Some(Value::Bool(true)))
+                        {
                             "[object ArrayBuffer]"
-                        } else if matches!(
-                            a.borrow().prop("__anagama_regex"),
-                            Some(Value::Bool(true))
-                        ) {
+                        } else if matches!(b.prop("__anagama_regex"), Some(Value::Bool(true))) {
                             "[object RegExp]"
-                        } else if matches!(
-                            a.borrow().prop("__anagama_symbol"),
-                            Some(Value::Bool(true))
-                        ) {
+                        } else if matches!(b.prop("__anagama_symbol"), Some(Value::Bool(true))) {
                             "[object Symbol]"
-                        } else if a.borrow().prop("callee").is_some() {
+                        } else if b.prop("callee").is_some() {
                             "[object Arguments]"
                         } else {
                             "[object Array]"
-                        }
+                        };
+                        (tag, suppress)
                     }
-                    Some(Value::Fn(_)) => "[object Function]",
-                    Some(Value::Str(_)) => "[object String]",
-                    Some(Value::Num(_)) => "[object Number]",
-                    Some(Value::Bool(_)) => "[object Boolean]",
-                    Some(Value::Null) => "[object Null]",
-                    _ => "[object Undefined]",
+                    Value::Fn(_) => ("[object Function]", false),
+                    Value::Str(_) => ("[object String]", false),
+                    Value::Num(_) => ("[object Number]", false),
+                    Value::Bool(_) => ("[object Boolean]", false),
+                    Value::Null => ("[object Null]", false),
+                    _ => ("[object Undefined]", false),
                 };
-                return Ok(Value::Str(tag.to_string()));
+                let tag = if suppress {
+                    builtin.to_string()
+                } else {
+                    match self.tostring_tag_get(&recv)? {
+                        Some(s) => format!("[object {s}]"),
+                        None => builtin.to_string(),
+                    }
+                };
+                return Ok(Value::Str(tag));
             }
             0xFFFF_FF4E => {
                 // f.bind(thisArg, ...preset) via CallValueThis
@@ -11555,6 +11593,10 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF56 => Value::Bool(path_arg(argv, 0)?.starts_with('/')),
             0xFFFF_FF58 => Value::Str(posix_normalize(&path_arg(argv, 0)?)),
+            // Batch PX: dead mirror — FFC3 always routes through
+            // builtin_dispatch (which returns earlier); this static
+            // arm cannot do shape/proto/tag lookups. Kept for the
+            // kind dispatch shape only.
             0xFFFF_FFC3 => {
                 let tag = match argv.first() {
                     Some(Value::Obj { .. }) => "[object Object]",
@@ -11807,6 +11849,58 @@ impl<'m> DynVm<'m> {
 
     /// Inherited field lookup through instance -> prototype links
     /// (Batch FO), depth-capped; missing reads Void (undefined).
+    /// Batch PX: spec Get(recv, @@toStringTag) for
+    /// Object.prototype.toString — own field first (present-
+    /// undefined counts), else the proto chain; accessor getters
+    /// invoke exactly once (DynFlow::Throw propagates). Returns
+    /// Some(s) only for string results (empty included).
+    fn tostring_tag_get(&mut self, recv: &Value) -> Result<Option<String>, DynFlow> {
+        let ctor = self.symbol_ctor();
+        let tag_val = self.field_get_value(&ctor, "toStringTag");
+        let Some(key) = symbol_key(&tag_val) else {
+            return Ok(None);
+        };
+        let own: Option<Value> = match recv {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                names
+                    .iter()
+                    .position(|n| *n == key)
+                    .map(|idx| fields.borrow().get(idx).cloned().unwrap_or(Value::Void))
+            }
+            Value::Arr(a) => a.borrow().prop(&key),
+            Value::Fn(cl) => cl
+                .props
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == key)
+                .map(|(_, v)| v.clone()),
+            _ => None,
+        };
+        let raw = match own {
+            Some(v) => v,
+            None => self.proto_lookup(recv, &key, 0),
+        };
+        let raw = match &raw {
+            Value::Cell(c) => c.borrow().clone(),
+            _ => raw.clone(),
+        };
+        let raw = if let Some((getter, _)) = accessor_parts(&raw) {
+            if matches!(getter, Value::Fn(_)) {
+                self.call_accessor(&getter, recv, &[])?
+            } else {
+                Value::Void
+            }
+        } else {
+            raw
+        };
+        match &raw {
+            Value::Str(s) => Ok(Some(s.clone())),
+            _ => Ok(None),
+        }
+    }
+
     fn proto_lookup(&self, obj: &Value, name: &str, depth: u32) -> Value {
         if depth > 16 {
             return Value::Void;
@@ -16913,6 +17007,28 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+    #[test]
+    fn d0_tostring_tag_spoof() {
+        // Batch PX: Object.prototype.toString honors a string
+        // @@toStringTag (own or inherited); non-string tags fall
+        // back to the builtin; intrinsic holders (Map) keep their
+        // builtin tag despite assignment (non-writable proto tag).
+        let (_v, out) = run(
+            "const ots = Object.prototype.toString;\nconst fake = {};\nfake[Symbol.toStringTag] = 'Function';\nconsole.log(ots.call(fake));\nconst foo = {};\nfoo[Symbol.toStringTag] = 'Foo';\nconsole.log(ots.call(foo));\nconst num = {};\nnum[Symbol.toStringTag] = 42;\nconsole.log(ots.call(num));\nconst m = new Map();\nm[Symbol.toStringTag] = 'Foo';\nconsole.log(ots.call(m));\nconst proto = {};\nproto[Symbol.toStringTag] = 'Inherited';\nconsole.log(ots.call(Object.create(proto)));\nconsole.log(ots.call(Promise.resolve(1)));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "[object Function]",
+                "[object Foo]",
+                "[object Object]",
+                "[object Map]",
+                "[object Inherited]",
+                "[object Promise]"
+            ]
+        );
+    }
+
     #[test]
     fn d0_weakmap_stage2_mark_prune() {
         // Batch OR: at quiescence, a cyclic key (k.self = k) and a

@@ -5013,6 +5013,12 @@
       "value": "D1 Num|Str globals (Batch PV2, slice 1b): NumStr marker synthesized in pass-A merges, probe-round merges and the within-fn record (numstr_marker_kind, mirroring ObjNull); hidden pair slots (flag=N+2i) with I64 payload loads/stores on reload/persist; concrete conversion into a NumStr-seeded global writes flag 3 for Str / 1 for Num (the hardcoded-1 trap) with elem kind Num placeholder. Null-init + NumStr stores are a clean kind-conflict Err (no null code in the pair this slice; recorded subset). Also fixes a pre-existing pass-A bug found by probe: Str globals load as Num placeholders, so Str-vs-Num comparisons Erroneously hit no_str in pass A (let y=\"s\"; y===\"s\" failed) \u2014 BinOp now probes a discarded dummy for non-Add Str/Num-placeholder comparisons (Add excluded: mixed concat handles it).",
       "unit": "bool",
       "source": "d1_numstr_globals test (RefVm+Clif+Patch, incl. Str-global Eq regression pin); ns1b.ts d1==Node"
+    },
+    {
+      "name": "object_prototype_tostring_tag",
+      "value": "Object.prototype.toString honors @@toStringTag (Batch PX, agent18 design): the FFC3 arm in builtin_dispatch now computes the builtin tag (core-name-filtered shapes so tag-bearing wrappers still detect; Promise holders detected via __promise_id -> [object Promise], previously [object Object]) and then applies a spec Get(recv, @@toStringTag) override \u2014 own field first (present-undefined counts, no proto fallthrough), else proto_lookup chain; one Cell unwrap; accessor getters invoked exactly once with DynFlow::Throw propagating to catchable JS handlers (unconstructible today: symbol-keyed defineProperty hard-Errs, recorded). Non-string tags fall back to builtin. Intrinsic holders with non-writable proto tags (Map/Set/WeakMap/WeakSet/WeakRef/FinalizationRegistry/Promise Obj-side; Symbol/Buffer/Uint8Array/ArrayBuffer Arr-side) suppress the override (assignment fails in JS; D0 readback divergence recorded). is-function acceptance probe byte-identical vs Node; is-function then vendored to the corpus (270 libs, 166 run).",
+      "unit": "bool",
+      "source": "d0_tostring_tag_spoof test; agent18 isf-probe.ts identical; tag1.ts identical except recorded assignment-readback line"
     }
   ],
   "perf": {
