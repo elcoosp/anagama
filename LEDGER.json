@@ -5109,6 +5109,12 @@
       "value": "Close-out at Batch PZ4: 845 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 276 pristine corpus libs (169 pinned-run, 107 pinned Errs), cold-target check green. Rows PAB3/PAB4 landed after PZ3; supersedes PZ3.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ4 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round22",
+      "value": "Corpus round 22 (Batch PR7, agent22 scout): 280 libs, 171 pinned-run \u2014 is-module and is-valid-path run byte-identical in D0; is-npm pinned Err (optional chaining unsupported at parse); is-path-inside pinned Err (uncatchable path TypeError on cross-type args). is-core-module (ERR bind sentinel at load) and is-subdir (ERR path TypeError) probed but NOT vendored: the harness cannot resolve their bare-specifier dep chains from the flat vendor tree (multi_file resolution + ESM realpath), recorded as probed-not-vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (280 libs); integrities re-verified via npm view"
     }
   ],
   "perf": {

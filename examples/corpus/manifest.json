@@ -5389,6 +5389,74 @@
         "look-around"
       ],
       "losses": "Call-time Err: the lib regex contains a (?=...) lookahead on every call (regex crate rejects look-around; recorded no-backref/lookahead subset). Scouted round 21."
+    },
+    {
+      "name": "is-module",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-51ypPSPCoTEIN9dy5Oy+h4pShgJmPCygKfyRCISBI+JoWT/2oJvK8QPxmwv7b/p239jXrm9M1mlQbyKJ5A152g==",
+      "entry": "vendor/is-module/index.js",
+      "entry_bytes": 568,
+      "entry_sha256": "1a969291d3e572d7be99903e168dfe7ce839d5e8887160486db4779b0411915a",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction t(x) { try { return f(x); } catch (e) { return 'ERR:' + e.constructor.name + ':' + e.message; } }\nconsole.log(JSON.stringify([\n  t(\"import x from 'y';\"), t('import \"mod\";'), t('export default 1;'), t('export const x = 1;'),\n  t('export * from \"x\";'), t('const x = 1;'), t('module.exports = 1;'), t(''),\n  t(), t(undefined), t(null), t(42), t(true), t({})\n]));\n}\n",
+      "expected_node_output": [
+        "[true,true,true,true,true,false,false,false,false,false,false,false,false,false]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Module-syntax string predicate (scouted round 22). Runs byte-identical in D0."
+    },
+    {
+      "name": "is-valid-path",
+      "version": "0.1.1",
+      "integrity_sha512": "sha512-+kwPrVDu9Ms03L90Qaml+79+6DZHqHyRoANI6IsZJ/g8frhnfchDOBCa0RbQ6/kdHt5CS5OeIEyrYznNuVN+8A==",
+      "entry": "vendor/is-valid-path/index.js",
+      "entry_bytes": 305,
+      "entry_sha256": "3b035cbd80ca6f3113ce42520e1dc6831294db558ec58e3d1f16ba7b069be64d",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nfunction t(x) { try { return f(x); } catch (e) { return 'ERR:' + e.constructor.name + ':' + e.message; } }\nconsole.log(JSON.stringify([\n  t('/foo/bar.txt'), t('normal-path_1.txt'), t('with space.txt'), t(''),\n  t('a*b'), t('foo!.txt'), t('a|b'), t('x{y}'), t('[abc]'), t('a#b'), t('a$b'),\n  t(), t(undefined), t(null), t(42), t(true), t({})\n]));\n}\n",
+      "expected_node_output": [
+        "[true,true,true,true,false,false,true,false,false,false,false,false,false,false,false,false,false]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Path validity predicate with vendored is-invalid-path dep (scouted round 22). Runs byte-identical in D0."
+    },
+    {
+      "name": "is-npm",
+      "version": "6.1.0",
+      "integrity_sha512": "sha512-O2z4/kNgyjhQwVR1Wpkbfc19JIhggF97NZNCpWTnjH7kVcZMUrnut9XSN7txI7VdyIYk5ZatOq3zvSuWpU8hoA==",
+      "entry": "vendor/is-npm/index.js",
+      "entry_bytes": 547,
+      "entry_sha256": "5c56d31cd9b32444be4f8c002486762be6790efde0ef5ac9d30ba2f7f695d533",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconst m = {isNpm, isYarn, isPnpm, isBun, isNpmOrYarn, isPackageManager};\nfunction pick(k) { try { return m[k]; } catch (e) { return 'ERR:' + e.message; } }\nconsole.log(JSON.stringify({\n  isNpm: pick('isNpm'), isYarn: pick('isYarn'), isPnpm: pick('isPnpm'),\n  isBun: pick('isBun'), isNpmOrYarn: pick('isNpmOrYarn'), isPackageManager: pick('isPackageManager'),\n  keys: Object.keys(m).sort()\n}));\n",
+      "expected_node_output": [
+        "{\"isNpm\":false,\"isYarn\":false,\"isPnpm\":false,\"isBun\":false,\"isNpmOrYarn\":false,\"isPackageManager\":false,\"keys\":[\"isBun\",\"isNpm\",\"isNpmOrYarn\",\"isPackageManager\",\"isPnpm\",\"isYarn\"]}"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported expression"
+      ],
+      "losses": "Parse-time Err: optional chaining unsupported (ESM entry, scouted round 22)."
+    },
+    {
+      "name": "is-path-inside",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-lJJV/5dYS+RcL8uQdBDW9c9uWFLLBNRyFhnAKXw5tVqLlKZ4RMGZKv+YQ/IA3OhD+RpbJa1LLFM1FQPGyIXvOA==",
+      "entry": "vendor/is-path-inside/index.js",
+      "entry_bytes": 292,
+      "entry_sha256": "90507e5cb39e14d2311487f3a9eca022b4b3f5326122cf61b01a0137b35307d7",
+      "node_ext": "mjs",
+      "probe_suffix": "\n{\nconst m = isPathInside;\nconst f = (typeof m === 'function') ? m : (m.default || m);\nfunction t() { try { return f.apply(null, arguments); } catch (e) { return 'ERR:' + e.constructor.name + ':' + e.message; } }\nconsole.log(JSON.stringify([\n  t('/a/b/c', '/a'), t('/a/b', '/a/b'), t('/a', '/a/b'), t('/a/b', '/a/b/c'),\n  t('/a/b/c', '/a/b'), t('/a/../a/b', '/a'), t('/a/b/..', '/a'), t('/x/y', '/a'),\n  t(), t('/a/b'), t(null, '/a'), t('/a/b', null), t(42, '/a'), t('/a/b', {})\n]));\n}\n",
+      "expected_node_output": [
+        "[true,false,false,false,true,true,false,false,\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received undefined\",\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received undefined\",\"ERR:TypeError:The \\\"to\\\" argument must be of type string. Received null\",\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received null\",\"ERR:TypeError:The \\\"to\\\" argument must be of type string. Received type number (42)\",\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received an instance of Object\"]"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "Path must be a string"
+      ],
+      "losses": "Err: path.relative TypeError on cross-type/missing args escapes try/catch in D0 (valid-string calls run; scouted round 22)."
     }
   ]
 }
