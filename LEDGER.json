@@ -4881,6 +4881,12 @@
       "value": "D1 array returns (Batch PJ, agent12-arrret recipe): the Arr return gate is lifted when the slot kind matches exactly \u2014 signature/call-site Ptr mapping for Arr, unanimous exact Arr{depth,leaf} inference, probe admission in the Return arm, ret_dummy allocating a real empty array (null Ptr faults on ARR_LEN/LOAD_ARR header reads on CG tiers), catch/probe-throw dummies aligned. The probe collection now iterates to a fixpoint (cap 16) with kind overwrite for earlier-round mistakes and probe-round global-seed refresh (pass-A Num seeds overwritable). Recorded non-goals (clean Errs): mixed depth/leaf returns, ArrIdx-of-call-result returns, call results flowing into globals/params/fields (pass-A-only collection), for-of over arrays (pre-existing ArrIdx-without-slots bug, verified on the pre-PJ tree).",
       "unit": "bool",
       "source": "arrx1/arrx2/arrx3/arrw3/arrw4/arrret6 probes run on d1; mixed-return probe Errs cleanly; 154 lower-dyn tests green; full gate green"
+    },
+    {
+      "name": "continuation_closeout_counts_pk",
+      "value": "Close-out at Batch PK: 808 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 257 pristine corpus libs (161 pinned-run, 96 pinned Errs), cold-target check green. Rows PH/PJ landed after PG counts; supersedes PG.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PK row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
