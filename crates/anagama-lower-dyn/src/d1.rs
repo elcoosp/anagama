@@ -2196,6 +2196,21 @@ fn lower_fn_full(
                                 let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                                 lo.push_k(v, Kind::Bool);
                             }
+                            // Batch PV3: Str-Str lexicographic
+                            // relational via the CHAR_CODE loop.
+                            BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge => {
+                                let cmp = emit_str_compare(&mut lo, x, y, &f.name)?;
+                                let code = match binop {
+                                    BinOpKind::Lt => 2,
+                                    BinOpKind::Le => 3,
+                                    BinOpKind::Gt => 4,
+                                    _ => 5,
+                                };
+                                let zero = lo.const_i(0);
+                                let t = lo.fresh(op::CMP_I, LTy::I64, cmp, zero, 0, 0, code);
+                                let v = lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0);
+                                lo.push_k(v, Kind::Bool);
+                            }
                             _ => {
                                 return Err(format!(
                                     "D1 v0: string operand to {binop:?} unsupported in {}",
@@ -2350,10 +2365,52 @@ fn lower_fn_full(
                             let str_possible =
                                 |k: Kind| matches!(k, Kind::Str | Kind::IdxStr | Kind::NumStr);
                             if str_possible(kx) && str_possible(ky) {
-                                return Err(format!(
-                                    "D1 v0: Num|Str string relational unsupported in {}",
-                                    f.name
-                                ));
+                                // Batch PV3: dispatch on both_str —
+                                // lexicographic compare on the Str
+                                // path, numeric compare otherwise
+                                // (JS abstract relational semantics).
+                                let (i3x, nx, sx) = numstr_triple(&mut lo, x, kx)?;
+                                let (i3y, ny, sy) = numstr_triple(&mut lo, y, ky)?;
+                                let both_str = lo.fresh(op::AND_I, LTy::I64, i3x, i3y, 0, 0, 0);
+                                let res_slot = lo.alloc_tmp_n(1)?;
+                                let (str_b, num_b, join_b) = lo.new_blocks3();
+                                let cur = lo.cur_block;
+                                lo.blocks[cur].term = LTerm::CondBranch {
+                                    cond: both_str,
+                                    then_block: str_b,
+                                    then_args: vec![],
+                                    else_block: num_b,
+                                    else_args: vec![],
+                                };
+                                lo.cur_block = str_b;
+                                let cmp = emit_str_compare(&mut lo, sx, sy, &f.name)?;
+                                let code = match binop {
+                                    BinOpKind::Lt => 2,
+                                    BinOpKind::Le => 3,
+                                    BinOpKind::Gt => 4,
+                                    _ => 5,
+                                };
+                                let zero = lo.const_i(0);
+                                let t = lo.fresh(op::CMP_I, LTy::I64, cmp, zero, 0, 0, code);
+                                let tv = lo.fresh(op::TO_NUM_I, LTy::F64, t, 0, 0, 0, 0);
+                                lo.store_local(res_slot, tv);
+                                // Cursor moved to the compare's exit
+                                // block — branch from there, not str_b.
+                                lo.blocks[lo.cur_block].term = LTerm::Branch {
+                                    block: join_b,
+                                    args: vec![],
+                                };
+                                lo.cur_block = num_b;
+                                let nv = emit_binop(&mut lo, *binop, nx, ny)?;
+                                lo.store_local(res_slot, nv);
+                                lo.blocks[num_b].term = LTerm::Branch {
+                                    block: join_b,
+                                    args: vec![],
+                                };
+                                lo.cur_block = join_b;
+                                let v = lo.load_local_typed(res_slot, LTy::F64);
+                                lo.push_k(v, Kind::Bool);
+                                continue;
                             }
                         }
                         let mx = if kx == Kind::NumStr {
@@ -6991,6 +7048,92 @@ fn emit_array_join(
     Ok(lo.load_local_typed(acc_slot, LTy::Ptr))
 }
 
+/// Batch PV3 (slice 3): lexicographic string compare loop
+/// returning I64 -1/0/+1. Chars compare by code point
+/// (STR_CHAR_CODE is char-indexed; BMP-exact vs JS UTF-16
+/// code-unit order, astral-vs-BMP>=U+D800 subset recorded —
+/// same Batch-OW subset as charCodeAt). Differ detection is
+/// ordered-only (Lt||Ge): on CG tiers ARR_LEN is BYTE length,
+/// so idx overshoots char-end into a NaN zone where both
+/// compares are false and the loop safely continues to the
+/// tail (byte-len sign == char-len sign for prefix-equal
+/// strings). Never Ne: NaN!=x is true and would exit early
+/// with a wrong sign (invisible on RefVm — CG-tested).
+fn emit_str_compare(lo: &mut FnLower, a: u32, b: u32, fname: &str) -> Result<u32, String> {
+    let _ = fname;
+    let len_a = lo.fresh(op::ARR_LEN, LTy::I64, a, 0, 0, 0, 0);
+    let len_b = lo.fresh(op::ARR_LEN, LTy::I64, b, 0, 0, 0, 0);
+    let lt_len = lo.fresh(op::CMP_I, LTy::I64, len_a, len_b, 0, 0, 2);
+    let one = lo.const_i(1);
+    let nlt = lo.fresh(op::SUB_I, LTy::I64, one, lt_len, 0, 0, 0);
+    let m1 = lo.fresh(op::MUL_I, LTy::I64, lt_len, len_a, 0, 0, 0);
+    let m2 = lo.fresh(op::MUL_I, LTy::I64, nlt, len_b, 0, 0, 0);
+    let min_len = lo.fresh(op::ADD_I, LTy::I64, m1, m2, 0, 0, 0);
+    let slots = lo.alloc_tmp_n(2)?;
+    let (res_slot, idx_slot) = (slots, slots + 1);
+    let zero_c = lo.const_i(0);
+    lo.store_local(res_slot, zero_c);
+    lo.store_local(idx_slot, zero_c);
+    let (head_b, body_b, exit_b) = lo.new_blocks3();
+    let (diff_b, cont_b, tail_b) = lo.new_blocks3();
+    lo.blocks[lo.cur_block].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    lo.cur_block = head_b;
+    let idx_v = lo.load_local_typed(idx_slot, LTy::I64);
+    let cond = lo.fresh(op::CMP_I, LTy::I64, idx_v, min_len, 0, 0, 2);
+    lo.blocks[head_b].term = LTerm::CondBranch {
+        cond,
+        then_block: body_b,
+        then_args: vec![],
+        else_block: tail_b,
+        else_args: vec![],
+    };
+    lo.cur_block = body_b;
+    let ca = lo.fresh(op::STR_CHAR_CODE, LTy::F64, a, idx_v, 0, 0, 0);
+    let cb = lo.fresh(op::STR_CHAR_CODE, LTy::F64, b, idx_v, 0, 0, 0);
+    // Differ = Lt||Gt (ordered-only: NaN zone from byte-len
+    // overshoot makes both false -> cont). NOT Ge: ge includes
+    // equality and would exit at idx 0 on any equal prefix.
+    let lt = lo.fresh(op::CMP_F, LTy::I64, ca, cb, 0, 0, 2);
+    let gt = lo.fresh(op::CMP_F, LTy::I64, ca, cb, 0, 0, 4);
+    let ordered = lo.fresh(op::OR_I, LTy::I64, lt, gt, 0, 0, 0);
+    lo.blocks[body_b].term = LTerm::CondBranch {
+        cond: ordered,
+        then_block: diff_b,
+        then_args: vec![],
+        else_block: cont_b,
+        else_args: vec![],
+    };
+    lo.cur_block = diff_b;
+    let sign = lo.fresh(op::SUB_I, LTy::I64, gt, lt, 0, 0, 0);
+    lo.store_local(res_slot, sign);
+    lo.blocks[diff_b].term = LTerm::Branch {
+        block: exit_b,
+        args: vec![],
+    };
+    lo.cur_block = cont_b;
+    let one_c = lo.const_i(1);
+    let next = lo.fresh(op::ADD_I, LTy::I64, idx_v, one_c, 0, 0, 0);
+    lo.store_local(idx_slot, next);
+    lo.blocks[cont_b].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    lo.cur_block = tail_b;
+    let llt = lo.fresh(op::CMP_I, LTy::I64, len_a, len_b, 0, 0, 2);
+    let lgt = lo.fresh(op::CMP_I, LTy::I64, len_a, len_b, 0, 0, 4);
+    let tsign = lo.fresh(op::SUB_I, LTy::I64, lgt, llt, 0, 0, 0);
+    lo.store_local(res_slot, tsign);
+    lo.blocks[tail_b].term = LTerm::Branch {
+        block: exit_b,
+        args: vec![],
+    };
+    lo.cur_block = exit_b;
+    Ok(lo.load_local_typed(res_slot, LTy::I64))
+}
+
 fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, String> {
     use BinOpKind as B;
     if op == B::Instanceof {
@@ -7494,12 +7637,10 @@ mod tests {
             "function f(c) { const a = [10, 20]; const q = c ? 1 : 's'; return a[0] + q; }\n",
         );
         assert!(e.contains("checked-get operand"), "got: {e}");
-        let e = err_of("function f(c) { const q = c ? 1 : 's'; return q < 's' ? 1 : 0; }\n");
-        assert!(e.contains("string relational"), "got: {e}");
-        let e = err_of(
-            "function f(c) { const q = c ? 1 : 's'; const p = c ? 2 : 't'; return q < p ? 1 : 0; }\n",
-        );
-        assert!(e.contains("string relational"), "got: {e}");
+        // Batch PV3 slice 3: Str-possible relational now lowers
+        // (lexicographic loop); ArrIdx-Str relational stays Err.
+        let e = err_of("function f() { const a = ['x', 'y']; return a[0] < 's' ? 1 : 0; }\n");
+        assert!(e.contains("string checked-get relational"), "got: {e}");
         let e = err_of("function f(c) { const q = c ? 1 : 's'; return q | 1; }\n");
         assert!(e.contains("bitwise/shift"), "got: {e}");
         let e = err_of(
@@ -7519,6 +7660,41 @@ mod tests {
         // flag+domain select. RefVm + Clif + Patch vs Node values.
         let src = "function f(c) { const q = c ? 1 : '42'; console.log(q + 1); console.log(q - 1); console.log(q * 2); console.log(q < 5); console.log(q + 'x'); console.log(-q); console.log(Object.is(q, 1)); console.log(Object.is(q, '42')); }\nfunction g(c) { const p = c ? 1 : 't'; const q = c ? 2 : 's'; const r = p + q; console.log(r); console.log(typeof r); console.log(r + 1); console.log(r === 3); }\nfunction h() { const z = 0; console.log(Object.is(z, -0)); const n = NaN; console.log(Object.is(n, NaN)); }\nf(true); f(false); g(true); g(false); h();\n";
         let expect = "2\n0\n2\ntrue\n1x\n-1\ntrue\nfalse\n421\n41\n84\nfalse\n42x\n-42\nfalse\ntrue\n3\nnumber\n4\ntrue\nts\nstring\nts1\nfalse\nfalse\ntrue\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+    }
+
+    #[test]
+    fn d1_numstr_str_relational() {
+        use anagama_cg::Backend as _;
+        // Batch PV3 slice 3: Str-Str lexicographic relational via
+        // the CHAR_CODE loop — concrete StrxStr, NumStrxStr and
+        // NumStrxNumStr dispatch, non-ASCII byte-bound overshoot
+        // on CG tiers (must run Clif+Patch, RefVm-only would miss
+        // the ARR_LEN byte-unit trap). Expectations vs Node except
+        // the astral pin (D0-consistent code-point subset).
+        let src = "console.log('abc' < 'abd');\nconsole.log('abc' < 'ab');\nconsole.log('ab' < 'abc');\nconsole.log('' < 'a');\nconsole.log('abc' <= 'abc');\nconsole.log('b' > 'a');\nconsole.log('é' < 'éx');\nconsole.log('é' < 'ê');\nconsole.log('éé' < 'é');\nfunction f(c) { const q = c ? 1 : 'abc'; console.log(q < 'abd'); console.log('abd' > q); console.log(q < 5); const p = c ? 0 : 'abc'; const r = c ? 1 : 'abd'; console.log(p < r); console.log(p >= r); }\nf(true); f(false);\nconsole.log('😀' < '\\uFFFD');\n";
+        let expect = "true\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\nfalse\nfalse\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let lir = lower_dyn_to_lir(&dynm).unwrap();
@@ -7769,6 +7945,10 @@ mod tests {
             (
                 "anagama_parse_num",
                 h::anagama_parse_num as *const () as usize,
+            ),
+            (
+                "anagama_str_char_code",
+                h::anagama_str_char_code as *const () as usize,
             ),
             (
                 "anagama_guard_check",

@@ -5073,6 +5073,12 @@
       "value": "Canonical Object.prototype method singletons (Batch PAB2, agent20-isempty): synthesized hasOwnProperty/toString/isPrototypeOf/propertyIsEnumerable reads previously allocated a FRESH sentinel_fn per read, so identity comparisons against Object.prototype.toString always failed (the is-empty guard `val.toString == Object.prototype.toString` fell through to false for plain objects/Maps/Sets). A dedicated sentinel_singletons map on DynVm memoizes sentinel_cached(code); applied at the anchor population in builtin_object, the FieldGet fallback synthesis, Arr/Str hasOwnProperty, Fn hasOwnProperty, and Str toString sites. Null-proto gating unchanged (Object.create(null).toString still undefined). Downstream primitives (keys/for-in/.size) were already correct \u2014 proven by the guard-bypassed replica. is-empty vendored after the fix (275 libs, 169 run); recorded residuals: non-enumerable-only objects, internal-field leaks in enumeration, computed-access parity.",
       "unit": "bool",
       "source": "d0_object_proto_method_identity test; scout is-empty probe byte-identical post-fix"
+    },
+    {
+      "name": "d1_numstr_slice3_str_relational",
+      "value": "D1 Num|Str slice 3 (Batch PV4, agent20 design): Str-Str lexicographic relational via emit_str_compare CHAR_CODE loop \u2014 ordered-only differ (Lt||Gt; the verdict sketch's Ge would exit at idx 0 on any equal prefix \u2014 caught by probe and fixed, tail sign likewise Gt-based), unit-agnostic under the ARR_LEN trap (RefVm char-count vs CG byte-count: bound overshoots into a NaN zone where both ordered compares are false and the loop continues to a byte-len tail whose sign equals the char-len sign for prefix-equal strings; Ne-based differ would be wrong on CG tiers only). Concrete StrxStr arm added; NumStr relational dispatches on both_str (triples) to lexicographic vs numeric branches with cursor-after-compare branch discipline. Ordering is by code point (STR_CHAR_CODE everywhere): BMP-exact vs Node; astral-vs-BMP>=U+D800 and lone-surrogate classes diverge from Node exactly as D0/the Batch-OW subset do (recorded). ArrIdx-Str relational stays Err (pin updated).",
+      "unit": "bool",
+      "source": "d1_numstr_str_relational test (RefVm+Clif+Patch; CG byte-overshoot cases); ns3p/ns3c probes identical d1 vs Node (astral pin D0-consistent)"
     }
   ],
   "perf": {
