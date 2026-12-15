@@ -3418,6 +3418,29 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (recv, kbase) = lo.pop_k()?;
+                    // Batch PY: Arr.includes misroutes to StrCall by
+                    // name (converter); concrete Arr receivers take
+                    // the search loop here (Num placeholders still
+                    // fall through to the probe dummy below).
+                    if method == "includes" && matches!(kbase, Kind::Arr { .. }) {
+                        if !(1..=2).contains(argc) {
+                            return Err(format!(
+                                "D1 v0: includes arity {argc} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        if argvk.is_empty() {
+                            return Err(format!(
+                                "D1 v0: string method {method} on non-string kind {kbase:?} in {}",
+                                f.name
+                            ));
+                        }
+                        let from = if *argc == 2 { Some(argvk[1]) } else { None };
+                        let v =
+                            emit_array_search(&mut lo, recv, kbase, argvk[0], from, true, &f.name)?;
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
                     if !matches!(kbase, Kind::Str | Kind::IdxStr) {
                         if lo.probe_obj {
                             // Probe pass (Batch ER): a Str param looks
@@ -6140,26 +6163,74 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (recv, rkind) = lo.pop_k()?;
-                    // Batch OQ: probe-pass dummy for a Str param
-                    // (looks Num until call sites are collected).
-                    let probe_dummy = method == "indexOf" && rkind == Kind::Num && lo.probe_obj;
+                    // Batch PY: probe dummy generalizes to join
+                    // (Num placeholder param/global arrays); concrete
+                    // Arr receivers emit real loops even in pass A.
+                    let probe_dummy = lo.probe_obj
+                        && rkind == Kind::Num
+                        && matches!(method.as_str(), "indexOf" | "join");
                     if probe_dummy {
                         lo.probe_used = true;
                         let dummy = lo.alloc();
-                        lo.push_k(dummy, Kind::Num);
-                    } else if method != "indexOf" || !matches!(rkind, Kind::Str | Kind::IdxStr) {
-                        return Err(format!(
-                            "D1 v0 unsupported bytecode in {}: ArrCall {method} on {rkind:?}",
-                            f.name
-                        ));
-                    }
-                    if !probe_dummy && !(1..=2).contains(argc) {
-                        return Err(format!(
-                            "D1 v0: indexOf arity {argc} unsupported in {}",
-                            f.name
-                        ));
-                    }
-                    if !probe_dummy {
+                        lo.push_k(
+                            dummy,
+                            if method == "join" {
+                                Kind::Str
+                            } else {
+                                Kind::Num
+                            },
+                        );
+                    } else if method == "indexOf" && matches!(rkind, Kind::Arr { .. }) {
+                        if !(1..=2).contains(argc) {
+                            return Err(format!(
+                                "D1 v0: indexOf arity {argc} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        if argvk.is_empty() {
+                            return Err(format!(
+                                "D1 v0 unsupported bytecode in {}: ArrCall {method} on {rkind:?}",
+                                f.name
+                            ));
+                        }
+                        let from = if *argc == 2 { Some(argvk[1]) } else { None };
+                        let v = emit_array_search(
+                            &mut lo, recv, rkind, argvk[0], from, false, &f.name,
+                        )?;
+                        lo.push_k(v, Kind::Num);
+                    } else if method == "join" && matches!(rkind, Kind::Arr { .. }) {
+                        if *argc > 1 {
+                            return Err(format!(
+                                "D1 v0: join arity {argc} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let sep = if *argc == 1 {
+                            let (sarg, sk) = argvk[0];
+                            if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: join separator kind {sk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            sarg
+                        } else {
+                            lo.const_str(",")
+                        };
+                        let v = match rkind {
+                            Kind::Arr { depth, leaf } => {
+                                emit_array_join(&mut lo, recv, depth, leaf, sep, 0, &f.name)?
+                            }
+                            _ => unreachable!("join on Arr kind checked above"),
+                        };
+                        lo.push_k(v, Kind::Str);
+                    } else if method == "indexOf" && matches!(rkind, Kind::Str | Kind::IdxStr) {
+                        if !(1..=2).contains(argc) {
+                            return Err(format!(
+                                "D1 v0: indexOf arity {argc} unsupported in {}",
+                                f.name
+                            ));
+                        }
                         let (sarg, sk) = argvk[0];
                         if !matches!(sk, Kind::Str | Kind::IdxStr) {
                             return Err(format!(
@@ -6177,6 +6248,11 @@ fn lower_fn_full(
                         let e = lo.fresh(op::STR_INDEX_OF, LTy::I64, recv, sarg, pos, 0, 0);
                         let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                         lo.push_k(v, Kind::Num);
+                    } else {
+                        return Err(format!(
+                            "D1 v0 unsupported bytecode in {}: ArrCall {method} on {rkind:?}",
+                            f.name
+                        ));
                     }
                 }
                 other => {
@@ -6422,6 +6498,249 @@ fn emit_array_stringify(
     let acc = lo.load_local_typed(acc_slot, LTy::Ptr);
     let close = lo.const_str("]");
     Ok(lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, close, 0, 0, 0))
+}
+
+/// Batch PY: linear array search loop (indexOf/includes) cloned
+/// from emit_array_stringify's guard discipline: the raw LOAD_ARR
+/// sits only in body_b, dominated by the head idx<len check.
+/// Returns F64 SSA (indexOf: position or -1; includes: 1/0).
+#[allow(clippy::too_many_arguments)]
+fn emit_array_search(
+    lo: &mut FnLower,
+    arr: u32,
+    rkind: Kind,
+    needle: (u32, Kind),
+    from: Option<(u32, Kind)>,
+    svz: bool,
+    fname: &str,
+) -> Result<u32, String> {
+    let method = if svz { "includes" } else { "indexOf" };
+    let elem_kind = rkind.elem_kind();
+    let (nv, nk) = needle;
+    let compat = matches!(
+        (elem_kind, nk),
+        (Kind::Num, Kind::Num)
+            | (Kind::Bool, Kind::Bool)
+            | (Kind::Str, Kind::Str)
+            | (Kind::Str, Kind::IdxStr)
+            | (Kind::IdxStr, Kind::Str)
+            | (Kind::IdxStr, Kind::IdxStr)
+            | (Kind::Obj { .. }, Kind::Obj { .. })
+            | (Kind::Arr { .. }, Kind::Arr { .. })
+    );
+    if !compat {
+        return Err(format!(
+            "D1 v0: {method} arg kind {nk:?} for element kind {elem_kind:?} unsupported in {fname}"
+        ));
+    }
+    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    let zero = lo.const_i(0);
+    let start = match from {
+        None => zero,
+        Some((fv, fk)) => {
+            let pos = match fk {
+                Kind::Num | Kind::Bool => lo.fresh(op::TO_INT_F, LTy::I64, fv, 0, 0, 0, 0),
+                Kind::Void | Kind::Null => zero,
+                _ => {
+                    return Err(format!(
+                        "D1 v0: {method} fromIndex kind {fk:?} unsupported in {fname}"
+                    ));
+                }
+            };
+            // Branchless: neg ? max(len+pos, 0) : pos (PV MUL-select).
+            let isneg = lo.fresh(op::CMP_I, LTy::I64, pos, zero, 0, 0, 2);
+            let one = lo.const_i(1);
+            let notneg = lo.fresh(op::SUB_I, LTy::I64, one, isneg, 0, 0, 0);
+            let t = lo.fresh(op::ADD_I, LTy::I64, len_i, pos, 0, 0, 0);
+            let m1 = lo.fresh(op::MUL_I, LTy::I64, isneg, t, 0, 0, 0);
+            let m2 = lo.fresh(op::MUL_I, LTy::I64, notneg, pos, 0, 0, 0);
+            let cand = lo.fresh(op::ADD_I, LTy::I64, m1, m2, 0, 0, 0);
+            let ge0 = lo.fresh(op::CMP_I, LTy::I64, cand, zero, 0, 0, 5);
+            lo.fresh(op::MUL_I, LTy::I64, ge0, cand, 0, 0, 0)
+        }
+    };
+    let slots = lo.alloc_tmp_n(2)?;
+    let (res_slot, idx_slot) = (slots, slots + 1);
+    let res0 = lo.const_i(if svz { 0 } else { -1 });
+    lo.store_local(res_slot, res0);
+    lo.store_local(idx_slot, start);
+    let (head_b, body_b, exit_b) = lo.new_blocks3();
+    let (found_b, cont_b, tail_b) = lo.new_blocks3();
+    lo.blocks[lo.cur_block].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    lo.cur_block = head_b;
+    let idx_v = lo.load_local_typed(idx_slot, LTy::I64);
+    let cond = lo.fresh(op::CMP_I, LTy::I64, idx_v, len_i, 0, 0, 2);
+    lo.blocks[head_b].term = LTerm::CondBranch {
+        cond,
+        then_block: body_b,
+        then_args: vec![],
+        else_block: exit_b,
+        else_args: vec![],
+    };
+    lo.cur_block = body_b;
+    let elem_ty = match elem_kind {
+        Kind::Num | Kind::Bool => LTy::F64,
+        _ => LTy::Ptr,
+    };
+    let elem = lo.fresh(op::LOAD_ARR, elem_ty, arr, idx_v, 0, 0, 0);
+    let eq = match elem_kind {
+        Kind::Num => {
+            let e = lo.fresh(op::CMP_F, LTy::I64, elem, nv, 0, 0, 0);
+            if svz {
+                let nan_e = lo.fresh(op::CMP_F, LTy::I64, elem, elem, 0, 0, 1);
+                let nan_n = lo.fresh(op::CMP_F, LTy::I64, nv, nv, 0, 0, 1);
+                let both_nan = lo.fresh(op::AND_I, LTy::I64, nan_e, nan_n, 0, 0, 0);
+                lo.fresh(op::OR_I, LTy::I64, e, both_nan, 0, 0, 0)
+            } else {
+                e
+            }
+        }
+        Kind::Bool => lo.fresh(op::CMP_F, LTy::I64, elem, nv, 0, 0, 0),
+        Kind::Str | Kind::IdxStr => lo.fresh(op::STR_EQ, LTy::I64, elem, nv, 0, 0, 0),
+        Kind::Obj { .. } | Kind::Arr { .. } => lo.fresh(op::CMP_I, LTy::I64, elem, nv, 0, 0, 0),
+        _ => {
+            return Err(format!(
+                "D1 v0: {method} on element kind {elem_kind:?} unsupported in {fname}"
+            ));
+        }
+    };
+    lo.blocks[body_b].term = LTerm::CondBranch {
+        cond: eq,
+        then_block: found_b,
+        then_args: vec![],
+        else_block: cont_b,
+        else_args: vec![],
+    };
+    lo.cur_block = found_b;
+    let found_v = if svz { lo.const_i(1) } else { idx_v };
+    lo.store_local(res_slot, found_v);
+    lo.blocks[found_b].term = LTerm::Branch {
+        block: tail_b,
+        args: vec![],
+    };
+    lo.cur_block = cont_b;
+    let one_i = lo.const_i(1);
+    let next = lo.fresh(op::ADD_I, LTy::I64, idx_v, one_i, 0, 0, 0);
+    lo.store_local(idx_slot, next);
+    lo.blocks[cont_b].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    lo.blocks[tail_b].term = LTerm::Branch {
+        block: exit_b,
+        args: vec![],
+    };
+    lo.cur_block = exit_b;
+    let res = lo.load_local_typed(res_slot, LTy::I64);
+    Ok(lo.fresh(op::TO_NUM_I, LTy::F64, res, 0, 0, 0, 0))
+}
+
+/// Batch PY: Array.prototype.join loop cloned from
+/// emit_array_stringify (sep-gated accumulator; Str elements are
+/// NOT JSON-escaped; nested arrays recurse with "," per JS).
+#[allow(clippy::too_many_arguments)]
+fn emit_array_join(
+    lo: &mut FnLower,
+    arr: u32,
+    depth: u8,
+    leaf: Leaf,
+    sep: u32,
+    nest_depth: usize,
+    fname: &str,
+) -> Result<u32, String> {
+    if nest_depth > 8 {
+        return Err(format!("D1 v0: join nested too deep in {fname}"));
+    }
+    let elem_kind = Kind::Arr { depth, leaf }.elem_kind();
+    let slots = lo.alloc_tmp_n(2)?;
+    let (acc_slot, idx_slot) = (slots, slots + 1);
+    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    let empty = lo.const_str("");
+    lo.store_local(acc_slot, empty);
+    let zero = lo.const_i(0);
+    lo.store_local(idx_slot, zero);
+    let (head_b, body_b, exit_b) = lo.new_blocks3();
+    lo.blocks[lo.cur_block].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    lo.cur_block = head_b;
+    let idx_v = lo.load_local_typed(idx_slot, LTy::I64);
+    let cond = lo.fresh(op::CMP_I, LTy::I64, idx_v, len_i, 0, 0, 2);
+    lo.blocks[head_b].term = LTerm::CondBranch {
+        cond,
+        then_block: body_b,
+        then_args: vec![],
+        else_block: exit_b,
+        else_args: vec![],
+    };
+    lo.cur_block = body_b;
+    let elem_ty = match elem_kind {
+        Kind::Num | Kind::Bool => LTy::F64,
+        _ => LTy::Ptr,
+    };
+    let elem = lo.fresh(op::LOAD_ARR, elem_ty, arr, idx_v, 0, 0, 0);
+    let elem_s = match elem_kind {
+        Kind::Num => lo.fresh(op::NUM_TO_STR, LTy::Ptr, elem, 0, 0, 0, 0),
+        Kind::Bool => {
+            let ii = lo.fresh(op::TO_INT_F, LTy::I64, elem, 0, 0, 0, 0);
+            lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+        }
+        Kind::Str | Kind::IdxStr => elem,
+        Kind::Null => lo.const_str(""),
+        Kind::Obj { .. } => lo.const_str("[object Object]"),
+        Kind::Arr {
+            depth: d2,
+            leaf: l2,
+        } => {
+            let comma = lo.const_str(",");
+            emit_array_join(lo, elem, d2, l2, comma, nest_depth + 1, fname)?
+        }
+        _ => {
+            return Err(format!(
+                "D1 v0: join element kind {elem_kind:?} unsupported in {fname}"
+            ));
+        }
+    };
+    let cur = lo.cur_block;
+    let ne0 = lo.fresh(op::CMP_I, LTy::I64, idx_v, zero, 0, 0, 1);
+    let (z_b, nz_b, cont_b) = lo.new_blocks3();
+    lo.blocks[cur].term = LTerm::CondBranch {
+        cond: ne0,
+        then_block: nz_b,
+        then_args: vec![],
+        else_block: z_b,
+        else_args: vec![],
+    };
+    lo.cur_block = z_b;
+    lo.blocks[z_b].term = LTerm::Branch {
+        block: cont_b,
+        args: vec![],
+    };
+    lo.cur_block = nz_b;
+    let acc = lo.load_local_typed(acc_slot, LTy::Ptr);
+    let acc_c = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, sep, 0, 0, 0);
+    lo.store_local(acc_slot, acc_c);
+    lo.blocks[nz_b].term = LTerm::Branch {
+        block: cont_b,
+        args: vec![],
+    };
+    lo.cur_block = cont_b;
+    let acc = lo.load_local_typed(acc_slot, LTy::Ptr);
+    let acc2 = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, elem_s, 0, 0, 0);
+    lo.store_local(acc_slot, acc2);
+    let one_i = lo.const_i(1);
+    let next = lo.fresh(op::ADD_I, LTy::I64, idx_v, one_i, 0, 0, 0);
+    lo.store_local(idx_slot, next);
+    lo.blocks[cont_b].term = LTerm::Branch {
+        block: head_b,
+        args: vec![],
+    };
+    lo.cur_block = exit_b;
+    Ok(lo.load_local_typed(acc_slot, LTy::Ptr))
 }
 
 fn emit_binop(lo: &mut FnLower, op: BinOpKind, x: u32, y: u32) -> Result<u32, String> {
@@ -7452,16 +7771,62 @@ mod tests {
         // ArrCall (push/pop/join/indexOf/concat/flat) is D0-only in v0:
         // CG array layout is exact-size (push would need realloc, which
         // breaks aliasing through locals; see STATUS Batch X NO-GO).
+        // Batch PY: join/indexOf/includes now lower (see
+        // d1_array_search_join); push/pop stay D0-only.
         for src in [
             "function f() { const a = [1, 2]; a.push(3); }\n",
             "function f() { const a = [1, 2]; console.log(a.pop()); }\n",
-            "function f() { const a = [1, 2]; console.log(a.join(\"-\")); }\n",
-            "function f() { const a = [1, 2]; console.log(a.indexOf(2)); }\n",
         ] {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             assert!(lower_dyn_to_lir(&dynm).is_err(), "{src}");
         }
+    }
+
+    #[test]
+    fn d1_array_search_join() {
+        use anagama_cg::Backend as _;
+        // Batch PY (agent18): D1 loop lowering for indexOf/includes/
+        // join — RefVm + Clif + Patch (LOAD_ARR guard discipline is
+        // load-bearing on CG tiers). D0 oracle equality.
+        let src = "function f(a) { console.log(a.indexOf(2)); console.log(a.join('-')); console.log(a.includes(3)); }\nconsole.log([1, 2, 3].indexOf(9));\nconsole.log([1, 2, 3].indexOf(1, -99));\nconsole.log([NaN].includes(NaN));\nconsole.log([NaN].indexOf(NaN));\nconst s = ['a', 'b'];\nconsole.log(s.includes('b'));\nconsole.log([[1, 2], [3]].join('-'));\nf([1, 2, 3]);\n";
+        let expect = "-1\n0\ntrue\n-1\ntrue\n1,2-3\n1\n1-2-3\ntrue\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        // Err pins: needle mismatch, non-string separator, arity.
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { return [1, 2].indexOf('2'); }\n");
+        assert!(e.contains("indexOf arg kind Str"), "got: {e}");
+        let e = err_of("function f() { return [1, 2].join(0); }\n");
+        assert!(e.contains("join separator kind"), "got: {e}");
+        let e = err_of("function f() { return [1, 2].join('-', 2); }\n");
+        assert!(e.contains("join arity"), "got: {e}");
+        let e = err_of("function f() { return [1, 2].indexOf(); }\n");
+        assert!(e.contains("indexOf arity"), "got: {e}");
     }
 
     #[test]
