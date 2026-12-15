@@ -127,6 +127,16 @@ impl IntrinsicKind {
     }
 }
 
+/// Batch PAH3: JS-exact pow (NaN exponent -> NaN, unlike IEEE
+/// which returns 1 for pow(1, NaN) and pow(1, ±inf)).
+pub fn js_pow(a: f64, b: f64) -> f64 {
+    if b.is_nan() || (a == 1.0 && b.is_infinite()) {
+        f64::NAN
+    } else {
+        a.powf(b)
+    }
+}
+
 /// JS Math semantics for the subset (NaN propagates; imul is ToInt32 mul).
 pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
     match kind {
@@ -155,7 +165,9 @@ pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
         }
         // Batch OH: JS-exact semantics (Round is half toward
         // +inf with -0 preserved; Sign preserves NaN and ±0).
-        IntrinsicKind::Pow => args[0].powf(args[1]),
+        // Batch PAH3 (sealed sweep D11): IEEE pow(1, NaN) = 1,
+        // but JS Math.pow returns NaN when the exponent is NaN.
+        IntrinsicKind::Pow => js_pow(args[0], args[1]),
         IntrinsicKind::Round => {
             let r = (args[0] + 0.5).floor();
             if r == 0.0 && args[0] < 0.0 { -0.0 } else { r }

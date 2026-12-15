@@ -5874,12 +5874,39 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `deep_nesting_errs_not_aborts` run on explicit 32 MiB
     threads (both overflowed the 8 MiB libtest default at HEAD).
 
+## Batch PAH4 rows landed this session (sealed sweep-2 part 1)
+
+802. **D11 `Math.pow(1, NaN)`**: `js_pow` (NaN exponent -> NaN,
+    also `pow(1, +-inf)`) in anagama-std, interp, LIR POW_F and
+    the Clif host (was IEEE 1).
+803. **D10 `lastIndexOf` NaN position**: NaN means +inf (search
+    from end), unlike indexOf. interp f64 path; sealed LIR and D1
+    convert with a branchless i64 select (NaN -> i64::MAX).
+804. **D4 JS ToInt32 of non-finite**: `v*0+v` before TO_INT_F in
+    the bitwise conversion (`(1/0)|0` was -1 from saturating
+    i64::MAX).
+805. **D5 nested join of empty inner arrays**: ArrayNew always
+    records its element chain (and `tir_ty`) even for an empty
+    literal (was only from element 0's idmap chain, so `[[],[]]`
+    had depth-1 and inner pointers printed as numbers).
+806. **Clif Void-call panic**: CALL with a destination but no
+    callee results now defines an F64 zero (was `inst_results[0]`
+    panic; printed value parity with RefVm's 0).
+807. CASES pow-nan-typed / lastindexof-nan-typed /
+    join-empty-nested-typed; D0 cases d0-named-fn-expr /
+    d0-array-str-index; unit d0_path_relative_equal_is_empty.
+
+Recorded residuals (need M-sized design, next): D6 OOB array store
+silently skipped on lir/clif/patch (t0 Errs; JS extends length),
+D7 OOB read prints NaN / typeof number, D8 fractional/NaN indices
+truncate + string OOB index "", D9 UTF-16 length/index semantics
+differ per backend.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Sealed sweep-2 remaining** (agent26 rank order): D5 nested
-   join of empty inner arrays, D6 OOB array store drop, D4
-   `(1/0)|0`, D10 lastIndexOf NaN pos, D11 `Math.pow(1,NaN)`,
-   D7/D8/D9 OOB sentinel + canonical index + UTF-16 length.
+1. **D6/D7/D8/D9 array/string boundary semantics** (M each):
+   design first (JS length extension vs clean Err; undefined
+   sentinel; canonical index check; UTF-16 units).
 2. **Wrap-up refresh**: counts.
 3. **Corpus expansion**: next scout round.
 
@@ -5913,6 +5940,9 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
 - 2026-12-15 Batch PAH3 landed (continuation "until everything implemented"):
   catchable Phase B + named-fn-expr self-binding + sealed sweep-1
   (cond materialization, typed `!`, patch USHR stencil).
+- 2026-12-15 Batch PAH4 landed (continuation "until everything implemented"):
+  sealed sweep-2 part 1 (pow NaN, lastIndexOf NaN pos, ToInt32 of
+  non-finite, nested empty join chain, Clif void-call panic).
 
 ## Handoff log
 

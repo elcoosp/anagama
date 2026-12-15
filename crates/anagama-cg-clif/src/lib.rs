@@ -1000,8 +1000,20 @@ fn emit_inst<M: ClifModule>(
                 .collect();
             let r = builder.ins().call(fr, &args);
             if inst.dst != u32::MAX {
-                let v = builder.inst_results(r)[0];
-                def!(v, cty(inst.ty()));
+                // Batch PAH3: a Void callee has no results, but the
+                // TIR still gives the call a destination (panicked on
+                // inst_results[0] before). Define a zero of the
+                // destination type; unused destinations stay
+                // verifier-clean.
+                match builder.inst_results(r).first().copied() {
+                    Some(v) => def!(v, cty(inst.ty())),
+                    None => {
+                        // Void: F64 zero to match RefVm's numeric
+                        // placeholder (prints "0").
+                        let z = builder.ins().f64const(0.0);
+                        def!(z, cty(inst.ty()));
+                    }
+                }
             }
         }
         op::PRINT_PHIBOOL => {

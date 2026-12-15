@@ -96,6 +96,16 @@ pub enum Value {
 /// JS Number::toString (radix 10) subset (Batch NF):
 /// shortest round-trip decimal, exponential form for
 /// |n| >= 1e21 or 0 < |n| < 1e-6, "Infinity"/"NaN", -0 -> "0".
+/// Batch PAH3: JS-exact pow (NaN exponent -> NaN, unlike IEEE
+/// which returns 1 for pow(1, NaN)).
+pub fn js_pow(a: f64, b: f64) -> f64 {
+    if b.is_nan() || (a == 1.0 && b.is_infinite()) {
+        f64::NAN
+    } else {
+        a.powf(b)
+    }
+}
+
 pub fn js_num_to_string(n: f64) -> String {
     if n.is_nan() {
         return "NaN".to_string();
@@ -832,7 +842,13 @@ impl<'m> Vm<'m> {
     fn str_last_index_of(s: &str, needle: &str, pos: f64) -> i64 {
         let hay = s.as_bytes();
         let ndl = needle.as_bytes();
-        let p = Self::str_clamp_pos(pos, hay.len());
+        // Batch PAH3 (sealed sweep D10): NaN position means +inf
+        // (search from the end), unlike indexOf where it means 0.
+        let p = if pos.is_nan() {
+            hay.len()
+        } else {
+            Self::str_clamp_pos(pos, hay.len())
+        };
         if ndl.is_empty() {
             return p as i64;
         }
@@ -892,7 +908,8 @@ impl<'m> Vm<'m> {
                     BinOp::Mul => Value::Num(x.as_num()? * y.as_num()?),
                     BinOp::Div => Value::Num(x.as_num()? / y.as_num()?),
                     BinOp::Rem => Value::Num(x.as_num()? % y.as_num()?),
-                    BinOp::Pow => Value::Num(x.as_num()?.powf(y.as_num()?)),
+                    // Batch PAH3 (D11): JS-exact pow.
+                    BinOp::Pow => Value::Num(js_pow(x.as_num()?, y.as_num()?)),
                     BinOp::BitOr => Value::Num((to_int32_js(&x) | to_int32_js(&y)) as f64),
                     BinOp::BitAnd => Value::Num((to_int32_js(&x) & to_int32_js(&y)) as f64),
                     BinOp::BitXor => Value::Num((to_int32_js(&x) ^ to_int32_js(&y)) as f64),

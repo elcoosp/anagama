@@ -251,6 +251,24 @@ const CASES: &[Case] = &[
         name: "ushr-typed",
         ts: "export function calc(): number { const a = (8 >>> 2) === 2 ? 1 : 0; const b = (-1 >>> 0) === 4294967295 ? 1 : 0; const c = (-1 >>> 33) === 2147483647 ? 1 : 0; const d = (5 >>> 0) === 5 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
     },
+    // Batch PAH3 (sealed sweep D11): Math.pow(1, NaN) is NaN in JS
+    // (IEEE pow returns 1).
+    Case {
+        name: "pow-nan-typed",
+        ts: "export function calc(): number { const a = Math.pow(1, 0/0); const b = 1 ** (0/0); const c = Math.pow(0, 0/0); const d = Math.pow(0/0, 0); return (a !== a ? 1 : 0) * 1000 + (b !== b ? 1 : 0) * 100 + (c !== c ? 1 : 0) * 10 + (d === 1 ? 1 : 0); }\nconsole.log(calc());\n",
+    },
+    // Batch PAH3 (sealed sweep D10): lastIndexOf with NaN position
+    // searches from the end (indexOf with NaN searches from 0).
+    Case {
+        name: "lastindexof-nan-typed",
+        ts: "export function calc(): number { const a = \"hello world hello\".lastIndexOf(\"hello\", 0/0); const b = \"hello\".indexOf(\"l\", 0/0); const c = \"hello\".lastIndexOf(\"l\", 0/0); return a * 100 + b * 10 + c; }\nconsole.log(calc());\n",
+    },
+    // Batch PAH3 (sealed sweep D5): join of nested arrays whose first
+    // inner array is empty (chain seeding from the TIR element type).
+    Case {
+        name: "join-empty-nested-typed",
+        ts: "export function calc(): number { const a = [[], []].join(\"-\"); const b = [[], [1], []].join(\"-\"); return (a === \"-\" ? 1 : 0) * 10 + (b === \"-1-\" ? 1 : 0); }\nconsole.log(calc());\n",
+    },
     Case {
         name: "member-incdec-typed",
         ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
@@ -823,6 +841,14 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-while",
         "let n = 5;\nlet s = 0;\nwhile (n > 0) { s = s + n; n = n - 1; }\nconsole.log(s);\n",
+    ),
+    (
+        "d0-named-fn-expr",
+        "const g = function has(v) { return v === 0 ? 1 : has(v - 1) + 1; };\nconsole.log(g(3));\n",
+    ),
+    (
+        "d0-array-str-index",
+        "const a = [10, 20];\nconst k = \"0\";\nconsole.log(a[k]);\nconsole.log(a[\"1\"]);\n",
     ),
     (
         "d0-ternary-logic",

@@ -737,8 +737,18 @@ fn lower_inst(
                 // f64 -> i64 truncation first when needed.
                 let to_i = |em: &mut LirEmitter, v: u32, ty: LTy| -> u32 {
                     if ty == LTy::F64 {
+                        // Batch PAH3 (sealed sweep D4): JS ToInt32 maps
+                        // non-finite to 0, but saturating TO_INT_F maps
+                        // +Inf to i64::MAX (low 32 bits = -1). Fold
+                        // `v*0 + v`: the identity for finite v, NaN for
+                        // ±Inf/NaN, which TO_INT_F turns into 0.
+                        let zero = em.const_num(0.0).plain().0;
+                        let prod = em.alloc_id();
+                        em.emit(Inst::new(op::MUL_F, LTy::F64, prod, v, zero, 0, 0, 0));
+                        let fin = em.alloc_id();
+                        em.emit(Inst::new(op::ADD_F, LTy::F64, fin, prod, v, 0, 0, 0));
                         let d = em.alloc_id();
-                        em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, v, 0, 0, 0, 0));
+                        em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, fin, 0, 0, 0, 0));
                         d
                     } else {
                         v
@@ -1071,17 +1081,26 @@ fn lower_inst(
         }
         T::ArrayNew { values } => {
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
-            if let Some(first) = values.first()
-                && let Some(&lv) = idmap.get(first)
+            // Batch PAH3 (sealed sweep D5): record the chain even for
+            // an empty literal (placeholder F64 element) and for
+            // `tir_ty`; previously `[[],[]].join` seeded the outer
+            // chain from `[]` with only [Ptr], so the host formatted
+            // inner array pointers as numbers (garbage bits).
             {
-                let et = tymap.get(&lv).copied().unwrap_or(LTy::F64);
-                let mut chain = vec![et];
-                if let Some(inner) = arr_chains.get(&lv) {
+                let first = values.first().and_then(|f| idmap.get(f)).copied();
+                let (elem_lty, elem_ty) = match first {
+                    Some(lv) => (
+                        tymap.get(&lv).copied().unwrap_or(LTy::F64),
+                        tir_ty.get(&lv).cloned().unwrap_or(anagama_tir::Ty::Any),
+                    ),
+                    None => (LTy::F64, anagama_tir::Ty::Any),
+                };
+                let mut chain = vec![elem_lty];
+                if let Some(inner) = first.and_then(|lv| arr_chains.get(&lv)) {
                     chain.extend(inner.iter().copied());
                 }
-                arr_chains.insert(d, chain);
                 if d != NO_DST {
-                    let elem_ty = tir_ty.get(&lv).cloned().unwrap_or(anagama_tir::Ty::Any);
+                    arr_chains.insert(d, chain);
                     tir_ty.insert(d, anagama_tir::Ty::Arr(Box::new(elem_ty)));
                 }
             }
@@ -1422,8 +1441,34 @@ fn lower_inst(
             let lc = match from {
                 Some(f) => {
                     let lf = a(idmap, *f);
+                    // Batch PAH3 (sealed sweep D10): NaN position
+                    // means +inf in JS (TO_INT_F would give 0).
+                    let li = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, li, lf, 0, 0, 0, 0));
+                    let nanflag = em.alloc_id();
+                    em.emit(Inst::new(op::CMP_F, LTy::I64, nanflag, lf, lf, 0, 0, 1)); // Ne self
+                    let zero = em.const_int(0).plain().0;
+                    let mask = em.alloc_id();
+                    em.emit(Inst::new(op::SUB_I, LTy::I64, mask, zero, nanflag, 0, 0, 0));
+                    let minus_one = em.const_int(-1).plain().0;
+                    let notmask = em.alloc_id();
+                    em.emit(Inst::new(
+                        op::XOR_I,
+                        LTy::I64,
+                        notmask,
+                        mask,
+                        minus_one,
+                        0,
+                        0,
+                        0,
+                    ));
+                    let keep = em.alloc_id();
+                    em.emit(Inst::new(op::AND_I, LTy::I64, keep, li, notmask, 0, 0, 0));
+                    let imax = em.const_int(i64::MAX).plain().0;
+                    let hi = em.alloc_id();
+                    em.emit(Inst::new(op::AND_I, LTy::I64, hi, mask, imax, 0, 0, 0));
                     let d = em.alloc_id();
-                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lf, 0, 0, 0, 0));
+                    em.emit(Inst::new(op::OR_I, LTy::I64, d, keep, hi, 0, 0, 0));
                     d
                 }
                 None => em.const_int(i64::MAX).plain().0,
@@ -2140,7 +2185,8 @@ impl<'m> RefVm<'m> {
                     op::SUB_F => x - y,
                     op::MUL_F => x * y,
                     op::DIV_F => x / y,
-                    op::POW_F => x.powf(y),
+                    // Batch PAH3 (D11): JS-exact pow.
+                    op::POW_F => anagama_interp::js_pow(x, y),
                     _ => x % y,
                 };
                 set(vals, inst, fbits(r));

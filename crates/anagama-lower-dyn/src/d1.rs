@@ -312,6 +312,22 @@ impl FnLower {
     fn const_i(&mut self, v: i64) -> u32 {
         self.fresh(op::CONST_INT, LTy::I64, 0, 0, 0, v, 0)
     }
+    /// Batch PAH3 (sealed sweep D10): JS `lastIndexOf` position
+    /// conversion. TO_INT_F maps NaN to 0, but JS treats a NaN
+    /// position as +inf (search from the end). Branchless i64
+    /// select: NaN -> i64::MAX (the host clamps to len).
+    fn js_last_index_pos(&mut self, lf: u32) -> u32 {
+        let li = self.fresh(op::TO_INT_F, LTy::I64, lf, 0, 0, 0, 0);
+        let nanflag = self.fresh(op::CMP_F, LTy::I64, lf, lf, 0, 0, 1); // Ne self
+        let zero = self.const_i(0);
+        let mask = self.fresh(op::SUB_I, LTy::I64, zero, nanflag, 0, 0, 0);
+        let minus_one = self.const_i(-1);
+        let notmask = self.fresh(op::XOR_I, LTy::I64, mask, minus_one, 0, 0, 0);
+        let keep = self.fresh(op::AND_I, LTy::I64, li, notmask, 0, 0, 0);
+        let imax = self.const_i(i64::MAX);
+        let hi = self.fresh(op::AND_I, LTy::I64, mask, imax, 0, 0, 0);
+        self.fresh(op::OR_I, LTy::I64, keep, hi, 0, 0, 0)
+    }
     fn load_local_typed(&mut self, idx: u32, ty: LTy) -> u32 {
         let ia = self.const_i(idx as i64);
         self.fresh(op::LOAD_ARR, ty, self.locals_arr, ia, 0, 0, 0)
@@ -4067,7 +4083,7 @@ fn lower_fn_full(
                             let pos = if *argc == 2 {
                                 let (parg, pk) = argvk[1];
                                 lo.no_str("lastIndexOf position", pk)?;
-                                lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0)
+                                lo.js_last_index_pos(parg)
                             } else {
                                 lo.const_i(i64::MAX)
                             };

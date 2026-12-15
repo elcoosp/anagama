@@ -662,7 +662,9 @@ pub extern "C" fn anagama_typeof_arridx(flag: i64, code: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_pow_f(a: f64, b: f64) -> f64 {
-    a.powf(b)
+    // Batch PAH3 (D11): JS pow semantics (NaN exponent -> NaN;
+    // IEEE gives 1 for pow(1, NaN) / pow(1, ±inf)).
+    anagama_std::js_pow(a, b)
 }
 
 #[unsafe(no_mangle)]

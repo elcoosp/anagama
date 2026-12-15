@@ -19170,6 +19170,16 @@ mod tests {
     }
 
     #[test]
+    fn d0_path_relative_equal_is_empty() {
+        // Batch PAH3: equal paths give "" (was "."), which made
+        // is-path-inside report a path as inside itself.
+        let (_v, out) = run(
+            "const path = require('path');\nconsole.log(JSON.stringify(path.relative('/a/b', '/a/b')));\nconsole.log(path.relative('/a', '/a/../a/b'));\nconsole.log(JSON.stringify(path.relative('/a/b/c', '/a')));\n",
+        );
+        assert_eq!(out, vec!["\"\"", "b", "\"../..\""]);
+    }
+
+    #[test]
     fn d0_custom_valueof_tostring() {
         // Batch PAG: OrdinaryToPrimitive at exec sites — hints,
         // fallthrough, throwing methods (catchable), inherited
