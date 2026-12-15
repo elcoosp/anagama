@@ -4863,6 +4863,12 @@
       "value": "Close-out at Batch PG: 804 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 257 pristine corpus libs (161 pinned-run, 96 pinned Errs), cold-target check green. Row PF added charAt and corpus round 11; supersedes PE counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PG row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "str_trim_start_end",
+      "value": "trimStart/trimEnd everywhere (Batch PH): D0 converter StrCall routing + str_method_value arms (were Err 'call of non-function value'); LIR STR_TRIM_START=120/STR_TRIM_END=121 cloned from STR_TRIM combined arms on RefVm/Clif/both stencils/wasm/driver with canonical str_trim_start/end helpers in anagama-interp (lir delegating, cg-clif via lir); TIR StrTrimStart/StrTrimEnd + conversion; sealed gates (Str receiver, 0 args); D1 StrCall arms. Scout 12 found no new libs (all 10 candidates already vendored/pinned).",
+      "unit": "bool",
+      "source": "trim1b.cjs identical on d0/d1 vs Node; trim2.ts identical on clif/lir/patch/t0/d0/d1 vs Node"
     }
   ],
   "perf": {

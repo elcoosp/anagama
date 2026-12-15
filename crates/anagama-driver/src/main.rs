@@ -279,6 +279,14 @@ fn real_main() -> ExitCode {
                             anagama_cg_clif::host::anagama_str_trim as *const () as usize,
                         );
                         anagama_cg_patch::register_host(
+                            "anagama_str_trim_start",
+                            anagama_cg_clif::host::anagama_str_trim_start as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_str_trim_end",
+                            anagama_cg_clif::host::anagama_str_trim_end as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
                             "anagama_str_includes",
                             anagama_cg_clif::host::anagama_str_includes as *const () as usize,
                         );

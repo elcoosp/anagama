@@ -1343,6 +1343,8 @@ impl Lower {
                         "toUpperCase"
                             | "toLowerCase"
                             | "trim"
+                            | "trimStart"
+                            | "trimEnd"
                             | "includes"
                             | "startsWith"
                             | "endsWith"
@@ -4463,6 +4465,14 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         "trim" => {
             arity(0..=0)?;
             Value::Str(s.trim().to_string())
+        }
+        "trimStart" => {
+            arity(0..=0)?;
+            Value::Str(s.trim_start().to_string())
+        }
+        "trimEnd" => {
+            arity(0..=0)?;
+            Value::Str(s.trim_end().to_string())
         }
         "includes" => {
             // Batch IH: optional fromIndex (char-indexed subset;

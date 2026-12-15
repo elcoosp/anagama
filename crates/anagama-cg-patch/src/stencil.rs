@@ -205,7 +205,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::JSON_DECODE_INTO => 9,
         op::PRINT_ARR => 6,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7,
-        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 6,
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::STR_TRIM_START | op::STR_TRIM_END => 6,
         op::JSON_ESCAPE_STR => 6,
         op::STR_INCLUDES => 7,
         op::INT_TO_STR => 6,
@@ -361,6 +361,8 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_json_escape_str",
         "anagama_str_lower",
         "anagama_str_trim",
+        "anagama_str_trim_start",
+        "anagama_str_trim_end",
         "anagama_str_includes",
         "anagama_str_slice",
         "anagama_str_index_of",
@@ -489,6 +491,12 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_TRIM => {
                 needed.insert("anagama_str_trim");
+            }
+            op::STR_TRIM_START => {
+                needed.insert("anagama_str_trim_start");
+            }
+            op::STR_TRIM_END => {
+                needed.insert("anagama_str_trim_end");
             }
             op::STR_INCLUDES => {
                 needed.insert("anagama_str_includes");
@@ -1025,10 +1033,12 @@ fn emit_inst(
             push(words, cur, blr_xn(16));
             push(words, cur, str_x(0, X19, slot(dst)));
         }
-        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::STR_TRIM_START | op::STR_TRIM_END => {
             let host = match inst.op {
                 op::STR_UPPER => "anagama_str_upper",
                 op::STR_LOWER => "anagama_str_lower",
+                op::STR_TRIM_START => "anagama_str_trim_start",
+                op::STR_TRIM_END => "anagama_str_trim_end",
                 _ => "anagama_str_trim",
             };
             load_val(words, cur, LTy::I64, 0, inst.a);

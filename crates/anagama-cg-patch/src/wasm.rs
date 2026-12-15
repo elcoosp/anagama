@@ -282,6 +282,8 @@ impl<'m> Emitter<'m> {
                         op::STR_UPPER => needed.push("anagama_str_upper".into()),
                         op::STR_LOWER => needed.push("anagama_str_lower".into()),
                         op::STR_TRIM => needed.push("anagama_str_trim".into()),
+                        op::STR_TRIM_START => needed.push("anagama_str_trim_start".into()),
+                        op::STR_TRIM_END => needed.push("anagama_str_trim_end".into()),
                         op::STR_INCLUDES => needed.push("anagama_str_includes".into()),
                         op::STR_SLICE => needed.push("anagama_str_slice".into()),
                         op::STR_INDEX_OF => needed.push("anagama_str_index_of".into()),
@@ -365,6 +367,8 @@ impl<'m> Emitter<'m> {
                 "anagama_str_upper"
                 | "anagama_str_lower"
                 | "anagama_str_trim"
+                | "anagama_str_trim_start"
+                | "anagama_str_trim_end"
                 | "anagama_json_escape_str" => (vec![ValType::I32], vec![ValType::I32]),
                 "anagama_str_includes" => (vec![ValType::I32, ValType::I32], vec![ValType::I32]),
                 "anagama_str_slice" => (
@@ -1004,10 +1008,17 @@ impl<'m> Emitter<'m> {
                     Instruction::Call(self.import_map["anagama_print_bool"]),
                 ]);
             }
-            op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::JSON_ESCAPE_STR => {
+            op::STR_UPPER
+            | op::STR_LOWER
+            | op::STR_TRIM
+            | op::STR_TRIM_START
+            | op::STR_TRIM_END
+            | op::JSON_ESCAPE_STR => {
                 let name = match inst.op {
                     op::STR_UPPER => "anagama_str_upper",
                     op::STR_LOWER => "anagama_str_lower",
+                    op::STR_TRIM_START => "anagama_str_trim_start",
+                    op::STR_TRIM_END => "anagama_str_trim_end",
                     op::JSON_ESCAPE_STR => "anagama_json_escape_str",
                     _ => "anagama_str_trim",
                 };

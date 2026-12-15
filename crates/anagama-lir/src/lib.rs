@@ -137,6 +137,9 @@ pub mod op {
     pub const STR_PAD: u8 = 118;
     /// Batch PF: charAt (a=str, b=idx i64 -> char Str or "").
     pub const STR_CHAR: u8 = 119;
+    /// Batch PH: trimStart / trimEnd (Ptr -> Ptr).
+    pub const STR_TRIM_START: u8 = 120;
+    pub const STR_TRIM_END: u8 = 121;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -1026,6 +1029,16 @@ fn lower_inst(
                 0,
                 if *start { 0 } else { 1 },
             ));
+        }
+        T::StrTrimStart(src) => {
+            let ls = a(idmap, *src);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_TRIM_START, LTy::Ptr, d, ls, 0, 0, 0, 0));
+        }
+        T::StrTrimEnd(src) => {
+            let ls = a(idmap, *src);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_TRIM_END, LTy::Ptr, d, ls, 0, 0, 0, 0));
         }
         T::StrChar { src, idx } => {
             let ls = a(idmap, *src);
@@ -1919,11 +1932,17 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(ch));
                 set(vals, inst, id);
             }
-            op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+            op::STR_UPPER
+            | op::STR_LOWER
+            | op::STR_TRIM
+            | op::STR_TRIM_START
+            | op::STR_TRIM_END => {
                 let s = self.str_of(get(vals, inst.a));
                 let out = match inst.op {
                     op::STR_UPPER => s.to_uppercase(),
                     op::STR_LOWER => s.to_lowercase(),
+                    op::STR_TRIM_START => s.trim_start().to_string(),
+                    op::STR_TRIM_END => s.trim_end().to_string(),
                     _ => s.trim().to_string(),
                 };
                 let id = self.alloc(HeapObj::Str(out));
@@ -2427,6 +2446,15 @@ pub fn str_char_at(s: &str, idx: i64) -> String {
     anagama_interp::str_char_at(s, idx)
 }
 
+/// Batch PH: trimStart/trimEnd delegations (canonical in interp).
+pub fn str_trim_start(s: &str) -> String {
+    anagama_interp::str_trim_start(s)
+}
+
+pub fn str_trim_end(s: &str) -> String {
+    anagama_interp::str_trim_end(s)
+}
+
 /// Batch PA: padStart/padEnd delegation (canonical in interp).
 pub fn pad_str(s: &str, target: i64, pad: &str, start: bool) -> String {
     anagama_interp::pad_str(s, target, pad, start)
@@ -2510,6 +2538,8 @@ mod tests {
             ("STR_REPEAT", op::STR_REPEAT),
             ("STR_PAD", op::STR_PAD),
             ("STR_CHAR", op::STR_CHAR),
+            ("STR_TRIM_START", op::STR_TRIM_START),
+            ("STR_TRIM_END", op::STR_TRIM_END),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2531,7 +2561,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 72, "op const added/removed: update this list");
+        assert_eq!(all.len(), 74, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

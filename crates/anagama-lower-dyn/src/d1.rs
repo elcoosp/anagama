@@ -2383,10 +2383,14 @@ fn lower_fn_full(
                         ));
                     }
                     match method.as_str() {
-                        "toUpperCase" | "toLowerCase" | "trim" if *argc == 0 => {
+                        "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
+                            if *argc == 0 =>
+                        {
                             let opcode = match method.as_str() {
                                 "toUpperCase" => op::STR_UPPER,
                                 "toLowerCase" => op::STR_LOWER,
+                                "trimStart" => op::STR_TRIM_START,
+                                "trimEnd" => op::STR_TRIM_END,
                                 _ => op::STR_TRIM,
                             };
                             let v = lo.fresh(opcode, LTy::Ptr, recv, 0, 0, 0, 0);

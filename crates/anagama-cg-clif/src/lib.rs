@@ -46,6 +46,8 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("anagama_str_upper", &[LTy::Ptr], LTy::Ptr),
     ("anagama_str_lower", &[LTy::Ptr], LTy::Ptr),
     ("anagama_str_trim", &[LTy::Ptr], LTy::Ptr),
+    ("anagama_str_trim_start", &[LTy::Ptr], LTy::Ptr),
+    ("anagama_str_trim_end", &[LTy::Ptr], LTy::Ptr),
     ("anagama_str_includes", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     (
         "anagama_str_slice",
@@ -160,6 +162,8 @@ fn host_ptr(name: &str) -> usize {
         "anagama_store_global_f64" => host::anagama_store_global_f64 as *const () as usize,
         "anagama_str_lower" => host::anagama_str_lower as *const () as usize,
         "anagama_str_trim" => host::anagama_str_trim as *const () as usize,
+        "anagama_str_trim_start" => host::anagama_str_trim_start as *const () as usize,
+        "anagama_str_trim_end" => host::anagama_str_trim_end as *const () as usize,
         "anagama_str_includes" => host::anagama_str_includes as *const () as usize,
         "anagama_str_slice" => host::anagama_str_slice as *const () as usize,
         "anagama_str_index_of" => host::anagama_str_index_of as *const () as usize,
@@ -757,10 +761,12 @@ fn emit_inst<M: ClifModule>(
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }
-        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::STR_TRIM_START | op::STR_TRIM_END => {
             let name = match inst.op {
                 op::STR_UPPER => "anagama_str_upper",
                 op::STR_LOWER => "anagama_str_lower",
+                op::STR_TRIM_START => "anagama_str_trim_start",
+                op::STR_TRIM_END => "anagama_str_trim_end",
                 _ => "anagama_str_trim",
             };
             let r = host_call!(name, &[va.unwrap()]);

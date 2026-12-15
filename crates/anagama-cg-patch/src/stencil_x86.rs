@@ -182,7 +182,9 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 7 + 10 + 3 + 2,
         op::PRINT_ARR => 7 + 5 + 10 + 3 + 2,
         op::STR_CONCAT | op::STR_EQ | op::STR_CHAR_AT => 7 + 7 + 10 + 3 + 2 + 7,
-        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => 7 + 10 + 3 + 2 + 7,
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::STR_TRIM_START | op::STR_TRIM_END => {
+            7 + 10 + 3 + 2 + 7
+        }
         op::JSON_ESCAPE_STR => 7 + 10 + 3 + 2 + 7,
         op::STR_INCLUDES => 7 + 7 + 10 + 3 + 2 + 7,
         op::INT_TO_STR => 7 + 10 + 3 + 2 + 7,
@@ -317,6 +319,8 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_upper",
         "anagama_str_lower",
         "anagama_str_trim",
+        "anagama_str_trim_start",
+        "anagama_str_trim_end",
         "anagama_str_includes",
         "anagama_str_slice",
         "anagama_str_index_of",
@@ -446,6 +450,12 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_TRIM => {
                 needed.insert("anagama_str_trim");
+            }
+            op::STR_TRIM_START => {
+                needed.insert("anagama_str_trim_start");
+            }
+            op::STR_TRIM_END => {
+                needed.insert("anagama_str_trim_end");
             }
             op::STR_INCLUDES => {
                 needed.insert("anagama_str_includes");
@@ -762,11 +772,13 @@ fn emit_inst(
             host_call!("anagama_json_escape_str");
             put!(&store_reg(0, dst));
         }
-        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM => {
+        op::STR_UPPER | op::STR_LOWER | op::STR_TRIM | op::STR_TRIM_START | op::STR_TRIM_END => {
             put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
             host_call!(match inst.op {
                 op::STR_UPPER => "anagama_str_upper",
                 op::STR_LOWER => "anagama_str_lower",
+                op::STR_TRIM_START => "anagama_str_trim_start",
+                op::STR_TRIM_END => "anagama_str_trim_end",
                 _ => "anagama_str_trim",
             });
             put!(&store_reg(0, dst));

@@ -426,7 +426,13 @@ impl<'a> FnLower<'a> {
                     if self.infer(env, obj) == Ty::Str
                         && matches!(
                             m.as_str(),
-                            "charCodeAt" | "repeat" | "padStart" | "padEnd" | "charAt"
+                            "charCodeAt"
+                                | "repeat"
+                                | "padStart"
+                                | "padEnd"
+                                | "charAt"
+                                | "trimStart"
+                                | "trimEnd"
                         ) =>
                 {
                     if m == "charCodeAt" {
@@ -1219,6 +1225,21 @@ impl<'a> FnLower<'a> {
                     None
                 };
                 return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
+            }
+            // Batch PH: trimStart / trimEnd (Str receiver, 0 args).
+            if matches!(m.as_str(), "trimStart" | "trimEnd") && self.infer(env, obj) == Ty::Str {
+                if !args.is_empty() {
+                    return Err(format!("String.{m} expects 0 args in sealed tier"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                return Ok(self.emit(
+                    if m == "trimStart" {
+                        Op::StrTrimStart(rv)
+                    } else {
+                        Op::StrTrimEnd(rv)
+                    },
+                    true,
+                ));
             }
             // Batch PA: padStart / padEnd (Str receiver, Num target,
             // optional Str pad).

@@ -152,6 +152,15 @@ pub fn str_repeat(s: &str, count: i64) -> String {
     }
 }
 
+/// Batch PH: JS trimStart/trimEnd helpers (canonical).
+pub fn str_trim_start(s: &str) -> String {
+    s.trim_start().to_string()
+}
+
+pub fn str_trim_end(s: &str) -> String {
+    s.trim_end().to_string()
+}
+
 /// Batch PF: JS charAt (char-indexed; NaN -> 0; OOB -> "").
 pub fn str_char_at(s: &str, idx: i64) -> String {
     if idx < 0 {
@@ -908,6 +917,14 @@ impl<'m> Vm<'m> {
                     Value::Str(if b { "true" } else { "false" }.to_string()),
                     vals,
                 );
+            }
+            Op::StrTrimStart(src) => {
+                let s = vals[*src as usize].to_display();
+                set(Value::Str(str_trim_start(&s)), vals);
+            }
+            Op::StrTrimEnd(src) => {
+                let s = vals[*src as usize].to_display();
+                set(Value::Str(str_trim_end(&s)), vals);
             }
             Op::StrChar { src, idx } => {
                 let s = vals[*src as usize].to_display();

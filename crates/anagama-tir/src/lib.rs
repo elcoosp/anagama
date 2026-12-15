@@ -158,6 +158,9 @@ pub enum Op {
         src: u32,
         idx: u32,
     },
+    /// Batch PH: trimStart / trimEnd (Str result).
+    StrTrimStart(u32),
+    StrTrimEnd(u32),
     /// Batch PA: padStart/padEnd (start=true is padStart).
     StrPad {
         src: u32,
@@ -477,7 +480,9 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
                 out.push(*p);
             }
         }
-        Op::NumToStr(a) | Op::BoolToStr(a) => out.push(*a),
+        Op::NumToStr(a) | Op::BoolToStr(a) | Op::StrTrimStart(a) | Op::StrTrimEnd(a) => {
+            out.push(*a)
+        }
         Op::Neg(a)
         | Op::Not(a)
         | Op::ToInt(a)
