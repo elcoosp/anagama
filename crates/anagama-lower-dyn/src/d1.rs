@@ -292,7 +292,10 @@ impl FnLower {
     fn ret_dummy(&mut self) -> u32 {
         match self.own_ret_kind {
             Kind::Str | Kind::IdxStr => self.const_str(""),
-            Kind::Obj { .. } | Kind::Arr { .. } => self.const_i(0),
+            // Batch PJ: Arr slots need a real empty array (null
+            // faults on ARR_LEN/LOAD_ARR header reads on CG tiers).
+            Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
+            Kind::Obj { .. } => self.const_i(0),
             _ => self.const_f(0.0),
         }
     }
@@ -672,6 +675,10 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         {
             return Some(Kind::Str);
         }
+        // Batch PJ: exact Arr{depth,leaf} returns.
+        if matches!(first, Kind::Arr { .. }) && live.iter().all(|k| *k == first) {
+            return Some(first);
+        }
     }
     None
 }
@@ -886,7 +893,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 }
             }
         }
-        let global_seed: Vec<Kind> = (0..m.globals.len())
+        let mut global_seed: Vec<Kind> = (0..m.globals.len())
             .map(|i| {
                 merged_global_kinds
                     .get(&(i as u32))
@@ -894,6 +901,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     .unwrap_or(Kind::Num)
             })
             .collect();
+        for (gi, gk) in merged_global_kinds.iter() {
+            if let Some(slot) = global_seed.get_mut(*gi as usize) {
+                *slot = *gk;
+            }
+        }
         if !any_obj_param
             && ret_assign.is_empty()
             && merged_global_kinds.is_empty()
@@ -921,27 +933,67 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // and its return kinds are discarded for probe-used fns only at
         // THE FN level by unanimity: a fn returning its Obj param has a
         // unanimous Obj return even in probe mode).
-        for (fi, f) in m.functions.iter().enumerate() {
-            let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (_func, _t, _kinds, _s, ret_kinds, _p, _g, _thr) = lower_fn_full(
-                m,
-                f,
-                LowerSeeds {
-                    seed_kinds: &merged,
-                    param_kinds: &param_assign[fi],
-                    probe: true,
-                    call_ret_kinds: &ret_assign,
-                    own_ret_kind: own_ret,
-                    callee_param_kinds: &callee_params,
-                    globals_id,
-                    global_kinds: global_seed.clone(),
-                    exc_kinds: fn_exc_kinds.clone(),
-                    exc_sets: fn_exc_sets.clone(),
-                    exc_kind: module_exc_kind,
-                },
-            )?;
-            if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
-                ret_assign.entry(fi as u32).or_insert(k);
+        // Batch PJ: iterate to a fixpoint (<=3 rounds) so reverse-order
+        // probe-used chains settle before strict lowering.
+        let mut _round = 0usize;
+        loop {
+            _round += 1;
+            let mut changed = false;
+            for (fi, f) in m.functions.iter().enumerate() {
+                let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
+                let (_func, _t, _kinds, _s, ret_kinds, _p, gsk2, _thr) = lower_fn_full(
+                    m,
+                    f,
+                    LowerSeeds {
+                        seed_kinds: &merged,
+                        param_kinds: &param_assign[fi],
+                        probe: true,
+                        call_ret_kinds: &ret_assign,
+                        own_ret_kind: own_ret,
+                        callee_param_kinds: &callee_params,
+                        globals_id,
+                        global_kinds: global_seed.clone(),
+                        exc_kinds: fn_exc_kinds.clone(),
+                        exc_sets: fn_exc_sets.clone(),
+                        exc_kind: module_exc_kind,
+                    },
+                )?;
+                if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
+                    match ret_assign.entry(fi as u32) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(k);
+                            changed = true;
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) if *e.get() != k => {
+                            e.insert(k);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                // Batch PJ: refresh the global seed so later probe
+                // rounds see Arr stores instead of the pass-A Num seed.
+                for (gi, gk) in &gsk2 {
+                    // Batch PJ: probe-round discoveries overwrite the
+                    // pass-A Num seed; genuine non-Num conflicts are
+                    // still errors (the strict pass re-checks).
+                    match merged_global_kinds.get(gi) {
+                        Some(prev) if *prev != *gk && *prev != Kind::Num => {
+                            return Err(format!(
+                                "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
+                            ));
+                        }
+                        _ => {
+                            merged_global_kinds.insert(*gi, *gk);
+                        }
+                    }
+                    if let Some(slot) = global_seed.get_mut(*gi as usize) {
+                        *slot = *gk;
+                    }
+                }
+            }
+            if !changed || _round >= 16 {
+                break;
             }
         }
         let mut fns: Vec<LirFunction> = Vec::new();
@@ -1231,7 +1283,8 @@ fn lower_fn_full(
             let ek = lo.exc_kind.unwrap_or(Kind::Num);
             let d = match ek {
                 Kind::Str | Kind::IdxStr => lo.const_str(""),
-                Kind::Obj { .. } | Kind::Arr { .. } => lo.const_i(0),
+                Kind::Arr { .. } => lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
+                Kind::Obj { .. } => lo.const_i(0),
                 _ => lo.const_f(0.0),
             };
             lo.push_k(d, ek);
@@ -2251,7 +2304,10 @@ fn lower_fn_full(
                     let start = lo.pool.len() as i64;
                     lo.pool.extend(argv.iter().copied());
                     let rk = lo.call_ret_kinds.get(func).copied().unwrap_or(Kind::Num);
-                    let rty = if matches!(rk, Kind::Obj { .. } | Kind::Str | Kind::IdxStr) {
+                    let rty = if matches!(
+                        rk,
+                        Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }
+                    ) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -3517,6 +3573,22 @@ fn lower_fn_full(
                     let (idx, kidx) = lo.pop_k()?;
                     lo.no_str("index operand", kidx)?;
                     let (base, kbase) = lo.pop_k()?;
+                    // Batch PJ: a call result whose kind is still Num
+                    // in the probe pass may be an Arr (callee ret not yet
+                    // seeded) — dummy-push ArrIdx(Num), mirroring StrCall.
+                    if lo.probe_obj && kbase == Kind::Num {
+                        lo.probe_used = true;
+                        let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
+                        let z = lo.const_i(0);
+                        lo.store_local(flag_slot, z);
+                        let zf = lo.const_f(0.0);
+                        lo.store_local(elem_slot, zf);
+                        let dummy = lo.alloc();
+                        lo.idx_results
+                            .insert(dummy, (flag_slot, elem_slot, Kind::Num));
+                        lo.push_k(dummy, Kind::ArrIdx);
+                        continue;
+                    }
                     if kbase == Kind::Str {
                         // String indexing: STR_CHAR_AT yields a 1-char
                         // string or "undefined" (all backends).
@@ -3602,6 +3674,21 @@ fn lower_fn_full(
                             .get(&base)
                             .ok_or("D1 internal: ArrIdx without slots")?;
                         if !matches!(oek, Kind::Arr { .. }) {
+                            if lo.probe_obj {
+                                // Probe dummy chain (Batch PJ): keep
+                                // simulating with a Num ArrIdx dummy.
+                                lo.probe_used = true;
+                                let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
+                                let z = lo.const_i(0);
+                                lo.store_local(flag_slot, z);
+                                let zf = lo.const_f(0.0);
+                                lo.store_local(elem_slot, zf);
+                                let dummy = lo.alloc();
+                                lo.idx_results
+                                    .insert(dummy, (flag_slot, elem_slot, Kind::Num));
+                                lo.push_k(dummy, Kind::ArrIdx);
+                                continue;
+                            }
                             return Err(format!(
                                 "D1 v0: indexing scalar checked-get result (kind {oek:?}) unsupported in {}",
                                 f.name
@@ -4042,7 +4129,10 @@ fn lower_fn_full(
                         if let Some((catch_block, height)) = lo.handlers.last().copied() {
                             let dv = match k {
                                 Kind::Str | Kind::IdxStr => lo.const_str(""),
-                                Kind::Obj { .. } | Kind::Arr { .. } => lo.const_i(0),
+                                Kind::Arr { .. } => {
+                                    lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0)
+                                }
+                                Kind::Obj { .. } => lo.const_i(0),
                                 _ => lo.const_f(0.0),
                             };
                             let dk = if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
@@ -4179,7 +4269,9 @@ fn lower_fn_full(
                         .get(*i as usize)
                         .copied()
                         .unwrap_or(Kind::Num);
-                    if seed_k != k {
+                    // Batch PJ: the probe pass is exploratory (seeds
+                    // refresh between rounds); strict enforces.
+                    if seed_k != k && !lo.probe_obj {
                         return Err(format!(
                             "D1 v0: global {i} store kind mismatch (seed {seed_k:?} vs {k:?}) in {}",
                             f.name
@@ -4221,6 +4313,9 @@ fn lower_fn_full(
                         {
                             v
                         }
+                        // Batch PJ: Arr returns flow when the slot
+                        // agrees (probe pass admits to discover kinds).
+                        Ok((v, k @ Kind::Arr { .. })) if lo.probe_obj || lo.own_ret_kind == k => v,
                         Ok((_v, Kind::Arr { .. } | Kind::PhiBool)) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
@@ -4242,14 +4337,15 @@ fn lower_fn_full(
                     // D1 numeric subset: return f64 (void becomes 0.0).
                     // Obj-returning fns (Ptr ret): a Void fallthrough
                     // return must be an i64 zero to typecheck (EH).
-                    let v =
-                        if matches!(lo.own_ret_kind, Kind::Obj { .. } | Kind::Str | Kind::IdxStr)
-                            && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
-                        {
-                            lo.ret_dummy()
-                        } else {
-                            v
-                        };
+                    let v = if matches!(
+                        lo.own_ret_kind,
+                        Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }
+                    ) && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
+                    {
+                        lo.ret_dummy()
+                    } else {
+                        v
+                    };
                     lo.blocks[lo.cur_block].term = LTerm::Return(Some(v));
                     terminated = true;
                 }
@@ -4343,7 +4439,7 @@ fn lower_fn_full(
                 .collect(),
             ret: if matches!(
                 seeds.own_ret_kind,
-                Kind::Obj { .. } | Kind::Str | Kind::IdxStr
+                Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }
             ) {
                 LTy::Ptr
             } else {

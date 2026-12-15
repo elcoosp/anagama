@@ -4875,6 +4875,12 @@
       "value": "String replace/replaceAll string-needle (Batch PI, agent12 design): canonical str_replace in anagama-interp (first/global, $$/$&/$`/$' expand, $n and unknown/trailing $ literal \u2014 JS-correct; supersedes D0's old unsupported-$-pattern Err via delegation of both D0 string arms); LIR STR_REPLACE=122 (aux mode) on RefVm, Clif host, both stencils, wasm, driver; TIR StrReplace{src,needle,repl,global}; sealed gate (Str receiver/needle/replacement, 2 args); D1 StrCall arm. Recorded subsets: regex needles and function replacers remain D0-only (explicit Errs in D1/sealed); missing-arg coercions stay Errs; non-BMP empty-needle advances by char (D0-inherited divergence).",
       "unit": "bool",
       "source": "rep1.cjs (14 cases incl. $ patterns) identical on d0/d1 vs Node; rep2.ts identical on clif/lir/patch/t0/d0/d1"
+    },
+    {
+      "name": "d1_array_returns",
+      "value": "D1 array returns (Batch PJ, agent12-arrret recipe): the Arr return gate is lifted when the slot kind matches exactly \u2014 signature/call-site Ptr mapping for Arr, unanimous exact Arr{depth,leaf} inference, probe admission in the Return arm, ret_dummy allocating a real empty array (null Ptr faults on ARR_LEN/LOAD_ARR header reads on CG tiers), catch/probe-throw dummies aligned. The probe collection now iterates to a fixpoint (cap 16) with kind overwrite for earlier-round mistakes and probe-round global-seed refresh (pass-A Num seeds overwritable). Recorded non-goals (clean Errs): mixed depth/leaf returns, ArrIdx-of-call-result returns, call results flowing into globals/params/fields (pass-A-only collection), for-of over arrays (pre-existing ArrIdx-without-slots bug, verified on the pre-PJ tree).",
+      "unit": "bool",
+      "source": "arrx1/arrx2/arrx3/arrw3/arrw4/arrret6 probes run on d1; mixed-return probe Errs cleanly; 154 lower-dyn tests green; full gate green"
     }
   ],
   "perf": {
