@@ -582,6 +582,32 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// Batch PAH6 (sealed sweep D8): a literal non-canonical
+    /// index is a JS property access (`a[1.9]` reads undefined,
+    /// `a[1.9] = v` writes a property), which the sealed tier
+    /// cannot represent. Err instead of silently truncating to an
+    /// element (negative, fractional, NaN, >= 2^32-1).
+    fn check_static_index(idx: &Expr) -> Result<(), String> {
+        // Fold unary +/- around a literal (`-1` is UnaryNeg(1)).
+        fn lit(e: &Expr) -> Option<f64> {
+            match e {
+                Expr::Num(n) => Some(*n),
+                Expr::UnaryNeg(x) => lit(x).map(|n| -n),
+                Expr::UnaryPlus(x) => lit(x),
+                _ => None,
+            }
+        }
+        if let Some(n) = lit(idx) {
+            let canonical = n >= 0.0 && n == n.trunc() && n < 4_294_967_295.0;
+            if !canonical {
+                return Err(format!(
+                    "non-canonical array index {n} unsupported in sealed tier (JS property access; D0 only)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn default_const(&mut self, ty: &Ty) -> u32 {
         match ty {
             Ty::Str => self.emit(Op::ConstStr(String::new()), true),
@@ -746,6 +772,7 @@ impl<'a> FnLower<'a> {
                                 "member inc/dec on {elem:?} element unsupported in sealed tier (Num only, D0 only)"
                             ));
                         }
+                        Self::check_static_index(idx)?;
                         let ov = self.lower_expr(env, obj, None)?;
                         let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                         let iv = self.emit(Op::ToInt(iv), true);
@@ -916,6 +943,7 @@ impl<'a> FnLower<'a> {
                     let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                     return Ok(self.emit(Op::StrChar { src: ov, idx: iv }, true));
                 }
+                Self::check_static_index(idx)?;
                 let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                 let iv = self.emit(Op::ToInt(iv), true);
                 match oty {
@@ -2139,6 +2167,7 @@ impl<'a> FnLower<'a> {
                         let Ty::Arr(elem) = oty else {
                             return Err("index assignment on non-array".into());
                         };
+                        Self::check_static_index(idx)?;
                         let ov = self.lower_expr(env, obj, None)?;
                         let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                         let iv = self.emit(Op::ToInt(iv), true);

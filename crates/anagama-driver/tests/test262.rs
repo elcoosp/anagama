@@ -534,6 +534,29 @@ fn sealed_array_search_pins() {
 }
 
 #[test]
+fn sealed_noncanonical_index_err() {
+    // Batch PAH6 (sealed sweep D8): literal fractional/negative
+    // indices Err instead of truncating to an element.
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    for src in [
+        "export function f(): number { const a: number[] = [1, 2]; return a[1.9]; }\nconsole.log(f());\n",
+        "export function f(): number { const a: number[] = [1, 2]; a[1.9] = 5; return a[1]; }\nconsole.log(f());\n",
+        "export function f(): number { const a: number[] = [1, 2]; a[-1]++; return a[0]; }\nconsole.log(f());\n",
+    ] {
+        let r = compile_source(src);
+        let errs = r.as_ref().err().cloned().unwrap_or_default().join("; ");
+        assert!(
+            errs.contains("non-canonical array index"),
+            "expected non-canonical Err, got {errs:?}"
+        );
+    }
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1, 2]; return a[1]; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "canonical index must run");
+}
+
+#[test]
 fn sealed_hetero_arraylit_err() {
     // Batch PAB4 (S3): heterogeneous literals Err explicitly
     // instead of elem-0 typing (garbage prints / join segfault).

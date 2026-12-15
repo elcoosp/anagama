@@ -2112,29 +2112,42 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     }
                     Expr::Index(obj, idx) => {
                         let tmp_o = format!("__tmp_obj_{}", ctx.id());
-                        let tmp_i = format!("__tmp_idx_{}", ctx.id());
+                        // A literal index is pure: keep it inline so
+                        // consumers can still see the constant (sealed
+                        // non-canonical index checks, Batch PAH6).
+                        let idx_expr = match &**idx {
+                            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) => (**idx).clone(),
+                            _ => {
+                                let tmp_i = format!("__tmp_idx_{}", ctx.id());
+                                // (pre-stmt below uses tmp_i)
+                                Expr::Ident(tmp_i)
+                            }
+                        };
+                        let mut pre = vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                is_var: false,
+                                name: tmp_o.clone(),
+                                ty: None,
+                                init: (**obj).clone(),
+                            },
+                        }];
+                        if let Expr::Ident(n) = &idx_expr
+                            && n.starts_with("__tmp_idx_")
+                        {
+                            pre.push(Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    is_var: false,
+                                    name: n.clone(),
+                                    ty: None,
+                                    init: (**idx).clone(),
+                                },
+                            });
+                        }
                         (
-                            vec![
-                                Stmt {
-                                    id: ctx.id(),
-                                    kind: StmtKind::VarDecl {
-                                        is_var: false,
-                                        name: tmp_o.clone(),
-                                        ty: None,
-                                        init: (**obj).clone(),
-                                    },
-                                },
-                                Stmt {
-                                    id: ctx.id(),
-                                    kind: StmtKind::VarDecl {
-                                        is_var: false,
-                                        name: tmp_i.clone(),
-                                        ty: None,
-                                        init: (**idx).clone(),
-                                    },
-                                },
-                            ],
-                            Expr::Index(Box::new(Expr::Ident(tmp_o)), Box::new(Expr::Ident(tmp_i))),
+                            pre,
+                            Expr::Index(Box::new(Expr::Ident(tmp_o)), Box::new(idx_expr)),
                         )
                     }
                     _ => (Vec::new(), target.clone()),

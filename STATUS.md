@@ -5900,6 +5900,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+809. **D8 static index check**: literal non-canonical
+    indices (fractional, negative, NaN, >= 2^32-1, folded through
+    unary +/-) Err in sealed reads, member inc/dec and index
+    assignment; the converter keeps a literal index inline in
+    member assignment instead of a `__tmp_idx_` temp (D0 property
+    semantics unchanged, probe-verified). Pin
+    `sealed_noncanonical_index_err`.
+
 Recorded residuals (need M-sized design, next): D6 OOB array store
 silently skipped on lir/clif/patch (t0 Errs; JS extends length),
 D7 OOB read prints NaN / typeof number, D8 fractional/NaN indices
