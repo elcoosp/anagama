@@ -5055,6 +5055,12 @@
       "value": "Corpus round 19 (Batch PR4, agent19 scout): 271 libs, 167 pinned-run \u2014 is-array vendored RUN after the PAB FF30 fix; is-empty probed DIVERGE ({}/Map/Set empty cases) recorded not vendored; is-equal probed ERR (bind sentinel called without target in its 96-package dep load path) recorded not vendored (closure too large to pin, deep-equal precedent). 4 candidates already vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (271 libs); integrity re-verified via npm view; scout probe re-run byte-identical post-fix"
+    },
+    {
+      "name": "continuation_closeout_counts_pz2",
+      "value": "Close-out at Batch PZ2: 837 claims (0 dupes), 25 crates anagama-*, 142 D0 + 52 typed skeleton CASES vs Node, 271 pristine corpus libs (167 pinned-run, 104 pinned Errs), cold-target check green. Rows PU2/PV/PV2/PW/PX/PY/PAA/PAB landed after PZ; supersedes PZ.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PZ2 row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
