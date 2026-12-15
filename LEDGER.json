@@ -4923,6 +4923,12 @@
       "value": "Corpus round 14 (Batch PR, agent14 scout): 262 libs, 163 pinned-run \u2014 is-natural-number and is-absolute run byte-identical in D0 (is-absolute with vendored dep-only dirs is-relative/is-unc-path/unc-path-regex/is-windows); is-even pinned Err (Node sanity regenerated in flat-vendor mode: is-odd@3 coercion differs from scout's nested is-odd@0.1.2), typeof pinned Err (D0 field access on non-object), has-values pinned Err (TDZ). deep-equal not vendored (74-package closure); xtend/isobject divergences recorded not vendored. Engine fix found en route: block-scoped FnDecl at toplevel stored only to a local while loads resolve via the global slot (TDZ global; also broke harness spliced probes with block-wrapped suffixes) \u2014 hoist now stores to both (Dup + StoreLocalDecl + StoreGlobal).",
       "unit": "bool",
       "source": "corpus harness green (262 libs); tc3/tc5/inn5 minimal repros pass on d0 after the hoist fix"
+    },
+    {
+      "name": "d1_crossfn_arridx_globals",
+      "value": "Cross-function ArrIdx/PhiBool globals (Batch PS, agent14-xfn recipe): pair-backed globals persist flag/elem into hidden host slots (flag=N+2i, elem=N+2i+1, N=module global count; exception-cell indices guarded <0xFFFE) on all backends through the existing LOAD/STORE_GLOBAL host stores \u2014 no DynModule/DynVm change; LoadGlobal always refreshes into tmp pair slots; concrete stores into pair-backed globals pair-convert (flag=1); ArrIdx/PhiBool markers win merges over concrete kinds (genuine concrete conflicts and ArrIdx-vs-PhiBool stay Errs); elem kinds plumbed via LowerSeeds/global_elem_kinds + a 9th LowerFullOut element with pass-A/probe/strict merges.",
+      "unit": "bool",
+      "source": "xfn1 (Num init + cross-fn ArrIdx stores, OOB undefined, NaN arith) and xfn2 (Str elem cross-fn) identical on d1 vs Node; fo1/fo4/arrw5/arrw6 regressions identical; full gate green"
     }
   ],
   "perf": {

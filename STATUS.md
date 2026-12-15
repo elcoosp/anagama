@@ -335,7 +335,7 @@ shape tables).
   stringify/parse slices all landed (Batches FC-FK).
 - **Tests (pre-rename counts)**: 25 lib suites; differential (11);
   test262 skeleton (22 tests: 47 typed + 123 D0 cases vs Node);
-  wasm-e2e cg-patch 33 / driver 15. LEDGER: 814 claims.
+  wasm-e2e cg-patch 33 / driver 15. LEDGER: 815 claims.
 - **Deferred/NO-GO unchanged**: Forge-IR, LLVM, prototypes/
   instanceof, tagged scalar unions, full test262/top-1000, PGO,
   Verus toolchain, self-hosting. D1 closures and dynamic
@@ -5507,13 +5507,21 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     FnDecl hoist now stores to local AND global
     (was TDZ on load).
 
+## Batch PS rows landed this session
+
+745. **Cross-fn ArrIdx globals**: hidden host pair
+    slots (flag/elem at N+2i/N+2i+1), always-refresh
+    loads, pair-convert concrete stores, marker-wins
+    merges, elem-kind plumbing through seeds and the
+    LowerFullOut tuple. Cross-fn write/read and OOB
+    semantics verified vs Node.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Cross-fn ArrIdx globals**: agent14-xfn recipe
-   (hidden host slots N+2i, elem-kind plumbing).
-2. **D1 Num|Bool union consumers**: agent14-union
+1. **D1 Num|Bool union consumers**: agent14-union
    GO slice (Eq/Not/arith completion, ~150 lines).
-3. **Wrap-up refresh**: close-out counts.
+2. **Wrap-up refresh**: close-out counts.
+3. **Corpus expansion**: next scout round.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
 tsrs in-process spike, LLVM, Forge-IR.
@@ -5539,6 +5547,11 @@ the two open requests above remain open and unacted-on.
 None locally. The GitHub matrix (ubuntu/macos/windows) has not run yet — first push
 will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find`
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
+
+## Handoff log
+
+- 2026-12-15 Batch PS landed (continuation "until everything implemented"):
+  cross-fn ArrIdx globals via hidden host pair slots.
 
 ## Handoff log
 

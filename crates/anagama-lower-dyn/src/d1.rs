@@ -151,6 +151,7 @@ type LowerFullOut = (
     bool,
     std::collections::HashMap<u32, Kind>,
     Vec<Kind>,
+    std::collections::HashMap<u32, Kind>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +262,12 @@ struct FnLower {
     global_kinds: Vec<Kind>,
     /// Global index -> store kinds recorded in this fn (inference).
     global_store_kinds: std::collections::HashMap<u32, Kind>,
+    /// Batch PS: elem kinds recorded at ArrIdx/PhiBool stores.
+    global_store_elem_kinds: std::collections::HashMap<u32, Kind>,
+    /// Batch PS: module global count (hidden pair slot base).
+    n_globals: usize,
+    /// Batch PS: seeded elem kinds by global index.
+    global_elem_seed: Vec<Kind>,
 }
 
 impl FnLower {
@@ -750,6 +757,9 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let globals_id = NEXT_GLOBALS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut merged_global_kinds: std::collections::HashMap<u32, Kind> =
         std::collections::HashMap::new();
+    // Batch PS: elem kinds for ArrIdx/PhiBool globals.
+    let mut merged_global_elem_kinds: std::collections::HashMap<u32, Kind> =
+        std::collections::HashMap::new();
     // Pass A: lower all fns with Num params, merging object
     // shape kinds and collecting named-call arg kinds.
     let empty = ObjKindMap::new();
@@ -763,34 +773,60 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
-        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds) = lower_fn_full(
-            m,
-            f,
-            LowerSeeds {
-                seed_kinds: &empty,
-                param_kinds: &params,
-                probe: true,
-                call_ret_kinds: &std::collections::HashMap::new(),
-                own_ret_kind: Kind::Num,
-                callee_param_kinds: &std::collections::HashMap::new(),
-                globals_id,
-                global_kinds: Vec::new(),
-                pass_a: true,
-                exc_kinds: std::collections::HashMap::new(),
-                exc_sets: std::collections::HashMap::new(),
-                exc_kind: None,
-            },
-        )?;
+        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds, ge1) =
+            lower_fn_full(
+                m,
+                f,
+                LowerSeeds {
+                    seed_kinds: &empty,
+                    param_kinds: &params,
+                    probe: true,
+                    call_ret_kinds: &std::collections::HashMap::new(),
+                    own_ret_kind: Kind::Num,
+                    callee_param_kinds: &std::collections::HashMap::new(),
+                    globals_id,
+                    global_kinds: Vec::new(),
+                    pass_a: true,
+                    global_elem_kinds: Vec::new(),
+                    exc_kinds: std::collections::HashMap::new(),
+                    exc_sets: std::collections::HashMap::new(),
+                    exc_kind: None,
+                },
+            )?;
         for (gi, gk) in gsk {
-            // Batch PM: concrete kinds win over Num placeholders;
-            // concrete-vs-concrete conflicts stay errors.
+            // Batch PM/PS: concrete kinds win over Num placeholders;
+            // ArrIdx/PhiBool pair markers win over every other kind
+            // (stores convert into the pair); concrete-vs-concrete
+            // and ArrIdx-vs-PhiBool conflicts stay errors.
             match merged_global_kinds.get(&gi) {
-                Some(prev) if *prev != gk && *prev != Kind::Num && gk != Kind::Num => {
+                Some(prev)
+                    if *prev != gk
+                        && *prev != Kind::Num
+                        && gk != Kind::Num
+                        && !matches!((*prev, gk), (Kind::ArrIdx, _) | (_, Kind::ArrIdx))
+                        && !matches!((*prev, gk), (Kind::PhiBool, _) | (_, Kind::PhiBool)) =>
+                {
+                    return Err(format!(
+                        "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
+                    ));
+                }
+                Some(prev)
+                    if matches!(
+                        (*prev, gk),
+                        (Kind::ArrIdx, Kind::PhiBool) | (Kind::PhiBool, Kind::ArrIdx)
+                    ) =>
+                {
                     return Err(format!(
                         "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
                     ));
                 }
                 Some(prev) if *prev == Kind::Num && gk != Kind::Num => {
+                    merged_global_kinds.insert(gi, gk);
+                }
+                Some(prev)
+                    if !matches!(*prev, Kind::ArrIdx | Kind::PhiBool)
+                        && matches!(gk, Kind::ArrIdx | Kind::PhiBool) =>
+                {
                     merged_global_kinds.insert(gi, gk);
                 }
                 Some(_) => {}
@@ -822,6 +858,22 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 Some(_) => {}
                 None => {
                     merged.insert(*sid, ks.clone());
+                }
+            }
+        }
+        for (gi, gk) in ge1 {
+            match merged_global_elem_kinds.get(&gi) {
+                Some(prev) if *prev != gk && *prev != Kind::Num && gk != Kind::Num => {
+                    return Err(format!(
+                        "D1 v0: global {gi} elem kind conflict ({prev:?} vs {gk:?})"
+                    ));
+                }
+                Some(prev) if *prev == Kind::Num && gk != Kind::Num => {
+                    merged_global_elem_kinds.insert(gi, gk);
+                }
+                Some(_) => {}
+                None => {
+                    merged_global_elem_kinds.insert(gi, gk);
                 }
             }
         }
@@ -927,6 +979,20 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 *slot = *gk;
             }
         }
+        // Batch PS: parallel elem-kind seed (hidden pair slots).
+        let mut elem_seed: Vec<Kind> = (0..m.globals.len())
+            .map(|i| {
+                merged_global_elem_kinds
+                    .get(&(i as u32))
+                    .copied()
+                    .unwrap_or(Kind::Num)
+            })
+            .collect();
+        for (gi, gk) in merged_global_elem_kinds.iter() {
+            if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                *slot = *gk;
+            }
+        }
         if !any_obj_param
             && ret_assign.is_empty()
             && merged_global_kinds.is_empty()
@@ -979,7 +1045,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             let mut round_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
             for (fi, f) in m.functions.iter().enumerate() {
                 let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr) = lower_fn_full(
+                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr, ge2) = lower_fn_full(
                     m,
                     f,
                     LowerSeeds {
@@ -992,6 +1058,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         globals_id,
                         global_kinds: global_seed.clone(),
                         pass_a: false,
+                        global_elem_kinds: elem_seed.clone(),
                         exc_kinds: fn_exc_kinds.clone(),
                         exc_sets: fn_exc_sets.clone(),
                         exc_kind: module_exc_kind,
@@ -1035,25 +1102,62 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     // merge delta also marks the round changed so
                     // seeds refresh for the next probe round.
                     let before = merged_global_kinds.get(gi).copied();
-                    if before != Some(*gk) {
-                        changed = true;
-                    }
                     match merged_global_kinds.get(gi) {
-                        // Batch PL: an ArrIdx placeholder (probe dummy
-                        // for a string-index global) may be overwritten
-                        // by the concrete kind.
+                        // Batch PS: pair markers win (stores convert);
+                        // the string-index dummy placeholder ArrIdx is
+                        // the same marker, so IdxStr stores pair-convert.
                         Some(prev)
-                            if *prev != *gk && *prev != Kind::Num && *prev != Kind::ArrIdx =>
+                            if *prev != *gk
+                                && *prev != Kind::Num
+                                && *gk != Kind::Num
+                                && !matches!(
+                                    (*prev, *gk),
+                                    (Kind::ArrIdx, _)
+                                        | (_, Kind::ArrIdx)
+                                        | (Kind::PhiBool, _)
+                                        | (_, Kind::PhiBool)
+                                ) =>
                         {
                             return Err(format!(
                                 "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
                             ));
                         }
+                        Some(prev)
+                            if matches!(*prev, Kind::ArrIdx | Kind::PhiBool)
+                                && !matches!(*gk, Kind::ArrIdx | Kind::PhiBool) =>
+                        {
+                            // Marker stays; seed slot already correct.
+                        }
                         _ => {
                             merged_global_kinds.insert(*gi, *gk);
                         }
                     }
-                    if let Some(slot) = global_seed.get_mut(*gi as usize) {
+                    if merged_global_kinds.get(gi).copied() != before {
+                        changed = true;
+                    }
+                    if let Some(slot) = global_seed.get_mut(*gi as usize)
+                        && let Some(mk) = merged_global_kinds.get(gi)
+                    {
+                        *slot = *mk;
+                    }
+                }
+                // Batch PS: merge recollected elem kinds.
+                for (gi, gk) in &ge2 {
+                    let before = merged_global_elem_kinds.get(gi).copied();
+                    if before != Some(*gk) {
+                        changed = true;
+                    }
+                    match merged_global_elem_kinds.get(gi) {
+                        Some(prev) if *prev != *gk && *prev != Kind::Num && *gk != Kind::Num => {
+                            return Err(format!(
+                                "D1 v0: global {gi} elem kind conflict ({prev:?} vs {gk:?})"
+                            ));
+                        }
+                        _ => {
+                            merged_global_elem_kinds.insert(*gi, *gk);
+                        }
+                    }
+                    if let Some(slot) = elem_seed.get_mut(*gi as usize) {
                         *slot = *gk;
                     }
                 }
@@ -1088,12 +1192,17 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 *slot = *gk;
             }
         }
+        for (gi, gk) in merged_global_elem_kinds.iter() {
+            if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                *slot = *gk;
+            }
+        }
         let mut fns: Vec<LirFunction> = Vec::new();
         let mut new_rets: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
         let merged_before_strict = merged.len();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr) = lower_fn_full(
+            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -1106,6 +1215,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     globals_id,
                     global_kinds: global_seed.clone(),
                     pass_a: false,
+                    global_elem_kinds: elem_seed.clone(),
                     exc_kinds: fn_exc_kinds.clone(),
                     exc_sets: fn_exc_sets.clone(),
                     exc_kind: module_exc_kind,
@@ -1214,7 +1324,7 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
-    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr) = lower_fn_full(
+    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge) = lower_fn_full(
         module,
         f,
         LowerSeeds {
@@ -1226,6 +1336,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             callee_param_kinds: &std::collections::HashMap::new(),
             globals_id: 0,
             global_kinds: Vec::new(),
+            global_elem_kinds: Vec::new(),
             pass_a: false,
             exc_kinds: std::collections::HashMap::new(),
             exc_sets: std::collections::HashMap::new(),
@@ -1256,6 +1367,8 @@ struct LowerSeeds<'a> {
     global_kinds: Vec<Kind>,
     /// Batch PM: true only for the pass-A probe (tolerances off).
     pass_a: bool,
+    /// Batch PS: elem kinds for ArrIdx/PhiBool globals, by index.
+    global_elem_kinds: Vec<Kind>,
 }
 
 fn lower_fn_full(
@@ -1316,6 +1429,9 @@ fn lower_fn_full(
         globals_id: seeds.globals_id,
         global_kinds: seeds.global_kinds.clone(),
         global_store_kinds: std::collections::HashMap::new(),
+        global_store_elem_kinds: std::collections::HashMap::new(),
+        n_globals: module.globals.len(),
+        global_elem_seed: seeds.global_elem_kinds.clone(),
         callee_param_kinds: seeds.callee_param_kinds.clone(),
         handlers: Vec::new(),
         catch_handlers: std::collections::HashMap::new(),
@@ -4403,29 +4519,44 @@ fn lower_fn_full(
                         .get(*i as usize)
                         .copied()
                         .unwrap_or(Kind::Num);
-                    // Batch PL: ArrIdx/PhiBool globals reload their
-                    // persisted pair (same-fn stores only).
+                    // Batch PS: ArrIdx/PhiBool globals reload their
+                    // pair from the hidden host slots (always-refresh:
+                    // an intervening call may have stored since).
                     if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
-                        match lo.global_idx_pairs.get(i).copied() {
-                            Some(pair) => {
-                                let dummy = lo.alloc();
-                                lo.idx_results.insert(dummy, pair);
-                                lo.push_k(dummy, k);
-                                continue;
-                            }
-                            None => {
-                                if lo.probe_obj {
-                                    lo.probe_used = true;
-                                    let v = lo.alloc();
-                                    lo.push_k(v, Kind::Num);
-                                    continue;
-                                }
-                                return Err(format!(
-                                    "D1 v0: ArrIdx global read before store in this fn (cross-fn ArrIdx globals unsupported) in {}",
-                                    f.name
-                                ));
-                            }
+                        let ek = lo
+                            .global_idx_pairs
+                            .get(i)
+                            .map(|p| p.2)
+                            .or_else(|| lo.global_elem_seed.get(*i as usize).copied())
+                            .unwrap_or(Kind::Num);
+                        let flag_idx = lo.n_globals + 2 * (*i as usize);
+                        let elem_idx = flag_idx + 1;
+                        if elem_idx >= 0xFFFE {
+                            return Err(format!(
+                                "D1 v0: global {i} hidden pair slots exhausted (module too large) in {}",
+                                f.name
+                            ));
                         }
+                        let (nf, ne) = match lo.global_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
+                        let packed_flag = (lo.globals_id << 16) | flag_idx as u32;
+                        let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
+                        let flag_v = lo.fresh(op::LOAD_GLOBAL, LTy::I64, 0, 0, 0, 0, packed_flag);
+                        lo.store_local(nf, flag_v);
+                        let ety = if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                            LTy::Ptr
+                        } else {
+                            LTy::F64
+                        };
+                        let elem_v = lo.fresh(op::LOAD_GLOBAL, ety, 0, 0, 0, 0, packed_elem);
+                        lo.store_local(ne, elem_v);
+                        lo.global_idx_pairs.insert(*i, (nf, ne, ek));
+                        let dummy = lo.alloc();
+                        lo.idx_results.insert(dummy, (nf, ne, ek));
+                        lo.push_k(dummy, k);
+                        continue;
                     }
                     let ty = match k {
                         Kind::Num | Kind::Bool => LTy::F64,
@@ -4487,7 +4618,106 @@ fn lower_fn_full(
                         );
                         lo.store_local(ne, elem);
                         lo.global_idx_pairs.insert(*i, (nf, ne, ek));
+                        // Batch PS: persist into hidden host slots
+                        // (flag = N+2i, elem = N+2i+1) so other fns
+                        // can reload the pair.
+                        lo.global_store_elem_kinds.insert(*i, ek);
+                        let flag_idx = lo.n_globals + 2 * (*i as usize);
+                        let elem_idx = flag_idx + 1;
+                        if elem_idx >= 0xFFFE {
+                            return Err(format!(
+                                "D1 v0: global {i} hidden pair slots exhausted (module too large) in {}",
+                                f.name
+                            ));
+                        }
+                        let packed_flag = (lo.globals_id << 16) | flag_idx as u32;
+                        let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
+                        lo.emit(LInst::new(
+                            op::STORE_GLOBAL,
+                            LTy::I64,
+                            u32::MAX,
+                            flag,
+                            0,
+                            0,
+                            0,
+                            packed_flag,
+                        ));
+                        let ety = if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                            LTy::Ptr
+                        } else {
+                            LTy::F64
+                        };
+                        lo.emit(LInst::new(
+                            op::STORE_GLOBAL,
+                            ety,
+                            u32::MAX,
+                            elem,
+                            0,
+                            0,
+                            0,
+                            packed_elem,
+                        ));
                         continue;
+                    }
+                    // Batch PS: a concrete store into a pair-backed
+                    // (ArrIdx/PhiBool-seeded) global converts to
+                    // flag=1 + elem (init values like `let x = 0`).
+                    {
+                        let seed_now = lo
+                            .global_kinds
+                            .get(*i as usize)
+                            .copied()
+                            .unwrap_or(Kind::Num);
+                        if matches!(seed_now, Kind::ArrIdx | Kind::PhiBool)
+                            && !matches!(k, Kind::ArrIdx | Kind::PhiBool)
+                        {
+                            let flag_idx = lo.n_globals + 2 * (*i as usize);
+                            let elem_idx = flag_idx + 1;
+                            if elem_idx >= 0xFFFE {
+                                return Err(format!(
+                                    "D1 v0: global {i} hidden pair slots exhausted (module too large) in {}",
+                                    f.name
+                                ));
+                            }
+                            let (nf, ne) = match lo.global_idx_pairs.get(i) {
+                                Some((f, e, _)) => (*f, *e),
+                                None => lo.alloc_tmp_pair()?,
+                            };
+                            let one = lo.const_i(1);
+                            lo.store_local(nf, one);
+                            lo.store_local(ne, v);
+                            lo.global_idx_pairs.insert(*i, (nf, ne, k));
+                            lo.global_store_elem_kinds.insert(*i, k);
+                            let packed_flag = (lo.globals_id << 16) | flag_idx as u32;
+                            let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
+                            lo.emit(LInst::new(
+                                op::STORE_GLOBAL,
+                                LTy::I64,
+                                u32::MAX,
+                                one,
+                                0,
+                                0,
+                                0,
+                                packed_flag,
+                            ));
+                            let ety =
+                                if matches!(k, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                                    LTy::Ptr
+                                } else {
+                                    LTy::F64
+                                };
+                            lo.emit(LInst::new(
+                                op::STORE_GLOBAL,
+                                ety,
+                                u32::MAX,
+                                v,
+                                0,
+                                0,
+                                0,
+                                packed_elem,
+                            ));
+                            continue;
+                        }
                     }
                     let seed_k = lo
                         .global_kinds
@@ -4650,6 +4880,7 @@ fn lower_fn_full(
     let probe_used = lo.probe_used;
     let return_kinds = std::mem::take(&mut lo.return_kinds);
     let global_store_kinds = std::mem::take(&mut lo.global_store_kinds);
+    let global_store_elem_kinds = std::mem::take(&mut lo.global_store_elem_kinds);
     let throw_kinds = std::mem::take(&mut lo.throw_kinds);
     Ok((
         LirFunction {
@@ -4683,6 +4914,7 @@ fn lower_fn_full(
         probe_used,
         global_store_kinds,
         throw_kinds,
+        global_store_elem_kinds,
     ))
 }
 
