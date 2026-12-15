@@ -4959,6 +4959,18 @@
       "value": "Close-out at Batch PS2: 820 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 266 pristine corpus libs (165 pinned-run, 101 pinned Errs), cold-target check green. Rows PH/PM/PO/PQ/PR/PS/PT/PR2 landed after PK counts; supersedes PK (and the intermediate PU/PG counts).",
       "unit": "bool",
       "source": "STATUS.md Batch PS2 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "d1_objnull_union_locals_globals",
+      "value": "D1 Obj|Null union locals+globals (Batch PT2, agent15-objnull recipe): Kind::ObjNull{shape} pair-backed (flag 0=null/1=obj); phi widening single-shape; straight-line Obj<->Null conversions + eager pair init; consumers print (block-split PRINT_OBJ/null), typeof folds object, JumpIfFalse, !x, ===/!== and Object.is flag+ptr vs Obj/ObjNull/Null family (other categories const-false); globals via hidden pair slots with Obj x Null marker synthesis in pass A, probe merges and within-fn rec (elem kind Obj{shape}); explicit Errs for FieldGet/FieldSet, return, call arg (infer_param_assign blocker), throw, object-field, array index/value, JSON.stringify and String() (dummy-handle guards). Probe: on2.ts byte-identical d1 vs d0 (sealed Errs unchanged); negative pins all fire clean.",
+      "unit": "bool",
+      "source": "d1_objnull_union_consumers + d1_objnull_err_pins tests (RefVm+Clif+Patch); on2.ts d0==d1"
+    },
+    {
+      "name": "corpus_round16_iscandid",
+      "value": "Corpus round 16 scout (agent16): 7 of 8 candidates already vendored; is-ci@4.1.0 (+ci-info@4.5.0) probed RUN byte-identical in D0 across 7 env scenarios but NOT vendored \u2014 its export freezes process.env at load, incompatible with the splice-probe harness (CI envs would flip the pinned output). Recorded as probed-not-vendored; corpus stays 266 libs / 165 run.",
+      "unit": "bool",
+      "source": "agent16-corpus scratch probe (7 scenarios, stdout+stderr identical both runs)"
     }
   ],
   "perf": {

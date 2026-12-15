@@ -86,6 +86,13 @@ pub(crate) enum Kind {
     /// JS null (ConstNull): numeric value 0.0; == undefined in D1
     /// numeric compares (recorded divergence), typeof folds object.
     Null,
+    /// Batch PT2 (agent15-objnull): Obj|Null union — pair-backed
+    /// (flag 0=null / 1=obj, elem always Ptr; Null stores ptr 0).
+    /// FieldGet/FieldSet/call/return stay explicit Errs (no narrowing
+    /// this slice); print/typeof/Eq/truthiness consume the flag.
+    ObjNull {
+        shape: u32,
+    },
     /// Object with a static DynModule shape (Batch EE slice):
     /// created by ObjectNew in this fn; field kinds recorded at
     /// the creation site (conflicting sites Err). Cross-function
@@ -515,6 +522,33 @@ impl FnLower {
                     self.store_local(islot, z);
                     self.store_local(vslot, vals[i]);
                 }
+                // Batch PT2: ObjNull preds (flag 0=null / 1=obj).
+                (PhiSlot::Pair(fslot, eslot, _, Kind::ObjNull { .. }), Kind::Obj { .. }) => {
+                    let one = self.const_i(1);
+                    self.store_local(fslot, one);
+                    self.store_local(eslot, vals[i]);
+                }
+                (PhiSlot::Pair(fslot, eslot, _, Kind::ObjNull { .. }), Kind::Null) => {
+                    let zero = self.const_i(0);
+                    self.store_local(fslot, zero);
+                    self.store_local(eslot, zero);
+                }
+                (
+                    PhiSlot::Pair(fslot, eslot, sek, Kind::ObjNull { shape }),
+                    Kind::ObjNull { shape: ps },
+                ) if sek == Kind::Obj { shape } && ps == shape => {
+                    let (pf, pe, pek) = *self
+                        .idx_results
+                        .get(&vals[i])
+                        .ok_or("D1 internal: ObjNull without slots")?;
+                    if pek != sek {
+                        return Err("D1 v0: ObjNull kind mismatch at leader merge".into());
+                    }
+                    let fv = self.load_local_typed(pf, LTy::I64);
+                    self.store_local(fslot, fv);
+                    let ev = self.load_local_typed(pe, LTy::Ptr);
+                    self.store_local(eslot, ev);
+                }
                 (PhiSlot::Pair(fslot, eslot, sek, _), Kind::ArrIdx) => {
                     let (pf, pe, pek) = *self
                         .idx_results
@@ -584,7 +618,43 @@ impl FnLower {
                 .all(|p| matches!(p.2[i], Kind::Str | Kind::IdxStr))
                 && preds.iter().any(|p| p.2[i] == Kind::IdxStr)
                 && preds.iter().any(|p| p.2[i] == Kind::Str);
-            if !all_same_kind && !mixed_num_widening && !mixed_bool_widening && !str_widening {
+            // Batch PT2: Obj|Null widening (single shape).
+            let objnull_shape: Option<u32> = {
+                let mut s: Option<u32> = None;
+                let mut ok = true;
+                for p in &preds {
+                    let ps = match p.2[i] {
+                        Kind::Obj { shape } => Some(shape),
+                        Kind::ObjNull { shape } => Some(shape),
+                        Kind::Null => None,
+                        _ => {
+                            ok = false;
+                            None
+                        }
+                    };
+                    if ok && let Some(ps) = ps {
+                        match s {
+                            None => s = Some(ps),
+                            Some(prev) if prev != ps => ok = false,
+                            _ => {}
+                        }
+                    }
+                }
+                if ok { s } else { None }
+            };
+            let objnull_widening = objnull_shape.is_some()
+                && preds
+                    .iter()
+                    .any(|p| matches!(p.2[i], Kind::Obj { .. } | Kind::ObjNull { .. }))
+                && preds
+                    .iter()
+                    .any(|p| matches!(p.2[i], Kind::Null | Kind::ObjNull { .. }));
+            if !all_same_kind
+                && !mixed_num_widening
+                && !mixed_bool_widening
+                && !str_widening
+                && !objnull_widening
+            {
                 return Err("D1 v0: stack kind mismatch at leader merge".into());
             }
             if mixed_bool_widening {
@@ -595,6 +665,17 @@ impl FnLower {
             if mixed_num_widening {
                 let base = self.alloc_tmp_n(2)?;
                 slots.push(PhiSlot::Pair(base, base + 1, Kind::Num, Kind::ArrIdx));
+                continue;
+            }
+            if objnull_widening {
+                let s = objnull_shape.unwrap();
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Pair(
+                    base,
+                    base + 1,
+                    Kind::Obj { shape: s },
+                    Kind::ObjNull { shape: s },
+                ));
                 continue;
             }
             if str_widening || k0 == Kind::IdxStr {
@@ -650,7 +731,12 @@ impl FnLower {
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
         if matches!(
             k,
-            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::ArrIdx | Kind::PhiBool
+            Kind::Str
+                | Kind::IdxStr
+                | Kind::Arr { .. }
+                | Kind::ArrIdx
+                | Kind::PhiBool
+                | Kind::ObjNull { .. }
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -674,6 +760,26 @@ impl FnLower {
 /// returns explicitly and must not block inference, Batch EH).
 /// Batch PM (agent13-flows): unanimous param-kind inference from
 /// call sites (extracted so probe rounds can recollect it).
+/// Batch PT2: Obj|Null family marker synthesis — Obj{s} x Null (either
+/// order) and ObjNull{s} x family(s) yield the ObjNull{s} marker;
+/// different shapes or non-family kinds yield None.
+fn objnull_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
+    let shape_of = |k: Kind| match k {
+        Kind::Obj { shape } | Kind::ObjNull { shape } => Some(shape),
+        _ => None,
+    };
+    let fam = |k: Kind| matches!(k, Kind::Obj { .. } | Kind::Null | Kind::ObjNull { .. });
+    if !fam(a) || !fam(b) {
+        return None;
+    }
+    let (sa, sb) = (shape_of(a), shape_of(b));
+    if sa.is_some() && sb.is_some() && sa != sb {
+        return None;
+    }
+    let s = sa.or(sb)?;
+    Some(Kind::ObjNull { shape: s })
+}
+
 fn infer_param_assign(
     m: &DynModule,
     all_sites: &[(u32, Vec<Kind>, String)],
@@ -695,7 +801,7 @@ fn infer_param_assign(
                 }
                 seen = true;
                 match ks.get(pi) {
-                    Some(Kind::ArrIdx | Kind::PhiBool) => {
+                    Some(Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) => {
                         ok = false;
                         break;
                     }
@@ -832,6 +938,14 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             // (stores convert into the pair); concrete-vs-concrete
             // and ArrIdx-vs-PhiBool conflicts stay errors.
             match merged_global_kinds.get(&gi) {
+                // Batch PT2: Obj x Null synthesizes the ObjNull marker.
+                Some(prev) if *prev != gk && objnull_marker_kind(*prev, gk).is_some() => {
+                    let mk = objnull_marker_kind(*prev, gk).unwrap();
+                    merged_global_kinds.insert(gi, mk);
+                    if let Kind::ObjNull { shape } = mk {
+                        merged_global_elem_kinds.insert(gi, Kind::Obj { shape });
+                    }
+                }
                 Some(prev)
                     if *prev != gk
                         && *prev != Kind::Num
@@ -1136,6 +1250,19 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     // seeds refresh for the next probe round.
                     let before = merged_global_kinds.get(gi).copied();
                     match merged_global_kinds.get(gi) {
+                        // Batch PT2: Obj x Null synthesizes ObjNull.
+                        Some(prev) if *prev != *gk && objnull_marker_kind(*prev, *gk).is_some() => {
+                            let mk = objnull_marker_kind(*prev, *gk).unwrap();
+                            if *prev != mk {
+                                merged_global_kinds.insert(*gi, mk);
+                                if let Kind::ObjNull { shape } = mk {
+                                    merged_global_elem_kinds.insert(*gi, Kind::Obj { shape });
+                                    if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                                        *slot = Kind::Obj { shape };
+                                    }
+                                }
+                            }
+                        }
                         // Batch PS: pair markers win (stores convert);
                         // the string-index dummy placeholder ArrIdx is
                         // the same marker, so IdxStr stores pair-convert.
@@ -1568,8 +1695,8 @@ fn lower_fn_full(
                 }
                 ByteInst::LoadLocal(i) => {
                     let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
-                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
-                        // Reconstruct an ArrIdx/PhiBool handle from the stored pair.
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) {
+                        // Reconstruct an ArrIdx/PhiBool/ObjNull handle from the stored pair.
                         let pair = *lo
                             .local_idx_pairs
                             .get(i)
@@ -1614,15 +1741,55 @@ fn lower_fn_full(
                     // (F64 elem + flag pair) — conversions below keep
                     // the local in that family instead of Erring.
                     let fam = |k: Kind| matches!(k, Kind::Num | Kind::Bool | Kind::PhiBool);
+                    // Batch PT2: Obj|Null family (same shape).
+                    let obj_shape = |k: Kind| match k {
+                        Kind::Obj { shape } | Kind::ObjNull { shape } => Some(shape),
+                        _ => None,
+                    };
+                    let obj_family = |a: Kind, b: Kind| -> bool {
+                        let (sa, sb) = (obj_shape(a), obj_shape(b));
+                        matches!(a, Kind::Obj { .. } | Kind::Null | Kind::ObjNull { .. })
+                            && matches!(b, Kind::Obj { .. } | Kind::Null | Kind::ObjNull { .. })
+                            && (sa.is_none() || sb.is_none() || sa == sb)
+                            && (sa.is_some() || sb.is_some())
+                    };
                     if let Some(prev) = lo.local_kinds.get(i).copied()
                         && prev != k
                         && !compatible(prev, k)
                         && !(fam(prev) && fam(k))
+                        && !obj_family(prev, k)
                     {
                         return Err(format!(
                             "D1 v0: local {i} reassigned with different kind ({prev:?} -> {k:?}) (union local) unsupported in {}",
                             f.name
                         ));
+                    }
+                    // Batch PT2: concrete Obj/Null store into an
+                    // ObjNull-kind local (or Obj<->Null first switch)
+                    // converts: flag 1/0 + elem, local kind ObjNull.
+                    if let Some(prev) = lo.local_kinds.get(i).copied()
+                        && prev != k
+                        && obj_family(prev, k)
+                        && (matches!(prev, Kind::ObjNull { .. })
+                            || matches!(k, Kind::Obj { .. } | Kind::Null))
+                    {
+                        let shape = obj_shape(prev)
+                            .or_else(|| obj_shape(k))
+                            .expect("obj_family shape");
+                        let (nf, ne) = match lo.local_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
+                        let (flag_v, elem_v) = if k == Kind::Null {
+                            (lo.const_i(0), lo.const_i(0))
+                        } else {
+                            (lo.const_i(1), v)
+                        };
+                        lo.store_local(nf, flag_v);
+                        lo.store_local(ne, elem_v);
+                        lo.local_kinds.insert(*i, Kind::ObjNull { shape });
+                        lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Obj { shape }));
+                        continue;
                     }
                     if let Some(prev) = lo.local_kinds.get(i).copied()
                         && prev == Kind::PhiBool
@@ -1640,7 +1807,7 @@ fn lower_fn_full(
                         lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Num));
                         continue;
                     }
-                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) {
                         // Persist the checked-get pair into fresh temp
                         // slots (snapshot semantics, like a JS value copy).
                         let (flag_slot, elem_slot, ek) = *lo
@@ -1682,6 +1849,23 @@ fn lower_fn_full(
                             lo.store_local(sslot, sv);
                             lo.store_local(islot, iv);
                             lo.local_charat.insert(*i, (sslot, islot));
+                        }
+                        // Batch PT2 eager pair init: first Obj/Null
+                        // store also writes the pair so a later union
+                        // conversion reads initialized slots on paths
+                        // that skip the conversion store.
+                        if matches!(k, Kind::Obj { .. } | Kind::Null)
+                            && !lo.local_idx_pairs.contains_key(i)
+                            && let Ok((nf, ne)) = lo.alloc_tmp_pair()
+                        {
+                            let (flag_v, elem_v, ek) = if k == Kind::Null {
+                                (lo.const_i(0), lo.const_i(0), Kind::Num)
+                            } else {
+                                (lo.const_i(1), v, k)
+                            };
+                            lo.store_local(nf, flag_v);
+                            lo.store_local(ne, elem_v);
+                            lo.local_idx_pairs.insert(*i, (nf, ne, ek));
                         }
                     }
                 }
@@ -1961,8 +2145,8 @@ fn lower_fn_full(
                     if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
                         && (matches!(kx, Kind::Null | Kind::Void)
                             || matches!(ky, Kind::Null | Kind::Void))
-                        && !matches!(kx, Kind::ArrIdx | Kind::PhiBool)
-                        && !matches!(ky, Kind::ArrIdx | Kind::PhiBool)
+                        && !matches!(kx, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
+                        && !matches!(ky, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
                     {
                         let eq = (kx == Kind::Null && ky == Kind::Null)
                             || (kx == Kind::Void && ky == Kind::Void);
@@ -1994,6 +2178,54 @@ fn lower_fn_full(
                         let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
                         let r = lo.fresh(op::CMP_I, LTy::I64, x, y, 0, 0, code);
                         let res = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
+                        lo.push_k(res, Kind::Bool);
+                        continue;
+                    }
+                    // Batch PT2: ObjNull (Obj|Null union) Eq/Ne:
+                    // flag+ptr compare vs Obj/ObjNull/Null family;
+                    // every other category is never ===.
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && (matches!(kx, Kind::ObjNull { .. })
+                            || matches!(ky, Kind::ObjNull { .. }))
+                    {
+                        fn objnull_side(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                        ) -> Result<Option<(u32, u32)>, String> {
+                            match k {
+                                Kind::ObjNull { .. } => {
+                                    let (fs, es, _) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: ObjNull without slots")?;
+                                    Ok(Some((
+                                        lo.load_local_typed(fs, LTy::I64),
+                                        lo.load_local_typed(es, LTy::Ptr),
+                                    )))
+                                }
+                                Kind::Obj { .. } => Ok(Some((lo.const_i(1), v))),
+                                Kind::Null => Ok(Some((lo.const_i(0), lo.const_i(0)))),
+                                _ => Ok(None),
+                            }
+                        }
+                        let sx = objnull_side(&mut lo, x, kx)?;
+                        let sy = objnull_side(&mut lo, y, ky)?;
+                        let res = match (sx, sy) {
+                            (Some((fx, ex)), Some((fy, ey))) => {
+                                let fe = lo.fresh(op::CMP_I, LTy::I64, fx, fy, 0, 0, 0);
+                                let ee = lo.fresh(op::CMP_I, LTy::I64, ex, ey, 0, 0, 0);
+                                let both = lo.fresh(op::AND_I, LTy::I64, fe, ee, 0, 0, 0);
+                                let r = lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0);
+                                if *binop == BinOpKind::Ne {
+                                    let one = lo.const_f(1.0);
+                                    lo.fresh(op::SUB_F, LTy::F64, one, r, 0, 0, 0)
+                                } else {
+                                    r
+                                }
+                            }
+                            _ => lo.const_f(if *binop == BinOpKind::Eq { 0.0 } else { 1.0 }),
+                        };
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
@@ -2177,6 +2409,44 @@ fn lower_fn_full(
                         let t0 = lo.fresh(op::MUL_F, LTy::F64, is0f, oob_part, 0, 0, 0);
                         let s01 = lo.fresh(op::ADD_F, LTy::F64, t2, t1, 0, 0, 0);
                         let r = lo.fresh(op::ADD_F, LTy::F64, s01, t0, 0, 0, 0);
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
+                    // Batch PT2: ObjNull Object.is — same flag+ptr
+                    // case table as BinOp Eq (SameValue for ptrs).
+                    if matches!(ka, Kind::ObjNull { .. }) || matches!(kb, Kind::ObjNull { .. }) {
+                        fn objnull_side_o(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                        ) -> Result<Option<(u32, u32)>, String> {
+                            match k {
+                                Kind::ObjNull { .. } => {
+                                    let (fs, es, _) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: ObjNull without slots")?;
+                                    Ok(Some((
+                                        lo.load_local_typed(fs, LTy::I64),
+                                        lo.load_local_typed(es, LTy::Ptr),
+                                    )))
+                                }
+                                Kind::Obj { .. } => Ok(Some((lo.const_i(1), v))),
+                                Kind::Null => Ok(Some((lo.const_i(0), lo.const_i(0)))),
+                                _ => Ok(None),
+                            }
+                        }
+                        let sa = objnull_side_o(&mut lo, a, ka)?;
+                        let sb = objnull_side_o(&mut lo, b, kb)?;
+                        let r = match (sa, sb) {
+                            (Some((fa, ea)), Some((fb, eb))) => {
+                                let fe = lo.fresh(op::CMP_I, LTy::I64, fa, fb, 0, 0, 0);
+                                let ee = lo.fresh(op::CMP_I, LTy::I64, ea, eb, 0, 0, 0);
+                                let both = lo.fresh(op::AND_I, LTy::I64, fe, ee, 0, 0, 0);
+                                lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0)
+                            }
+                            _ => lo.const_f(0.0),
+                        };
                         lo.push_k(r, Kind::Bool);
                         continue;
                     }
@@ -2385,7 +2655,7 @@ fn lower_fn_full(
                         Kind::Arr { .. } => "object",
                         Kind::Void => "undefined",
                         Kind::Null => "object",
-                        Kind::Obj { .. } => "object",
+                        Kind::Obj { .. } | Kind::ObjNull { .. } => "object",
                         _ => {
                             return Err(format!(
                                 "D1 v0: typeof of kind {k:?} unsupported in {}",
@@ -2412,6 +2682,18 @@ fn lower_fn_full(
                     let (x, kx) = lo.pop_k()?;
                     if matches!(kx, Kind::Obj { .. }) {
                         let v = lo.const_f(0.0);
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
+                    if matches!(kx, Kind::ObjNull { .. }) {
+                        let (fs, _es, _ek) = *lo
+                            .idx_results
+                            .get(&x)
+                            .ok_or("D1 internal: ObjNull without slots")?;
+                        let flag = lo.load_local_typed(fs, LTy::I64);
+                        let zero_i = lo.const_i(0);
+                        let e = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
+                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                         lo.push_k(v, Kind::Bool);
                         continue;
                     }
@@ -2502,7 +2784,7 @@ fn lower_fn_full(
                             };
                             terminated = true;
                         }
-                        Kind::ArrIdx | Kind::PhiBool => {
+                        Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } => {
                             return Err(format!(
                                 "D1 v0: nullish test of kind {kc:?} unsupported in {}",
                                 f.name
@@ -2517,7 +2799,17 @@ fn lower_fn_full(
                     // element truthy (0/""/false are falsy; OOB undefined
                     // is falsy). Computed branchlessly from the flag/elem
                     // temp slots the checked get already wrote.
-                    let cond = if matches!(kc, Kind::ArrIdx | Kind::PhiBool) {
+                    // Batch PT2: ObjNull truthiness = flag != 0.
+                    let cond = if matches!(kc, Kind::ObjNull { .. }) {
+                        let (flag_slot, _es, _ek) = *lo
+                            .idx_results
+                            .get(&c)
+                            .ok_or("D1 internal: ObjNull without slots")?;
+                        let zero_i = lo.const_i(0);
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        let falsy = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
+                        (falsy, true)
+                    } else if matches!(kc, Kind::ArrIdx | Kind::PhiBool) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
                             .get(&c)
@@ -2654,6 +2946,11 @@ fn lower_fn_full(
                             } else {
                                 argv.push(lo.materialize_arridx(a, &f.name)?);
                             }
+                        } else if matches!(ka, Kind::ObjNull { .. }) {
+                            return Err(format!(
+                                "D1 v0: Obj|Null union as call argument unsupported in {}",
+                                f.name
+                            ));
                         } else if lo
                             .callee_param_kinds
                             .get(func)
@@ -3227,6 +3524,12 @@ fn lower_fn_full(
                     }
                     vals.reverse();
                     let kinds: Vec<Kind> = vals.iter().map(|(_, k)| *k).collect();
+                    if kinds.iter().any(|k| matches!(k, Kind::ObjNull { .. })) {
+                        return Err(format!(
+                            "D1 v0: Obj|Null union as object field unsupported in {}",
+                            f.name
+                        ));
+                    }
                     match lo.obj_kinds.get(shape) {
                         // Batch PM: probe rounds overwrite (last site
                         // wins); strict keeps the monomorphic Err.
@@ -3776,10 +4079,9 @@ fn lower_fn_full(
                         .iter()
                         .any(|k| matches!(k, Kind::Obj { .. } | Kind::Arr { .. }))
                     {
-                        if kinds
-                            .iter()
-                            .any(|k| matches!(k, Kind::ArrIdx | Kind::PhiBool))
-                        {
+                        if kinds.iter().any(|k| {
+                            matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
+                        }) {
                             return Err(format!(
                                 "D1 v0: JSON.stringify nested/void fields unsupported in {}",
                                 f.name
@@ -3798,6 +4100,7 @@ fn lower_fn_full(
                                 | Kind::ArrIdx
                                 | Kind::PhiBool
                                 | Kind::Null
+                                | Kind::ObjNull { .. }
                         )
                     }) {
                         return Err(format!(
@@ -3849,7 +4152,10 @@ fn lower_fn_full(
                             ));
                         };
                         let inner_elem = oek.elem_kind();
-                        if matches!(kidx, Kind::Str | Kind::IdxStr | Kind::PhiBool) {
+                        if matches!(
+                            kidx,
+                            Kind::Str | Kind::IdxStr | Kind::PhiBool | Kind::ObjNull { .. }
+                        ) {
                             return Err(format!(
                                 "D1 v0: nested store index kind {kidx:?} unsupported in {}",
                                 f.name
@@ -3960,7 +4266,7 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
-                    if kidx == Kind::PhiBool {
+                    if matches!(kidx, Kind::PhiBool | Kind::ObjNull { .. }) {
                         return Err(format!(
                             "D1 v0: merged-condition array index unsupported in {}",
                             f.name
@@ -4379,6 +4685,81 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+                                Kind::ObjNull { .. } => {
+                                    // Batch PT2: flag 0 = null, 1 = obj.
+                                    let (flag_slot, elem_slot, _ek) = *lo
+                                        .idx_results
+                                        .get(&v)
+                                        .ok_or("D1 internal: ObjNull without slots")?;
+                                    let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                                    let zero = lo.const_i(0);
+                                    let cond = lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 1);
+                                    let (in_b, oob_b, join_b) = lo.new_blocks3();
+                                    let cur = lo.cur_block;
+                                    lo.blocks[cur].term = LTerm::CondBranch {
+                                        cond,
+                                        then_block: in_b,
+                                        then_args: vec![],
+                                        else_block: oob_b,
+                                        else_args: vec![],
+                                    };
+                                    lo.cur_block = in_b;
+                                    let elem = lo.load_local_typed(elem_slot, LTy::Ptr);
+                                    lo.emit(LInst::new(
+                                        op::PRINT_OBJ,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        elem,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                    let nl = lo.const_str("\n");
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        nl,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                    lo.blocks[in_b].term = LTerm::Branch {
+                                        block: join_b,
+                                        args: vec![],
+                                    };
+                                    lo.cur_block = oob_b;
+                                    let nul = lo.const_str("null");
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        nul,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                    let nl = lo.const_str("\n");
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        nl,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                    lo.blocks[oob_b].term = LTerm::Branch {
+                                        block: join_b,
+                                        args: vec![],
+                                    };
+                                    lo.cur_block = join_b;
+                                    skip_nl = true;
+                                }
                                 Kind::ArrIdx => {
                                     // B3 print: branch on the checked-get
                                     // flag slot (see ArrayGet arm).
@@ -4581,6 +4962,12 @@ fn lower_fn_full(
                     // every call and dispatch or propagate. Local
                     // handlers load back from the cell.
                     let (v, k) = lo.pop_k()?;
+                    if matches!(k, Kind::ObjNull { .. }) {
+                        return Err(format!(
+                            "D1 v0: Obj|Null union throw unsupported in {}",
+                            f.name
+                        ));
+                    }
                     lo.throw_kinds.push(k);
                     let packed_val = (lo.globals_id << 16) | 0xFFFE;
                     let packed_flag = (lo.globals_id << 16) | 0xFFFF;
@@ -4708,7 +5095,7 @@ fn lower_fn_full(
                     // Batch PS: ArrIdx/PhiBool globals reload their
                     // pair from the hidden host slots (always-refresh:
                     // an intervening call may have stored since).
-                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) {
                         let ek = lo
                             .global_idx_pairs
                             .get(i)
@@ -4761,7 +5148,10 @@ fn lower_fn_full(
                         Some(prev) if *prev != k => {
                             // Batch PM: probe rounds tolerate Num
                             // placeholders against concrete kinds.
-                            if !(lo.probe_obj && (*prev == Kind::Num || k == Kind::Num)) {
+                            // Batch PT2: Obj x Null synthesizes ObjNull.
+                            if !(lo.probe_obj && (*prev == Kind::Num || k == Kind::Num))
+                                && objnull_marker_kind(*prev, k).is_none()
+                            {
                                 return Err(format!(
                                     "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
                                     f.name
@@ -4771,11 +5161,19 @@ fn lower_fn_full(
                         _ => {}
                     }
                     // Record the concrete kind when either side is Num.
+                    // Batch PT2: Obj x Null within one fn synthesizes
+                    // the ObjNull marker (elem kind Obj{shape}).
                     let rec = match lo.global_store_kinds.get(i) {
-                        Some(prev) if *prev != Kind::Num => *prev,
+                        Some(prev) if *prev != Kind::Num => match objnull_marker_kind(*prev, k) {
+                            Some(mk) => mk,
+                            None => *prev,
+                        },
                         _ => k,
                     };
                     lo.global_store_kinds.insert(*i, rec);
+                    if let Kind::ObjNull { shape } = rec {
+                        lo.global_store_elem_kinds.insert(*i, Kind::Obj { shape });
+                    }
                     if lo.probe_obj && lo.global_kinds.is_empty() {
                         lo.probe_used = true;
                         continue;
@@ -4783,7 +5181,7 @@ fn lower_fn_full(
                     // Batch PL: ArrIdx/PhiBool globals persist their
                     // flag/elem pair into stable per-global temp slots
                     // (mirrors the StoreLocal persistence); no host emit.
-                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
                             .get(&v)
@@ -4854,9 +5252,18 @@ fn lower_fn_full(
                             .get(*i as usize)
                             .copied()
                             .unwrap_or(Kind::Num);
-                        if matches!(seed_now, Kind::ArrIdx | Kind::PhiBool)
-                            && !matches!(k, Kind::ArrIdx | Kind::PhiBool)
+                        if matches!(
+                            seed_now,
+                            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }
+                        ) && !matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
                         {
+                            // Batch PT2: ObjNull seed — Null stores
+                            // flag 0 + elem 0 (Ptr bits), Obj stores
+                            // flag 1 + elem ptr; elem kind Obj{shape}.
+                            let objnull_seed = match seed_now {
+                                Kind::ObjNull { shape } => Some(shape),
+                                _ => None,
+                            };
                             let flag_idx = lo.n_globals + 2 * (*i as usize);
                             let elem_idx = flag_idx + 1;
                             if elem_idx >= 0xFFFE {
@@ -4869,11 +5276,36 @@ fn lower_fn_full(
                                 Some((f, e, _)) => (*f, *e),
                                 None => lo.alloc_tmp_pair()?,
                             };
-                            let one = lo.const_i(1);
+                            let one = lo.const_i(if objnull_seed.is_some() && k == Kind::Null {
+                                0
+                            } else {
+                                1
+                            });
+                            let elem_v = if objnull_seed.is_some() && k == Kind::Null {
+                                lo.const_i(0)
+                            } else {
+                                v
+                            };
                             lo.store_local(nf, one);
-                            lo.store_local(ne, v);
-                            lo.global_idx_pairs.insert(*i, (nf, ne, k));
-                            lo.global_store_elem_kinds.insert(*i, k);
+                            lo.store_local(ne, elem_v);
+                            lo.global_idx_pairs.insert(
+                                *i,
+                                (
+                                    nf,
+                                    ne,
+                                    match objnull_seed {
+                                        Some(shape) => Kind::Obj { shape },
+                                        None => k,
+                                    },
+                                ),
+                            );
+                            lo.global_store_elem_kinds.insert(
+                                *i,
+                                match objnull_seed {
+                                    Some(shape) => Kind::Obj { shape },
+                                    None => k,
+                                },
+                            );
                             let packed_flag = (lo.globals_id << 16) | flag_idx as u32;
                             let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
                             lo.emit(LInst::new(
@@ -4886,17 +5318,18 @@ fn lower_fn_full(
                                 0,
                                 packed_flag,
                             ));
-                            let ety =
-                                if matches!(k, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
-                                    LTy::Ptr
-                                } else {
-                                    LTy::F64
-                                };
+                            let ety = if objnull_seed.is_some()
+                                || matches!(k, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
+                            {
+                                LTy::Ptr
+                            } else {
+                                LTy::F64
+                            };
                             lo.emit(LInst::new(
                                 op::STORE_GLOBAL,
                                 ety,
                                 u32::MAX,
-                                v,
+                                elem_v,
                                 0,
                                 0,
                                 0,
@@ -4957,6 +5390,12 @@ fn lower_fn_full(
                         // Batch PJ: Arr returns flow when the slot
                         // agrees (probe pass admits to discover kinds).
                         Ok((v, k @ Kind::Arr { .. })) if lo.probe_obj || lo.own_ret_kind == k => v,
+                        Ok((_v, Kind::ObjNull { .. })) => {
+                            return Err(format!(
+                                "D1 v0: Obj|Null union return unsupported in {}",
+                                f.name
+                            ));
+                        }
                         Ok((_v, Kind::Arr { .. } | Kind::PhiBool)) => {
                             return Err(format!(
                                 "D1 v0: string/array return unsupported in {}",
@@ -5614,10 +6053,73 @@ mod tests {
         };
         let e = err_of("function f() { let x = undefined; x = 5; return x; }\n");
         assert!(e.contains("Void -> Num"), "got: {e}");
+        // Batch PT2: Null -> Obj now converts into the ObjNull union
+        // local; the FieldGet on the union Errs explicitly instead.
         let e = err_of("function f() { let o = null; o = {x: 1}; return o.x; }\n");
-        assert!(e.contains("Null -> Obj"), "got: {e}");
+        assert!(e.contains("field access on kind ObjNull"), "got: {e}");
         // Obj field reassigned to another kind: already pinned in
         // d1_object_errs (field store kind mismatch) — cross-ref.
+    }
+
+    #[test]
+    fn d1_objnull_union_consumers() {
+        use anagama_cg::Backend as _;
+        // Batch PT2 (agent15-objnull): Obj|Null pair-backed locals —
+        // ternary both directions, straight-line Obj<->Null, loop-free
+        // global straight-line, print/typeof/===/Object.is/!/truthiness
+        // on RefVm + Clif + Patch (+ D0 oracle in on2 probes).
+        let src = "function f() { const o = {a: 1}; const q = true ? o : null; console.log(q); console.log(q === null); console.log(q === o); console.log(!q); if (q) { console.log('t'); } let x = o; x = null; console.log(x); x = o; console.log(x === o); }\nfunction g() { const o = {a: 1}; const q = false ? o : null; console.log(q); console.log(q === null); console.log(q === o); console.log(!q); if (q) { console.log('t'); } else { console.log('f'); } console.log(Object.is(q, null)); console.log(typeof q); }\nlet gg = null;\nfunction h() { gg = {a: 9}; console.log(gg === null); gg = null; console.log(gg); }\nf(); g(); h();\n";
+        let expect = "[object Object]\nfalse\ntrue\nfalse\nt\nnull\ntrue\nnull\ntrue\nfalse\ntrue\nf\ntrue\nobject\nfalse\nnull\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+    }
+
+    #[test]
+    fn d1_objnull_err_pins() {
+        // Dummy-handle hazards stay explicit Errs (agent15-objnull
+        // steps 14/15/17): return, call arg, throw, object field,
+        // array index; FieldGet on the union Errs (no narrowing).
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f(c) { const o = {a: 1}; const q = c ? o : null; return q; }\n");
+        assert!(e.contains("Obj|Null union return"), "got: {e}");
+        let e = err_of(
+            "function g(x) { return 1; }\nfunction f(c) { const o = {a: 1}; const q = c ? o : null; return g(q); }\n",
+        );
+        assert!(e.contains("Obj|Null union as call argument"), "got: {e}");
+        let e = err_of("function f(c) { const o = {a: 1}; const q = c ? o : null; throw q; }\n");
+        assert!(e.contains("Obj|Null union throw"), "got: {e}");
+        let e = err_of(
+            "function f(c) { const o = {a: 1}; const q = c ? o : null; const r = {x: q}; return r; }\n",
+        );
+        assert!(e.contains("Obj|Null union as object field"), "got: {e}");
+        let e = err_of(
+            "function f(c) { const o = {a: 1}; const q = c ? o : null; console.log(q.a); }\n",
+        );
+        assert!(e.contains("field access on kind ObjNull"), "got: {e}");
     }
 
     #[test]
@@ -5791,6 +6293,10 @@ mod tests {
             (
                 "anagama_print_arr",
                 h::anagama_print_arr as *const () as usize,
+            ),
+            (
+                "anagama_print_obj",
+                h::anagama_print_obj as *const () as usize,
             ),
             (
                 "anagama_guard_check",
