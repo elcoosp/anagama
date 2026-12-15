@@ -65,7 +65,10 @@ fn asrv_x(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_2800 | (rm << 16) | (rn << 5) | rd
 }
 fn lsrv_x(rd: u32, rn: u32, rm: u32) -> u32 {
-    0x9AC0_3000 | (rm << 16) | (rn << 5) | rd
+    // Batch PAH3 (sealed sweep D3): LSRV option bits 01 at 11:10
+    // (LSLV 00 / LSRV 01 / ASRV 10 / RORV 11 over base 0x9AC0_2000);
+    // the old 0x3000 constant executed as RORV-class garbage.
+    0x9AC0_2400 | (rm << 16) | (rn << 5) | rd
 }
 fn mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
     // MADD rd, rn, rm, xzr

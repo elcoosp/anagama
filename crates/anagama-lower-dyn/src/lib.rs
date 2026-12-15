@@ -2745,7 +2745,13 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
         if bound.iter().any(|b| b == name) {
             return;
         }
-        if fn_index.contains_key(name) || name == "console" || name == "JSON" {
+        // Batch PAH3: require/eval/Function are pseudo-globals
+        // lowered by name in the converter; capturing them as
+        // arrow free vars shadowed the by-name paths with TDZ
+        // locals (require(...) in arrows was a ReferenceError).
+        if fn_index.contains_key(name)
+            || matches!(name, "console" | "JSON" | "require" | "eval" | "Function")
+        {
             return;
         }
         if !free.iter().any(|f| f == name) {
@@ -5838,7 +5844,9 @@ impl<'m> DynVm<'m> {
             }
             Value::Arr(a) => {
                 if name == "length" {
-                    return Err("TypeError: Cannot delete property 'length' of array".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Cannot delete property 'length' of array")
+                    );
                 }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
                 Ok(())
@@ -5860,7 +5868,9 @@ impl<'m> DynVm<'m> {
             }
             (Value::Arr(a), Value::Str(name)) => {
                 if name == "length" {
-                    return Err("TypeError: Cannot delete property 'length' of array".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Cannot delete property 'length' of array")
+                    );
                 }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
                 Ok(())
@@ -6267,7 +6277,7 @@ impl<'m> DynVm<'m> {
             if name == "length" {
                 let n = as_num(&val)?;
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
-                    return Err("RangeError: Invalid array length".into());
+                    return Err(self.throw_class_str("RangeError: Invalid array length"));
                 }
                 // Batch PAF: length-extension writes holes.
                 a.borrow_mut().elems.resize(n as usize, Value::Hole);
@@ -6354,7 +6364,7 @@ impl<'m> DynVm<'m> {
             if name == "length" {
                 let n = as_num(&val)?;
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
-                    return Err("RangeError: Invalid array length".into());
+                    return Err(self.throw_class_str("RangeError: Invalid array length"));
                 }
                 // Batch PAF: length-extension writes holes.
                 a.borrow_mut().elems.resize(n as usize, Value::Hole);
@@ -6831,7 +6841,7 @@ impl<'m> DynVm<'m> {
                 .unwrap_or_else(|| "values".to_string());
             let recv = argv.first().cloned().unwrap_or(Value::Void);
             let Some(bytes) = Self::byte_bytes(&recv) else {
-                return Err("TypeError: iterator on incompatible receiver".into());
+                return Err(self.throw_class_str("TypeError: iterator on incompatible receiver"));
             };
             return Ok(match kind.as_str() {
                 "keys" => Self::arr_value((0..bytes.len()).map(|i| Value::Num(i as f64)).collect()),
@@ -6868,7 +6878,7 @@ impl<'m> DynVm<'m> {
             // [target, thisArg(ignored), ...preset].
             let caps = cl.captures.borrow().clone();
             if caps.is_empty() {
-                return Err("TypeError: bind sentinel called without target".into());
+                return Err(self.throw_class_str("TypeError: bind sentinel called without target"));
             }
             let target = caps[0].clone();
             let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
@@ -6881,7 +6891,7 @@ impl<'m> DynVm<'m> {
     /// Batch PW: shared Object.keys(0)/values(1)/entries(2)
     /// body (extracted from the FF80-82 sentinel arm so the
     /// ByteInst::ObjectKeys exec arm delegates identically).
-    fn object_keys_values_entries(&self, mode: u8, target: &Value) -> Result<Value, DynFlow> {
+    fn object_keys_values_entries(&mut self, mode: u8, target: &Value) -> Result<Value, DynFlow> {
         // Object.keys/values/entries (Batch GB).
         // Batch PAE (G7): symbol receivers enumerate nothing.
         if symbol_desc(target).is_some() {
@@ -6935,8 +6945,13 @@ impl<'m> DynVm<'m> {
                     vals.push(Value::Str(s.chars().nth(i).unwrap().to_string()));
                 }
             }
+            Value::Num(_) | Value::Bool(_) => {
+                // JS: primitives box to empty own-property sets.
+            }
             _ => {
-                return Err("TypeError: Object.keys/values/entries called on non-object".into());
+                return Err(self.throw_class_str(
+                    "TypeError: Object.keys/values/entries called on non-object",
+                ));
             }
         }
         let out = match mode {
@@ -7095,7 +7110,7 @@ impl<'m> DynVm<'m> {
                 // (Batch HF); argv = [recv, ...args].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Arr(a) = &recv else {
-                    return Err("TypeError: array method on non-array".into());
+                    return Err(self.throw_class_str("TypeError: array method on non-array"));
                 };
                 let a = a.clone();
                 let method = match code {
@@ -7115,11 +7130,11 @@ impl<'m> DynVm<'m> {
                     let n = to_number_js(a);
                     let cp = if n.is_nan() { 0.0 } else { n.trunc() };
                     if cp < 0.0 || cp > 0x10FFFF as f64 {
-                        return Err("RangeError: Invalid code point".into());
+                        return Err(self.throw_class_str("RangeError: Invalid code point"));
                     }
                     match char::from_u32(cp as u32) {
                         Some(c) => out.push(c),
-                        None => return Err("RangeError: Invalid code point".into()),
+                        None => return Err(self.throw_class_str("RangeError: Invalid code point")),
                     }
                 }
                 return Ok(Value::Str(out));
@@ -7131,7 +7146,11 @@ impl<'m> DynVm<'m> {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
-                    _ => return Err("TypeError: property name must be a string".into()),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: property name must be a string")
+                        );
+                    }
                 };
                 let has = match &recv {
                     Value::Obj { shape, .. } => {
@@ -7164,7 +7183,9 @@ impl<'m> DynVm<'m> {
                 return Ok(self.object_call(argv));
             }
             0xFFFF_FF0A => {
-                return Err("TypeError: Constructor ArrayBuffer requires 'new'".into());
+                return Err(
+                    self.throw_class_str("TypeError: Constructor ArrayBuffer requires 'new'")
+                );
             }
             0xFFFF_FFA9 => {
                 // Batch NT: catchable TypeError (unwinds at
@@ -7187,7 +7208,8 @@ impl<'m> DynVm<'m> {
                     return Ok(Value::Void);
                 };
                 if symbol_desc(kv).is_some() {
-                    return Err("TypeError: Cannot convert a Symbol value to a string".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert a Symbol value to a string"));
                 }
                 let key = kv.to_display();
                 if let Some(v) = self.symbol_registry.get(&key) {
@@ -7281,9 +7303,9 @@ impl<'m> DynVm<'m> {
                 return Ok(match symbol_desc(&recv) {
                     Some(desc) => Value::Str(format!("Symbol({desc})")),
                     None => {
-                        return Err(
-                            "TypeError: Symbol.prototype.toString called on non-Symbol".into()
-                        );
+                        return Err(self.throw_class_str(
+                            "TypeError: Symbol.prototype.toString called on non-Symbol",
+                        ));
                     }
                 });
             }
@@ -7291,7 +7313,9 @@ impl<'m> DynVm<'m> {
                 // Symbol.prototype.valueOf (Batch LE).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 if symbol_desc(&recv).is_none() {
-                    return Err("TypeError: Symbol.prototype.valueOf called on non-Symbol".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Symbol.prototype.valueOf called on non-Symbol",
+                    ));
                 }
                 return Ok(recv);
             }
@@ -7371,10 +7395,12 @@ impl<'m> DynVm<'m> {
                     && let Value::Num(n) = &argv[0]
                 {
                     if !(*n >= 0.0 && *n == n.trunc() && *n <= 4_294_967_295.0) {
-                        return Err("RangeError: Invalid array length".into());
+                        return Err(self.throw_class_str("RangeError: Invalid array length"));
                     }
                     if *n > 1_000_000.0 {
-                        return Err("RangeError: Invalid array length (subset cap 1000000)".into());
+                        return Err(self.throw_class_str(
+                            "RangeError: Invalid array length (subset cap 1000000)",
+                        ));
                     }
                     // Batch PAF: Array(n) is holey.
                     return Ok(Self::arr_value(vec![Value::Hole; *n as usize]));
@@ -7436,7 +7462,7 @@ impl<'m> DynVm<'m> {
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let Value::Str(k) = &key else {
-                    return Err("TypeError: property key must be a string".into());
+                    return Err(self.throw_class_str("TypeError: property key must be a string"));
                 };
                 let desc = self.empty_obj();
                 let found = match &target {
@@ -7506,7 +7532,7 @@ impl<'m> DynVm<'m> {
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let Value::Str(k) = &key else {
-                    return Err("TypeError: property key must be a string".into());
+                    return Err(self.throw_class_str("TypeError: property key must be a string"));
                 };
                 let desc = argv.get(2).cloned().unwrap_or(Value::Void);
                 // Batch HY: accessor descriptors register too.
@@ -7598,7 +7624,7 @@ impl<'m> DynVm<'m> {
                 // (two-pass offset guess; recorded subset).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(ms0) = self.date_time_of(&recv) else {
-                    return Err("TypeError: Date method called on non-Date".into());
+                    return Err(self.throw_class_str("TypeError: Date method called on non-Date"));
                 };
                 let arg = |i: usize| -> Option<f64> { argv.get(i + 1).map(to_number_js) };
                 let trunc_or_nan = |v: Option<f64>| -> f64 {
@@ -7694,7 +7720,7 @@ impl<'m> DynVm<'m> {
                 // overflow normalization (local names alias UTC).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(ms0) = self.date_time_of(&recv) else {
-                    return Err("TypeError: Date method called on non-Date".into());
+                    return Err(self.throw_class_str("TypeError: Date method called on non-Date"));
                 };
                 let arg = |i: usize| -> Option<f64> { argv.get(i + 1).map(to_number_js) };
                 let trunc_or_nan = |v: Option<f64>| -> f64 {
@@ -7788,7 +7814,7 @@ impl<'m> DynVm<'m> {
                 // Local getters (Batch KS): shift by host offset.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(ms) = self.date_time_of(&recv) else {
-                    return Err("TypeError: Date method called on non-Date".into());
+                    return Err(self.throw_class_str("TypeError: Date method called on non-Date"));
                 };
                 if code == 0xFFFF_FF73 {
                     return Ok(Value::Num(-(Self::local_offset_ms(ms) as f64) / 60_000.0));
@@ -7813,7 +7839,7 @@ impl<'m> DynVm<'m> {
                 // UTC getters (local-time getters recorded subset).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(ms) = self.date_time_of(&recv) else {
-                    return Err("TypeError: Date method called on non-Date".into());
+                    return Err(self.throw_class_str("TypeError: Date method called on non-Date"));
                 };
                 if code == 0xFFFF_FF31 || code == 0xFFFF_FF32 {
                     return Ok(Value::Num(ms));
@@ -7825,7 +7851,7 @@ impl<'m> DynVm<'m> {
                 if code == 0xFFFF_FF33 {
                     return Ok(match parts {
                         Some(_) => Value::Str(Self::date_iso(ms)),
-                        None => return Err("RangeError: Invalid time value".into()),
+                        None => return Err(self.throw_class_str("RangeError: Invalid time value")),
                     });
                 }
                 if code == 0xFFFF_FF3D {
@@ -7861,25 +7887,20 @@ impl<'m> DynVm<'m> {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 if code == 0xFFFF_FE11 {
                     let Some(id) = self.coll_key(&recv, "__anagama_weakref_id") else {
-                        return Err(
-                            "TypeError: WeakRef.prototype.deref called on incompatible receiver"
-                                .into(),
-                        );
+                        return Err(self.throw_class_str(
+                            "TypeError: WeakRef.prototype.deref called on incompatible receiver",
+                        ));
                     };
                     let Some(st) = self.weakrefs.get(&id) else {
-                        return Err(
-                            "TypeError: WeakRef.prototype.deref called on incompatible receiver"
-                                .into(),
-                        );
+                        return Err(self.throw_class_str(
+                            "TypeError: WeakRef.prototype.deref called on incompatible receiver",
+                        ));
                     };
                     return Ok(self.weakref_deref(st));
                 }
                 if code == 0xFFFF_FE13 {
                     let Some(id) = self.coll_key(&recv, "__anagama_fr_id") else {
-                        return Err(
-                            "TypeError: FinalizationRegistry.prototype.register called on incompatible receiver"
-                                .into(),
-                        );
+                        return Err(self.throw_class_str("TypeError: FinalizationRegistry.prototype.register called on incompatible receiver"));
                     };
                     let target = argv.get(1).cloned().unwrap_or(Value::Void);
                     let held = argv.get(2).cloned().unwrap_or(Value::Void);
@@ -7891,14 +7912,14 @@ impl<'m> DynVm<'m> {
                         _ => self.empty_obj(),
                     };
                     let Some(tkey) = Self::weak_key_of(&target) else {
-                        return Err(
-                            "TypeError: FinalizationRegistry target must be an object".into()
-                        );
+                        return Err(self.throw_class_str(
+                            "TypeError: FinalizationRegistry target must be an object",
+                        ));
                     };
                     if Self::weak_key_of(&token).is_none() {
-                        return Err(
-                            "TypeError: FinalizationRegistry token must be an object".into()
-                        );
+                        return Err(self.throw_class_str(
+                            "TypeError: FinalizationRegistry token must be an object",
+                        ));
                     }
                     if let Some(st) = self.fr_states.get_mut(&id) {
                         st.regs.push(FrReg {
@@ -7911,14 +7932,13 @@ impl<'m> DynVm<'m> {
                 }
                 // 0xFFFF_FE14 unregister
                 let Some(id) = self.coll_key(&recv, "__anagama_fr_id") else {
-                    return Err(
-                        "TypeError: FinalizationRegistry.prototype.unregister called on incompatible receiver"
-                            .into(),
-                    );
+                    return Err(self.throw_class_str("TypeError: FinalizationRegistry.prototype.unregister called on incompatible receiver"));
                 };
                 let token = argv.get(1).cloned().unwrap_or(Value::Void);
                 if matches!(token, Value::Void) {
-                    return Err("TypeError: Invalid unregisterToken ('undefined')".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Invalid unregisterToken ('undefined')")
+                    );
                 }
                 let mut found = false;
                 if let Some(st) = self.fr_states.get_mut(&id) {
@@ -7935,7 +7955,9 @@ impl<'m> DynVm<'m> {
                     0xFFFF_FE10 => "WeakRef",
                     _ => "FinalizationRegistry",
                 };
-                return Err(format!("TypeError: {name} constructor requires 'new'").into());
+                return Err(
+                    self.throw_class_str(&format!("TypeError: {name} constructor requires 'new'"))
+                );
             }
             0xFFFF_FF2A..=0xFFFF_FF2F => {
                 self.weak_ops_since_prune += 1;
@@ -7973,7 +7995,9 @@ impl<'m> DynVm<'m> {
                         return Ok(found);
                     }
                     if !is_obj_key || self.is_registered_symbol(&key) {
-                        return Err("TypeError: Invalid value used as weak map key".into());
+                        return Err(
+                            self.throw_class_str("TypeError: Invalid value used as weak map key")
+                        );
                     }
                     let val = argv.get(2).cloned().unwrap_or(Value::Void);
                     self.weakmap_insert(id, &key, val);
@@ -7981,13 +8005,14 @@ impl<'m> DynVm<'m> {
                 }
                 if code == 0xFFFF_FF2E {
                     let Some(id) = self.coll_key(&recv, "__anagama_weakset_id") else {
-                        return Err(
-                            "TypeError: WeakSet.prototype.add called on incompatible receiver"
-                                .into(),
-                        );
+                        return Err(self.throw_class_str(
+                            "TypeError: WeakSet.prototype.add called on incompatible receiver",
+                        ));
                     };
                     if !is_obj_key || self.is_registered_symbol(&key) {
-                        return Err("TypeError: Invalid value used in weak set".into());
+                        return Err(
+                            self.throw_class_str("TypeError: Invalid value used in weak set")
+                        );
                     }
                     self.weakset_insert(id, &key);
                     return Ok(recv);
@@ -8038,15 +8063,16 @@ impl<'m> DynVm<'m> {
                     }
                     return Ok(Value::Bool(removed));
                 }
-                return Err(
-                    "TypeError: WeakMap/WeakSet method called on incompatible receiver".into(),
-                );
+                return Err(self.throw_class_str(
+                    "TypeError: WeakMap/WeakSet method called on incompatible receiver",
+                ));
             }
             0xFFFF_FFED => {
                 // Map.get(key); argv = [recv, key].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map.prototype.get on incompatible receiver".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Map.prototype.get on incompatible receiver"));
                 };
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let found = self
@@ -8064,7 +8090,8 @@ impl<'m> DynVm<'m> {
                 // Map.set(key, value) -> this; argv = [recv, k, v].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map.prototype.set on incompatible receiver".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Map.prototype.set on incompatible receiver"));
                 };
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let val = argv.get(2).cloned().unwrap_or(Value::Void);
@@ -8080,7 +8107,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFEF => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map.prototype.has on incompatible receiver".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Map.prototype.has on incompatible receiver"));
                 };
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let has = self
@@ -8093,7 +8121,9 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFF0 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map.prototype.delete on incompatible receiver".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Map.prototype.delete on incompatible receiver",
+                    ));
                 };
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let mut removed = false;
@@ -8108,7 +8138,9 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFF1 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map.prototype.clear on incompatible receiver".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Map.prototype.clear on incompatible receiver",
+                    ));
                 };
                 if let Some(entries) = self.map_states.get_mut(&id) {
                     entries.clear();
@@ -8120,7 +8152,9 @@ impl<'m> DynVm<'m> {
                 // iterator protocol; entries are [k, v] arrays).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map iterator on incompatible receiver".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Map iterator on incompatible receiver")
+                    );
                 };
                 let entries = self.map_states.get(&id).cloned().unwrap_or_default();
                 let elems: Vec<Value> = match code {
@@ -8137,7 +8171,9 @@ impl<'m> DynVm<'m> {
                 // Map.forEach(cb): cb(value, key, map); thisArg ignored.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
-                    return Err("TypeError: Map.prototype.forEach on incompatible receiver".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Map.prototype.forEach on incompatible receiver",
+                    ));
                 };
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 let entries = self.map_states.get(&id).cloned().unwrap_or_default();
@@ -8150,7 +8186,8 @@ impl<'m> DynVm<'m> {
                 // Set.add(value) -> this; argv = [recv, v].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
-                    return Err("TypeError: Set.prototype.add on incompatible receiver".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Set.prototype.add on incompatible receiver"));
                 };
                 let val = argv.get(1).cloned().unwrap_or(Value::Void);
                 if let Some(st) = self.set_states.get_mut(&id)
@@ -8163,7 +8200,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFF7 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
-                    return Err("TypeError: Set.prototype.has on incompatible receiver".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Set.prototype.has on incompatible receiver"));
                 };
                 let val = argv.get(1).cloned().unwrap_or(Value::Void);
                 let has = self
@@ -8176,7 +8214,9 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFF8 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
-                    return Err("TypeError: Set.prototype.delete on incompatible receiver".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Set.prototype.delete on incompatible receiver",
+                    ));
                 };
                 let val = argv.get(1).cloned().unwrap_or(Value::Void);
                 let mut removed = false;
@@ -8191,7 +8231,9 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFF9 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
-                    return Err("TypeError: Set.prototype.clear on incompatible receiver".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Set.prototype.clear on incompatible receiver",
+                    ));
                 };
                 if let Some(st) = self.set_states.get_mut(&id) {
                     st.clear();
@@ -8202,7 +8244,9 @@ impl<'m> DynVm<'m> {
                 // Set keys()/values() -> values; entries() -> [v, v].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
-                    return Err("TypeError: Set iterator on incompatible receiver".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Set iterator on incompatible receiver")
+                    );
                 };
                 let vals = self.set_states.get(&id).cloned().unwrap_or_default();
                 let elems: Vec<Value> = if code == 0xFFFF_FFFA {
@@ -8218,7 +8262,9 @@ impl<'m> DynVm<'m> {
                 // Set.forEach(cb): cb(value, value, set); thisArg ignored.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
-                    return Err("TypeError: Set.prototype.forEach on incompatible receiver".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Set.prototype.forEach on incompatible receiver",
+                    ));
                 };
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 let vals = self.set_states.get(&id).cloned().unwrap_or_default();
@@ -8231,7 +8277,11 @@ impl<'m> DynVm<'m> {
                 // Readable.from(iterable subset: arrays)
                 let elems: Vec<Value> = match argv.first() {
                     Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => return Err("TypeError: Readable.from expects an array (subset)".into()),
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: Readable.from expects an array (subset)",
+                        ));
+                    }
                 };
                 let inst = self.new_stream(0xFFFF_FFE0);
                 if let Some(k) = Self::obj_key(&inst)
@@ -8247,7 +8297,7 @@ impl<'m> DynVm<'m> {
                 // Readable.prototype.read([size]) subset: next chunk or null.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(k) = Self::obj_key(&recv) else {
-                    return Err("TypeError: read on non-stream".into());
+                    return Err(self.throw_class_str("TypeError: read on non-stream"));
                 };
                 let chunk = self
                     .stream_states
@@ -8260,7 +8310,7 @@ impl<'m> DynVm<'m> {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let dest = argv.get(1).cloned().unwrap_or(Value::Void);
                 let Some(k) = Self::obj_key(&recv) else {
-                    return Err("TypeError: pipe on non-stream".into());
+                    return Err(self.throw_class_str("TypeError: pipe on non-stream"));
                 };
                 if let Some(st) = self.stream_states.get_mut(&k) {
                     st.dest = Some(dest.clone());
@@ -8273,7 +8323,7 @@ impl<'m> DynVm<'m> {
                 // write(chunk) on Writable/PassThrough/Transform.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(k) = Self::obj_key(&recv) else {
-                    return Err("TypeError: write on non-stream".into());
+                    return Err(self.throw_class_str("TypeError: write on non-stream"));
                 };
                 if let Some(arg) = argv.get(1).cloned() {
                     if let Some(st) = self.stream_states.get_mut(&k) {
@@ -8287,7 +8337,7 @@ impl<'m> DynVm<'m> {
                 // end([chunk]): flush + end semantics subset.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(k) = Self::obj_key(&recv) else {
-                    return Err("TypeError: end on non-stream".into());
+                    return Err(self.throw_class_str("TypeError: end on non-stream"));
                 };
                 if let Some(arg) = argv.get(1).cloned()
                     && !matches!(arg, Value::Void)
@@ -8302,9 +8352,9 @@ impl<'m> DynVm<'m> {
                 return Ok(recv);
             }
             0xFFFF_FFC8 => {
-                return Err(
-                    "TypeError: Promise constructor cannot be invoked without 'new'".into(),
-                );
+                return Err(self.throw_class_str(
+                    "TypeError: Promise constructor cannot be invoked without 'new'",
+                ));
             }
             0xFFFF_FFCB => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -8341,9 +8391,8 @@ impl<'m> DynVm<'m> {
                 // timer list at delay 0; args follow the callback.
                 let cb = argv.first().cloned().unwrap_or(Value::Void);
                 if !matches!(cb, Value::Fn(_)) {
-                    return Err(DynFlow::Error(
-                        "TypeError: setImmediate callback must be a function (string form unsupported)"
-                            .into(),
+                    return Err(self.throw_class_str(
+                        "TypeError: setImmediate callback must be a function (string form unsupported)",
                     ));
                 }
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
@@ -8369,9 +8418,8 @@ impl<'m> DynVm<'m> {
                 // macrotasks; string callbacks unsupported.
                 let cb = argv.first().cloned().unwrap_or(Value::Void);
                 if !matches!(cb, Value::Fn(_)) {
-                    return Err(DynFlow::Error(
-                        "TypeError: timer callback must be a function (string form unsupported)"
-                            .into(),
+                    return Err(self.throw_class_str(
+                        "TypeError: timer callback must be a function (string form unsupported)",
                     ));
                 }
                 let delay = argv.get(1).map(to_number_js).unwrap_or(0.0);
@@ -8446,7 +8494,10 @@ impl<'m> DynVm<'m> {
                 let dk = self.promise_key(&derived).unwrap();
                 let elems: Vec<Value> = match argv.first() {
                     Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => return Err("TypeError: Promise.all expects an array (subset)".into()),
+                    _ => {
+                        return Err(self
+                            .throw_class_str("TypeError: Promise.all expects an array (subset)"));
+                    }
                 };
                 if elems.is_empty() {
                     self.settle_promise(
@@ -8510,7 +8561,10 @@ impl<'m> DynVm<'m> {
                 let dk = self.promise_key(&derived).unwrap();
                 let elems: Vec<Value> = match argv.first() {
                     Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => return Err("TypeError: Promise.race expects an array (subset)".into()),
+                    _ => {
+                        return Err(self
+                            .throw_class_str("TypeError: Promise.race expects an array (subset)"));
+                    }
                 };
                 for el in elems.iter() {
                     match self.promise_key(el) {
@@ -8552,7 +8606,9 @@ impl<'m> DynVm<'m> {
                 return Ok(derived);
             }
             0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 => {
-                return Err("TypeError: internal promise sentinel called directly".into());
+                return Err(
+                    self.throw_class_str("TypeError: internal promise sentinel called directly")
+                );
             }
             0xFFFF_FF96 => {
                 return Ok(Value::Str(
@@ -8563,6 +8619,16 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF5B => {
                 // path.relative subset (Batch GI).
+                // Batch PAH3: path_arg errors become catchable
+                // Throws at this DynFlow boundary.
+                let from_raw = match path_arg(argv, 0) {
+                    Ok(s) => s,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
+                let to_raw = match path_arg(argv, 1) {
+                    Ok(s) => s,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
                 let abs = |s: &str| -> String {
                     if s.starts_with('/') {
                         posix_normalize(s)
@@ -8571,8 +8637,8 @@ impl<'m> DynVm<'m> {
                         posix_normalize(&format!("{base}/{s}"))
                     }
                 };
-                let from = abs(&path_arg(argv, 0)?);
-                let to = abs(&path_arg(argv, 1)?);
+                let from = abs(&from_raw);
+                let to = abs(&to_raw);
                 let fseg: Vec<&str> = from.split('/').filter(|x| !x.is_empty()).collect();
                 let tseg: Vec<&str> = to.split('/').filter(|x| !x.is_empty()).collect();
                 let mut i = 0;
@@ -8586,21 +8652,19 @@ impl<'m> DynVm<'m> {
                 for s in &tseg[i..] {
                     out.push(s.to_string());
                 }
-                let joined = if out.is_empty() {
-                    ".".to_string()
-                } else {
-                    out.join("/")
-                };
+                // Node: equal paths give "" (the "." form is
+                // only for path.normalize of an empty result).
+                let joined = out.join("/");
                 return Ok(Value::Str(joined));
             }
             0xFFFF_FFB0 => {
                 // crypto.createHash(algo)
                 let algo = match argv.first() {
                     Some(Value::Str(s)) => s.to_lowercase(),
-                    _ => return Err("TypeError: algorithm must be a string".into()),
+                    _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
                 };
                 if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
-                    return Err(format!("Error: Unknown algorithm: {algo}").into());
+                    return Err(self.throw_class_str(&format!("Error: Unknown algorithm: {algo}")));
                 }
                 let proto = self.hash_proto();
                 let inst = self.empty_obj();
@@ -8614,7 +8678,7 @@ impl<'m> DynVm<'m> {
                 // hash.update(data[, enc]) — recv-prefixed argv.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(key) = Self::obj_key(&recv) else {
-                    return Err("TypeError: update on non-hash".into());
+                    return Err(self.throw_class_str("TypeError: update on non-hash"));
                 };
                 let bytes = match argv.get(1) {
                     Some(Value::Str(s)) => {
@@ -8622,15 +8686,18 @@ impl<'m> DynVm<'m> {
                             .get(2)
                             .map(|v| v.to_display())
                             .unwrap_or_else(|| "utf8".to_string());
-                        encode_bytes(s, &enc)?
+                        encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?
                     }
-                    Some(Value::Arr(_)) => Self::byte_bytes(argv.get(1).unwrap())
-                        .ok_or("TypeError: update data must be string or Buffer")?,
+                    Some(Value::Arr(_)) => {
+                        Self::byte_bytes(argv.get(1).unwrap()).ok_or_else(|| {
+                            self.throw_class_str("TypeError: update data must be string or Buffer")
+                        })?
+                    }
                     _ => Vec::new(),
                 };
                 match self.hash_states.get_mut(&key) {
                     Some((_, buf)) => buf.extend(bytes),
-                    None => return Err("TypeError: update on non-hash".into()),
+                    None => return Err(self.throw_class_str("TypeError: update on non-hash")),
                 }
                 return Ok(recv);
             }
@@ -8638,24 +8705,28 @@ impl<'m> DynVm<'m> {
                 // hash.digest([enc]) — buffered: repeatable.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(key) = Self::obj_key(&recv) else {
-                    return Err("TypeError: digest on non-hash".into());
+                    return Err(self.throw_class_str("TypeError: digest on non-hash"));
                 };
                 let (algo, buf) = match self.hash_states.get(&key) {
                     Some((a, b)) => (a.clone(), b.clone()),
-                    None => return Err("TypeError: digest on non-hash".into()),
+                    None => return Err(self.throw_class_str("TypeError: digest on non-hash")),
                 };
                 let digest = hash_bytes(&algo, &buf);
                 return match argv.get(1) {
                     None => Ok(self.make_buffer(&digest)),
-                    Some(Value::Str(enc)) => Ok(Value::Str(decode_bytes(&digest, enc)?)),
-                    Some(_) => Err("TypeError: digest encoding must be string".into()),
+                    Some(Value::Str(enc)) => Ok(Value::Str(
+                        decode_bytes(&digest, enc).map_err(|e| self.throw_class_str(&e))?,
+                    )),
+                    Some(_) => {
+                        Err(self.throw_class_str("TypeError: digest encoding must be string"))
+                    }
                 };
             }
             0xFFFF_FFC1 => {
                 // fs.readFileSync(path) — Buffer of host text.
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
-                    _ => return Err("TypeError: path must be a string".into()),
+                    _ => return Err(self.throw_class_str("TypeError: path must be a string")),
                 };
                 let host = self
                     .host
@@ -8873,11 +8944,13 @@ impl<'m> DynVm<'m> {
                 let items = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 if !matches!(cb, Value::Fn(_)) {
-                    return Err("TypeError: Map.groupBy callback must be a function".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Map.groupBy callback must be a function")
+                    );
                 }
                 let map_obj = self.new_map(None)?;
                 let Some(id) = self.coll_key(&map_obj, "__anagama_map_id") else {
-                    return Err("TypeError: Map.groupBy internal".into());
+                    return Err(self.throw_class_str("TypeError: Map.groupBy internal"));
                 };
                 for (i, item) in items.into_iter().enumerate() {
                     let key = self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?;
@@ -8902,7 +8975,8 @@ impl<'m> DynVm<'m> {
                 let items = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 if !matches!(cb, Value::Fn(_)) {
-                    return Err("TypeError: Object.groupBy callback must be a function".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Object.groupBy callback must be a function"));
                 }
                 let o = self.empty_obj();
                 let marker = self.null_proto();
@@ -8942,12 +9016,16 @@ impl<'m> DynVm<'m> {
                 } else if let Value::Arr(a) = &src {
                     a.borrow().elems.clone()
                 } else {
-                    return Err("TypeError: Object.fromEntries expects an iterable of pairs".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Object.fromEntries expects an iterable of pairs",
+                    ));
                 };
                 let o = self.empty_obj();
                 for p in &pairs {
                     let Value::Arr(pa) = p else {
-                        return Err("TypeError: Object.fromEntries entries must be pairs".into());
+                        return Err(self.throw_class_str(
+                            "TypeError: Object.fromEntries entries must be pairs",
+                        ));
                     };
                     let pe = pa.borrow().elems.clone();
                     if pe.len() < 2 {
@@ -8996,10 +9074,14 @@ impl<'m> DynVm<'m> {
                 // byte-tagged array in place, returns it.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Arr(a) = &target else {
-                    return Err("TypeError: getRandomValues argument must be a typed array".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: getRandomValues argument must be a typed array",
+                    ));
                 };
                 if Self::byte_bytes(&target).is_none() {
-                    return Err("TypeError: getRandomValues argument must be a typed array".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: getRandomValues argument must be a typed array",
+                    ));
                 }
                 let len = a.borrow().elems.len();
                 if len > 65536 {
@@ -9015,7 +9097,7 @@ impl<'m> DynVm<'m> {
                 // Uint8Array.prototype.set (Batch NT), recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 if Self::byte_bytes(&recv).is_none() {
-                    return Err("TypeError: set on incompatible receiver".into());
+                    return Err(self.throw_class_str("TypeError: set on incompatible receiver"));
                 }
                 let src_bytes =
                     self.uint8_bytes_from(&argv.get(1).cloned().unwrap_or(Value::Void))?;
@@ -9026,11 +9108,11 @@ impl<'m> DynVm<'m> {
                     off_f.trunc() as i64
                 };
                 let Value::Arr(a) = &recv else {
-                    return Err("TypeError: set on incompatible receiver".into());
+                    return Err(self.throw_class_str("TypeError: set on incompatible receiver"));
                 };
                 let len = a.borrow().elems.len() as i64;
                 if off < 0 || off + src_bytes.len() as i64 > len {
-                    return Err("RangeError: offset is out of bounds".into());
+                    return Err(self.throw_class_str("RangeError: offset is out of bounds"));
                 }
                 {
                     let mut b = a.borrow_mut();
@@ -9045,7 +9127,7 @@ impl<'m> DynVm<'m> {
                 // recorded subset), recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(bytes) = Self::byte_bytes(&recv) else {
-                    return Err("TypeError: slice on incompatible receiver".into());
+                    return Err(self.throw_class_str("TypeError: slice on incompatible receiver"));
                 };
                 let len = bytes.len() as i64;
                 let norm = |v: Option<f64>, dflt: i64| -> usize {
@@ -9070,11 +9152,11 @@ impl<'m> DynVm<'m> {
                 // Uint8Array.prototype.fill (Batch NT), recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 if Self::byte_bytes(&recv).is_none() {
-                    return Err("TypeError: fill on incompatible receiver".into());
+                    return Err(self.throw_class_str("TypeError: fill on incompatible receiver"));
                 }
                 let fill_v = to_uint8(&argv.get(1).cloned().unwrap_or(Value::Void));
                 let Value::Arr(a) = &recv else {
-                    return Err("TypeError: fill on incompatible receiver".into());
+                    return Err(self.throw_class_str("TypeError: fill on incompatible receiver"));
                 };
                 let len = a.borrow().elems.len() as i64;
                 let norm = |v: Option<f64>, dflt: i64| -> usize {
@@ -9096,7 +9178,9 @@ impl<'m> DynVm<'m> {
                 // Uint8Array.prototype.toString (Batch NT): join.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(bytes) = Self::byte_bytes(&recv) else {
-                    return Err("TypeError: toString on incompatible receiver".into());
+                    return Err(
+                        self.throw_class_str("TypeError: toString on incompatible receiver")
+                    );
                 };
                 let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
                 return Ok(Value::Str(parts.join(",")));
@@ -9148,7 +9232,8 @@ impl<'m> DynVm<'m> {
                 // Object.hasOwn(obj, key) (Batch NF).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 if matches!(target, Value::Null | Value::Void) {
-                    return Err("TypeError: Cannot convert undefined or null to object".into());
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert undefined or null to object"));
                 }
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
@@ -9228,9 +9313,9 @@ impl<'m> DynVm<'m> {
                                 len_f.trunc() as usize
                             };
                             if len > 1_000_000 {
-                                return Err(
-                                    "RangeError: Array.from length too large (subset cap)".into()
-                                );
+                                return Err(self.throw_class_str(
+                                    "RangeError: Array.from length too large (subset cap)",
+                                ));
                             }
                             for i in 0..len {
                                 elems.push(self.field_get_value(&src, &i.to_string()));
@@ -9257,9 +9342,17 @@ impl<'m> DynVm<'m> {
                     Some(Value::Str(s)) => s.clone(),
                     Some(other) => match symbol_key(other) {
                         Some(k) => k,
-                        None => return Err("TypeError: property name must be a string".into()),
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: property name must be a string")
+                            );
+                        }
                     },
-                    _ => return Err("TypeError: property name must be a string".into()),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: property name must be a string")
+                        );
+                    }
                 };
                 let has = match &recv {
                     Value::Obj { shape, .. } => {
@@ -9299,7 +9392,11 @@ impl<'m> DynVm<'m> {
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
-                    _ => return Err("TypeError: property name must be a string".into()),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: property name must be a string")
+                        );
+                    }
                 };
                 if let Some(desc) = argv.get(2) {
                     let has_acc = match desc {
@@ -9344,7 +9441,9 @@ impl<'m> DynVm<'m> {
                 // Object.assign(target, ...srcs)
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 if matches!(target, Value::Null | Value::Void) {
-                    return Err("TypeError: Object.assign target is null/undefined".into());
+                    return Err(
+                        self.throw_class_str("TypeError: Object.assign target is null/undefined")
+                    );
                 }
                 for src in argv.iter().skip(1) {
                     match src {
@@ -9451,7 +9550,11 @@ impl<'m> DynVm<'m> {
                 let arr = match argv.get(2) {
                     Some(Value::Arr(a)) => a.borrow().elems.clone(),
                     Some(Value::Void) | None => Vec::new(),
-                    _ => return Err("TypeError: apply args must be array-like".into()),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: apply args must be array-like")
+                        );
+                    }
                 };
                 // Recv-prefixed sentinels (hasOwnProperty,
                 // Map/Set methods, emitter/stream/Buffer methods,
@@ -9547,21 +9650,25 @@ impl<'m> DynVm<'m> {
                             .get(1)
                             .map(|v| v.to_display())
                             .unwrap_or_else(|| "utf8".to_string());
-                        encode_bytes(s, &enc)?
+                        encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?
                     }
-                    other => buffer_from_arg(other)?,
+                    other => buffer_from_arg(other).map_err(|e| self.throw_class_str(&e))?,
                 };
                 return Ok(self.make_buffer(&bytes));
             }
             0xFFFF_FF9A => {
                 let Some(Value::Arr(list)) = argv.first() else {
-                    return Err("TypeError: list must be an array".into());
+                    return Err(self.throw_class_str("TypeError: list must be an array"));
                 };
                 let mut bytes: Vec<u8> = Vec::new();
                 for el in list.borrow().elems.iter() {
                     match Self::byte_bytes(el) {
                         Some(b) => bytes.extend(b),
-                        None => return Err("TypeError: concat entries must be Buffers".into()),
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: concat entries must be Buffers")
+                            );
+                        }
                     }
                 }
                 if let Some(total) = argv.get(1) {
@@ -9576,7 +9683,9 @@ impl<'m> DynVm<'m> {
                             .get(1)
                             .map(|v| v.to_display())
                             .unwrap_or_else(|| "utf8".to_string());
-                        encode_bytes(s, &enc)?.len()
+                        encode_bytes(s, &enc)
+                            .map_err(|e| self.throw_class_str(&e))?
+                            .len()
                     }
                     Some(v) => Self::byte_bytes(v).map(|b| b.len()).unwrap_or(0),
                     None => 0,
@@ -9600,7 +9709,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFA0 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(bytes) = Self::buffer_bytes(&recv) else {
-                    return Err("TypeError: toString on non-Buffer".into());
+                    return Err(self.throw_class_str("TypeError: toString on non-Buffer"));
                 };
                 let enc = argv
                     .get(1)
@@ -9618,12 +9727,14 @@ impl<'m> DynVm<'m> {
                 } else {
                     &[]
                 };
-                return Ok(Value::Str(decode_bytes(slice, &enc)?));
+                return Ok(Value::Str(
+                    decode_bytes(slice, &enc).map_err(|e| self.throw_class_str(&e))?,
+                ));
             }
             0xFFFF_FFA1 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(bytes) = Self::buffer_bytes(&recv) else {
-                    return Err("TypeError: slice on non-Buffer".into());
+                    return Err(self.throw_class_str("TypeError: slice on non-Buffer"));
                 };
                 let len = bytes.len() as i64;
                 let norm = |v: Option<f64>, dflt: i64| -> usize {
@@ -9651,11 +9762,13 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFC7 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Num(n) = recv else {
-                    return Err("TypeError: toFixed on non-number".into());
+                    return Err(self.throw_class_str("TypeError: toFixed on non-number"));
                 };
                 let digits = argv.get(1).map(to_number_js).unwrap_or(0.0);
                 if !(0.0..=100.0).contains(&digits) || digits != digits.trunc() {
-                    return Err("RangeError: toFixed digits out of range (subset 0..=100)".into());
+                    return Err(self.throw_class_str(
+                        "RangeError: toFixed digits out of range (subset 0..=100)",
+                    ));
                 }
                 let d = digits as usize;
                 // Batch PAD (S6): non-finite and >=1e21 use the
@@ -9707,11 +9820,17 @@ impl<'m> DynVm<'m> {
                         let radix_f = argv.get(1).map(to_number_js).unwrap_or(10.0);
                         let r = radix_f.trunc();
                         if r != 10.0 && !(2.0..=36.0).contains(&r) {
-                            return Err("RangeError: radix must be between 2 and 36".into());
+                            return Err(
+                                self.throw_class_str("RangeError: radix must be between 2 and 36")
+                            );
                         }
                         num_to_string_radix(*n, r as u32)
                     }
-                    _ => return Err("TypeError: toString on unsupported receiver".into()),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: toString on unsupported receiver")
+                        );
+                    }
                 };
                 return Ok(Value::Str(s));
             }
@@ -9719,7 +9838,7 @@ impl<'m> DynVm<'m> {
                 // path.parse subset (Batch GA).
                 let pth = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
-                    _ => return Err("TypeError: Path must be a string".into()),
+                    _ => return Err(self.throw_class_str("TypeError: Path must be a string")),
                 };
                 let root = if pth.starts_with('/') { "/" } else { "" };
                 let dir = match pth.rfind('/') {
@@ -9791,7 +9910,7 @@ impl<'m> DynVm<'m> {
                 let mut parts: Vec<String> = Vec::new();
                 for a in argv {
                     let Value::Str(s) = a else {
-                        return Err("TypeError: Path must be a string".into());
+                        return Err(self.throw_class_str("TypeError: Path must be a string"));
                     };
                     parts.push(s.clone());
                 }
@@ -9826,7 +9945,11 @@ impl<'m> DynVm<'m> {
                 // util.inherits(ctor, superCtor)
                 let (ctor, sup) = match (argv.first(), argv.get(1)) {
                     (Some(Value::Fn(c)), Some(Value::Fn(s))) => (c.clone(), s.clone()),
-                    _ => return Err("TypeError: inherits args must be functions".into()),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: inherits args must be functions")
+                        );
+                    }
                 };
                 let sup_proto = self.ensure_proto(&sup);
                 let ctor_proto = self.ensure_proto(&ctor);
@@ -9899,9 +10022,53 @@ impl<'m> DynVm<'m> {
                     .collect::<Result<Vec<_>, _>>()?;
                 &converted
             }
+            0xFFFF_FF4D => {
+                // Batch PAH3: Function ctor via sentinel value
+                // position (direct-by-name calls lower to the
+                // FunctionCtor byteinst; nested calls dispatch here).
+                let mut strs: Vec<String> = Vec::new();
+                for a in argv {
+                    match a {
+                        Value::Str(s) => strs.push(s.clone()),
+                        _ => {
+                            return Err(self
+                                .throw_class_str("TypeError: Function arguments must be strings"));
+                        }
+                    }
+                }
+                let (params, body) = if strs.is_empty() {
+                    (Vec::new(), String::new())
+                } else {
+                    let body = strs.pop().unwrap();
+                    (strs, body)
+                };
+                if body.trim() == "return this" {
+                    return Ok(Self::fn_with_captures(0xFFFF_FF08, vec![]));
+                }
+                let src = format!(
+                    "function __anagama_anon({}) {{ {} }}",
+                    params.join(","),
+                    body
+                );
+                let before = self.extra_fns.len();
+                self.compile_runtime_fn(&src, "__anagama_anon")?;
+                let func = (self.module.functions.len() + before) as u32;
+                return Ok(Value::Fn(Rc::new(anagama_interp::ClosureVal {
+                    func,
+                    captures: Rc::new(RefCell::new(Vec::new())),
+                    proto: Rc::new(RefCell::new(None)),
+                    props: Rc::new(RefCell::new(Vec::new())),
+                })));
+            }
             _ => argv,
         };
-        Ok(Self::builtin_call(code, argv)?)
+        // Batch PAH3 (Phase C boundary): String-channel errors
+        // from the static builtin_call become catchable Throws
+        // when class-prefixed; unprefixed stay fatal.
+        match Self::builtin_call(code, argv) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(self.throw_class_str(&e)),
+        }
     }
 
     /// Buffer constructor sentinel (memoized, Batch GI Phase A):
@@ -10048,7 +10215,7 @@ impl<'m> DynVm<'m> {
                     len_f.trunc() as usize
                 };
                 if len > 16_000_000 {
-                    return Err("RangeError: Invalid typed array length".into());
+                    return Err(self.throw_class_str("RangeError: Invalid typed array length"));
                 }
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
@@ -10360,7 +10527,7 @@ impl<'m> DynVm<'m> {
     fn emitter_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         let recv = argv.first().cloned().unwrap_or(Value::Void);
         let Some(key) = Self::obj_key(&recv) else {
-            return Err("TypeError: emitter method on non-object".into());
+            return Err(self.throw_class_str("TypeError: emitter method on non-object"));
         };
         let ty_of = |i: usize| -> String {
             match argv.get(i) {
@@ -10475,6 +10642,22 @@ impl<'m> DynVm<'m> {
         let v = Self::sentinel_fn(code);
         self.closure_cache0.insert(code, v.clone());
         v
+    }
+
+    /// Batch PAH3 (Phase B): prefixed fatal string -> catchable
+    /// Throw of the named error class (message prefix stripped).
+    /// Unknown prefixes (QuotaExceededError, internals) stay fatal.
+    fn throw_class_str(&mut self, s: &str) -> DynFlow {
+        let (code, msg) = match s.split_once(": ") {
+            Some(("TypeError", m)) => (0xFFFF_FF91, m),
+            Some(("RangeError", m)) => (0xFFFF_FF92, m),
+            Some(("SyntaxError", m)) => (0xFFFF_FF93, m),
+            Some(("ReferenceError", m)) => (0xFFFF_FF94, m),
+            Some(("URIError", m)) => (0xFFFF_FF95, m),
+            Some(("Error", m)) => (0xFFFF_FF90, m),
+            _ => return DynFlow::Error(s.to_string()),
+        };
+        DynFlow::Throw(self.make_error(code, &[Value::Str(msg.to_string())]))
     }
 
     /// Build an Error object: {message, name} + proto link to
@@ -11519,9 +11702,9 @@ impl<'m> DynVm<'m> {
     }
 
     /// Allocate a WeakRef holder (Batch OS).
-    fn new_weakref(&mut self, target: &Value) -> Result<Value, String> {
+    fn new_weakref(&mut self, target: &Value) -> Result<Value, DynFlow> {
         let Some(token) = Self::weak_key_of(target) else {
-            return Err("TypeError: WeakRef target must be an object".into());
+            return Err(self.throw_class_str("TypeError: WeakRef target must be an object"));
         };
         let proto = self.weakref_proto();
         let obj = self.empty_obj();
@@ -11542,9 +11725,11 @@ impl<'m> DynVm<'m> {
     }
 
     /// Allocate a FinalizationRegistry holder (Batch OS).
-    fn new_fr(&mut self, cb: &Value) -> Result<Value, String> {
+    fn new_fr(&mut self, cb: &Value) -> Result<Value, DynFlow> {
         if !matches!(cb, Value::Fn(_)) {
-            return Err("TypeError: FinalizationRegistry callback must be a function".into());
+            return Err(
+                self.throw_class_str("TypeError: FinalizationRegistry callback must be a function")
+            );
         }
         let proto = self.fr_proto();
         let obj = self.empty_obj();
@@ -12691,7 +12876,9 @@ impl<'m> DynVm<'m> {
                 cl.props.borrow().iter().any(|(n, _)| n == name) || name == "prototype"
             }
             _ => {
-                return Err("TypeError: Cannot use 'in' operator on non-object".into());
+                return Err(
+                    self.throw_class_str("TypeError: Cannot use 'in' operator on non-object")
+                );
             }
         })
     }
@@ -12701,7 +12888,7 @@ impl<'m> DynVm<'m> {
     /// object. Non-object lhs reads false (JS semantics).
     fn instance_of(&mut self, lhs: &Value, rhs: &Value) -> Result<bool, DynFlow> {
         let Value::Fn(cl) = rhs else {
-            return Err("TypeError: RHS of instanceof is not callable".into());
+            return Err(self.throw_class_str("TypeError: RHS of instanceof is not callable"));
         };
         if cl.func == u32::MAX {
             // Builtin Object: any object is an instance.
@@ -12715,7 +12902,7 @@ impl<'m> DynVm<'m> {
             target,
             Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_)
         ) {
-            return Err("TypeError: rhs.prototype is not an object".into());
+            return Err(self.throw_class_str("TypeError: rhs.prototype is not an object"));
         }
         let mut cur = lhs.clone();
         for _ in 0..16 {
@@ -12757,7 +12944,7 @@ impl<'m> DynVm<'m> {
         if cl.func == 0xFFFF_FF4E {
             let caps = cl.captures.borrow().clone();
             if caps.is_empty() {
-                return Err("TypeError: bind sentinel called without target".into());
+                return Err(self.throw_class_str("TypeError: bind sentinel called without target"));
             }
             let target = caps[0].clone();
             let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
@@ -13664,7 +13851,8 @@ impl<'m> DynVm<'m> {
                 let mut out = Vec::new();
                 for e in &elems {
                     let Value::Arr(pa) = e else {
-                        return Err("TypeError: Map init entry is not a pair (subset)".into());
+                        return Err(self
+                            .throw_class_str("TypeError: Map init entry is not a pair (subset)"));
                     };
                     let pb = pa.borrow();
                     let k = pb.elems.first().cloned().unwrap_or(Value::Void);
@@ -13675,9 +13863,9 @@ impl<'m> DynVm<'m> {
             }
             Some(other) => {
                 let Some(src_id) = self.coll_key(other, "__anagama_map_id") else {
-                    return Err(
-                        "TypeError: Map constructor expects an iterable of pairs (subset)".into(),
-                    );
+                    return Err(self.throw_class_str(
+                        "TypeError: Map constructor expects an iterable of pairs (subset)",
+                    ));
                 };
                 self.map_states.get(&src_id).cloned().unwrap_or_default()
             }
@@ -13719,7 +13907,9 @@ impl<'m> DynVm<'m> {
                         .map(|es| es.iter().map(|(k, _)| k.clone()).collect())
                         .unwrap_or_default()
                 } else {
-                    return Err("TypeError: Set constructor expects an iterable (subset)".into());
+                    return Err(self.throw_class_str(
+                        "TypeError: Set constructor expects an iterable (subset)",
+                    ));
                 }
             }
         };
@@ -13930,7 +14120,7 @@ impl<'m> DynVm<'m> {
             return Ok(derived);
         };
         let Some(sk) = self.promise_key(source) else {
-            return Err("TypeError: then called on non-promise".into());
+            return Err(self.throw_class_str("TypeError: then called on non-promise"));
         };
         let on_fulfilled_c = on_fulfilled.clone();
         let on_rejected_c = on_rejected.clone();
@@ -14497,15 +14687,15 @@ impl<'m> DynVm<'m> {
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(DynFlow::Error(format!("SyntaxError: {joined}")));
+            return Err(self.throw_class_str(&format!("SyntaxError: {joined}")));
         }
         let dynm = lower_dyn(&out.module)
-            .map_err(|e| DynFlow::Error(format!("SyntaxError: {}", e.join("; "))))?;
+            .map_err(|e| self.throw_class_str(&format!("SyntaxError: {}", e.join("; "))))?;
         let tmpl = dynm
             .functions
             .iter()
             .find(|f| f.name == fname)
-            .ok_or_else(|| DynFlow::Error(format!("SyntaxError: no function {fname}")))?
+            .ok_or_else(|| self.throw_class_str(&format!("SyntaxError: no function {fname}")))?
             .clone();
         self.extra_fns.push(tmpl.clone());
         Ok(tmpl)
@@ -15031,8 +15221,15 @@ impl<'m> DynVm<'m> {
                             Err(e) => return Err(e),
                         }
                     } else if op == anagama_syntax::BinOpKind::Instanceof {
-                        let r = self.instance_of(&x, &y)?;
-                        stack.push(Value::Bool(r));
+                        // Batch PAH3: catchable Throws unwind locally.
+                        match self.instance_of(&x, &y) {
+                            Ok(r) => stack.push(Value::Bool(r)),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     } else {
                         // Batch PAG: OrdinaryToPrimitive pre-conversion
                         // (strict Eq/Ne exempt; Add/LooseEq default
@@ -15357,7 +15554,16 @@ impl<'m> DynVm<'m> {
                     // Batch PW: delegate to the shared FF80-82 body
                     // (D0 semantics byte-identical to the sentinel).
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    stack.push(self.object_keys_values_entries(mode, &v)?);
+                    // Batch PAH3: catchable Throws unwind locally.
+                    let r = match self.object_keys_values_entries(mode, &v) {
+                        Ok(r) => r,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    stack.push(r);
                 }
                 ByteInst::ObjectIs => {
                     let b = stack.pop().ok_or("D0 stack underflow")?;
@@ -15454,7 +15660,17 @@ impl<'m> DynVm<'m> {
                 ByteInst::Require => {
                     let spec_v = stack.pop().ok_or("D0 stack underflow")?;
                     let Value::Str(spec) = &spec_v else {
-                        return Err("TypeError: require specifier must be a string".into());
+                        // Batch PAH3: catchable TypeError.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("require specifier must be a string".to_string())],
+                            ),
+                        )?;
+                        continue;
                     };
                     let spec = spec.clone();
                     let v = self.require_module(&spec)?;
@@ -15508,9 +15724,19 @@ impl<'m> DynVm<'m> {
                             self, stack, method, argv, recv, shape, fields, handlers, pc
                         );
                     } else {
-                        return Err(
-                            format!("TypeError: {method} called on incompatible receiver").into(),
-                        );
+                        // Batch PAH3: catchable TypeError.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(format!(
+                                    "{method} called on incompatible receiver"
+                                ))],
+                            ),
+                        )?;
+                        continue;
                     }
                 }
                 ByteInst::LoadBuiltin { kind } => {
@@ -15574,9 +15800,18 @@ impl<'m> DynVm<'m> {
                     let src = src_owned.clone();
                     let expr_src = format!("function __anagama_eval__() {{ return ({}); }}", src);
                     let stmt_src = format!("function __anagama_eval__() {{ {} }}", src);
-                    let tmpl = match self.compile_runtime_fn(&expr_src, "__anagama_eval__") {
+                    let tmpl_res = match self.compile_runtime_fn(&expr_src, "__anagama_eval__") {
+                        Ok(t) => Ok(t),
+                        Err(_) => self.compile_runtime_fn(&stmt_src, "__anagama_eval__"),
+                    };
+                    // Batch PAH3: catchable SyntaxErrors unwind locally.
+                    let tmpl = match tmpl_res {
                         Ok(t) => t,
-                        Err(_) => self.compile_runtime_fn(&stmt_src, "__anagama_eval__")?,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     };
                     // Seed same-named caller locals (reads; cell
                     // locals stay shared) and host globals.
@@ -15616,11 +15851,28 @@ impl<'m> DynVm<'m> {
                     }
                     parts.reverse();
                     let mut strs: Vec<String> = Vec::new();
+                    let mut bad_arg = false;
                     for part in &parts {
-                        let Value::Str(s) = part else {
-                            return Err("TypeError: Function arguments must be strings".into());
-                        };
-                        strs.push(s.clone());
+                        match part {
+                            Value::Str(s) => strs.push(s.clone()),
+                            _ => {
+                                bad_arg = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad_arg {
+                        // Batch PAH3: catchable TypeError.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Function arguments must be strings".to_string())],
+                            ),
+                        )?;
+                        continue;
                     }
                     let (params, body) = if strs.is_empty() {
                         (Vec::new(), String::new())
@@ -15641,7 +15893,15 @@ impl<'m> DynVm<'m> {
                         body
                     );
                     let before = self.extra_fns.len();
-                    self.compile_runtime_fn(&src, "__anagama_anon")?;
+                    // Batch PAH3: catchable SyntaxErrors unwind locally.
+                    match self.compile_runtime_fn(&src, "__anagama_anon") {
+                        Ok(_) => {}
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     let func = (self.module.functions.len() + before) as u32;
                     stack.push(Value::Fn(Rc::new(anagama_interp::ClosureVal {
                         func,
@@ -15739,12 +15999,30 @@ impl<'m> DynVm<'m> {
                             // RangeErrors; >1e6 subset cap.
                             let nf = to_number_js(&argv[0]);
                             if !(nf >= 0.0 && nf == nf.trunc() && nf <= 4_294_967_295.0) {
-                                return Err("RangeError: Invalid array length".into());
+                                unwind(
+                                    &mut handlers,
+                                    &mut stack,
+                                    &mut pc,
+                                    self.make_error(
+                                        0xFFFF_FF92,
+                                        &[Value::Str("Invalid array length".to_string())],
+                                    ),
+                                )?;
+                                continue;
                             }
                             if nf > 1_000_000.0 {
-                                return Err(
-                                    "RangeError: Invalid array length (subset cap 1000000)".into(),
-                                );
+                                unwind(
+                                    &mut handlers,
+                                    &mut stack,
+                                    &mut pc,
+                                    self.make_error(
+                                        0xFFFF_FF92,
+                                        &[Value::Str(
+                                            "Invalid array length (subset cap 1000000)".to_string(),
+                                        )],
+                                    ),
+                                )?;
+                                continue;
                             }
                             // Batch PAF: new Array(n) is holey.
                             vec![Value::Hole; nf as usize]
@@ -15781,33 +16059,59 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FFEB {
-                        let inst = self.new_map(argv.first())?;
+                        // Batch PAH3: catchable Throws unwind locally.
+                        let inst = match self.new_map(argv.first()) {
+                            Ok(v) => v,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(inst);
                         continue;
                     }
                     if cl.func == 0xFFFF_FFEC {
-                        let inst = self.new_set(argv.first())?;
+                        // Batch PAH3: catchable Throws unwind locally.
+                        let inst = match self.new_set(argv.first()) {
+                            Ok(v) => v,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(inst);
                         continue;
                     }
                     if cl.func == 0xFFFF_FE10 {
                         let target = argv.first().cloned().unwrap_or(Value::Void);
+                        // Batch PAH3: catchable Throws unwind locally.
                         match self.new_weakref(&target) {
                             Ok(inst) => {
                                 stack.push(inst);
                                 continue;
                             }
-                            Err(e) => return Err(DynFlow::Error(e)),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                     if cl.func == 0xFFFF_FE12 {
                         let cb = argv.first().cloned().unwrap_or(Value::Void);
+                        // Batch PAH3: catchable Throws unwind locally.
                         match self.new_fr(&cb) {
                             Ok(inst) => {
                                 stack.push(inst);
                                 continue;
                             }
-                            Err(e) => return Err(DynFlow::Error(e)),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                     if cl.func == 0xFFFF_FFFD {
@@ -15818,12 +16122,16 @@ impl<'m> DynVm<'m> {
                         {
                             let id = self.coll_key(&inst, "__anagama_weakmap_id").unwrap_or(0);
                             let elems = self.iterable_elems(&init)?;
+                            let mut init_err: Option<Value> = None;
                             for pair in &elems {
                                 let Value::Arr(pa) = pair else {
-                                    return Err(
-                                        "TypeError: WeakMap initializer entries must be pairs"
-                                            .into(),
-                                    );
+                                    init_err = Some(self.make_error(
+                                        0xFFFF_FF91,
+                                        &[Value::Str(
+                                            "WeakMap initializer entries must be pairs".to_string(),
+                                        )],
+                                    ));
+                                    break;
                                 };
                                 let pe = pa.borrow().elems.clone();
                                 let k = pe.first().cloned().unwrap_or(Value::Void);
@@ -15836,11 +16144,20 @@ impl<'m> DynVm<'m> {
                                         | Value::Fn(_)
                                 );
                                 if !ok_key || self.is_registered_symbol(&k) {
-                                    return Err(
-                                        "TypeError: Invalid value used as weak map key".into()
-                                    );
+                                    init_err = Some(self.make_error(
+                                        0xFFFF_FF91,
+                                        &[Value::Str(
+                                            "Invalid value used as weak map key".to_string(),
+                                        )],
+                                    ));
+                                    break;
                                 }
                                 self.weakmap_insert(id, &k, v);
+                            }
+                            if let Some(ev) = init_err {
+                                // Batch PAH3: catchable TypeError.
+                                unwind(&mut handlers, &mut stack, &mut pc, ev)?;
+                                continue;
                             }
                         }
                         stack.push(inst);
@@ -15854,6 +16171,7 @@ impl<'m> DynVm<'m> {
                         {
                             let id = self.coll_key(&inst, "__anagama_weakset_id").unwrap_or(0);
                             let elems = self.iterable_elems(&init)?;
+                            let mut init_err: Option<Value> = None;
                             for k in &elems {
                                 let ok_key = matches!(
                                     k,
@@ -15863,9 +16181,18 @@ impl<'m> DynVm<'m> {
                                         | Value::Fn(_)
                                 );
                                 if !ok_key || self.is_registered_symbol(k) {
-                                    return Err("TypeError: Invalid value used in weak set".into());
+                                    init_err = Some(self.make_error(
+                                        0xFFFF_FF91,
+                                        &[Value::Str("Invalid value used in weak set".to_string())],
+                                    ));
+                                    break;
                                 }
                                 self.weakset_insert(id, k);
+                            }
+                            if let Some(ev) = init_err {
+                                // Batch PAH3: catchable TypeError.
+                                unwind(&mut handlers, &mut stack, &mut pc, ev)?;
+                                continue;
                             }
                         }
                         stack.push(inst);
@@ -15967,7 +16294,17 @@ impl<'m> DynVm<'m> {
                         let n = to_number_js(&argv.first().cloned().unwrap_or(Value::Num(0.0)));
                         let len = if n.is_nan() { 0.0 } else { n.trunc() };
                         if len < 0.0 || len > 16_000_000.0 {
-                            return Err("RangeError: Invalid array buffer length".into());
+                            // Batch PAH3: catchable RangeError.
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF92,
+                                    &[Value::Str("Invalid array buffer length".to_string())],
+                                ),
+                            )?;
+                            continue;
                         }
                         let mut av = anagama_interp::ArrVal::new(vec![Value::Void; len as usize]);
                         av.set_prop("__anagama_arraybuffer", Value::Bool(true));
@@ -15982,7 +16319,17 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FF10 {
-                        return Err("TypeError: Symbol is not a constructor".into());
+                        // Batch PAH3: catchable TypeError.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Symbol is not a constructor".to_string())],
+                            ),
+                        )?;
+                        continue;
                     }
                     if cl.func == 0xFFFF_FF00 {
                         // Batch IL: new Number(x) wrapper object
@@ -16066,7 +16413,19 @@ impl<'m> DynVm<'m> {
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
                     if tmpl.non_constructible {
-                        return Err("TypeError: arrow function is not a constructor".into());
+                        // Batch PAH3: catchable TypeError.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "arrow function is not a constructor".to_string(),
+                                )],
+                            ),
+                        )?;
+                        continue;
                     }
                     // Batch FO: link the fresh instance to the
                     // constructor's prototype object.
@@ -16136,15 +16495,24 @@ impl<'m> DynVm<'m> {
                         // method call (captures present).
                         if cl.func == 0xFFFF_FF4E {
                             let caps = cl.captures.borrow().clone();
-                            let r = if caps.is_empty() {
+                            let r_res = if caps.is_empty() {
                                 let mut a2 = vec![recv.clone()];
                                 a2.extend(argv.iter().cloned());
-                                self.builtin_dispatch(0xFFFF_FF4E, &a2)?
+                                self.builtin_dispatch(0xFFFF_FF4E, &a2)
                             } else {
                                 let target = caps[0].clone();
                                 let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
                                 let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
-                                self.bound_call(&target, &this_arg, &preset, &argv)?
+                                self.bound_call(&target, &this_arg, &preset, &argv)
+                            };
+                            // Batch PAH3: catchable Throws unwind locally.
+                            let r = match r_res {
+                                Ok(r) => r,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
                             };
                             stack.push(r);
                             continue;
@@ -16256,15 +16624,24 @@ impl<'m> DynVm<'m> {
                         // CallValueThis).
                         if cl.func == 0xFFFF_FF4E {
                             let caps = cl.captures.borrow().clone();
-                            let r = if caps.is_empty() {
+                            let r_res = if caps.is_empty() {
                                 let mut a2 = vec![recv.clone()];
                                 a2.extend(argv.iter().cloned());
-                                self.builtin_dispatch(0xFFFF_FF4E, &a2)?
+                                self.builtin_dispatch(0xFFFF_FF4E, &a2)
                             } else {
                                 let target = caps[0].clone();
                                 let this_arg = caps.get(1).cloned().unwrap_or(Value::Void);
                                 let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
-                                self.bound_call(&target, &this_arg, &preset, &argv)?
+                                self.bound_call(&target, &this_arg, &preset, &argv)
+                            };
+                            // Batch PAH3: catchable Throws unwind locally.
+                            let r = match r_res {
+                                Ok(r) => r,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
                             };
                             stack.push(r);
                             continue;
@@ -16732,6 +17109,27 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if let Value::Str(name) = &idx {
+                        // Batch PAH3: canonical index string keys read
+                        // elements on plain arrays too (mirrors the
+                        // non-Str arm below; was props-only, so
+                        // `a["0"]` read undefined while `a[0]` worked).
+                        if let Some(i) = anagama_interp::array_index_of(&idx) {
+                            let v = a
+                                .borrow()
+                                .elems
+                                .get(i)
+                                .cloned()
+                                .map(|v| {
+                                    if matches!(v, Value::Hole) {
+                                        Value::Void
+                                    } else {
+                                        v
+                                    }
+                                })
+                                .unwrap_or(Value::Void);
+                            stack.push(v);
+                            continue;
+                        }
                         // Batch NT: canonical string indices read
                         // elements on byte-tagged arrays.
                         if Self::byte_bytes(&arr).is_some()
@@ -16832,14 +17230,28 @@ impl<'m> DynVm<'m> {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_array_set(&arr, &idx, val)?;
+                    match self.dyn_array_set(&arr, &idx, val) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::ArraySetKeep => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let old = stack.pop().ok_or("D0 stack underflow")?;
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_array_set(&arr, &idx, val)?;
+                    match self.dyn_array_set(&arr, &idx, val) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     stack.push(old);
                 }
                 ByteInst::ArrayLen => {
@@ -17102,13 +17514,28 @@ impl<'m> DynVm<'m> {
                         // Batch NM: replaceAll requires a
                         // global regex and acts global.
                         if method == "replaceAll" && !flags.contains('g') {
-                            return Err(
-                                "TypeError: String.prototype.replaceAll called with a non-global RegExp argument"
-                                    .into(),
-                            );
+                            // Batch PAH3: catchable TypeError.
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str("String.prototype.replaceAll called with a non-global RegExp argument".to_string())],
+                                ),
+                            )?;
+                            continue;
                         }
                         let global = flags.contains('g') || method == "replaceAll";
                         let repl = argv.get(1).cloned().unwrap_or(Value::Void);
+                        // Batch PAH3: JS ToStrings non-callable
+                        // primitive replacers (123 -> "123").
+                        let repl = match &repl {
+                            Value::Num(_) | Value::Bool(_) | Value::Null | Value::Void => {
+                                Value::Str(repl.to_display())
+                            }
+                            other => other.clone(),
+                        };
                         let re = Self::compile_js_regex(&pattern, &flags)?;
                         if pattern == r"\B(?=(\d{3})+(?!\d))"
                             && matches!(&repl, Value::Str(comma) if comma == ",")
@@ -17191,9 +17618,20 @@ impl<'m> DynVm<'m> {
                             out.push_str(&s[last..]);
                             out
                         } else {
-                            return Err(
-                                "TypeError: replace replacement must be string or function".into(),
-                            );
+                            // Batch PAH3: catchable TypeError.
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(
+                                        "replace replacement must be string or function"
+                                            .to_string(),
+                                    )],
+                                ),
+                            )?;
+                            continue;
                         };
                         stack.push(Value::Str(result));
                         continue;
@@ -17203,14 +17641,28 @@ impl<'m> DynVm<'m> {
                         // Batch NT: Uint8Array.prototype.slice copy.
                         let mut a2 = vec![recv.clone()];
                         a2.extend(argv.iter().cloned());
-                        let r = self.builtin_dispatch(0xFFFF_FFAC, &a2)?;
+                        let r = match self.builtin_dispatch(0xFFFF_FFAC, &a2) {
+                            Ok(r) => r,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(r);
                         continue;
                     }
                     if method == "slice" && Self::buffer_bytes(&recv).is_some() {
                         let mut a2 = vec![recv.clone()];
                         a2.extend(argv.iter().cloned());
-                        let r = self.builtin_dispatch(0xFFFF_FFA1, &a2)?;
+                        let r = match self.builtin_dispatch(0xFFFF_FFA1, &a2) {
+                            Ok(r) => r,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(r);
                         continue;
                     }
@@ -17255,13 +17707,28 @@ impl<'m> DynVm<'m> {
                         // Batch NM: replaceAll requires a
                         // global regex and acts global.
                         if method == "replaceAll" && !flags.contains('g') {
-                            return Err(
-                                "TypeError: String.prototype.replaceAll called with a non-global RegExp argument"
-                                    .into(),
-                            );
+                            // Batch PAH3: catchable TypeError.
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str("String.prototype.replaceAll called with a non-global RegExp argument".to_string())],
+                                ),
+                            )?;
+                            continue;
                         }
                         let global = flags.contains('g') || method == "replaceAll";
                         let repl = argv.get(1).cloned().unwrap_or(Value::Void);
+                        // Batch PAH3: JS ToStrings non-callable
+                        // primitive replacers (123 -> "123").
+                        let repl = match &repl {
+                            Value::Num(_) | Value::Bool(_) | Value::Null | Value::Void => {
+                                Value::Str(repl.to_display())
+                            }
+                            other => other.clone(),
+                        };
                         let re = Self::compile_js_regex(&pattern, &flags)?;
                         if pattern == r"\B(?=(\d{3})+(?!\d))"
                             && matches!(&repl, Value::Str(comma) if comma == ",")
@@ -17344,9 +17811,20 @@ impl<'m> DynVm<'m> {
                             out.push_str(&s[last..]);
                             out
                         } else {
-                            return Err(
-                                "TypeError: replace replacement must be string or function".into(),
-                            );
+                            // Batch PAH3: catchable TypeError.
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(
+                                        "replace replacement must be string or function"
+                                            .to_string(),
+                                    )],
+                                ),
+                            )?;
+                            continue;
                         };
                         stack.push(Value::Str(result));
                         continue;
@@ -17356,14 +17834,28 @@ impl<'m> DynVm<'m> {
                         // Batch NT: Uint8Array.prototype.slice copy.
                         let mut a2 = vec![recv.clone()];
                         a2.extend(argv.iter().cloned());
-                        let r = self.builtin_dispatch(0xFFFF_FFAC, &a2)?;
+                        let r = match self.builtin_dispatch(0xFFFF_FFAC, &a2) {
+                            Ok(r) => r,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(r);
                         continue;
                     }
                     if method == "slice" && Self::buffer_bytes(&recv).is_some() {
                         let mut a2 = vec![recv.clone()];
                         a2.extend(argv.iter().cloned());
-                        let r = self.builtin_dispatch(0xFFFF_FFA1, &a2)?;
+                        let r = match self.builtin_dispatch(0xFFFF_FFA1, &a2) {
+                            Ok(r) => r,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(r);
                         continue;
                     }
@@ -17436,14 +17928,30 @@ impl<'m> DynVm<'m> {
                         // Batch HE: Map/Set forEach arrive via the
                         // ArrCall method-name list; delegate.
                         if self.coll_key(&recv, "__anagama_map_id").is_some() {
-                            let r =
-                                self.builtin_dispatch(0xFFFF_FFF5, &[recv.clone(), cb.clone()])?;
+                            let r = match self
+                                .builtin_dispatch(0xFFFF_FFF5, &[recv.clone(), cb.clone()])
+                            {
+                                Ok(r) => r,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
                             stack.push(r);
                             continue;
                         }
                         if self.coll_key(&recv, "__anagama_set_id").is_some() {
-                            let r =
-                                self.builtin_dispatch(0xFFFF_FFFC, &[recv.clone(), cb.clone()])?;
+                            let r = match self
+                                .builtin_dispatch(0xFFFF_FFFC, &[recv.clone(), cb.clone()])
+                            {
+                                Ok(r) => r,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
                             stack.push(r);
                             continue;
                         }
@@ -17672,17 +18180,28 @@ impl<'m> DynVm<'m> {
                             present
                         };
                         let mut idx_iter = order.iter();
-                        let mut acc =
-                            match argv0.get(1) {
-                                Some(init) => init.clone(),
-                                None => match idx_iter.next() {
-                                    Some(&i) => elems[i].clone(),
-                                    None => return Err(
-                                        "TypeError: Reduce of empty array with no initial value"
-                                            .into(),
-                                    ),
-                                },
-                            };
+                        let mut acc = match argv0.get(1) {
+                            Some(init) => init.clone(),
+                            None => match idx_iter.next() {
+                                Some(&i) => elems[i].clone(),
+                                None => {
+                                    // Batch PAH3: catchable TypeError.
+                                    unwind(
+                                        &mut handlers,
+                                        &mut stack,
+                                        &mut pc,
+                                        self.make_error(
+                                            0xFFFF_FF91,
+                                            &[Value::Str(
+                                                "Reduce of empty array with no initial value"
+                                                    .to_string(),
+                                            )],
+                                        ),
+                                    )?;
+                                    continue;
+                                }
+                            },
+                        };
                         for &i in idx_iter {
                             acc = self.call_fn_value(
                                 &cb,
@@ -17817,7 +18336,14 @@ impl<'m> DynVm<'m> {
                     if method == "concat"
                         && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF)
                     {
-                        let r = self.builtin_dispatch(0xFFFF_FF9A, &argv)?;
+                        let r = match self.builtin_dispatch(0xFFFF_FF9A, &argv) {
+                            Ok(r) => r,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         stack.push(r);
                         continue;
                     }
@@ -17933,11 +18459,22 @@ impl<'m> DynVm<'m> {
                         // accessors (arguments.callee throws in strict
                         // mode; plain arrays lose here — recorded).
                         // Named props on arrays read through (Batch CG).
-                        if name == "callee" || name == "caller" {
-                            return Err(format!(
-                                "TypeError: '{name}' is a poisoned accessor (strict)"
-                            )
-                            .into());
+                        if (name == "callee" || name == "caller")
+                            && matches!(&obj, Value::Arr(a) if a.borrow().prop("callee").is_some())
+                        {
+                            // Batch PAH3: catchable TypeError.
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(format!(
+                                        "'{name}' is a poisoned accessor (strict)"
+                                    ))],
+                                ),
+                            )?;
+                            continue;
                         }
                         if name == "toString" && matches!(obj, Value::Str(_)) {
                             let v = self.sentinel_cached(0xFFFF_FFC5);
@@ -18381,7 +18918,14 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         Some(_) => {}
-                        None => self.dyn_field_set(&obj, &name, val.clone())?,
+                        None => match self.dyn_field_set(&obj, &name, val.clone()) {
+                            Ok(()) => {}
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                     }
                     stack.push(val);
                 }
@@ -18389,7 +18933,14 @@ impl<'m> DynVm<'m> {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_array_set(&arr, &idx, val.clone())?;
+                    match self.dyn_array_set(&arr, &idx, val.clone()) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     stack.push(val);
                 }
                 ByteInst::FieldSet(name) => {
@@ -18408,18 +18959,39 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         Some(_) => {}
-                        None => self.dyn_field_set(&obj, &name, val)?,
+                        None => match self.dyn_field_set(&obj, &name, val) {
+                            Ok(()) => {}
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                     }
                 }
                 ByteInst::DeleteField(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_delete_field(&obj, &name)?;
+                    match self.dyn_delete_field(&obj, &name) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     stack.push(Value::Bool(true));
                 }
                 ByteInst::DeleteIndex => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
-                    self.dyn_delete_index(&obj, &idx)?;
+                    match self.dyn_delete_index(&obj, &idx) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     stack.push(Value::Bool(true));
                 }
                 ByteInst::FieldSetKeep(name) => {
@@ -18439,7 +19011,14 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         Some(_) => {}
-                        None => self.dyn_field_set(&obj, &name, val)?,
+                        None => match self.dyn_field_set(&obj, &name, val) {
+                            Ok(()) => {}
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                     }
                     stack.push(old);
                 }
@@ -18527,6 +19106,64 @@ mod tests {
                 "newnum:CAUGHT:TypeError",
                 "jsonbad:CAUGHT:SyntaxError",
                 "tdz:CAUGHT:ReferenceError",
+                "done"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_catchable_phase_b() {
+        // Batch PAH3 (Phase B): builtin_dispatch prefixed fatal
+        // strings + exec-inline sites become catchable Throws of
+        // the named class (throw_class_str / make_error+unwind),
+        // paired at every bare-`?` exec site. Also pins:
+        // Object.keys(42) == [] (primitive boxing), plain-array
+        // .callee reads undefined (poison only on arguments),
+        // primitive replacer ToString, require/eval/Function
+        // by-name lowering inside arrows (no TDZ capture), and
+        // the FF4D sentinel-value Function arm. delete a.length
+        // stays a catchable TypeError (strict divergence vs
+        // Node sloppy false, recorded).
+        let (_v, out) = run(
+            "function show(label, fn) { try { console.log(label + ':OK:' + String(fn())); } catch (e) { console.log(label + ':CAUGHT:' + e.name); } }\nshow('assign', () => Object.assign(null, {}));\nshow('keys', () => Object.keys(null));\nshow('entries42', () => Object.entries(42));\nshow('iso', () => new Date('x').toISOString());\nshow('toFixed', () => (1).toFixed(-1));\nshow('radix', () => (10).toString(37));\nshow('arrlen', () => { const a = [1]; a.length = -1; });\nshow('arrlen2', () => { const a = [1]; a['length'] = -1; });\nshow('newarr', () => new Array(-1));\nshow('instof', () => ({} instanceof 123));\nshow('inop', () => 'x' in 123);\nshow('decodeURI', () => decodeURI('%'));\nshow('weakrefnew', () => new WeakRef(1));\nshow('frnew', () => new FinalizationRegistry(1));\nshow('bufferfrom', () => Buffer.from());\nshow('mapbad', () => new Map([1]));\nshow('setbad', () => new Set(123));\nshow('timerbad', () => setTimeout('x', 1));\nshow('reqbad', () => require(123));\nshow('funcbad', () => Function(123));\nshow('symctor', () => new Symbol('x'));\nshow('arrowctor', () => { const f = () => 1; new f(); });\nshow('abbuf', () => new ArrayBuffer(-1));\nshow('reduceempty', () => [].reduce((a, b) => a + b));\nshow('poisoned', () => { const a = [1]; return a.callee; });\nshow('argpoison', () => { function g() { try { return arguments.callee; } catch (e) { return 'CAUGHT:' + e.name; } } return g(); });\nshow('replall', () => 'aaa'.replaceAll(/a/, 'b'));\nshow('replbad', () => 'aaa'.replace(/a/, 123));\nshow('wm-initbad', () => new WeakMap([[1, 2]]));\nshow('ws-initbad', () => new WeakSet([1]));\nshow('del-len', () => { const a = [1]; return delete a.length; });\nshow('nested-assign', () => { function g() { Object.assign(null, {}); } g(); });\nshow('nested-arrlen', () => { function g() { const a = [1]; a.length = -1; } g(); });\nshow('arrow-require-type', () => { const g = () => { try { require(123); } catch (e) { return e.name; } }; return g(); });\nconsole.log('done');\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "assign:CAUGHT:TypeError",
+                "keys:CAUGHT:TypeError",
+                "entries42:OK:",
+                "iso:CAUGHT:RangeError",
+                "toFixed:CAUGHT:RangeError",
+                "radix:CAUGHT:RangeError",
+                "arrlen:CAUGHT:RangeError",
+                "arrlen2:CAUGHT:RangeError",
+                "newarr:CAUGHT:RangeError",
+                "instof:CAUGHT:TypeError",
+                "inop:CAUGHT:TypeError",
+                "decodeURI:CAUGHT:URIError",
+                "weakrefnew:CAUGHT:TypeError",
+                "frnew:CAUGHT:TypeError",
+                "bufferfrom:CAUGHT:TypeError",
+                "mapbad:CAUGHT:TypeError",
+                "setbad:CAUGHT:TypeError",
+                "timerbad:CAUGHT:TypeError",
+                "reqbad:CAUGHT:TypeError",
+                "funcbad:CAUGHT:TypeError",
+                "symctor:CAUGHT:TypeError",
+                "arrowctor:CAUGHT:TypeError",
+                "abbuf:CAUGHT:RangeError",
+                "reduceempty:CAUGHT:TypeError",
+                "poisoned:OK:undefined",
+                "argpoison:OK:CAUGHT:TypeError",
+                "replall:CAUGHT:TypeError",
+                "replbad:OK:123aa",
+                "wm-initbad:CAUGHT:TypeError",
+                "ws-initbad:CAUGHT:TypeError",
+                "del-len:CAUGHT:TypeError",
+                "nested-assign:CAUGHT:TypeError",
+                "nested-arrlen:CAUGHT:RangeError",
+                "arrow-require-type:OK:TypeError",
                 "done"
             ]
         );

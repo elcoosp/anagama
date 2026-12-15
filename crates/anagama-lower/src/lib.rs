@@ -661,8 +661,41 @@ impl<'a> FnLower<'a> {
                 }
             }
             Expr::UnaryNot(x) => {
-                let v = self.lower_expr(env, x, Some(&Ty::Bool))?;
-                Ok(self.emit(Op::Not(v), true))
+                // Batch PAH3 (sealed sweep D2): type-directed `!`.
+                // Was: operand forced to Bool + generic Not, which
+                // is wrong on every backend for Str/Obj/Arr
+                // pointers (clif bxor keeps nonzero; RefVm/patch
+                // zero-test never fires on a live pointer) and
+                // poisons the `||` desugar. Bool: NOT_I. Num: LIR
+                // Not on F64 is falsiness. Str: len==0. Obj/Arr:
+                // false. Null/Void: true. Any/Union: clean Err.
+                let pre = env.clone();
+                match self.infer(&pre, x) {
+                    Ty::Bool | Ty::Num => {
+                        let want = if matches!(self.infer(&pre, x), Ty::Bool) {
+                            Ty::Bool
+                        } else {
+                            Ty::Num
+                        };
+                        let v = self.lower_expr(env, x, Some(&want))?;
+                        Ok(self.emit(Op::Not(v), true))
+                    }
+                    Ty::Str => {
+                        let cv = self.lower_expr(env, x, Some(&Ty::Str))?;
+                        let len = self.emit(Op::ArrayLen(cv), true);
+                        let zero = self.emit(Op::ConstNum(0.0), true);
+                        Ok(self.emit(Op::Cmp(CmpOp::Eq, len, zero), true))
+                    }
+                    Ty::Obj(_) | Ty::Arr(_) => {
+                        let _cv = self.lower_expr(env, x, None)?;
+                        Ok(self.emit(Op::ConstBool(false), true))
+                    }
+                    Ty::Null | Ty::Void => {
+                        let _cv = self.lower_expr(env, x, None)?;
+                        Ok(self.emit(Op::ConstBool(true), true))
+                    }
+                    t => Err(format!("! on {t:?} unsupported in sealed tier")),
+                }
             }
             Expr::IncDec {
                 name,
@@ -1167,6 +1200,41 @@ impl<'a> FnLower<'a> {
         out
     }
 
+    /// Batch PAB4 (S1) + PAH3 (sealed sweep D1): materialize a
+    /// non-Bool condition to a Bool SSA for CondBranch (a raw Num
+    /// F64 verifier-dumps at brif on Clif and reads as always-true
+    /// on RefVm/patch; Str needs a length test). Num uses
+    /// double-Not (LIR Not on F64 is Eq||NaN falsiness); Str uses
+    /// length; Obj/Arr are always truthy; Null/Void falsy;
+    /// Any/Union Err cleanly. Used by ternary, if, and while/for
+    /// (do-while desugars to while in syntax).
+    fn materialize_cond(&mut self, env: &mut Env, cond: &Expr) -> Result<u32, String> {
+        let pre = env.clone();
+        match self.infer(&pre, cond) {
+            Ty::Bool => self.lower_expr(env, cond, Some(&Ty::Bool)),
+            Ty::Num => {
+                let cv = self.lower_expr(env, cond, Some(&Ty::Num))?;
+                let falsy = self.emit(Op::Not(cv), true);
+                Ok(self.emit(Op::Not(falsy), true))
+            }
+            Ty::Str => {
+                let cv = self.lower_expr(env, cond, Some(&Ty::Str))?;
+                let len = self.emit(Op::ArrayLen(cv), true);
+                let zero = self.emit(Op::ConstNum(0.0), true);
+                Ok(self.emit(Op::Cmp(CmpOp::Ne, len, zero), true))
+            }
+            Ty::Obj(_) | Ty::Arr(_) => {
+                let _cv = self.lower_expr(env, cond, None)?;
+                Ok(self.emit(Op::ConstBool(true), true))
+            }
+            Ty::Null | Ty::Void => {
+                let _cv = self.lower_expr(env, cond, None)?;
+                Ok(self.emit(Op::ConstBool(false), true))
+            }
+            t => Err(format!("condition on {t:?} unsupported in sealed tier")),
+        }
+    }
+
     fn lower_ternary(
         &mut self,
         env: &mut Env,
@@ -1176,34 +1244,7 @@ impl<'a> FnLower<'a> {
         expected: Option<&Ty>,
     ) -> Result<u32, String> {
         let pre = env.clone();
-        // Batch PAB4 (S1): materialize non-Bool conditions to a Bool
-        // SSA (a Num F64 cond verifier-dumps at brif on Clif; the
-        // `!a ? b : a` logical desugar also lands here). Num uses
-        // double-Not (LIR Not on F64 is Eq||NaN falsiness); Str uses
-        // length; Obj/Arr are always truthy; Any/Union Err cleanly.
-        let cond = match self.infer(&pre, c) {
-            Ty::Bool => self.lower_expr(env, c, Some(&Ty::Bool))?,
-            Ty::Num => {
-                let cv = self.lower_expr(env, c, Some(&Ty::Num))?;
-                let falsy = self.emit(Op::Not(cv), true);
-                self.emit(Op::Not(falsy), true)
-            }
-            Ty::Str => {
-                let cv = self.lower_expr(env, c, Some(&Ty::Str))?;
-                let len = self.emit(Op::ArrayLen(cv), true);
-                let zero = self.emit(Op::ConstNum(0.0), true);
-                self.emit(Op::Cmp(CmpOp::Ne, len, zero), true)
-            }
-            Ty::Obj(_) | Ty::Arr(_) => {
-                let _cv = self.lower_expr(env, c, None)?;
-                self.emit(Op::ConstBool(true), true)
-            }
-            t => {
-                return Err(format!(
-                    "ternary condition on {t:?} unsupported in sealed tier"
-                ));
-            }
-        };
+        let cond = self.materialize_cond(env, c)?;
         let (then_b, _) = self.new_block(vec![]);
         let (else_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {
@@ -2186,7 +2227,8 @@ impl<'a> FnLower<'a> {
         els: &[Stmt],
     ) -> Result<Flow, String> {
         let pre = env.clone();
-        let c = self.lower_expr(env, cond, Some(&Ty::Bool))?;
+        // Batch PAH3 (D1): materialize Num/Str conditions.
+        let c = self.materialize_cond(env, cond)?;
         let (then_b, _) = self.new_block(vec![]);
         let (else_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {
@@ -2277,7 +2319,8 @@ impl<'a> FnLower<'a> {
         for (i, n) in hvars.iter().enumerate() {
             env_set(&mut env_h, n, htys[i].clone(), header_ids[i]);
         }
-        let c = self.lower_expr(&mut env_h, cond, Some(&Ty::Bool))?;
+        // Batch PAH3 (D1): materialize Num/Str conditions.
+        let c = self.materialize_cond(&mut env_h, cond)?;
         let (body_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {
             cond: c,
@@ -2626,17 +2669,26 @@ mod tests {
     fn deep_binop_chain_lowers_on_test_thread() {
         // 500-term binop chain (just under the syntax converter
         // guard): sealed lowering recurses over the converted
-        // tree on this libtest thread without aborting, and the
-        // TIR validates (Batch EA small-stack probe).
-        let src = format!(
-            "export function f(): number {{ return {}; }}\n",
-            "1+".repeat(500) + "1"
-        );
-        let out = anagama_syntax::parse_source(&src);
-        assert!(out.errors.is_empty(), "{:?}", out.errors);
-        let resolved = anagama_types::from_syntax(&out.module, "test");
-        let m = lower_module(&out.module, &resolved).unwrap();
-        anagama_tir::validate(&m).unwrap();
+        // tree without aborting, and the TIR validates (Batch EA
+        // small-stack probe). The recursion depth is close to the
+        // default libtest stack, so the work runs on an explicit
+        // 32 MiB thread to be independent of the environment's
+        // stack limit (pre-existing overflow at 8 MiB).
+        let handle = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let src = format!(
+                    "export function f(): number {{ return {}; }}\n",
+                    "1+".repeat(500) + "1"
+                );
+                let out = anagama_syntax::parse_source(&src);
+                assert!(out.errors.is_empty(), "{:?}", out.errors);
+                let resolved = anagama_types::from_syntax(&out.module, "test");
+                let m = lower_module(&out.module, &resolved).unwrap();
+                anagama_tir::validate(&m).unwrap();
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]

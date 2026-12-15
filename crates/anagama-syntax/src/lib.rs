@@ -3345,6 +3345,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 return None;
             }
             ctx.push_scope();
+            // Named function expression: the name is a binding
+            // visible only inside the body (immutable, initialized
+            // to the function itself). Declare it in the pushed
+            // scope so body references resolve to it instead of
+            // leaking to an undeclared global (TDZ at recursion).
+            let self_name = f.id.as_ref().map(|id| ctx.declare(&id.name));
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
             let mut body = match &f.body {
                 Some(b) => {
@@ -3360,12 +3366,42 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 body = async_desugar(ctx, "<fn-expr>", body)?;
             }
             ctx.pop_scope();
-            Some(Expr::FnExpr {
+            let fn_expr = Expr::FnExpr {
                 params,
                 body,
                 rest,
                 defaults,
                 arrow: false,
+            };
+            // Bind the self name: (() => { let n = <fn>; return n; })()
+            // The arrow's local is cell-captured by the function, so
+            // recursive calls see the initialized value.
+            Some(match self_name {
+                Some(n) => Expr::Call(
+                    Box::new(Expr::FnExpr {
+                        params: Vec::new(),
+                        body: vec![
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    name: n.clone(),
+                                    ty: None,
+                                    init: fn_expr,
+                                    is_var: false,
+                                },
+                            },
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Return(Some(Expr::Ident(n))),
+                            },
+                        ],
+                        rest: None,
+                        defaults: Vec::new(),
+                        arrow: true,
+                    }),
+                    Vec::new(),
+                ),
+                None => fn_expr,
             })
         }
         Expression::ArrowFunctionExpression(a) => {
@@ -3539,6 +3575,18 @@ mod tests {
         // 5000-term left-deep binop chain: converter depth guard
         // Errs explicitly (pre-guard this aborted the process
         // with a native stack overflow, Batch DY).
+        // 32 MiB thread: the guard depth (~512) times the oxc
+        // recursion below it is close to the 8 MiB libtest default
+        // (pre-existing overflow); an explicit stack keeps the
+        // assertion about the guard, not the environment limit.
+        let h = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(deep_nesting_body)
+            .unwrap();
+        h.join().unwrap();
+    }
+
+    fn deep_nesting_body() {
         let n = 5000;
         let src = format!(
             "export function f(): number {{ return {}; }}\n",

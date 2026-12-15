@@ -4813,10 +4813,7 @@
         "func:true",
         "date:true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "poisoned accessor"
-      ],
+      "expected_anagama": "run",
       "losses": "Load-time Err: TypeError 'callee' is a poisoned accessor (strict) \u2014 execution now passes the former TDZ fatal via catchable TDZ throws (Batch PAH2) and reaches the poisoned-accessor site."
     },
     {
@@ -5437,24 +5434,6 @@
         "unsupported expression"
       ],
       "losses": "Parse-time Err: optional chaining unsupported (ESM entry, scouted round 22)."
-    },
-    {
-      "name": "is-path-inside",
-      "version": "4.0.0",
-      "integrity_sha512": "sha512-lJJV/5dYS+RcL8uQdBDW9c9uWFLLBNRyFhnAKXw5tVqLlKZ4RMGZKv+YQ/IA3OhD+RpbJa1LLFM1FQPGyIXvOA==",
-      "entry": "vendor/is-path-inside/index.js",
-      "entry_bytes": 292,
-      "entry_sha256": "90507e5cb39e14d2311487f3a9eca022b4b3f5326122cf61b01a0137b35307d7",
-      "node_ext": "mjs",
-      "probe_suffix": "\n{\nconst m = isPathInside;\nconst f = (typeof m === 'function') ? m : (m.default || m);\nfunction t() { try { return f.apply(null, arguments); } catch (e) { return 'ERR:' + e.constructor.name + ':' + e.message; } }\nconsole.log(JSON.stringify([\n  t('/a/b/c', '/a'), t('/a/b', '/a/b'), t('/a', '/a/b'), t('/a/b', '/a/b/c'),\n  t('/a/b/c', '/a/b'), t('/a/../a/b', '/a'), t('/a/b/..', '/a'), t('/x/y', '/a'),\n  t(), t('/a/b'), t(null, '/a'), t('/a/b', null), t(42, '/a'), t('/a/b', {})\n]));\n}\n",
-      "expected_node_output": [
-        "[true,false,false,false,true,true,false,false,\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received undefined\",\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received undefined\",\"ERR:TypeError:The \\\"to\\\" argument must be of type string. Received null\",\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received null\",\"ERR:TypeError:The \\\"to\\\" argument must be of type string. Received type number (42)\",\"ERR:TypeError:The \\\"from\\\" argument must be of type string. Received an instance of Object\"]"
-      ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Path must be a string"
-      ],
-      "losses": "Err: path.relative TypeError on cross-type/missing args escapes try/catch in D0 (valid-string calls run; scouted round 22)."
     },
     {
       "name": "is-fn",

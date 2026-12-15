@@ -230,6 +230,27 @@ const CASES: &[Case] = &[
         name: "split-elems-typed",
         ts: "export function calc(): number { const p = \"a,b,c\".split(\",\"); const t = p[0] === \"a\" && p[1] === \"b\" && p.length === 3 ? 1 : 0; return t * 10 + p.join(\"-\").length; }\nconsole.log(calc());\n",
     },
+    // Batch PAH3 (sealed sweep D1): direct if/while/for conditions
+    // on Num (NaN) / Str ("") materialize like ternary conds
+    // (raw F64/Ptr fed CondBranch: clif verifier dump, RefVm/patch
+    // always-true + infinite loops).
+    Case {
+        name: "cond-numstr-typed",
+        ts: "export function calc(): number { let nn: number = 0/0; let s: string = \"\"; let r: number = 0; if (nn) { r = r + 1; } if (s) { r = r + 10; } let x: number = 0; while (nn) { x = x + 1; if (x > 5) { break; } } r = r + x * 100; x = 0; while (s) { x = x + 1; if (x > 5) { break; } } r = r + x * 1000; for (let i: number = 0; nn; i++) { x = x + 1; if (i > 5) { break; } } r = r + x * 10000; return r; }\nconsole.log(calc());\n",
+    },
+    // Batch PAH3 (sealed sweep D2): type-directed unary `!` on
+    // Str/Obj/Arr (was Bool-forced+: clif bxor / RefVm zero-test
+    // on pointers; also poisoned the `||` desugar).
+    Case {
+        name: "not-typed2",
+        ts: "export function calc(): number { const a = !\"\" ? 1 : 0; const b = !\"x\" ? 1 : 0; const arr: number[] = [1]; const c = !arr ? 1 : 0; const o = {a: 1}; const d = !o ? 1 : 0; const e = (\"\" || \"fb\").length; const f = (\"x\" || \"fb\").length; return a * 1000000 + b * 100000 + c * 10000 + d * 1000 + e * 10 + f; }\nconsole.log(calc());\n",
+    },
+    // Batch PAH3 (sealed sweep D3): patch-tier USHR_I stencil
+    // encoding (LSRV option bits; was RORV-class garbage).
+    Case {
+        name: "ushr-typed",
+        ts: "export function calc(): number { const a = (8 >>> 2) === 2 ? 1 : 0; const b = (-1 >>> 0) === 4294967295 ? 1 : 0; const c = (-1 >>> 33) === 2147483647 ? 1 : 0; const d = (5 >>> 0) === 5 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
+    },
     Case {
         name: "member-incdec-typed",
         ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
