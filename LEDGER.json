@@ -4905,6 +4905,12 @@
       "value": "Close-out at Batch PN: 811 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 257 pristine corpus libs (161 pinned-run, 96 pinned Errs), cold-target check green. Rows PL/PM landed after PK counts; supersedes PK.",
       "unit": "bool",
       "source": "STATUS.md Batch PN row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "str_substring_at_codepoint",
+      "value": "substring/substr/at/codePointAt (Batch PO): LIR STR_SUBSTRING=123 (aux mode) + STR_AT=124 with canonical helpers in interp (substring clamp+swap; substr negative-from-end; at OOB -> literal \"undefined\" text on compiled tiers, Kind::Str \u2014 typeof/=== on the OOB case is the recorded subset vs D0's true Void); codePointAt reuses STR_CHAR_CODE (BMP-exact, non-BMP correct for codePointAt). TIR StrSubstring/StrAt + conversion; sealed gates; D1 arms. Also fixes audit findings: str_substr i64 overflow panic on omitted length (saturating_add) and sealed String(Bool) Clif verifier crash from a spurious TO_INT_F in BoolToStr (sealed Bool SSA is already I64).",
+      "unit": "bool",
+      "source": "po1.cjs identical on d0/d1 vs Node; po2.ts identical on clif/lir/patch/t0/d0/d1; boolstr.ts correct on sealed tiers (P0 regression probe)"
     }
   ],
   "perf": {

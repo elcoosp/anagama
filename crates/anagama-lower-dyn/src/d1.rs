@@ -2647,8 +2647,46 @@ fn lower_fn_full(
                             );
                             lo.push_k(v, Kind::Str);
                         }
+                        // Batch PO: substring/substr (Str result).
+                        "substring" | "substr" if (1..=2).contains(argc) => {
+                            let (aarg, ak) = argvk[0];
+                            lo.no_str("substring start", ak)?;
+                            let ai = lo.fresh(op::TO_INT_F, LTy::I64, aarg, 0, 0, 0, 0);
+                            let bi = if *argc == 2 {
+                                let (barg, bk) = argvk[1];
+                                lo.no_str("substring second arg", bk)?;
+                                lo.fresh(op::TO_INT_F, LTy::I64, barg, 0, 0, 0, 0)
+                            } else {
+                                lo.const_i(i64::MAX)
+                            };
+                            let v = lo.fresh(
+                                op::STR_SUBSTRING,
+                                LTy::Ptr,
+                                recv,
+                                ai,
+                                bi,
+                                0,
+                                if method == "substr" { 1 } else { 0 },
+                            );
+                            lo.push_k(v, Kind::Str);
+                        }
+                        // Batch PO: at() (Str result, "undefined" text OOB).
+                        "at" if *argc == 1 => {
+                            let (iarg, ik) = argvk[0];
+                            lo.no_str("at index", ik)?;
+                            let ii = lo.fresh(op::TO_INT_F, LTy::I64, iarg, 0, 0, 0, 0);
+                            let v = lo.fresh(op::STR_AT, LTy::Ptr, recv, ii, 0, 0, 0);
+                            lo.push_k(v, Kind::Str);
+                        }
                         // Batch OW/PF: charCodeAt (Num), repeat and
-                        // charAt (Str).
+                        // charAt (Str). codePointAt shares the char-code op.
+                        "codePointAt" if *argc == 1 => {
+                            let (iarg, ik) = argvk[0];
+                            lo.no_str("codePointAt index", ik)?;
+                            let ii = lo.fresh(op::TO_INT_F, LTy::I64, iarg, 0, 0, 0, 0);
+                            let v = lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 0);
+                            lo.push_k(v, Kind::Num);
+                        }
                         "charCodeAt" | "repeat" | "charAt" if *argc == 1 => {
                             let (iarg, ik) = argvk[0];
                             lo.no_str("string method arg", ik)?;

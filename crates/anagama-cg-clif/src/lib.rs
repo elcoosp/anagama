@@ -91,6 +91,12 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::I64],
         LTy::Ptr,
     ),
+    (
+        "anagama_str_substring",
+        &[LTy::Ptr, LTy::I64, LTy::I64, LTy::I64],
+        LTy::Ptr,
+    ),
+    ("anagama_str_at", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     ("anagama_str_repeat", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     ("anagama_int_to_str", &[LTy::I64], LTy::Ptr),
     ("anagama_num_to_str", &[LTy::F64], LTy::Ptr),
@@ -180,6 +186,8 @@ fn host_ptr(name: &str) -> usize {
         "anagama_str_pad" => host::anagama_str_pad as *const () as usize,
         "anagama_str_char" => host::anagama_str_char as *const () as usize,
         "anagama_str_replace" => host::anagama_str_replace as *const () as usize,
+        "anagama_str_substring" => host::anagama_str_substring as *const () as usize,
+        "anagama_str_at" => host::anagama_str_at as *const () as usize,
         "anagama_str_repeat" => host::anagama_str_repeat as *const () as usize,
         "anagama_int_to_str" => host::anagama_int_to_str as *const () as usize,
         "anagama_num_to_str" => host::anagama_num_to_str as *const () as usize,
@@ -807,6 +815,20 @@ fn emit_inst<M: ClifModule>(
         }
         op::STR_CHAR => {
             let r = host_call!("anagama_str_char", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_SUBSTRING => {
+            let mode = builder.ins().iconst(i64t, inst.aux as i64);
+            let r = host_call!(
+                "anagama_str_substring",
+                &[va.unwrap(), vb.unwrap(), vc.unwrap(), mode]
+            );
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::STR_AT => {
+            let r = host_call!("anagama_str_at", &[va.unwrap(), vb.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }

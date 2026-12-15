@@ -272,6 +272,26 @@ pub extern "C" fn anagama_str_char(ptr: i64, idx: i64) -> i64 {
     alloc_str_bytes(anagama_lir::str_char_at(&s, idx).as_bytes())
 }
 
+/// Batch PO: substring/substr (mode 1 = substr) and at().
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_substring(ptr: i64, a: i64, b: i64, mode: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    let out = if mode == 1 {
+        anagama_lir::str_substr(&s, a, b)
+    } else {
+        anagama_lir::str_substring(&s, a, b)
+    };
+    alloc_str_bytes(out.as_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_at(ptr: i64, idx: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    alloc_str_bytes(anagama_lir::str_at(&s, idx).as_bytes())
+}
+
 /// Batch PI: string-pattern replace (mode 1 = global).
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_replace(ptr: i64, needle: i64, repl: i64, mode: i64) -> i64 {

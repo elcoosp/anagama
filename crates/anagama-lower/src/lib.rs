@@ -435,9 +435,13 @@ impl<'a> FnLower<'a> {
                                 | "trimEnd"
                                 | "replace"
                                 | "replaceAll"
+                                | "substring"
+                                | "substr"
+                                | "at"
+                                | "codePointAt"
                         ) =>
                 {
-                    if m == "charCodeAt" {
+                    if m == "charCodeAt" || m == "codePointAt" {
                         Ty::Num
                     } else {
                         Ty::Str
@@ -1301,6 +1305,57 @@ impl<'a> FnLower<'a> {
                         needle: nv,
                         repl: pv,
                         global: m == "replaceAll",
+                    },
+                    true,
+                ));
+            }
+            // Batch PO: substring/substr (Num a, optional Num b), at
+            // and codePointAt (1 Num arg; codePointAt reuses the
+            // char-code op — BMP-exact, non-BMP is its correct value).
+            if matches!(m.as_str(), "substring" | "substr") && self.infer(env, obj) == Ty::Str {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!("String.{m} expects 1..=2 args in sealed tier"));
+                }
+                let at = self.infer(env, &args[0]);
+                if at != Ty::Num {
+                    return Err(format!("String.{m} expects number start, got {at:?}"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let av = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                let bv = if args.len() == 2 {
+                    let bt = self.infer(env, &args[1]);
+                    if bt != Ty::Num {
+                        return Err(format!("String.{m} expects number second arg, got {bt:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(
+                    Op::StrSubstring {
+                        src: rv,
+                        a: av,
+                        b: bv,
+                        substr: m == "substr",
+                    },
+                    true,
+                ));
+            }
+            if matches!(m.as_str(), "at" | "codePointAt") && self.infer(env, obj) == Ty::Str {
+                if args.len() != 1 {
+                    return Err(format!("String.{m} expects 1 arg in sealed tier"));
+                }
+                let at = self.infer(env, &args[0]);
+                if at != Ty::Num {
+                    return Err(format!("String.{m} expects number arg, got {at:?}"));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let nv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
+                return Ok(self.emit(
+                    if m == "at" {
+                        Op::StrAt { src: rv, idx: nv }
+                    } else {
+                        Op::StrCharCode { src: rv, idx: nv }
                     },
                     true,
                 ));

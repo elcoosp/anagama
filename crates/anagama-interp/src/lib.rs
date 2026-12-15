@@ -229,6 +229,53 @@ pub fn str_replace(s: &str, needle: &str, repl: &str, global: bool) -> String {
     out
 }
 
+/// Batch PO: JS substring (clamp + swap) and substr (negative
+/// start from end; negative length -> empty). Char-indexed.
+pub fn str_substring(s: &str, a: i64, b: i64) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as i64;
+    let norm = |v: i64| v.clamp(0, len) as usize;
+    let (mut lo, mut hi) = (norm(a), norm(b));
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    chars[lo..hi].iter().collect()
+}
+
+pub fn str_substr(s: &str, start: i64, len: i64) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let total = chars.len() as i64;
+    let st = if start < 0 {
+        (total + start).max(0)
+    } else {
+        start.min(total)
+    } as usize;
+    if len <= 0 {
+        return String::new();
+    }
+    let end = (st as i64).saturating_add(len).min(total) as usize;
+    if st >= end {
+        String::new()
+    } else {
+        chars[st..end].iter().collect()
+    }
+}
+
+/// Batch PO: JS at() — char or the literal "undefined" text
+/// (compiled tiers carry Kind::Str; typeof/=== on the OOB case
+/// is the recorded subset vs D0's true Void).
+pub fn str_at(s: &str, idx: i64) -> String {
+    let len = s.chars().count() as i64;
+    let i = if idx < 0 { len + idx } else { idx };
+    if i < 0 || i >= len {
+        return "undefined".to_string();
+    }
+    s.chars()
+        .nth(i as usize)
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "undefined".to_string())
+}
+
 /// Batch PH: JS trimStart/trimEnd helpers (canonical).
 pub fn str_trim_start(s: &str) -> String {
     s.trim_start().to_string()
@@ -1005,6 +1052,25 @@ impl<'m> Vm<'m> {
                 let n = vals[*needle as usize].to_display();
                 let r = vals[*repl as usize].to_display();
                 set(Value::Str(str_replace(&s, &n, &r, *global)), vals);
+            }
+            Op::StrSubstring { src, a, b, substr } => {
+                let s = vals[*src as usize].to_display();
+                let x = vals[*a as usize].as_num()? as i64;
+                let y = match b {
+                    Some(bid) => vals[*bid as usize].as_num()? as i64,
+                    None => i64::MAX,
+                };
+                let out = if *substr {
+                    str_substr(&s, x, y)
+                } else {
+                    str_substring(&s, x, y)
+                };
+                set(Value::Str(out), vals);
+            }
+            Op::StrAt { src, idx } => {
+                let s = vals[*src as usize].to_display();
+                let i = vals[*idx as usize].as_num()? as i64;
+                set(Value::Str(str_at(&s, i)), vals);
             }
             Op::StrTrimStart(src) => {
                 let s = vals[*src as usize].to_display();

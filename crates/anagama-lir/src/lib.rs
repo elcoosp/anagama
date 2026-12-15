@@ -143,6 +143,11 @@ pub mod op {
     /// Batch PI: string-pattern replace. a=recv, b=needle,
     /// c=replacement, aux 0 first / 1 global.
     pub const STR_REPLACE: u8 = 122;
+    /// Batch PO: substring/substr. a=str, b=start i64,
+    /// c=end-or-length i64, aux 0 substring / 1 substr.
+    pub const STR_SUBSTRING: u8 = 123;
+    /// Batch PO: at() (negative from end; OOB -> "undefined").
+    pub const STR_AT: u8 = 124;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -995,11 +1000,12 @@ fn lower_inst(
             em.emit(Inst::new(op::NUM_TO_STR, LTy::Ptr, d, lx, 0, 0, 0, 0));
         }
         T::BoolToStr(x) => {
+            // Batch PO fix (audit P0): sealed Bool SSA values are
+            // already I64 0/1 — a TO_INT_F here fed i64 bits into an
+            // f64->i64 convert and crashed the Clif verifier.
             let lx = a(idmap, *x);
-            let ti = em.alloc_id();
-            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, lx, 0, 0, 0, 0));
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
-            em.emit(Inst::new(op::BOOL_TO_STR, LTy::Ptr, d, ti, 0, 0, 0, 0));
+            em.emit(Inst::new(op::BOOL_TO_STR, LTy::Ptr, d, lx, 0, 0, 0, 0));
         }
         T::StrPad {
             src,
@@ -1032,6 +1038,45 @@ fn lower_inst(
                 0,
                 if *start { 0 } else { 1 },
             ));
+        }
+        T::StrSubstring {
+            src,
+            a: start_id,
+            b,
+            substr,
+        } => {
+            let ls = a(idmap, *src);
+            let la = a(idmap, *start_id);
+            let ti = em.alloc_id();
+            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, la, 0, 0, 0, 0));
+            let tc = match b {
+                Some(x) => {
+                    let lx = a(idmap, *x);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lx, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(i64::MAX).plain().0,
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(
+                op::STR_SUBSTRING,
+                LTy::Ptr,
+                d,
+                ls,
+                ti,
+                tc,
+                0,
+                if *substr { 1 } else { 0 },
+            ));
+        }
+        T::StrAt { src, idx } => {
+            let ls = a(idmap, *src);
+            let li = a(idmap, *idx);
+            let ti = em.alloc_id();
+            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, li, 0, 0, 0, 0));
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_AT, LTy::Ptr, d, ls, ti, 0, 0, 0));
         }
         T::StrReplace {
             src,
@@ -2111,6 +2156,25 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
+            op::STR_SUBSTRING => {
+                let s = self.str_of(get(vals, inst.a));
+                let x = get(vals, inst.b);
+                let y = get(vals, inst.c);
+                let out = if inst.aux == 1 {
+                    anagama_interp::str_substr(&s, x, y)
+                } else {
+                    anagama_interp::str_substring(&s, x, y)
+                };
+                let id = self.alloc(HeapObj::Str(out));
+                set(vals, inst, id);
+            }
+            op::STR_AT => {
+                let s = self.str_of(get(vals, inst.a));
+                let i = get(vals, inst.b);
+                let out = anagama_interp::str_at(&s, i);
+                let id = self.alloc(HeapObj::Str(out));
+                set(vals, inst, id);
+            }
             op::STR_REPLACE => {
                 let s = self.str_of(get(vals, inst.a));
                 let n = self.str_of(get(vals, inst.b));
@@ -2478,6 +2542,19 @@ pub fn str_char_at(s: &str, idx: i64) -> String {
     anagama_interp::str_char_at(s, idx)
 }
 
+/// Batch PO: substring/substr/at delegations (canonical in interp).
+pub fn str_substring(s: &str, a: i64, b: i64) -> String {
+    anagama_interp::str_substring(s, a, b)
+}
+
+pub fn str_substr(s: &str, start: i64, len: i64) -> String {
+    anagama_interp::str_substr(s, start, len)
+}
+
+pub fn str_at(s: &str, idx: i64) -> String {
+    anagama_interp::str_at(s, idx)
+}
+
 /// Batch PI: str_replace delegation (canonical in interp).
 pub fn str_replace(s: &str, needle: &str, repl: &str, global: bool) -> String {
     anagama_interp::str_replace(s, needle, repl, global)
@@ -2578,6 +2655,8 @@ mod tests {
             ("STR_TRIM_START", op::STR_TRIM_START),
             ("STR_TRIM_END", op::STR_TRIM_END),
             ("STR_REPLACE", op::STR_REPLACE),
+            ("STR_SUBSTRING", op::STR_SUBSTRING),
+            ("STR_AT", op::STR_AT),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2599,7 +2678,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 75, "op const added/removed: update this list");
+        assert_eq!(all.len(), 77, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

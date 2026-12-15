@@ -168,6 +168,19 @@ pub enum Op {
         repl: u32,
         global: bool,
     },
+    /// Batch PO: substring (b omitted = MAX) / substr (b is a
+    /// length; omitted = rest).
+    StrSubstring {
+        src: u32,
+        a: u32,
+        b: Option<u32>,
+        substr: bool,
+    },
+    /// Batch PO: at() (negative from end; OOB -> "undefined" text).
+    StrAt {
+        src: u32,
+        idx: u32,
+    },
     /// Batch PA: padStart/padEnd (start=true is padStart).
     StrPad {
         src: u32,
@@ -496,6 +509,17 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*src);
             out.push(*needle);
             out.push(*repl);
+        }
+        Op::StrSubstring { src, a, b, .. } => {
+            out.push(*src);
+            out.push(*a);
+            if let Some(x) = b {
+                out.push(*x);
+            }
+        }
+        Op::StrAt { src, idx } => {
+            out.push(*src);
+            out.push(*idx);
         }
         Op::Neg(a)
         | Op::Not(a)
