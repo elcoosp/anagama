@@ -870,6 +870,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "const g = function has(v) { return v === 0 ? 1 : has(v - 1) + 1; };\nconsole.log(g(3));\n",
     ),
     (
+        "d0-primitive-props-split",
+        "const n = 5;\nconsole.log(String(n.foo));\nconsole.log(JSON.stringify(\"a1b1c\".split(1)));\nconsole.log(JSON.stringify(\"abc\".split(undefined)));\nconsole.log(\"abc\".toLocaleUpperCase());\nconst a = [];\nconst k = \"0\";\na[k] = 7;\nconsole.log(a[0]);\nconsole.log(JSON.stringify(/re/g));\n",
+    ),
+    (
         "d0-logical-chain",
         "const a = 0 || \"x\" || \"y\";\nconst b = \"\" || 0 || 7;\nconst c = 1 && 2 && 3;\nconst d = 0 && 2;\nconsole.log(a + \"|\" + b + \"|\" + c + \"|\" + d);\n",
     ),

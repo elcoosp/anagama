@@ -886,6 +886,27 @@ impl Lower {
                 self.emit(ByteInst::Not);
             }
             Expr::Typeof(inner) => {
+                // typeof on a bare pseudo-global/builtin name is
+                // static: the converter keeps the load for names it
+                // considers defined (require, module, Math, ...),
+                // but most have no Ident lowering and would THROW a
+                // TDZ ReferenceError at the load (require in UMD
+                // guards). Locals/globals still load (real TDZ
+                // semantics); everything else answers statically.
+                if let Expr::Ident(n) = &**inner
+                    && !self.locals.iter().any(|x| x == n)
+                    && self.global_slot(n).is_none()
+                {
+                    let s = match n.as_str() {
+                        "module" | "exports" | "Math" | "JSON" | "console" | "process"
+                        | "global" | "globalThis" | "crypto" | "Reflect" | "null" => "object",
+                        "undefined" => "undefined",
+                        "NaN" | "Infinity" => "number",
+                        _ => "function",
+                    };
+                    self.emit(ByteInst::ConstStr(s.to_string()));
+                    return;
+                }
                 self.expr(inner);
                 self.emit(ByteInst::Typeof);
             }
@@ -1360,6 +1381,8 @@ impl Lower {
                         m.as_str(),
                         "toUpperCase"
                             | "toLowerCase"
+                            | "toLocaleUpperCase"
+                            | "toLocaleLowerCase"
                             | "trim"
                             | "trimStart"
                             | "trimEnd"
@@ -4666,6 +4689,17 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             arity(0..=0)?;
             Value::Str(s.to_lowercase())
         }
+        // Locale variants: the locale argument is ignored
+        // (recorded subset) - default-locale behavior matches
+        // toUpperCase/toLowerCase for the corpus cases.
+        "toLocaleUpperCase" => {
+            arity(0..=1)?;
+            Value::Str(s.to_uppercase())
+        }
+        "toLocaleLowerCase" => {
+            arity(0..=1)?;
+            Value::Str(s.to_lowercase())
+        }
         "trim" => {
             arity(0..=0)?;
             Value::Str(s.trim().to_string())
@@ -4873,9 +4907,19 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                     ))));
                 }
                 Some(Value::Str(x)) => x.clone(),
+                // JS: separator undefined -> [S]; anything else is
+                // ToString'd (number-precision passes a number).
+                Some(Value::Void) => {
+                    return Ok(Value::Arr(Rc::new(RefCell::new(
+                        anagama_interp::ArrVal::new(vec![Value::Str(s.to_string())]),
+                    ))));
+                }
+                Some(other @ (Value::Num(_) | Value::Bool(_) | Value::Null)) => other.to_display(),
+                // RegExp/object separators use the regex split algorithm:
+                // explicit Err, never a silent ToString.
                 Some(other) => {
                     return Err(format!(
-                        "D0 string split separator must be string, got {}",
+                        "D0 string split separator unsupported: {}",
                         other.kind_name()
                     ));
                 }
@@ -5672,6 +5716,8 @@ impl<'m> DynVm<'m> {
             // undefined (top-level / omitted in objects / null
             // in arrays via the callers' None handling).
             Value::Arr(_) if symbol_desc(v).is_some() => None,
+            // JS: RegExp has no enumerable own properties -> "{}".
+            Value::Arr(_) if Self::regex_of(v).is_some() => Some("{}".to_string()),
             Value::Arr(a) if Self::is_uint8(v) || Self::buffer_bytes(v).is_some() => {
                 // Batch NT: Uint8Array serializes as an object
                 // with numeric keys; Buffer as {type,data}.
@@ -6317,10 +6363,16 @@ impl<'m> DynVm<'m> {
                 }
                 // Batch PAF: length-extension writes holes.
                 a.borrow_mut().elems.resize(n as usize, Value::Hole);
-            } else {
-                a.borrow_mut().set_prop(name, val);
+                return Ok(());
             }
-            return Ok(());
+            // Batch PAH9: canonical index strings (for-in keys,
+            // "0") are element writes, mirroring the read fix;
+            // non-index names stay props. Falls through to the
+            // shared element path below.
+            if anagama_interp::array_index_of(idx).is_none() {
+                a.borrow_mut().set_prop(name, val);
+                return Ok(());
+            }
         }
         // Batch NB: only canonical array indices (integer,
         // 0 <= n < 2^32-1) are element writes; other numeric
@@ -6420,6 +6472,27 @@ impl<'m> DynVm<'m> {
                 }
             }
             return Ok(());
+        }
+        // JS [[Set]] on primitives: sloppy-mode assignment to a
+        // number/boolean/string receiver is silently ignored
+        // (strictness is not tracked; recorded); null/undefined
+        // throw catchable TypeErrors.
+        match obj {
+            Value::Num(_) | Value::Bool(_) | Value::Str(_) => return Ok(()),
+            Value::Null | Value::Void | Value::Tdz => {
+                let word = if matches!(obj, Value::Null) {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(format!(
+                        "Cannot set properties of {word} (setting '{name}')"
+                    ))],
+                )));
+            }
+            _ => {}
         }
         let Value::Obj { shape, fields } = obj else {
             return Err("D0 field set on non-object".into());
@@ -18884,6 +18957,13 @@ impl<'m> DynVm<'m> {
                                     ))],
                                 ),
                             )?;
+                            continue;
+                        }
+                        // JS boxes primitives on property reads:
+                        // unknown names read undefined (methods are
+                        // intercepted earlier by name).
+                        if matches!(obj, Value::Num(_) | Value::Bool(_) | Value::Str(_)) {
+                            stack.push(Value::Void);
                             continue;
                         }
                         return Err("D0 field access on non-object".into());

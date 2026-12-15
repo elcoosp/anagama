@@ -4777,9 +4777,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0 field access on non-object"
+        "D0 string method toLowerCase on non-string value"
       ],
-      "losses": "Err: D0 field access on non-object (constructor.name on primitives, scouted round 14)."
+      "losses": "Load-time Err: primitive .constructor / Function .name unmodeled (property read on a primitive is now undefined instead of a fatal, Batch PAH9), so type.toLowerCase() gets a non-string. Subset gap recorded."
     },
     {
       "name": "has-values",
@@ -5925,9 +5925,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "field access on non-object"
+        "D0 string method"
       ],
-      "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26)."
+      "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26). | PAH9: property read on a primitive is now undefined instead of a fatal; the next unsupported call Errs explicitly."
     },
     {
       "name": "is-lower-case",
@@ -5972,9 +5972,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "field access on non-object"
+        "D0 string method"
       ],
-      "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26)."
+      "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26). | PAH9: property read on a primitive is now undefined instead of a fatal; the next unsupported call Errs explicitly."
     },
     {
       "name": "big.js",
@@ -6156,6 +6156,76 @@
         "gs:count:4",
         "gs:items:[\"a\u0301\",\"b\",\"\ud83d\udc69\u200d\ud83d\udc69\ud83c\udffb\",\"c\"]",
         "gs:iterate:[\"e\u0301\",\"\ud83c\uddeb\ud83c\uddf7\"]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "clone",
+      "version": "2.1.2",
+      "integrity_sha512": "sha512-3Pe/CF1Nn94hyhIYpjtiLhdCoEoz0DqQ+988E9gmeEdQZlojxnOb74wctFyuwWQHzqyf9X7C7MG8juUpqBJT8w==",
+      "entry": "vendor/clone/clone.js",
+      "entry_bytes": 7293,
+      "entry_sha256": "438bf6f1450e15555659cd67e6a63c25f04539ef73cdca98f736a7363ec017e7",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconst src = { a: 1, b: [1, 2, { c: 3 }], d: new Date(0), e: /re/g };\nconst copy = __lib(src);\ncopy.b[2].c = 99;\nconsole.log('clone:deep:' + JSON.stringify(copy));\nconsole.log('clone:independent:' + src.b[2].c);\nconsole.log('clone:proto:' + __lib({ x: 1 }, { prototype: { inherited: 7 } }).inherited);\nconst circular = { name: 'root' };\ncircular.self = circular;\nconst cc = __lib(circular);\nconsole.log('clone:circular:' + (cc.self === cc));\n",
+      "expected_node_output": [
+        "clone:deep:{\"a\":1,\"b\":[1,2,{\"c\":99}],\"d\":\"1970-01-01T00:00:00.000Z\",\"e\":{}}",
+        "clone:independent:3",
+        "clone:proto:7",
+        "clone:circular:true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "pluralize",
+      "version": "8.0.0",
+      "integrity_sha512": "sha512-Nc3IT5yHzflTfbjgqWcCPpo7DaKy4FnpB0l/zCAW0Tc7jxAiuqSxHasntB3D7887LSrA93kDJ9IXovxJYxyLCA==",
+      "entry": "vendor/pluralize/pluralize.js",
+      "entry_bytes": 12618,
+      "entry_sha256": "9bf6ffd9399792e846298560533c359f9225117ef3f670891a9610f1d293635c",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('pl:cat:' + __lib('cat'));\nconsole.log('pl:cats:' + __lib('cat', 2));\nconsole.log('pl:person:' + __lib('person'));\nconsole.log('pl:people:' + __lib('person', 3));\nconsole.log('pl:singular:' + __lib.singular('dogs'));\nconsole.log('pl:isPlural:' + __lib.isPlural('dogs'));\n",
+      "expected_node_output": [
+        "pl:cat:cats",
+        "pl:cats:cats",
+        "pl:person:people",
+        "pl:people:people",
+        "pl:singular:dog",
+        "pl:isPlural:true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "flat",
+      "version": "5.0.2",
+      "integrity_sha512": "sha512-b6suED+5/3rTpUBdG1gupIl8MPFCAMA0QXwmljLhvCUKcUvdE4gWky9zpuGCcXHOsz4J9wPGNWq6OKpmIzz3hQ==",
+      "entry": "vendor/flat/index.js",
+      "entry_bytes": 3970,
+      "entry_sha256": "e695f4ea56707ad0dfcd395fa73c5f8b7c0b61fde7e09f74fcb026b6e7e24935",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconst nested = { a: { b: 1 }, c: [1, { d: 2 }], e: {} };\nconsole.log('flat:flatten:' + JSON.stringify(__lib(nested)));\nconsole.log('flat:safe:' + JSON.stringify(__lib({ x: { y: { z: 3 } } }, { safe: true })));\nconsole.log('flat:unflatten:' + JSON.stringify(__lib.unflatten({ 'a.b': 2, 'c.0': 'x', 'c.1': 'y' })));\nconsole.log('flat:array:' + JSON.stringify(__lib([[1, 2], [3, [4]]])));\n",
+      "expected_node_output": [
+        "flat:flatten:{\"a.b\":1,\"c.0\":1,\"c.1.d\":2,\"e\":{}}",
+        "flat:safe:{\"x.y.z\":3}",
+        "flat:unflatten:{\"a\":{\"b\":2},\"c\":[\"x\",\"y\"]}",
+        "flat:array:{\"0.0\":1,\"0.1\":2,\"1.0\":3,\"1.1.0\":4}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "fast-json-stable-stringify",
+      "version": "2.1.0",
+      "integrity_sha512": "sha512-lhd/wF+Lk98HZoTCtlVraHtfh5XYijIjalXck7saUtuanSDyLMxnHhSXEDJqHxD7msR8D0uCmqlkwjCV8xvwHw==",
+      "entry": "vendor/fast-json-stable-stringify/index.js",
+      "entry_bytes": 1845,
+      "entry_sha256": "8bf5495e16a363606a21f4903f0213f175dbadfab73eb98382befc7a88f1395b",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('fjss:sort:' + __lib({ b: 2, a: 1, c: { z: 1, y: 2 } }));\nconsole.log('fjss:array:' + __lib([3, 1, { b: 2, a: 1 }]));\nconsole.log('fjss:spaces:' + JSON.stringify(__lib({ b: 2, a: 1 }, { space: 2 })));\nconsole.log('fjss:cmp:' + __lib({ a: 1, b: 2 }, { cmp: (x, y) => x.key < y.key ? 1 : -1 }));\n",
+      "expected_node_output": [
+        "fjss:sort:{\"a\":1,\"b\":2,\"c\":{\"y\":2,\"z\":1}}",
+        "fjss:array:[3,1,{\"a\":1,\"b\":2}]",
+        "fjss:spaces:\"{\\\"a\\\":1,\\\"b\\\":2}\"",
+        "fjss:cmp:{\"b\":2,\"a\":1}"
       ],
       "expected_anagama": "run"
     }

@@ -5900,6 +5900,31 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+816. **D0 primitive property access**: reads on Num/Bool/Str return
+    undefined (methods still intercepted by name); writes are a no-op
+    (sloppy semantics; strictness untracked, recorded) while
+    null/undefined writes throw catchable TypeErrors. Fixes the flat /
+    fast-json-stable-stringify / typeof-class load failures.
+817. **D0 canonical string-index writes**: `a["0"] = v` (for-in keys)
+    writes elements, mirroring the PAH3 read fix (clone).
+818. **D0 `split` separator coercion**: undefined -> [S]; Num/Bool/Null
+    ToString'd; RegExp/object separators stay an explicit Err (never a
+    silent ToString) (number-precision).
+819. **D0 `typeof` of pseudo-globals**: bare `require`/`module`/
+    `exports`/`Math`/... answer statically without a TDZ load
+    (UMD guards); null/undefined/NaN/Infinity handled; NaN/Infinity
+    added to the converter's typeof list. Remaining subset gaps:
+    `typeof eval`/`JSON`/`console`. Fixes pluralize's UMD branch.
+820. **D0 JSON.stringify(RegExp)** -> `{}` (no enumerable own props)
+    (clone).
+821. **D0 `toLocaleUpperCase`/`toLocaleLowerCase`**: recognized as
+    string methods, locale argument ignored (recorded)
+    (is-upper-case/is-lower-case now reach their pins' successor).
+822. **Corpus**: clone/pluralize/flat/fast-json-stable-stringify
+    vendored (integrity re-verified): 307 libs (194 run).
+    Repins typeof / is-upper-case / is-lower-case; D0 case
+    d0-primitive-props-split.
+
 812. **Logical-chain linearization (hang fix)**: `&&`/`||`
     were desugared bottom-up as `a ? b : a` / `!a ? b : a`,
     duplicating the left operand so a left-nested chain doubled
@@ -5931,7 +5956,7 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     dynamic canonicality is a per-access runtime cost, deferred),
     D9 (UTF-16: representation project; options costed).
 
-810. **Corpus round 27** (scout27): 302 libs (289 run):
+810. **Corpus round 27** (scout27): 302 libs (189 run):
     big.js/leven/strip-json-comments/left-pad/path-parse/
     repeat-string/word-wrap/crc-32/parse-ms/
     postcss-value-parser (multi-file) run with exact Node
