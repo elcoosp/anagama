@@ -5205,6 +5205,12 @@
       "value": "Close-out at Batch PZ8: 861 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 287 pristine corpus libs (176 pinned-run, 111 pinned Errs), cold-target check green. Rows PR10/PAH landed after PZ7; supersedes PZ7.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ8 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round26",
+      "value": "Corpus round 26 (Batch PR11, agent26 scout): 293 libs, 178 pinned-run \u2014 is-falsey and is-negative-zero run byte-identical in D0; is-truthy pinned Err (TDZ write in UMD lede), is-zero pinned Err (reading 'window' of undefined at load), is-upper-case/is-lower-case pinned Err (field-access fatal via locale case methods in splice mode; by-name resolution also fails). is-alphanum does not exist on npm (404).",
+      "unit": "bool",
+      "source": "pristine corpus harness green (293 libs); integrities re-verified via npm view"
     }
   ],
   "perf": {
