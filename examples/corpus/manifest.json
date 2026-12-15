@@ -6262,6 +6262,23 @@
         "pb:big:1.23 GB"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "to-regex-range",
+      "version": "5.0.1",
+      "integrity_sha512": "sha512-65P7iz6X5yEr1cwcgvQxbbIw7Uk3gOy5dIdtZ4rDveLqhrdJP+Li/Hx6tyK0NEb+2GCyneCMJiGqrADCSNk8sQ==",
+      "entry": "vendor/to-regex-range/index.js",
+      "entry_bytes": 6481,
+      "entry_sha256": "e32199271f92372a2deb70a3a57f7c0f7f558d04152a905eb97104867870c404",
+      "node_ext": "cjs",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('trr:range:' + __lib('1', '5'));\nconsole.log('trr:capture:' + __lib(1, 10, { capture: true }));\nconsole.log('trr:zero-pad:' + __lib('01', '05'));\nconsole.log('trr:step:' + __lib(0, 10, { step: 2 }));\n",
+      "expected_node_output": [
+        "trr:range:[1-5]",
+        "trr:capture:([1-9]|10)",
+        "trr:zero-pad:0?[1-5]",
+        "trr:step:(?:[0-9]|10)"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

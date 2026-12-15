@@ -2299,6 +2299,77 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     });
                 }
             }
+            // Batch PAH13: array destructuring declaration
+            // `const [a, b = d] = expr;` desugars via a temp +
+            // element reads (single declarator, binding identifiers,
+            // elisions and defaults; rest/others Err).
+            if v.declarations.len() == 1
+                && let BindingPattern::ArrayPattern(ap) = &v.declarations[0].id
+            {
+                let d = &v.declarations[0];
+                let init_expr = match &d.init {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                let tmp = format!("__destr_{}", ctx.id());
+                let mut out_stmts: Vec<Stmt> = vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: tmp.clone(),
+                        ty: None,
+                        init: init_expr,
+                    },
+                }];
+                for (i, el) in ap.elements.iter().enumerate() {
+                    let Some(pat) = el.as_binding_pattern() else {
+                        continue;
+                    };
+                    let idx = Expr::Index(
+                        Box::new(Expr::Ident(tmp.clone())),
+                        Box::new(Expr::Num(i as f64)),
+                    );
+                    let (raw_name, init) = match pat {
+                        BindingPattern::BindingIdentifier(mi) => (mi.name.to_string(), idx),
+                        BindingPattern::AssignmentPattern(asg) => {
+                            let BindingPattern::BindingIdentifier(mi) = &asg.left else {
+                                ctx.err("unsupported destructuring binding pattern");
+                                return None;
+                            };
+                            let def = convert_expr(ctx, &asg.right)?;
+                            // default applies only to undefined
+                            // (strict eq; null keeps null).
+                            let is_undef = Expr::BinOp(
+                                BinOpKind::Eq,
+                                Box::new(idx.clone()),
+                                Box::new(Expr::Ident("undefined".to_string())),
+                            );
+                            (
+                                mi.name.to_string(),
+                                Expr::Ternary(Box::new(is_undef), Box::new(def), Box::new(idx)),
+                            )
+                        }
+                        _ => {
+                            ctx.err("unsupported destructuring binding pattern");
+                            return None;
+                        }
+                    };
+                    let local = ctx.declare(&raw_name);
+                    out_stmts.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: local,
+                            ty: None,
+                            init,
+                        },
+                    });
+                }
+                return Some(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(out_stmts),
+                });
+            }
             // Multiple declarators desugar to a block of VarDecls;
             // a missing initializer is `undefined` (Batch FT).
             let mut stmts: Vec<Stmt> = Vec::new();
@@ -3175,6 +3246,78 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::Index(Box::new(obj), Box::new(idx)))
         }
         Expression::ObjectExpression(o) => {
+            // Batch PAH13: object spread desugars (D0 only) to
+            //   ((t) => (t = {}, Object.assign(t, ...), t.k = v, t))({})
+            // which keeps evaluation order, duplicate-key last-wins,
+            // and getter invocation on spread sources. Methods or
+            // accessors mixed with spread Err; sealed/D1 tiers reject
+            // the FnExpr/AssignVal desugar cleanly.
+            if o.properties
+                .iter()
+                .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+            {
+                ctx.push_scope();
+                let raw = format!("__spread_{}", ctx.id());
+                let tmp = ctx.declare(&raw);
+                let mut steps: Vec<Expr> = vec![Expr::AssignVal(
+                    Box::new(Expr::Ident(tmp.clone())),
+                    Box::new(Expr::ObjectLit(Vec::new())),
+                )];
+                for p in &o.properties {
+                    match p {
+                        ObjectPropertyKind::SpreadProperty(sp) => {
+                            let src = convert_expr(ctx, &sp.argument)?;
+                            steps.push(Expr::Call(
+                                Box::new(Expr::Member(
+                                    Box::new(Expr::Ident("Object".to_string())),
+                                    "assign".to_string(),
+                                )),
+                                vec![Expr::Ident(tmp.clone()), src],
+                            ));
+                        }
+                        ObjectPropertyKind::ObjectProperty(prop) => {
+                            let key = match &prop.key {
+                                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                                PropertyKey::StaticStringLiteral(s) => {
+                                    s.value.as_str().unwrap_or("").to_string()
+                                }
+                                _ => {
+                                    ctx.err("unsupported object literal key");
+                                    ctx.pop_scope();
+                                    return None;
+                                }
+                            };
+                            let v = convert_expr(ctx, &prop.value)?;
+                            steps.push(Expr::AssignVal(
+                                Box::new(Expr::Member(Box::new(Expr::Ident(tmp.clone())), key)),
+                                Box::new(v),
+                            ));
+                        }
+                        _ => {
+                            ctx.err("method/accessor in object literal with spread unsupported");
+                            ctx.pop_scope();
+                            return None;
+                        }
+                    }
+                }
+                // Yield the accumulated object (the last step may
+                // be an assignment whose value is not the target).
+                steps.push(Expr::Ident(tmp.clone()));
+                ctx.pop_scope();
+                return Some(Expr::Call(
+                    Box::new(Expr::FnExpr {
+                        params: vec![tmp],
+                        body: vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Return(Some(Expr::Sequence(steps))),
+                        }],
+                        rest: None,
+                        defaults: Vec::new(),
+                        arrow: true,
+                    }),
+                    vec![Expr::ObjectLit(Vec::new())],
+                ));
+            }
             let mut fields = Vec::new();
             // Batch HY: accessor (get/set) field positions for
             // merging get+set pairs into one tagged field.

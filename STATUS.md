@@ -5900,6 +5900,19 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+828. **Object spread in D0**: `{...a, b: v}` desugars in the
+    converter to `((t) => (t = {}, Object.assign(t, ...), t.k = v, t))({})`
+    (order preserved, duplicate keys last-wins, source getters invoked).
+    Methods/accessors mixed with spread Err; sealed/D1 reject the
+    FnExpr/AssignVal desugar cleanly. Probe matrix identical to Node.
+829. **Array destructuring declarations (D0)**: `const [a, , b = d] = expr`
+    desugars via a temp + element reads (single declarator, binding
+    identifiers, elisions, defaults with strict-undefined trigger;
+    rest/others Err).
+830. **Corpus**: to-regex-range 5.0.1 vendored (object spread +
+    array destructuring unblocked it; integrity re-verified,
+    Node parity): 310 libs (197 run).
+
 825. **`toPrecision`** (Number.prototype): canonical
     `js_num_to_precision` in anagama-interp (exponent from the
     rounded exponential form so carry cases keep p significant
