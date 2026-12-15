@@ -485,6 +485,115 @@ impl FnLower {
         Ok((flag, is3, elem_f, guarded))
     }
 
+    /// Batch PV2 (slice 2): ToNumber(NumStr) via split-block —
+    /// Str leaf PARSE_NUMs the payload (JS ToNumber semantics),
+    /// Num leaf loads the F64 payload. Non-destructive (tmp slot).
+    /// A branchless select would break via 0*NaN on ptr-bits garbage.
+    fn numstr_num_value(&mut self, v: u32) -> Result<(u32, u32), String> {
+        let (fs, es, _) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: NumStr without slots")?;
+        let flag = self.load_local_typed(fs, LTy::I64);
+        let three = self.const_i(3);
+        let is3 = self.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (str_b, num_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: is3,
+            then_block: str_b,
+            then_args: vec![],
+            else_block: num_b,
+            else_args: vec![],
+        };
+        self.cur_block = str_b;
+        let p = self.load_local_typed(es, LTy::Ptr);
+        let rd = self.const_i(0);
+        let md = self.const_i(0);
+        let n = self.fresh(op::PARSE_NUM, LTy::F64, p, rd, md, 0, 0);
+        self.store_local(tmp, n);
+        self.blocks[str_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = num_b;
+        let f = self.load_local_typed(es, LTy::F64);
+        self.store_local(tmp, f);
+        self.blocks[num_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok((is3, self.load_local_typed(tmp, LTy::F64)))
+    }
+
+    /// Batch PV2 (slice 2): String(NumStr) via split-block into a
+    /// tmp slot (non-destructive). Extraction of the PV ToString arm.
+    fn numstr_str_value(&mut self, v: u32) -> Result<u32, String> {
+        let (fs, es, _) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: NumStr without slots")?;
+        let flag = self.load_local_typed(fs, LTy::I64);
+        let three = self.const_i(3);
+        let cond = self.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (str_b, num_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond,
+            then_block: str_b,
+            then_args: vec![],
+            else_block: num_b,
+            else_args: vec![],
+        };
+        self.cur_block = str_b;
+        let elem = self.load_local_typed(es, LTy::Ptr);
+        self.store_local(tmp, elem);
+        self.blocks[str_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = num_b;
+        let elemf = self.load_local_typed(es, LTy::F64);
+        let snum = self.fresh(op::NUM_TO_STR, LTy::Ptr, elemf, 0, 0, 0, 0);
+        self.store_local(tmp, snum);
+        self.blocks[num_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+
+    /// Batch PV2: SameValue for two numeric SSA values (eq &&
+    /// (!both_zero || signs equal) || both NaN). Extracted from
+    /// the Object.is Num-Num arm; reused by the NumStr case.
+    fn object_is_num(&mut self, a: u32, b: u32) -> u32 {
+        let eq = self.fresh(op::CMP_F, LTy::I64, a, b, 0, 0, 0);
+        let nan_a = self.fresh(op::CMP_F, LTy::I64, a, a, 0, 0, 1);
+        let nan_b = self.fresh(op::CMP_F, LTy::I64, b, b, 0, 0, 1);
+        let both_nan = self.fresh(op::AND_I, LTy::I64, nan_a, nan_b, 0, 0, 0);
+        let z = self.const_f(0.0);
+        let za = self.fresh(op::CMP_F, LTy::I64, a, z, 0, 0, 0);
+        let zb = self.fresh(op::CMP_F, LTy::I64, b, z, 0, 0, 0);
+        let both_zero = self.fresh(op::AND_I, LTy::I64, za, zb, 0, 0, 0);
+        let one_f = self.const_f(1.0);
+        let inv_a = self.fresh(op::DIV_F, LTy::F64, one_f, a, 0, 0, 0);
+        let inv_b = self.fresh(op::DIV_F, LTy::F64, one_f, b, 0, 0, 0);
+        let neg_a = self.fresh(op::CMP_F, LTy::I64, inv_a, z, 0, 0, 2);
+        let neg_b = self.fresh(op::CMP_F, LTy::I64, inv_b, z, 0, 0, 2);
+        let sign_xor = self.fresh(op::XOR_I, LTy::I64, neg_a, neg_b, 0, 0, 0);
+        let sx_f = self.fresh(op::TO_NUM_I, LTy::F64, sign_xor, 0, 0, 0, 0);
+        let bz_f = self.fresh(op::TO_NUM_I, LTy::F64, both_zero, 0, 0, 0, 0);
+        let sign_same = self.fresh(op::CMP_F, LTy::I64, sx_f, z, 0, 0, 0);
+        let not_bz = self.fresh(op::CMP_F, LTy::I64, bz_f, z, 0, 0, 0);
+        let zero_ok = self.fresh(op::OR_I, LTy::I64, sign_same, not_bz, 0, 0, 0);
+        let eq_part = self.fresh(op::AND_I, LTy::I64, eq, zero_ok, 0, 0, 0);
+        self.fresh(op::OR_I, LTy::I64, eq_part, both_nan, 0, 0, 0)
+    }
+
     fn alloc_tmp_n(&mut self, n: u32) -> Result<u32, String> {
         if self.tmp_used + n > TEMP_RESERVE {
             return Err("D1 v0: checked-get temp slots exhausted".into());
@@ -2121,6 +2230,147 @@ fn lower_fn_full(
                         lo.push_k(r, rk);
                         continue;
                     }
+                    // Batch PV2 (slice 2): NumStr arithmetic/Add/
+                    // relational. Eq/Ne stay with the PV arm below.
+                    // ArrIdx other side Errs here (before the ArrIdx
+                    // bridge — feeding the dummy SSA there panics
+                    // Clif; must never reach emit_binop).
+                    if !matches!(binop, BinOpKind::Eq | BinOpKind::Ne)
+                        && (kx == Kind::NumStr || ky == Kind::NumStr)
+                    {
+                        if matches!(kx, Kind::ArrIdx) || matches!(ky, Kind::ArrIdx) {
+                            return Err(format!(
+                                "D1 v0: Num|Str binop on checked-get operand unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        if matches!(
+                            binop,
+                            BinOpKind::BitOr
+                                | BinOpKind::BitAnd
+                                | BinOpKind::BitXor
+                                | BinOpKind::Shl
+                                | BinOpKind::Shr
+                                | BinOpKind::UShr
+                        ) {
+                            return Err(format!(
+                                "D1 v0: Num|Str bitwise/shift unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let bad_other = |k: Kind| {
+                            !matches!(k, Kind::Num | Kind::Str | Kind::IdxStr | Kind::NumStr)
+                        };
+                        if bad_other(kx) || bad_other(ky) {
+                            return Err(format!(
+                                "D1 v0: Num|Str binop operand kinds {kx:?}/{ky:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        fn numstr_triple(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                        ) -> Result<(u32, u32, u32), String> {
+                            // (is3, num_form, str_form)
+                            match k {
+                                Kind::NumStr => {
+                                    let (is3, num) = lo.numstr_num_value(v)?;
+                                    let s = lo.numstr_str_value(v)?;
+                                    Ok((is3, num, s))
+                                }
+                                Kind::Num => Ok((
+                                    lo.const_i(0),
+                                    v,
+                                    lo.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0),
+                                )),
+                                Kind::Str | Kind::IdxStr => {
+                                    let rd = lo.const_i(0);
+                                    let md = lo.const_i(0);
+                                    let n = lo.fresh(op::PARSE_NUM, LTy::F64, v, rd, md, 0, 0);
+                                    Ok((lo.const_i(1), n, v))
+                                }
+                                _ => Err(format!(
+                                    "D1 v0: Num|Str Add operand kind {k:?} unsupported"
+                                )),
+                            }
+                        }
+                        if *binop == BinOpKind::Add {
+                            let concrete_str = matches!(kx, Kind::Str | Kind::IdxStr)
+                                || matches!(ky, Kind::Str | Kind::IdxStr);
+                            let (i3x, nx, sx) = numstr_triple(&mut lo, x, kx)?;
+                            let (i3y, ny, sy) = numstr_triple(&mut lo, y, ky)?;
+                            if concrete_str {
+                                let v = lo.fresh(op::STR_CONCAT, LTy::Ptr, sx, sy, 0, 0, 0);
+                                lo.push_k(v, Kind::Str);
+                            } else {
+                                // Runtime-dependent result kind: fresh
+                                // NumStr pair via one split on any_str.
+                                let any_str = lo.fresh(op::OR_I, LTy::I64, i3x, i3y, 0, 0, 0);
+                                let (pf, pe) = lo.alloc_tmp_pair()?;
+                                let (str_b, num_b, join_b) = lo.new_blocks3();
+                                let cur = lo.cur_block;
+                                lo.blocks[cur].term = LTerm::CondBranch {
+                                    cond: any_str,
+                                    then_block: str_b,
+                                    then_args: vec![],
+                                    else_block: num_b,
+                                    else_args: vec![],
+                                };
+                                lo.cur_block = str_b;
+                                let three = lo.const_i(3);
+                                lo.store_local(pf, three);
+                                let cat = lo.fresh(op::STR_CONCAT, LTy::Ptr, sx, sy, 0, 0, 0);
+                                lo.store_local(pe, cat);
+                                lo.blocks[str_b].term = LTerm::Branch {
+                                    block: join_b,
+                                    args: vec![],
+                                };
+                                lo.cur_block = num_b;
+                                let one = lo.const_i(1);
+                                lo.store_local(pf, one);
+                                let sum = lo.fresh(op::ADD_F, LTy::F64, nx, ny, 0, 0, 0);
+                                lo.store_local(pe, sum);
+                                lo.blocks[num_b].term = LTerm::Branch {
+                                    block: join_b,
+                                    args: vec![],
+                                };
+                                lo.cur_block = join_b;
+                                let dummy = lo.alloc();
+                                lo.idx_results.insert(dummy, (pf, pe, Kind::Num));
+                                lo.push_k(dummy, Kind::NumStr);
+                            }
+                            continue;
+                        }
+                        let relational = matches!(
+                            binop,
+                            BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge
+                        );
+                        if relational {
+                            let str_possible =
+                                |k: Kind| matches!(k, Kind::Str | Kind::IdxStr | Kind::NumStr);
+                            if str_possible(kx) && str_possible(ky) {
+                                return Err(format!(
+                                    "D1 v0: Num|Str string relational unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                        }
+                        let mx = if kx == Kind::NumStr {
+                            lo.numstr_num_value(x)?.1
+                        } else {
+                            x
+                        };
+                        let my = if ky == Kind::NumStr {
+                            lo.numstr_num_value(y)?.1
+                        } else {
+                            y
+                        };
+                        let v = emit_binop(&mut lo, *binop, mx, my)?;
+                        let rk = if relational { Kind::Bool } else { Kind::Num };
+                        lo.push_k(v, rk);
+                        continue;
+                    }
                     // Mixed Str+Num concat (Batch AW): JS coerces the
                     // numeric side via Number::toString (NUM_TO_STR);
                     // ArrIdx materializes elem-or-NaN first. Other ops
@@ -2599,13 +2849,59 @@ fn lower_fn_full(
                 ByteInst::ObjectIs => {
                     let (b, kb) = lo.pop_k()?;
                     let (a, ka) = lo.pop_k()?;
-                    // Batch PV: Object.is on NumStr is slice 2 — an
-                    // explicit Err, never the silent const-0 fold.
+                    // Batch PV2: Object.is on NumStr — flag+domain
+                    // masked select (mirror the Eq arm; STR_EQ only
+                    // on guarded ptrs, numeric logic masked out).
                     if ka == Kind::NumStr || kb == Kind::NumStr {
-                        return Err(format!(
-                            "D1 v0: Object.is on Num|Str union unsupported in {}",
-                            f.name
-                        ));
+                        fn numstr_side_o(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                        ) -> Result<Option<(u32, u32, u32, u32)>, String> {
+                            match k {
+                                Kind::NumStr => {
+                                    let (flag, is3, elem_f, guarded) = lo.numstr_parts(v)?;
+                                    Ok(Some((flag, is3, elem_f, guarded)))
+                                }
+                                Kind::Num => {
+                                    Ok(Some((lo.const_i(1), lo.const_i(0), v, lo.const_str(""))))
+                                }
+                                Kind::Str | Kind::IdxStr => {
+                                    Ok(Some((lo.const_i(3), lo.const_i(1), lo.const_f(0.0), v)))
+                                }
+                                _ => Ok(None),
+                            }
+                        }
+                        if matches!(ka, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
+                            || matches!(kb, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
+                        {
+                            return Err(format!(
+                                "D1 v0: Object.is on Num|Str vs checked-get/merged operand unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let sa = numstr_side_o(&mut lo, a, ka)?;
+                        let sb = numstr_side_o(&mut lo, b, kb)?;
+                        let r = match (sa, sb) {
+                            (Some((fa, i3a, ea, ga)), Some((fb, i3b, eb, gb))) => {
+                                let one_i = lo.const_i(1);
+                                let n1a = lo.fresh(op::SUB_I, LTy::I64, one_i, i3a, 0, 0, 0);
+                                let n1b = lo.fresh(op::SUB_I, LTy::I64, one_i, i3b, 0, 0, 0);
+                                let fe = lo.fresh(op::CMP_I, LTy::I64, fa, fb, 0, 0, 0);
+                                let num_eq = lo.object_is_num(ea, eb);
+                                let np1 = lo.fresh(op::AND_I, LTy::I64, n1a, n1b, 0, 0, 0);
+                                let np = lo.fresh(op::AND_I, LTy::I64, np1, num_eq, 0, 0, 0);
+                                let se = lo.fresh(op::STR_EQ, LTy::I64, ga, gb, 0, 0, 0);
+                                let sp1 = lo.fresh(op::AND_I, LTy::I64, i3a, i3b, 0, 0, 0);
+                                let sp = lo.fresh(op::AND_I, LTy::I64, sp1, se, 0, 0, 0);
+                                let dom = lo.fresh(op::OR_I, LTy::I64, np, sp, 0, 0, 0);
+                                let both = lo.fresh(op::AND_I, LTy::I64, fe, dom, 0, 0, 0);
+                                lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0)
+                            }
+                            _ => lo.const_f(0.0),
+                        };
+                        lo.push_k(r, Kind::Bool);
+                        continue;
                     }
                     // PhiBool operand: flag provenance selects the
                     // comparison domain (2=boolean, 1=numeric elem,
@@ -2781,29 +3077,7 @@ fn lower_fn_full(
                     };
                     // SameValue by kind pairs (Batch CV).
                     let res = if ka == Kind::Num && kb == Kind::Num {
-                        // eq && (!both_zero || signs equal) || both NaN.
-                        let eq = lo.fresh(op::CMP_F, LTy::I64, a, b, 0, 0, 0);
-                        let nan_a = lo.fresh(op::CMP_F, LTy::I64, a, a, 0, 0, 1);
-                        let nan_b = lo.fresh(op::CMP_F, LTy::I64, b, b, 0, 0, 1);
-                        let both_nan = lo.fresh(op::AND_I, LTy::I64, nan_a, nan_b, 0, 0, 0);
-                        let z = lo.const_f(0.0);
-                        let za = lo.fresh(op::CMP_F, LTy::I64, a, z, 0, 0, 0);
-                        let zb = lo.fresh(op::CMP_F, LTy::I64, b, z, 0, 0, 0);
-                        let both_zero = lo.fresh(op::AND_I, LTy::I64, za, zb, 0, 0, 0);
-                        let one_f = lo.const_f(1.0);
-                        let inv_a = lo.fresh(op::DIV_F, LTy::F64, one_f, a, 0, 0, 0);
-                        let inv_b = lo.fresh(op::DIV_F, LTy::F64, one_f, b, 0, 0, 0);
-                        let neg_a = lo.fresh(op::CMP_F, LTy::I64, inv_a, z, 0, 0, 2);
-                        let neg_b = lo.fresh(op::CMP_F, LTy::I64, inv_b, z, 0, 0, 2);
-                        let sign_xor = lo.fresh(op::XOR_I, LTy::I64, neg_a, neg_b, 0, 0, 0);
-                        // icmp results are i8 on Clif: compare via f64.
-                        let sx_f = lo.fresh(op::TO_NUM_I, LTy::F64, sign_xor, 0, 0, 0, 0);
-                        let bz_f = lo.fresh(op::TO_NUM_I, LTy::F64, both_zero, 0, 0, 0, 0);
-                        let sign_same = lo.fresh(op::CMP_F, LTy::I64, sx_f, z, 0, 0, 0);
-                        let not_bz = lo.fresh(op::CMP_F, LTy::I64, bz_f, z, 0, 0, 0);
-                        let zero_ok = lo.fresh(op::OR_I, LTy::I64, sign_same, not_bz, 0, 0, 0);
-                        let eq_part = lo.fresh(op::AND_I, LTy::I64, eq, zero_ok, 0, 0, 0);
-                        lo.fresh(op::OR_I, LTy::I64, eq_part, both_nan, 0, 0, 0)
+                        lo.object_is_num(a, b)
                     } else if (ka == Kind::Null && kb == Kind::Null)
                         || (ka == Kind::Void && kb == Kind::Void)
                     {
@@ -2949,6 +3223,14 @@ fn lower_fn_full(
                 }
                 ByteInst::Neg => {
                     let (x, kx) = lo.pop_k()?;
+                    // Batch PV2: -NumStr via ToNumber materialization
+                    // (Str payloads parse; "s" -> NaN).
+                    if kx == Kind::NumStr {
+                        let (_i3, m) = lo.numstr_num_value(x)?;
+                        let v = lo.fresh(op::NEG_F, LTy::F64, m, 0, 0, 0, 0);
+                        lo.push(v);
+                        continue;
+                    }
                     let x = if kx == Kind::ArrIdx {
                         lo.materialize_arridx(x, &f.name)?
                     } else {
@@ -3794,44 +4076,10 @@ fn lower_fn_full(
                             let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0);
                             lo.push_k(s, Kind::Str);
                         }
-                        // Batch PV: String(NumStr) split-block into a
-                        // tmp slot (non-destructive: later uses still
-                        // read the pair).
+                        // Batch PV/PV2: String(NumStr) via the shared
+                        // split-block helper (non-destructive).
                         Kind::NumStr => {
-                            let (fs, es, _) = *lo
-                                .idx_results
-                                .get(&v)
-                                .ok_or("D1 internal: NumStr without slots")?;
-                            let flag = lo.load_local_typed(fs, LTy::I64);
-                            let three = lo.const_i(3);
-                            let cond = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
-                            let tmp = lo.alloc_tmp_n(1)?;
-                            let (str_b, num_b, join_b) = lo.new_blocks3();
-                            let cur = lo.cur_block;
-                            lo.blocks[cur].term = LTerm::CondBranch {
-                                cond,
-                                then_block: str_b,
-                                then_args: vec![],
-                                else_block: num_b,
-                                else_args: vec![],
-                            };
-                            lo.cur_block = str_b;
-                            let elem = lo.load_local_typed(es, LTy::Ptr);
-                            lo.store_local(tmp, elem);
-                            lo.blocks[str_b].term = LTerm::Branch {
-                                block: join_b,
-                                args: vec![],
-                            };
-                            lo.cur_block = num_b;
-                            let elemf = lo.load_local_typed(es, LTy::F64);
-                            let snum = lo.fresh(op::NUM_TO_STR, LTy::Ptr, elemf, 0, 0, 0, 0);
-                            lo.store_local(tmp, snum);
-                            lo.blocks[num_b].term = LTerm::Branch {
-                                block: join_b,
-                                args: vec![],
-                            };
-                            lo.cur_block = join_b;
-                            let s = lo.load_local_typed(tmp, LTy::Ptr);
+                            let s = lo.numstr_str_value(v)?;
                             lo.push_k(s, Kind::Str);
                         }
                         _ => {
@@ -7236,15 +7484,63 @@ mod tests {
         assert!(e.contains("Num|Str union as call argument"), "got: {e}");
         let e = err_of("function f(c) { const q = c ? 1 : 's'; throw q; }\n");
         assert!(e.contains("Num|Str union throw"), "got: {e}");
-        let e =
-            err_of("function f(c) { const q = c ? 1 : 's'; return Object.is(q, 1) ? 1 : 0; }\n");
-        assert!(e.contains("Object.is on Num|Str"), "got: {e}");
         let e = err_of("function f(c) { const q = c ? 1 : 's'; const r = {x: q}; return r.x; }\n");
         assert!(e.contains("Num|Str union as object field"), "got: {e}");
-        let e = err_of("function f(c) { const q = c ? 1 : 's'; return q + 1; }\n");
-        assert!(e.contains("binop operand"), "got: {e}");
         let e = err_of("function f(c) { const s = 'hi'; const q = c ? 1 : s[0]; return q; }\n");
         assert!(!e.is_empty(), "got: {e}");
+        // Batch PV2 slice-2 pins: ArrIdx x NumStr (was a Clif panic),
+        // Str-possible relational, bitwise, Object.is vs ArrIdx.
+        let e = err_of(
+            "function f(c) { const a = [10, 20]; const q = c ? 1 : 's'; return a[0] + q; }\n",
+        );
+        assert!(e.contains("checked-get operand"), "got: {e}");
+        let e = err_of("function f(c) { const q = c ? 1 : 's'; return q < 's' ? 1 : 0; }\n");
+        assert!(e.contains("string relational"), "got: {e}");
+        let e = err_of(
+            "function f(c) { const q = c ? 1 : 's'; const p = c ? 2 : 't'; return q < p ? 1 : 0; }\n",
+        );
+        assert!(e.contains("string relational"), "got: {e}");
+        let e = err_of("function f(c) { const q = c ? 1 : 's'; return q | 1; }\n");
+        assert!(e.contains("bitwise/shift"), "got: {e}");
+        let e = err_of(
+            "function f(c) { const a = [10, 20]; const q = c ? 10 : 's'; return Object.is(a[0], q) ? 1 : 0; }\n",
+        );
+        assert!(
+            e.contains("Object.is on Num|Str vs checked-get"),
+            "got: {e}"
+        );
+    }
+
+    #[test]
+    fn d1_numstr_arith_add_objectis() {
+        use anagama_cg::Backend as _;
+        // Batch PV2 slice 2: NumStr arithmetic via PARSE_NUM
+        // materialization, Add triples + re-pairing, Object.is
+        // flag+domain select. RefVm + Clif + Patch vs Node values.
+        let src = "function f(c) { const q = c ? 1 : '42'; console.log(q + 1); console.log(q - 1); console.log(q * 2); console.log(q < 5); console.log(q + 'x'); console.log(-q); console.log(Object.is(q, 1)); console.log(Object.is(q, '42')); }\nfunction g(c) { const p = c ? 1 : 't'; const q = c ? 2 : 's'; const r = p + q; console.log(r); console.log(typeof r); console.log(r + 1); console.log(r === 3); }\nfunction h() { const z = 0; console.log(Object.is(z, -0)); const n = NaN; console.log(Object.is(n, NaN)); }\nf(true); f(false); g(true); g(false); h();\n";
+        let expect = "2\n0\n2\ntrue\n1x\n-1\ntrue\nfalse\n421\n41\n84\nfalse\n42x\n-42\nfalse\ntrue\n3\nnumber\n4\ntrue\nts\nstring\nts1\nfalse\nfalse\ntrue\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
     }
 
     #[test]
@@ -7469,6 +7765,10 @@ mod tests {
             (
                 "anagama_print_obj",
                 h::anagama_print_obj as *const () as usize,
+            ),
+            (
+                "anagama_parse_num",
+                h::anagama_parse_num as *const () as usize,
             ),
             (
                 "anagama_guard_check",

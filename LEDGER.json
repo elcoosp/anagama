@@ -5031,6 +5031,12 @@
       "value": "Close-out at Batch PZ: 832 claims (0 dupes), 25 crates anagama-*, 142 D0 skeleton cases + 50 typed CASES (added array-isarray-typed, member-incdec-typed, object-keys-typed) vs Node, 270 pristine corpus libs (166 pinned-run, 104 pinned Errs), cold-target check green. Rows PU2/PV/PV2/PW/PX/PY landed after PS2; supersedes PS2.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "d1_numstr_slice2_arith_add_objectis",
+      "value": "D1 Num|Str slice 2 (Batch PV3, agent19 design): arithmetic/relational via non-destructive split-block ToNumber materialization (numstr_num_value: Str leaf PARSE_NUM mode 0 \u2014 branchless select would break via 0*NaN on ptr-bits garbage); Add via per-operand (is3,num,str) triples \u2014 concrete-Str side forces STR_CONCAT with static Str result, otherwise one split on any_str into a fresh NumStr pair (runtime-dependent kind, reuses all slice-1 consumers incl. phi/global persist); Object.is flag+domain masked select reusing extracted object_is_num (NaN/+0/-0 SameValue); Neg via materialization. Err pins: ArrIdx x NumStr (was a Clif PANIC via undefined dummy SSA \u2014 now intercepted before the ArrIdx bridge, clean Err), Str-possible relational (no STR_CMP op exists; lexicographic loop deferred to slice 3), bitwise/shift, Object.is vs ArrIdx/PhiBool/ObjNull. Recorded: D0 sequence-dependently Errs q-1 after q+1-family ops in one probe (pre-existing D0-only divergence, D1 matches Node).",
+      "unit": "bool",
+      "source": "d1_numstr_arith_add_objectis test (RefVm+Clif+Patch); ns2p.ts d1==Node; updated d1_numstr_err_pins"
     }
   ],
   "perf": {
