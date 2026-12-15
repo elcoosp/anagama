@@ -413,6 +413,13 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Bool
                 }
+                // Batch PAB4: Object.is -> Bool (ternary cond
+                // materialization keys off infer()).
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Object") && m == "is" =>
+                {
+                    Ty::Bool
+                }
                 // Batch PW: Object.keys/values/entries result types
                 // from the operand shape (uniformity gates in
                 // lower_call keep Arr(elem) honest).
@@ -861,6 +868,18 @@ impl<'a> FnLower<'a> {
             }
             Expr::ObjectLit(fields) => self.lower_object(env, fields, expected),
             Expr::ArrayLit(elems) => {
+                // Batch PAB4 (S3): heterogeneous literals Err
+                // explicitly — elem-0 typing printed pointer bits
+                // as denormals and segfaulted join on Clif.
+                if let Some(first) = elems.first() {
+                    let ft = self.infer(env, first);
+                    if elems.iter().any(|e| self.infer(env, e) != ft) {
+                        return Err(
+                            "heterogeneous array literal elements unsupported in sealed tier"
+                                .into(),
+                        );
+                    }
+                }
                 let elem_ty = match expected {
                     Some(Ty::Arr(t)) => Some((**t).clone()),
                     _ => None,
@@ -1133,7 +1152,34 @@ impl<'a> FnLower<'a> {
         expected: Option<&Ty>,
     ) -> Result<u32, String> {
         let pre = env.clone();
-        let cond = self.lower_expr(env, c, Some(&Ty::Bool))?;
+        // Batch PAB4 (S1): materialize non-Bool conditions to a Bool
+        // SSA (a Num F64 cond verifier-dumps at brif on Clif; the
+        // `!a ? b : a` logical desugar also lands here). Num uses
+        // double-Not (LIR Not on F64 is Eq||NaN falsiness); Str uses
+        // length; Obj/Arr are always truthy; Any/Union Err cleanly.
+        let cond = match self.infer(&pre, c) {
+            Ty::Bool => self.lower_expr(env, c, Some(&Ty::Bool))?,
+            Ty::Num => {
+                let cv = self.lower_expr(env, c, Some(&Ty::Num))?;
+                let falsy = self.emit(Op::Not(cv), true);
+                self.emit(Op::Not(falsy), true)
+            }
+            Ty::Str => {
+                let cv = self.lower_expr(env, c, Some(&Ty::Str))?;
+                let len = self.emit(Op::ArrayLen(cv), true);
+                let zero = self.emit(Op::ConstNum(0.0), true);
+                self.emit(Op::Cmp(CmpOp::Ne, len, zero), true)
+            }
+            Ty::Obj(_) | Ty::Arr(_) => {
+                let _cv = self.lower_expr(env, c, None)?;
+                self.emit(Op::ConstBool(true), true)
+            }
+            t => {
+                return Err(format!(
+                    "ternary condition on {t:?} unsupported in sealed tier"
+                ));
+            }
+        };
         let (then_b, _) = self.new_block(vec![]);
         let (else_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {

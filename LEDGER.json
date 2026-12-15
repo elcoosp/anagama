@@ -5097,6 +5097,12 @@
       "value": "D0 computed-access parity (Batch PAB3, agent21-compaccess): IndexGet (ArrayGet Obj arm) gains the pre-own Map/Set size intercept and post-proto Object.prototype anchor synthesis, sharing coll_size_value/obj_anchor_fallback helpers extracted from FieldGet; in_op Obj/Arr arms know size + anchor names (predicate avoids constructing singletons); computed callees o[k](...) lower with receiver (obj,Dup,ArrayGet -> CallValueThis/Spread) fixing sentinel dispatch this-binding (o[\"hasOwnProperty\"](\"x\"), m[\"get\"](\"a\")); computed Arr length/hasOwnProperty/constructor and Str toString/hasOwnProperty/constructor fallbacks mirror dot access. Recorded residuals: valueOf (both paths), Symbol.iterator proto fields, Fn computed arms, bool/null keys Err.",
       "unit": "bool",
       "source": "ca1.ts byte-identical d0 vs Node; probe matrix from agent21-compaccess"
+    },
+    {
+      "name": "sealed_silent_bug_bundle_s1_s4",
+      "value": "Sealed silent-divergence bundle from agent21 audit (Batch PAB4): S1 LIR Not on F64 used CMP_F Ne (inverted !0/!3 truthiness on clif/lir/patch) \u2014 now Eq||NaN logical falsiness; lower_ternary materializes Num (double-Not), Str (len Ne 0), Obj/Arr (const true) conditions instead of brif.f64 verifier dumps (Any/Union Err cleanly; Object.is infer Bool added so Object.is conds keep working). S2 StrSplit conversion now seeds tir_ty Arr(Str) + arr_chains [Ptr] (elements printed pointer bits as denormals, === verifier-dumped). S3 heterogeneous sealed array literals Err at lower instead of elem-0 typing (clif printed garbage, join segfaulted). S4 interp StrPad defaults omitted pad to \" \" (t0 panicked on padStart(4)). Plus pre-existing stencil NOT_I bug found while verifying S1: aarch64/x86 emitted bitwise NOT instead of logical not (patch !true branches all taken) \u2014 now cmp/cset and test/sete/movzx logical forms (wasm was already I64Eqz-correct).",
+      "unit": "bool",
+      "source": "test262 CASES not-num-typed/split-elems-typed + sealed_hetero_arraylit_err; cg-patch not_stencil; sb1/not1 probes identical on clif/lir/t0/patch"
     }
   ],
   "perf": {

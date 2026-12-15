@@ -842,10 +842,13 @@ fn emit_inst(
             push(words, cur, w);
             push(words, cur, str_x(0, X19, slot(dst)));
         }
+        // Batch PAB4: logical NOT (x==0) — was bitwise NOT
+        // (eor with -1), which leaves 0/1 inputs nonzero-inverted
+        // (-2 for true) and breaks every !cond branch on patch.
         op::NOT_I => {
             load_val(words, cur, LTy::I64, 0, inst.a);
-            push(words, cur, 0x9280_0001); // movn x1, #0 (=-1)
-            push(words, cur, eor_x(0, 0, 1));
+            push(words, cur, cmp_x_imm0(0));
+            push(words, cur, cset_x(0, 0));
             push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::TO_INT_F => {
@@ -1689,6 +1692,16 @@ mod tests {
             c.call("f", &[Scalar::F64(41.0)]).unwrap(),
             Scalar::F64(42.0)
         );
+    }
+    #[test]
+    fn not_stencil() {
+        // Batch PAB4: NOT_I is logical not (x==0) on stencil —
+        // was bitwise NOT, inverting every !cond branch result.
+        let m = lir(
+            "export function f(): number { const a = !true ? 1 : 0; const b = !false ? 1 : 0; const c = !0 ? 1 : 0; const d = !3 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\n",
+        );
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(110.0));
     }
     #[test]
     fn fib_stencil() {

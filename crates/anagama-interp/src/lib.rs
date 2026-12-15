@@ -1315,7 +1315,12 @@ impl<'m> Vm<'m> {
             } => {
                 let s = vals[*src as usize].to_display();
                 let n = vals[*target as usize].as_num()? as i64;
-                let p = vals[pad.unwrap() as usize].to_display();
+                // Batch PAB4 (S4): omitted pad defaults to " "
+                // (JS + LIR lowering parity; was a t0 panic).
+                let p = match pad {
+                    Some(id) => vals[*id as usize].to_display(),
+                    None => " ".to_string(),
+                };
                 set(Value::Str(pad_str(&s, n, &p, *start)), vals);
             }
             Op::StrCharCode { src, idx } => {

@@ -112,7 +112,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::CMP_F => 8 + 8 + 4 + 3 + 3 + 3 + 2 + 5 + 7,
         op::CMP_I => 7 + 7 + 3 + 3 + 7,
         op::ADD_I | op::SUB_I | op::AND_I | op::OR_I | op::XOR_I => 7 + 7 + 7,
-        op::NOT_I => 7 + 3 + 7,
+        op::NOT_I => 7 + 10 + 7,
         op::NOP => 0,
         op::GUARD => {
             if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
@@ -1002,9 +1002,13 @@ fn emit_inst(
             }
             put!(&store_reg(0, dst));
         }
+        // Batch PAB4: logical NOT (test+sete+movzx) — was
+        // bitwise `not rax`, same bug class as aarch64.
         op::NOT_I => {
             put!(&load_reg(0, inst.a));
-            put!(&[0x48, 0xF7, 0xD0]); // not rax
+            put!(&[0x48, 0x85, 0xC0]); // test rax,rax
+            put!(&[0x0F, 0x94, 0xC0]); // sete al
+            put!(&[0x48, 0x0F, 0xB6, 0xC0]); // movzx rax, al
             put!(&store_reg(0, dst));
         }
         op::TO_INT_F => {

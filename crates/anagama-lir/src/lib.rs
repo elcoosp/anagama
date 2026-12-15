@@ -842,8 +842,14 @@ fn lower_inst(
             let xt = tymap.get(&lx).copied().unwrap_or(LTy::I64);
             let d = dst_lid(em, idmap, tymap, LTy::I64);
             if xt == LTy::F64 {
+                // Batch PAB4 (S1): !x for numbers is (x == 0 || NaN)
+                // — cop 1 (Ne) inverted truthiness for every nonzero.
                 let zero = em.const_num(0.0).id();
-                em.emit(Inst::new(op::CMP_F, LTy::I64, d, lx, zero, 0, 0, 1)); // Ne
+                let tmp = em.alloc_id();
+                em.emit(Inst::new(op::CMP_F, LTy::I64, tmp, lx, zero, 0, 0, 0)); // Eq
+                let nan = em.alloc_id();
+                em.emit(Inst::new(op::CMP_F, LTy::I64, nan, lx, lx, 0, 0, 1)); // Ne self
+                em.emit(Inst::new(op::OR_I, LTy::I64, d, tmp, nan, 0, 0, 0));
             } else {
                 em.emit(Inst::new(op::NOT_I, LTy::I64, d, lx, 0, 0, 0, 0));
             }
@@ -1223,6 +1229,12 @@ fn lower_inst(
                 None => em.const_int(i64::MAX).plain().0,
             };
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            // Batch PAB4 (S2): seed Arr(Str) typing — without it,
+            // element loads default to F64 and print pointer bits.
+            if d != NO_DST {
+                tir_ty.insert(d, anagama_tir::Ty::Arr(Box::new(anagama_tir::Ty::Str)));
+                arr_chains.insert(d, vec![LTy::Ptr]);
+            }
             em.emit(Inst::new(op::STR_SPLIT, LTy::Ptr, d, ls, ln, lc, 0, 0));
         }
         T::StrSubstring {

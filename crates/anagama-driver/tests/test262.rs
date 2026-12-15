@@ -223,6 +223,14 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { const a: number[][] = [[1, 2], [3]]; return a.join(\"-\") === \"1,2-3\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "not-num-typed",
+        ts: "export function calc(): number { const a = !0 ? 1 : 0; const b = !3 ? 1 : 0; const c = 0 || 5; const d = 3 || 5; const e = 0 && 9; const f = 2 && 9; return a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "split-elems-typed",
+        ts: "export function calc(): number { const p = \"a,b,c\".split(\",\"); const t = p[0] === \"a\" && p[1] === \"b\" && p.length === 3 ? 1 : 0; return t * 10 + p.join(\"-\").length; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "member-incdec-typed",
         ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
     },
@@ -484,6 +492,21 @@ fn sealed_array_search_pins() {
         "export function f(): number { const a: number[] = [1, 2]; return a.join(\"-\", 2) === \"1\" ? 1 : 0; }\nconsole.log(f());\n",
     );
     assert!(r.is_err(), "sealed join arity must Err");
+}
+
+#[test]
+fn sealed_hetero_arraylit_err() {
+    // Batch PAB4 (S3): heterogeneous literals Err explicitly
+    // instead of elem-0 typing (garbage prints / join segfault).
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const a = [1, \"x\"]; return a.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed hetero ArrayLit must Err");
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1, 2]; return a.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed homogeneous ArrayLit must run");
 }
 
 #[test]
