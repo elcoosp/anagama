@@ -5067,6 +5067,12 @@
       "value": "Corpus round 20 (Batch PR5, agent20 scout): 274 libs, 168 pinned-run \u2014 is-path runs byte-identical in D0; is-typed-array pinned Err (SyntaxError array holes unsupported in is-callable dep); is-date-object pinned Err (TDZ dep chain). 13 dep-only dirs vendored. 4 candidates already vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (274 libs); integrities re-verified via npm view"
+    },
+    {
+      "name": "object_proto_method_singletons",
+      "value": "Canonical Object.prototype method singletons (Batch PAB2, agent20-isempty): synthesized hasOwnProperty/toString/isPrototypeOf/propertyIsEnumerable reads previously allocated a FRESH sentinel_fn per read, so identity comparisons against Object.prototype.toString always failed (the is-empty guard `val.toString == Object.prototype.toString` fell through to false for plain objects/Maps/Sets). A dedicated sentinel_singletons map on DynVm memoizes sentinel_cached(code); applied at the anchor population in builtin_object, the FieldGet fallback synthesis, Arr/Str hasOwnProperty, Fn hasOwnProperty, and Str toString sites. Null-proto gating unchanged (Object.create(null).toString still undefined). Downstream primitives (keys/for-in/.size) were already correct \u2014 proven by the guard-bypassed replica. is-empty vendored after the fix (275 libs, 169 run); recorded residuals: non-enumerable-only objects, internal-field leaks in enumeration, computed-access parity.",
+      "unit": "bool",
+      "source": "d0_object_proto_method_identity test; scout is-empty probe byte-identical post-fix"
     }
   ],
   "perf": {

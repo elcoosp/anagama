@@ -3186,6 +3186,10 @@ pub struct DynVm<'m> {
     /// divergence: zero-capture factory-produced closures share
     /// identity across outer calls.
     closure_cache0: std::collections::HashMap<u32, Value>,
+    /// Batch PAB2: canonical sentinel singletons for synthesized
+    /// Object.prototype methods (identity === must hold across
+    /// reads; see sentinel_cached).
+    sentinel_singletons: std::collections::HashMap<u32, Value>,
     /// Base directory for require() resolution (Batch FR).
     base_dir: std::path::PathBuf,
     /// module.exports cell indices (Batch FR/GE; require pushes
@@ -5254,6 +5258,7 @@ impl<'m> DynVm<'m> {
             extra_fns: Vec::new(),
             proto_links: std::collections::HashMap::new(),
             closure_cache0: std::collections::HashMap::new(),
+            sentinel_singletons: std::collections::HashMap::new(),
             object_proto: None,
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
@@ -11352,6 +11357,20 @@ impl<'m> DynVm<'m> {
         }))
     }
 
+    /// Batch PAB2: memoized sentinel Fn by code — synthesized
+    /// Object.prototype methods must be IDENTICAL across reads
+    /// (`({}).toString === Object.prototype.toString`, the
+    /// is-empty guard). Dedicated map (closure_cache0 keys ctor
+    /// singletons and protos).
+    fn sentinel_cached(&mut self, code: u32) -> Value {
+        if let Some(v) = self.sentinel_singletons.get(&code) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(code);
+        self.sentinel_singletons.insert(code, v.clone());
+        v
+    }
+
     /// Array builtin (Batch FT): object with isArray field.
     fn builtin_array(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF11) {
@@ -11836,14 +11855,14 @@ impl<'m> DynVm<'m> {
         let v = Value::Fn(cl.clone());
         // Route through ensure_proto so its .prototype is the anchor.
         let anchor = self.ensure_proto(&cl);
-        let _ = self.dyn_field_set(&anchor, "toString", Self::sentinel_fn(0xFFFF_FFC3));
-        let _ = self.dyn_field_set(&anchor, "hasOwnProperty", Self::sentinel_fn(0xFFFF_FF8C));
-        let _ = self.dyn_field_set(&anchor, "isPrototypeOf", Self::sentinel_fn(0xFFFF_FF0D));
-        let _ = self.dyn_field_set(
-            &anchor,
-            "propertyIsEnumerable",
-            Self::sentinel_fn(0xFFFF_FF0F),
-        );
+        let sv = self.sentinel_cached(0xFFFF_FFC3);
+        let _ = self.dyn_field_set(&anchor, "toString", sv);
+        let sv = self.sentinel_cached(0xFFFF_FF8C);
+        let _ = self.dyn_field_set(&anchor, "hasOwnProperty", sv);
+        let sv = self.sentinel_cached(0xFFFF_FF0D);
+        let _ = self.dyn_field_set(&anchor, "isPrototypeOf", sv);
+        let sv = self.sentinel_cached(0xFFFF_FF0F);
+        let _ = self.dyn_field_set(&anchor, "propertyIsEnumerable", sv);
         self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
@@ -16520,7 +16539,8 @@ impl<'m> DynVm<'m> {
                             .into());
                         }
                         if name == "toString" && matches!(obj, Value::Str(_)) {
-                            stack.push(Self::sentinel_fn(0xFFFF_FFC5));
+                            let v = self.sentinel_cached(0xFFFF_FFC5);
+                            stack.push(v);
                             continue;
                         }
                         // Batch HH: hasOwnProperty sentinel on
@@ -16528,7 +16548,8 @@ impl<'m> DynVm<'m> {
                         // the prop check below for splice etc.).
                         if name == "hasOwnProperty" && matches!(obj, Value::Str(_) | Value::Arr(_))
                         {
-                            stack.push(Self::sentinel_fn(0xFFFF_FF8C));
+                            let v = self.sentinel_cached(0xFFFF_FF8C);
+                            stack.push(v);
                             continue;
                         }
                         // Batch NT: byteLength/byteOffset/buffer
@@ -16791,7 +16812,8 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "hasOwnProperty" {
-                            stack.push(Self::sentinel_fn(0xFFFF_FF8C));
+                            let v = self.sentinel_cached(0xFFFF_FF8C);
+                            stack.push(v);
                             continue;
                         }
                         if name == "apply" {
@@ -16890,10 +16912,13 @@ impl<'m> DynVm<'m> {
                                 && !self.chain_reaches_null_proto(&obj)
                             {
                                 match name.as_str() {
-                                    "hasOwnProperty" => Self::sentinel_fn(0xFFFF_FF8C),
-                                    "toString" => Self::sentinel_fn(0xFFFF_FFC3),
-                                    "isPrototypeOf" => Self::sentinel_fn(0xFFFF_FF0D),
-                                    "propertyIsEnumerable" => Self::sentinel_fn(0xFFFF_FF0F),
+                                    // Batch PAB2: canonical singletons so
+                                    // identity comparisons against the
+                                    // anchor's fields hold.
+                                    "hasOwnProperty" => self.sentinel_cached(0xFFFF_FF8C),
+                                    "toString" => self.sentinel_cached(0xFFFF_FFC3),
+                                    "isPrototypeOf" => self.sentinel_cached(0xFFFF_FF0D),
+                                    "propertyIsEnumerable" => self.sentinel_cached(0xFFFF_FF0F),
                                     // Batch HZ: {}.constructor === Object.
                                     "constructor" => self.builtin_object(),
                                     _ => v,
@@ -17017,6 +17042,21 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+    #[test]
+    fn d0_object_proto_method_identity() {
+        // Batch PAB2: synthesized Object.prototype methods are
+        // canonical singletons — identity holds across reads and
+        // against the anchor's own fields (is-empty guard), while
+        // null-proto objects still read undefined.
+        let (_v, out) = run(
+            "console.log(({}).toString === Object.prototype.toString);\nconsole.log(({}).toString === ({}).toString);\nconsole.log(new Map().toString === Object.prototype.toString);\nconsole.log(({}).hasOwnProperty === Object.prototype.hasOwnProperty);\nconst np = Object.create(null);\nconsole.log(typeof np.toString);\nconsole.log(({}).toString === Object.prototype.toString);\n",
+        );
+        assert_eq!(
+            out,
+            vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
     #[test]
     fn d0_array_isarray_exclusions() {
         // Batch PAB: FF30 excludes every non-array Arr-tagged

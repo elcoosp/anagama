@@ -5279,6 +5279,53 @@
         "cannot access before initialization"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 20; deps vendored)."
+    },
+    {
+      "name": "is-empty",
+      "version": "1.2.0",
+      "integrity_sha512": "sha512-F2FnH/otLNJv0J6wc73A5Xo7oHLNnqplYqZhUu01tD54DIPvxIRSTSLkrUB/M0nHO4vo1O9PDfN4KoTxCzLh/w==",
+      "entry": "vendor/is-empty/./lib/index.js",
+      "entry_bytes": 1316,
+      "entry_sha256": "2b664c4787114e7c10a6fe9dc8f97e314ec3b5d9df49e2a358836ad438ac3940",
+      "node_ext": "cjs",
+      "probe_suffix": "\n{\nconst f = module.exports;\nconsole.log(f());\nconsole.log(f(undefined));\nconsole.log(f(null));\nconsole.log(f(true));\nconsole.log(f(false));\nconsole.log(f(0));\nconsole.log(f(-0));\nconsole.log(f(1));\nconsole.log(f(-1));\nconsole.log(f(NaN));\nconsole.log(f(''));\nconsole.log(f('x'));\nconsole.log(f(' '));\nconsole.log(f([]));\nconsole.log(f([0]));\nconsole.log(f([false]));\nconsole.log(f({}));\nconsole.log(f({a: undefined}));\nconsole.log(f({a: 1}));\nconsole.log(f(Object.create(null)));\nconsole.log(f(function() {}));\nconsole.log(f(function(a) {}));\nconsole.log(f(function(a, b) {}));\nconsole.log(f(new Error('')));\nconsole.log(f(new Error('x')));\nconsole.log(f(/x/));\nconsole.log(typeof f);\nconsole.log(f(new Map()));\nconsole.log(f(new Map([['a', 1]])));\nconsole.log(f(new Set()));\nconsole.log(f(new Set([1])));\nconsole.log(f(new Date(0)));\n}\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "true",
+        "false",
+        "false",
+        "true",
+        "true",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "true",
+        "false",
+        "false",
+        "function",
+        "true",
+        "false",
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Emptiness predicate (Batch PAB2: canonical Object.prototype method singletons fixed the val.toString identity guard). Runs byte-identical in D0 (scouted round 19, vendored after the fix). Recorded residual: non-enumerable-only objects still diverge (enumerability not modeled)."
     }
   ]
 }
