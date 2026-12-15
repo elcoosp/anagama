@@ -2451,6 +2451,33 @@ fn lower_fn_full(
                             );
                             lo.push_k(v, Kind::Str);
                         }
+                        // Batch PI: replace/replaceAll (string needle).
+                        "replace" | "replaceAll" if *argc == 2 => {
+                            let (narg, nk) = argvk[0];
+                            if !matches!(nk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: {method} needle kind {nk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let (rarg, rk) = argvk[1];
+                            if !matches!(rk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: {method} replacement kind {rk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let v = lo.fresh(
+                                op::STR_REPLACE,
+                                LTy::Ptr,
+                                recv,
+                                narg,
+                                rarg,
+                                0,
+                                if method == "replaceAll" { 1 } else { 0 },
+                            );
+                            lo.push_k(v, Kind::Str);
+                        }
                         // Batch OW/PF: charCodeAt (Num), repeat and
                         // charAt (Str).
                         "charCodeAt" | "repeat" | "charAt" if *argc == 1 => {

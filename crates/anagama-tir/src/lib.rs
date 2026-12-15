@@ -161,6 +161,13 @@ pub enum Op {
     /// Batch PH: trimStart / trimEnd (Str result).
     StrTrimStart(u32),
     StrTrimEnd(u32),
+    /// Batch PI: string-pattern replace/replaceAll.
+    StrReplace {
+        src: u32,
+        needle: u32,
+        repl: u32,
+        global: bool,
+    },
     /// Batch PA: padStart/padEnd (start=true is padStart).
     StrPad {
         src: u32,
@@ -482,6 +489,13 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         }
         Op::NumToStr(a) | Op::BoolToStr(a) | Op::StrTrimStart(a) | Op::StrTrimEnd(a) => {
             out.push(*a)
+        }
+        Op::StrReplace {
+            src, needle, repl, ..
+        } => {
+            out.push(*src);
+            out.push(*needle);
+            out.push(*repl);
         }
         Op::Neg(a)
         | Op::Not(a)

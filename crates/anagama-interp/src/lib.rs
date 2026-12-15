@@ -152,6 +152,83 @@ pub fn str_repeat(s: &str, count: i64) -> String {
     }
 }
 
+/// Batch PI: canonical JS string-pattern replace/replaceAll
+/// (mirrors the D0 arms; char-based empty-needle advance, so
+/// the non-BMP code-unit divergence vs Node is inherited).
+/// $-expansion: $$, $&, $`, $' expand; $n and unknown/trailing
+/// $ stay literal (JS-correct, superseding D0's old Err).
+pub fn str_replace(s: &str, needle: &str, repl: &str, global: bool) -> String {
+    fn expand(repl: &str, whole: &str, prefix: &str, suffix: &str) -> String {
+        let mut out = String::new();
+        let mut it = repl.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '$' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('$') => out.push('$'),
+                Some('&') => out.push_str(whole),
+                Some('`') => out.push_str(prefix),
+                Some('\'') => out.push_str(suffix),
+                Some(d) => {
+                    out.push('$');
+                    out.push(d);
+                }
+                None => out.push('$'),
+            }
+        }
+        out
+    }
+    if !global {
+        return match s.find(needle) {
+            None => s.to_string(),
+            Some(byte) => {
+                let mut out = String::with_capacity(s.len());
+                out.push_str(&s[..byte]);
+                out.push_str(&expand(
+                    repl,
+                    &s[byte..byte + needle.len()],
+                    &s[..byte],
+                    &s[byte + needle.len()..],
+                ));
+                out.push_str(&s[byte + needle.len()..]);
+                out
+            }
+        };
+    }
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    loop {
+        let (mstart, mend) = if needle.is_empty() {
+            if search_from > s.len() {
+                break;
+            }
+            (search_from, search_from)
+        } else {
+            match s[search_from..].find(needle) {
+                Some(b) => (search_from + b, search_from + b + needle.len()),
+                None => break,
+            }
+        };
+        out.push_str(&s[cursor..mstart]);
+        out.push_str(&expand(repl, &s[mstart..mend], &s[..mstart], &s[mend..]));
+        cursor = mend;
+        if needle.is_empty() {
+            if mend >= s.len() {
+                break;
+            }
+            let ch_len = s[mend..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            search_from = mend + ch_len;
+        } else {
+            search_from = mend;
+        }
+    }
+    out.push_str(&s[cursor..]);
+    out
+}
+
 /// Batch PH: JS trimStart/trimEnd helpers (canonical).
 pub fn str_trim_start(s: &str) -> String {
     s.trim_start().to_string()
@@ -917,6 +994,17 @@ impl<'m> Vm<'m> {
                     Value::Str(if b { "true" } else { "false" }.to_string()),
                     vals,
                 );
+            }
+            Op::StrReplace {
+                src,
+                needle,
+                repl,
+                global,
+            } => {
+                let s = vals[*src as usize].to_display();
+                let n = vals[*needle as usize].to_display();
+                let r = vals[*repl as usize].to_display();
+                set(Value::Str(str_replace(&s, &n, &r, *global)), vals);
             }
             Op::StrTrimStart(src) => {
                 let s = vals[*src as usize].to_display();

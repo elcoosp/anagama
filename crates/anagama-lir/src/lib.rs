@@ -140,6 +140,9 @@ pub mod op {
     /// Batch PH: trimStart / trimEnd (Ptr -> Ptr).
     pub const STR_TRIM_START: u8 = 120;
     pub const STR_TRIM_END: u8 = 121;
+    /// Batch PI: string-pattern replace. a=recv, b=needle,
+    /// c=replacement, aux 0 first / 1 global.
+    pub const STR_REPLACE: u8 = 122;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -1028,6 +1031,27 @@ fn lower_inst(
                 lp,
                 0,
                 if *start { 0 } else { 1 },
+            ));
+        }
+        T::StrReplace {
+            src,
+            needle,
+            repl,
+            global,
+        } => {
+            let ls = a(idmap, *src);
+            let ln = a(idmap, *needle);
+            let lr = a(idmap, *repl);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(
+                op::STR_REPLACE,
+                LTy::Ptr,
+                d,
+                ls,
+                ln,
+                lr,
+                0,
+                if *global { 1 } else { 0 },
             ));
         }
         T::StrTrimStart(src) => {
@@ -2087,6 +2111,14 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
+            op::STR_REPLACE => {
+                let s = self.str_of(get(vals, inst.a));
+                let n = self.str_of(get(vals, inst.b));
+                let r = self.str_of(get(vals, inst.c));
+                let out = anagama_interp::str_replace(&s, &n, &r, inst.aux == 1);
+                let id = self.alloc(HeapObj::Str(out));
+                set(vals, inst, id);
+            }
             op::STR_PAD => {
                 let s = self.str_of(get(vals, inst.a));
                 let target = get(vals, inst.b);
@@ -2446,6 +2478,11 @@ pub fn str_char_at(s: &str, idx: i64) -> String {
     anagama_interp::str_char_at(s, idx)
 }
 
+/// Batch PI: str_replace delegation (canonical in interp).
+pub fn str_replace(s: &str, needle: &str, repl: &str, global: bool) -> String {
+    anagama_interp::str_replace(s, needle, repl, global)
+}
+
 /// Batch PH: trimStart/trimEnd delegations (canonical in interp).
 pub fn str_trim_start(s: &str) -> String {
     anagama_interp::str_trim_start(s)
@@ -2540,6 +2577,7 @@ mod tests {
             ("STR_CHAR", op::STR_CHAR),
             ("STR_TRIM_START", op::STR_TRIM_START),
             ("STR_TRIM_END", op::STR_TRIM_END),
+            ("STR_REPLACE", op::STR_REPLACE),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2561,7 +2599,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 74, "op const added/removed: update this list");
+        assert_eq!(all.len(), 75, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

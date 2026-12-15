@@ -272,6 +272,18 @@ pub extern "C" fn anagama_str_char(ptr: i64, idx: i64) -> i64 {
     alloc_str_bytes(anagama_lir::str_char_at(&s, idx).as_bytes())
 }
 
+/// Batch PI: string-pattern replace (mode 1 = global).
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_replace(ptr: i64, needle: i64, repl: i64, mode: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    let nbytes = unsafe { str_bytes(needle) };
+    let n = String::from_utf8_lossy(&nbytes);
+    let rbytes = unsafe { str_bytes(repl) };
+    let r = String::from_utf8_lossy(&rbytes);
+    alloc_str_bytes(anagama_lir::str_replace(&s, &n, &r, mode == 1).as_bytes())
+}
+
 /// Batch PA: padStart/padEnd (mode 0 start, 1 end).
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_pad(ptr: i64, target: i64, pad: i64, mode: i64) -> i64 {

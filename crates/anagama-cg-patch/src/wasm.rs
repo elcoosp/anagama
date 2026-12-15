@@ -295,6 +295,7 @@ impl<'m> Emitter<'m> {
                         op::STR_REPEAT => needed.push("anagama_str_repeat".into()),
                         op::STR_PAD => needed.push("anagama_str_pad".into()),
                         op::STR_CHAR => needed.push("anagama_str_char".into()),
+                        op::STR_REPLACE => needed.push("anagama_str_replace".into()),
                         op::INT_TO_STR => needed.push("anagama_int_to_str".into()),
                         op::NUM_TO_STR => needed.push("anagama_num_to_str".into()),
                         op::BOOL_TO_STR => needed.push("anagama_bool_to_str".into()),
@@ -393,6 +394,10 @@ impl<'m> Emitter<'m> {
                     vec![ValType::I32],
                 ),
                 "anagama_str_char" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
+                "anagama_str_replace" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32, ValType::I64],
+                    vec![ValType::I32],
+                ),
                 "anagama_int_to_str" => (vec![ValType::I64], vec![ValType::I32]),
                 "anagama_num_to_str" => (vec![ValType::F64], vec![ValType::I32]),
                 "anagama_bool_to_str" => (vec![ValType::I64], vec![ValType::I32]),
@@ -1124,6 +1129,20 @@ impl<'m> Emitter<'m> {
                     Instruction::I32WrapI64,
                     get!(inst.b),
                     Instruction::Call(self.import_map["anagama_str_char"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::STR_REPLACE => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    get!(inst.c),
+                    Instruction::I32WrapI64,
+                    Instruction::I64Const(inst.aux as i64),
+                    Instruction::Call(self.import_map["anagama_str_replace"]),
                     Instruction::I64ExtendI32U,
                 ]);
                 set_dst!();

@@ -433,6 +433,8 @@ impl<'a> FnLower<'a> {
                                 | "charAt"
                                 | "trimStart"
                                 | "trimEnd"
+                                | "replace"
+                                | "replaceAll"
                         ) =>
                 {
                     if m == "charCodeAt" {
@@ -1268,6 +1270,37 @@ impl<'a> FnLower<'a> {
                         target: tv,
                         pad: pv,
                         start: m == "padStart",
+                    },
+                    true,
+                ));
+            }
+            // Batch PI: replace / replaceAll (string needle only;
+            // regex needles and function replacers are D0-only).
+            if matches!(m.as_str(), "replace" | "replaceAll") && self.infer(env, obj) == Ty::Str {
+                if args.len() != 2 {
+                    return Err(format!("String.{m} expects 2 args in sealed tier"));
+                }
+                let nt = self.infer(env, &args[0]);
+                if nt != Ty::Str {
+                    return Err(format!(
+                        "String.{m} expects string needle, got {nt:?} (regex needles are D0 only)"
+                    ));
+                }
+                let rt = self.infer(env, &args[1]);
+                if rt != Ty::Str {
+                    return Err(format!(
+                        "String.{m} expects string replacement, got {rt:?} (function replacers are D0 only)"
+                    ));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let nv = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                let pv = self.lower_expr(env, &args[1], Some(&Ty::Str))?;
+                return Ok(self.emit(
+                    Op::StrReplace {
+                        src: rv,
+                        needle: nv,
+                        repl: pv,
+                        global: m == "replaceAll",
                     },
                     true,
                 ));

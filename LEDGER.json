@@ -4869,6 +4869,12 @@
       "value": "trimStart/trimEnd everywhere (Batch PH): D0 converter StrCall routing + str_method_value arms (were Err 'call of non-function value'); LIR STR_TRIM_START=120/STR_TRIM_END=121 cloned from STR_TRIM combined arms on RefVm/Clif/both stencils/wasm/driver with canonical str_trim_start/end helpers in anagama-interp (lir delegating, cg-clif via lir); TIR StrTrimStart/StrTrimEnd + conversion; sealed gates (Str receiver, 0 args); D1 StrCall arms. Scout 12 found no new libs (all 10 candidates already vendored/pinned).",
       "unit": "bool",
       "source": "trim1b.cjs identical on d0/d1 vs Node; trim2.ts identical on clif/lir/patch/t0/d0/d1 vs Node"
+    },
+    {
+      "name": "str_replace_shared_op",
+      "value": "String replace/replaceAll string-needle (Batch PI, agent12 design): canonical str_replace in anagama-interp (first/global, $$/$&/$`/$' expand, $n and unknown/trailing $ literal \u2014 JS-correct; supersedes D0's old unsupported-$-pattern Err via delegation of both D0 string arms); LIR STR_REPLACE=122 (aux mode) on RefVm, Clif host, both stencils, wasm, driver; TIR StrReplace{src,needle,repl,global}; sealed gate (Str receiver/needle/replacement, 2 args); D1 StrCall arm. Recorded subsets: regex needles and function replacers remain D0-only (explicit Errs in D1/sealed); missing-arg coercions stay Errs; non-BMP empty-needle advances by char (D0-inherited divergence).",
+      "unit": "bool",
+      "source": "rep1.cjs (14 cases incl. $ patterns) identical on d0/d1 vs Node; rep2.ts identical on clif/lir/patch/t0/d0/d1"
     }
   ],
   "perf": {

@@ -4751,112 +4751,19 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Str(out)
         }
         "replace" => {
+            // Batch PI: delegate to the canonical helper (JS-literal
+            // fallthrough for unknown $-patterns, superseding the
+            // old Err). Regex needles intercept before this fn.
             arity(2..=2)?;
             let needle = arg_str(0)?;
-            let repl_raw = arg_str(1)?;
-            // Batch NP: $$/$&/$`/$' expand per match; capture
-            // patterns remain an explicit Err in this slice.
-            match s.find(&needle) {
-                None => Value::Str(s.to_string()),
-                Some(byte) => {
-                    let prefix = &s[..byte];
-                    let suffix = &s[byte + needle.len()..];
-                    let mut repl = String::new();
-                    let mut it = repl_raw.chars().peekable();
-                    while let Some(c) = it.next() {
-                        if c != '$' {
-                            repl.push(c);
-                            continue;
-                        }
-                        match it.next() {
-                            Some('$') => repl.push('$'),
-                            Some('&') => repl.push_str(&needle),
-                            Some('`') => repl.push_str(prefix),
-                            Some('\'') => repl.push_str(suffix),
-                            // Batch NR: $n with no capture groups
-                            // stays literal, as in JS.
-                            Some(d) if d.is_ascii_digit() => {
-                                repl.push('$');
-                                repl.push(d);
-                            }
-                            _ => return Err("D0 string replace: unsupported $-pattern".into()),
-                        }
-                    }
-                    let mut out = String::with_capacity(s.len());
-                    out.push_str(prefix);
-                    out.push_str(&repl);
-                    out.push_str(suffix);
-                    Value::Str(out)
-                }
-            }
+            let repl = arg_str(1)?;
+            Value::Str(anagama_interp::str_replace(s, &needle, &repl, false))
         }
         "replaceAll" => {
-            // Batch NM: string-pattern replaceAll with
-            // per-match $$/$&/$`/$' expansion ($n patterns are
-            // an explicit Err here, mirroring replace).
             arity(2..=2)?;
             let needle = arg_str(0)?;
-            let repl_raw = arg_str(1)?;
-            let mut out = String::new();
-            let mut cursor = 0usize;
-            let mut search_from = 0usize;
-            loop {
-                let (mstart, mend) = if needle.is_empty() {
-                    if search_from > s.len() {
-                        break;
-                    }
-                    (search_from, search_from)
-                } else {
-                    match s[search_from..].find(&needle) {
-                        Some(b) => (search_from + b, search_from + b + needle.len()),
-                        None => break,
-                    }
-                };
-                out.push_str(&s[cursor..mstart]);
-                let whole = &s[mstart..mend];
-                let prefix = &s[..mstart];
-                let suffix = &s[mend..];
-                let mut it = repl_raw.chars().peekable();
-                while let Some(c) = it.next() {
-                    if c != '$' {
-                        out.push(c);
-                        continue;
-                    }
-                    match it.next() {
-                        Some('$') => out.push('$'),
-                        Some('&') => out.push_str(whole),
-                        Some('`') => out.push_str(prefix),
-                        Some('\'') => out.push_str(suffix),
-                        // Batch NR: $n stays literal (no groups).
-                        Some(d) if d.is_ascii_digit() => {
-                            out.push('$');
-                            out.push(d);
-                        }
-                        _ => return Err("D0 string replaceAll: unsupported $-pattern".into()),
-                    }
-                }
-                cursor = mend;
-                if needle.is_empty() {
-                    if mend >= s.len() {
-                        break;
-                    }
-                    let next = s[mend..]
-                        .chars()
-                        .next()
-                        .map(|c| mend + c.len_utf8())
-                        .unwrap_or(s.len());
-                    out.push_str(&s[mend..next]);
-                    cursor = next;
-                    search_from = next;
-                } else {
-                    search_from = mend;
-                }
-                if search_from > s.len() {
-                    break;
-                }
-            }
-            out.push_str(&s[cursor..]);
-            Value::Str(out)
+            let repl = arg_str(1)?;
+            Value::Str(anagama_interp::str_replace(s, &needle, &repl, true))
         }
         other => return Err(format!("D0 unsupported string method {other}")),
     })
