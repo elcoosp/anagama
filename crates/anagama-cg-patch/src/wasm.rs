@@ -298,6 +298,7 @@ impl<'m> Emitter<'m> {
                         op::STR_REPLACE => needed.push("anagama_str_replace".into()),
                         op::STR_SUBSTRING => needed.push("anagama_str_substring".into()),
                         op::STR_AT => needed.push("anagama_str_at".into()),
+                        op::STR_SPLIT => needed.push("anagama_str_split".into()),
                         op::INT_TO_STR => needed.push("anagama_int_to_str".into()),
                         op::NUM_TO_STR => needed.push("anagama_num_to_str".into()),
                         op::BOOL_TO_STR => needed.push("anagama_bool_to_str".into()),
@@ -405,6 +406,10 @@ impl<'m> Emitter<'m> {
                     vec![ValType::I32],
                 ),
                 "anagama_str_at" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
+                "anagama_str_split" => (
+                    vec![ValType::I32, ValType::I32, ValType::I64],
+                    vec![ValType::I32],
+                ),
                 "anagama_int_to_str" => (vec![ValType::I64], vec![ValType::I32]),
                 "anagama_num_to_str" => (vec![ValType::F64], vec![ValType::I32]),
                 "anagama_bool_to_str" => (vec![ValType::I64], vec![ValType::I32]),
@@ -1172,6 +1177,18 @@ impl<'m> Emitter<'m> {
                     Instruction::I32WrapI64,
                     get!(inst.b),
                     Instruction::Call(self.import_map["anagama_str_at"]),
+                    Instruction::I64ExtendI32U,
+                ]);
+                set_dst!();
+            }
+            op::STR_SPLIT => {
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    get!(inst.b),
+                    Instruction::I32WrapI64,
+                    get!(inst.c),
+                    Instruction::Call(self.import_map["anagama_str_split"]),
                     Instruction::I64ExtendI32U,
                 ]);
                 set_dst!();

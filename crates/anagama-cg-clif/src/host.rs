@@ -272,6 +272,22 @@ pub extern "C" fn anagama_str_char(ptr: i64, idx: i64) -> i64 {
     alloc_str_bytes(anagama_lir::str_char_at(&s, idx).as_bytes())
 }
 
+/// Batch PO2: string split (allocates Arr with header len).
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_str_split(ptr: i64, sep: i64, limit: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    let nbytes = unsafe { str_bytes(sep) };
+    let n = String::from_utf8_lossy(&nbytes).into_owned();
+    let parts = anagama_lir::str_split(&s, &n, limit);
+    let mut v: Vec<i64> = Vec::with_capacity(parts.len() + 1);
+    v.push(parts.len() as i64);
+    for p in &parts {
+        v.push(alloc_str_bytes(p.as_bytes()));
+    }
+    Box::leak(v.into_boxed_slice()).as_mut_ptr() as i64
+}
+
 /// Batch PO: substring/substr (mode 1 = substr) and at().
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_substring(ptr: i64, a: i64, b: i64, mode: i64) -> i64 {

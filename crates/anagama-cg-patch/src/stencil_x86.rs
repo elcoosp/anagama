@@ -202,6 +202,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::STR_REPLACE => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
         op::STR_SUBSTRING => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
         op::STR_AT => 7 + 7 + 10 + 3 + 2 + 7,
+        op::STR_SPLIT => 7 + 7 + 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         // (ARR_LEN sized at its arm below; a stray emit fragment
         // here broke the x86_64 build — removed Batch OK.)
@@ -338,6 +339,7 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_replace",
         "anagama_str_substring",
         "anagama_str_at",
+        "anagama_str_split",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -508,6 +510,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_AT => {
                 needed.insert("anagama_str_at");
+            }
+            op::STR_SPLIT => {
+                needed.insert("anagama_str_split");
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -850,6 +855,13 @@ fn emit_inst(
             put!(&load_reg(7, inst.a));
             put!(&load_reg(6, inst.b));
             host_call!("anagama_str_at");
+            put!(&store_reg(0, dst));
+        }
+        op::STR_SPLIT => {
+            put!(&load_reg(7, inst.a));
+            put!(&load_reg(6, inst.b));
+            put!(&load_reg(2, inst.c)); // rdx = limit (SysV)
+            host_call!("anagama_str_split");
             put!(&store_reg(0, dst));
         }
         op::STR_REPLACE => {

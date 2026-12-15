@@ -445,10 +445,13 @@ impl<'a> FnLower<'a> {
                                 | "substr"
                                 | "at"
                                 | "codePointAt"
+                                | "split"
                         ) =>
                 {
                     if m == "charCodeAt" || m == "codePointAt" {
                         Ty::Num
+                    } else if m == "split" {
+                        Ty::Arr(Box::new(Ty::Str))
                     } else {
                         Ty::Str
                     }
@@ -1363,6 +1366,38 @@ impl<'a> FnLower<'a> {
                         needle: nv,
                         repl: pv,
                         global: m == "replaceAll",
+                    },
+                    true,
+                ));
+            }
+            // Batch PO2: split (string needle; the sealed subset
+            // has no regex separator).
+            if m == "split" && self.infer(env, obj) == Ty::Str {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("String.split expects 1..=2 args in sealed tier".into());
+                }
+                let nt = self.infer(env, &args[0]);
+                if nt != Ty::Str {
+                    return Err(format!(
+                        "String.split expects string separator, got {nt:?} (regex separators are D0 only)"
+                    ));
+                }
+                let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
+                let nv = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
+                let lv = if args.len() == 2 {
+                    let lt = self.infer(env, &args[1]);
+                    if lt != Ty::Num {
+                        return Err(format!("String.split expects number limit, got {lt:?}"));
+                    }
+                    Some(self.lower_expr(env, &args[1], Some(&Ty::Num))?)
+                } else {
+                    None
+                };
+                return Ok(self.emit(
+                    Op::StrSplit {
+                        src: rv,
+                        sep: nv,
+                        limit: lv,
                     },
                     true,
                 ));

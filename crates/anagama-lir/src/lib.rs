@@ -148,6 +148,9 @@ pub mod op {
     pub const STR_SUBSTRING: u8 = 123;
     /// Batch PO: at() (negative from end; OOB -> "undefined").
     pub const STR_AT: u8 = 124;
+    /// Batch PO2: string split. a=str, b=sep, c=limit i64
+    /// (i64::MAX = omitted).
+    pub const STR_SPLIT: u8 = 125;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -1038,6 +1041,21 @@ fn lower_inst(
                 0,
                 if *start { 0 } else { 1 },
             ));
+        }
+        T::StrSplit { src, sep, limit } => {
+            let ls = a(idmap, *src);
+            let ln = a(idmap, *sep);
+            let lc = match limit {
+                Some(x) => {
+                    let lx = a(idmap, *x);
+                    let d = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lx, 0, 0, 0, 0));
+                    d
+                }
+                None => em.const_int(i64::MAX).plain().0,
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            em.emit(Inst::new(op::STR_SPLIT, LTy::Ptr, d, ls, ln, lc, 0, 0));
         }
         T::StrSubstring {
             src,
@@ -2189,6 +2207,20 @@ impl<'m> RefVm<'m> {
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
+            op::STR_SPLIT => {
+                let s = self.str_of(get(vals, inst.a));
+                let sep = self.str_of(get(vals, inst.b));
+                let lim = get(vals, inst.c);
+                let parts = anagama_interp::str_split(&s, &sep, lim);
+                // Header-first layout (len at [0], elems after), like ALLOC_ARR.
+                let mut v: Vec<i64> = vec![parts.len() as i64];
+                for p in &parts {
+                    let id = self.alloc(HeapObj::Str(p.clone()));
+                    v.push(id);
+                }
+                let id = self.alloc(HeapObj::Arr(v));
+                set(vals, inst, id);
+            }
             op::STR_SUBSTRING => {
                 let s = self.str_of(get(vals, inst.a));
                 let x = get(vals, inst.b);
@@ -2575,6 +2607,11 @@ pub fn str_char_at(s: &str, idx: i64) -> String {
     anagama_interp::str_char_at(s, idx)
 }
 
+/// Batch PO2: split delegation (canonical in interp).
+pub fn str_split(s: &str, sep: &str, limit: i64) -> Vec<String> {
+    anagama_interp::str_split(s, sep, limit)
+}
+
 /// Batch PO: substring/substr/at delegations (canonical in interp).
 pub fn str_substring(s: &str, a: i64, b: i64) -> String {
     anagama_interp::str_substring(s, a, b)
@@ -2690,6 +2727,7 @@ mod tests {
             ("STR_REPLACE", op::STR_REPLACE),
             ("STR_SUBSTRING", op::STR_SUBSTRING),
             ("STR_AT", op::STR_AT),
+            ("STR_SPLIT", op::STR_SPLIT),
             ("INT_TO_STR", op::INT_TO_STR),
             ("NUM_TO_STR", op::NUM_TO_STR),
             ("BOOL_TO_STR", op::BOOL_TO_STR),
@@ -2711,7 +2749,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 77, "op const added/removed: update this list");
+        assert_eq!(all.len(), 78, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

@@ -4941,6 +4941,12 @@
       "value": "Close-out at Batch PU: 817 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 262 pristine corpus libs (163 pinned-run, 99 pinned Errs), cold-target check green. Rows PH/PM/PO/PQ/PR/PS/PT landed after PK counts; supersedes PK.",
       "unit": "bool",
       "source": "STATUS.md Batch PU row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "str_split_shared_op",
+      "value": "String split (Batch PO2, agent15-split design): LIR STR_SPLIT=125 (a=str, b=sep, c=limit i64, i64::MAX omitted) -> Arr(Str) with header-first layout on every backend (host allocates via leaked Vec<i64> with len header); canonical str_split in interp (limit 0 -> [], negative/huge -> all, empty sep -> chars); TIR StrSplit + conversion + infer Arr(Str); sealed gate (string sep only); D0 arm now honors limit via the helper (ToUint32-adjacent subset recorded: Infinity/huge limits saturate instead of wrapping mod 2^32); D1 arm + Arr probe dummy. Recorded subsets: regex separators D0-only Err text preserved, empty-sep splits chars not UTF-16 code units, JSON.stringify(Arr) still unsupported in D1.",
+      "unit": "bool",
+      "source": "split2.cjs identical on d0 vs Node (limit cases incl. 0/-1/NaN); split4.ts identical on d0/d1; split3.ts identical on clif/lir/patch/t0/d0/d1"
     }
   ],
   "perf": {

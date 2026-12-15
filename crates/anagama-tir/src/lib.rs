@@ -181,6 +181,12 @@ pub enum Op {
         src: u32,
         idx: u32,
     },
+    /// Batch PO2: string split (Str result array).
+    StrSplit {
+        src: u32,
+        sep: u32,
+        limit: Option<u32>,
+    },
     /// Batch PQ: legacy sealed string transforms (existing LIR ops).
     StrUpper(u32),
     StrLower(u32),
@@ -543,6 +549,13 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::StrAt { src, idx } => {
             out.push(*src);
             out.push(*idx);
+        }
+        Op::StrSplit { src, sep, limit } => {
+            out.push(*src);
+            out.push(*sep);
+            if let Some(x) = limit {
+                out.push(*x);
+            }
         }
         Op::Neg(a)
         | Op::Not(a)

@@ -4692,13 +4692,17 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                     ));
                 }
             };
-            if sep.is_empty() {
-                let elems: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
-                return Ok(Value::Arr(Rc::new(RefCell::new(
-                    anagama_interp::ArrVal::new(elems),
-                ))));
-            }
-            let parts: Vec<Value> = s.split(&sep).map(|p| Value::Str(p.to_string())).collect();
+            // Batch PO2: honor the limit via the canonical helper
+            // (undefined limit = unbounded; NaN -> 0 -> []).
+            let limit: i64 = match args.get(1) {
+                None => -1,
+                Some(Value::Void) => -1,
+                Some(v) => to_number_js(v) as i64,
+            };
+            let parts: Vec<Value> = anagama_interp::str_split(s, &sep, limit)
+                .into_iter()
+                .map(Value::Str)
+                .collect();
             Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(parts))))
         }
         "charCodeAt" => {

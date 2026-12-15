@@ -380,10 +380,16 @@ fn sealed_string_method_err() {
         "export function f(): number { const s: string = \"ab\"; const t = s.toUpperCase(); return t === \"AB\" ? 1 : 0; }\nconsole.log(f());\n",
     );
     assert!(r.is_ok(), "sealed toUpperCase must run");
+    // Batch PO2: sealed split runs (string separator).
     let r = compile_source(
         "export function f(): number { const s: string = \"a,b\"; const t = s.split(\",\"); return t.length; }\nconsole.log(f());\n",
     );
-    assert!(r.is_err(), "sealed split must Err explicitly");
+    assert!(r.is_ok(), "sealed split must run");
+    // Regex-backed methods (match) still Err explicitly.
+    let r = compile_source(
+        "export function f(): number { const s: string = \"a1\"; const t = s.match(\"1\"); return t === null ? 0 : 1; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed match must Err explicitly");
 }
 
 #[test]

@@ -2814,6 +2814,10 @@ fn lower_fn_full(
                             let dk = match method.as_str() {
                                 "indexOf" | "lastIndexOf" | "charCodeAt" => Kind::Num,
                                 "startsWith" | "endsWith" | "includes" => Kind::Bool,
+                                "split" => Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
                                 _ => Kind::Str,
                             };
                             lo.push_k(dummy, dk);
@@ -2919,6 +2923,31 @@ fn lower_fn_full(
                                 if method == "replaceAll" { 1 } else { 0 },
                             );
                             lo.push_k(v, Kind::Str);
+                        }
+                        // Batch PO2: split (Arr{Str} result).
+                        "split" if (1..=2).contains(argc) => {
+                            let (sarg, sk) = argvk[0];
+                            if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: split separator kind {sk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let lim = if *argc == 2 {
+                                let (larg, lk) = argvk[1];
+                                lo.no_str("split limit", lk)?;
+                                lo.fresh(op::TO_INT_F, LTy::I64, larg, 0, 0, 0, 0)
+                            } else {
+                                lo.const_i(i64::MAX)
+                            };
+                            let v = lo.fresh(op::STR_SPLIT, LTy::Ptr, recv, sarg, lim, 0, 0);
+                            lo.push_k(
+                                v,
+                                Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
+                            );
                         }
                         // Batch PO: substring/substr (Str result).
                         "substring" | "substr" if (1..=2).contains(argc) => {

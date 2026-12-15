@@ -229,6 +229,25 @@ pub fn str_replace(s: &str, needle: &str, repl: &str, global: bool) -> String {
     out
 }
 
+/// Batch PO2: JS string split (char-based; empty sep -> chars;
+/// limit 0 -> [], negative/huge -> all; recorded code-unit
+/// divergence for empty-sep non-BMP, same class as D0).
+pub fn str_split(s: &str, sep: &str, limit: i64) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let parts: Vec<String> = if sep.is_empty() {
+        s.chars().map(|c| c.to_string()).collect()
+    } else {
+        s.split(sep).map(|p| p.to_string()).collect()
+    };
+    if limit < 0 {
+        parts
+    } else {
+        parts.into_iter().take(limit as usize).collect()
+    }
+}
+
 /// Batch PO: JS substring (clamp + swap) and substr (negative
 /// start from end; negative length -> empty). Char-indexed.
 pub fn str_substring(s: &str, a: i64, b: i64) -> String {
@@ -1052,6 +1071,22 @@ impl<'m> Vm<'m> {
                 let n = vals[*needle as usize].to_display();
                 let r = vals[*repl as usize].to_display();
                 set(Value::Str(str_replace(&s, &n, &r, *global)), vals);
+            }
+            Op::StrSplit { src, sep, limit } => {
+                let s = vals[*src as usize].to_display();
+                let n = vals[*sep as usize].to_display();
+                let lim = match limit {
+                    Some(x) => vals[*x as usize].as_num()? as i64,
+                    None => -1,
+                };
+                let parts: Vec<Value> =
+                    str_split(&s, &n, lim).into_iter().map(Value::Str).collect();
+                set(
+                    Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(ArrVal::new(
+                        parts,
+                    )))),
+                    vals,
+                );
             }
             Op::StrSubstring { src, a, b, substr } => {
                 let s = vals[*src as usize].to_display();
