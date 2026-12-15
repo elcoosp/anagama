@@ -5151,6 +5151,12 @@
       "value": "D0 array holes Phase 1 (Batch PAF, agent23 design): new Value::Hole sentinel distinct from explicit undefined, written by length-extension (dyn_field_set/dyn_array_set/interp ArraySet), delete, sparse assignment, Array(n)/new Array(n), and literal elisions (syntax Expr::Hole + converter ConstHole; D1/sealed Err cleanly). Presence consumers fixed: indexOf skips holes (includes still reads them as undefined per spec), in_op/hasOwnProperty present checks, Object.keys/values/entries + getOwnPropertyNames + Reflect.ownKeys skip holes, for-in enumerates present indices only (CollLen present-count + ForInKey nth-present mapping). JS-visible reads normalize Hole->Void (ArrayGet numeric, at/pop/shift, iterable_elems spread/for-of, Array.from). Also fixes a pre-existing wrapper-proto bug found via corpus regression: new Number/Boolean/String never linked their .prototype in proto_links (getPrototypeOf fell back to the Object anchor; is-plain-obj strWrapper exposed it \u2014 an Rc-address collision had masked it at vendoring time). Corpus repins: lodash.uniq/xor-family now reach their lookahead regex Err; is-typed-array now reaches its TDZ chain Err. Phase 2 deferred: sort partitioning, callback-method hole skipping, literal-hole sort/keys preservation in slice/concat (sentinel already rides clones).",
       "unit": "bool",
       "source": "d0_array_holes_presence test; holes1/holes2 probes byte-identical d0 vs Node; corpus green after repins"
+    },
+    {
+      "name": "continuation_closeout_counts_pz6",
+      "value": "Close-out at Batch PZ6: 853 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 284 pristine corpus libs (174 pinned-run, 110 pinned Errs), cold-target check green. Rows PAE/PAF landed after PZ5; supersedes PZ5.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PZ6 row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
