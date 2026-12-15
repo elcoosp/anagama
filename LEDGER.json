@@ -4935,6 +4935,12 @@
       "value": "D1 Num|Bool union consumers (Batch PT, agent14-union GO slice): PhiBool (flag/elem pair from ternary widening) now flows through ===/!== (flag+elem compare), arithmetic/relational ops (materialize_phi_num with OOB->NaN branch), !x, and straight-line Num<->Bool<->PhiBool local reassignment (pair-convert stores). One pin updated (PhiBool === true now computes correctly instead of Erring). Recorded remaining: String(x)/concat on PhiBool, cross-fn union returns/args, Num|Str unions (conditional slice), Obj|Null D1 folds.",
       "unit": "bool",
       "source": "pt1.ts probe (ternary Eq/arith/Not/typeof/reassign/loop-carried) byte-identical on d1 vs Node; 154 lower-dyn tests green; full gate green"
+    },
+    {
+      "name": "continuation_closeout_counts_pu",
+      "value": "Close-out at Batch PU: 817 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 262 pristine corpus libs (163 pinned-run, 99 pinned Errs), cold-target check green. Rows PH/PM/PO/PQ/PR/PS/PT landed after PK counts; supersedes PK.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PU row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
