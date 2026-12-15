@@ -4394,6 +4394,187 @@ fn lower_fn_full(
                     }
                     other => return Err(format!("D1 v0: bad host io kind {other} in {}", f.name)),
                 },
+                // Batch PW: Object.keys/values/entries decomposed
+                // over the static shape (canonical integer-first
+                // order, __sym_ skipped — mirrors the D0 sentinel).
+                // Values need uniform field kinds; entries are
+                // Str-valued only in v1 (no heterogeneous pair leaf).
+                ByteInst::ObjectKeys { mode } => {
+                    let (obj, kobj) = lo.pop_k()?;
+                    if kobj == Kind::Num && lo.probe_obj {
+                        lo.probe_used = true;
+                        let d = lo.alloc();
+                        lo.push_k(
+                            d,
+                            match mode {
+                                0 => Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
+                                1 => Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Num,
+                                },
+                                _ => Kind::Arr {
+                                    depth: 2,
+                                    leaf: Leaf::Num,
+                                },
+                            },
+                        );
+                        continue;
+                    }
+                    let Kind::Obj { shape } = kobj else {
+                        return Err(format!(
+                            "D1 v0: Object.keys/values/entries on kind {kobj:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    let names = lo
+                        .dyn_shapes
+                        .get(shape as usize)
+                        .cloned()
+                        .ok_or("D1 internal: ObjectKeys bad shape")?;
+                    let kinds = lo
+                        .obj_kinds
+                        .get(&shape)
+                        .cloned()
+                        .ok_or("D1 internal: ObjectKeys without recorded kinds")?;
+                    let order = crate::ordered_field_indices(&names);
+                    let fields: Vec<usize> = order
+                        .into_iter()
+                        .filter(|&i| !names[i].starts_with("__sym_"))
+                        .collect();
+                    let norm = |k: Kind| if k == Kind::IdxStr { Kind::Str } else { k };
+                    let result_kind = match mode {
+                        0 => Kind::Arr {
+                            depth: 1,
+                            leaf: Leaf::Str,
+                        },
+                        1 => {
+                            let fk0 = fields.first().map(|&i| norm(kinds[i]));
+                            match fk0 {
+                                None => Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Num,
+                                },
+                                Some(fk) if fields.iter().all(|&i| norm(kinds[i]) == fk) => {
+                                    match fk {
+                                        Kind::Num => Kind::Arr {
+                                            depth: 1,
+                                            leaf: Leaf::Num,
+                                        },
+                                        Kind::Bool => Kind::Arr {
+                                            depth: 1,
+                                            leaf: Leaf::Bool,
+                                        },
+                                        Kind::Str => Kind::Arr {
+                                            depth: 1,
+                                            leaf: Leaf::Str,
+                                        },
+                                        Kind::Obj { shape: fs } => Kind::Arr {
+                                            depth: 1,
+                                            leaf: Leaf::Obj { shape: fs },
+                                        },
+                                        Kind::Arr { depth, leaf } if depth < 10 => Kind::Arr {
+                                            depth: depth + 1,
+                                            leaf,
+                                        },
+                                        _ => {
+                                            return Err(format!(
+                                                "D1 v0: Object.values on field kind {fk:?} unsupported in {}",
+                                                f.name
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "D1 v0: Object.values on heterogeneous field kinds unsupported in {}",
+                                        f.name
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            if !fields
+                                .iter()
+                                .all(|&i| matches!(kinds[i], Kind::Str | Kind::IdxStr))
+                            {
+                                return Err(format!(
+                                    "D1 v0: Object.entries with non-string fields unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            Kind::Arr {
+                                depth: 2,
+                                leaf: Leaf::Str,
+                            }
+                        }
+                    };
+                    let arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, fields.len() as u32);
+                    for (pos, &slot) in fields.iter().enumerate() {
+                        let key = lo.const_str(&names[slot]);
+                        let elem = match mode {
+                            0 => key,
+                            _ => {
+                                let fk = kinds[slot];
+                                let ty = match fk {
+                                    Kind::Bool => LTy::I64,
+                                    Kind::Num => LTy::F64,
+                                    _ => LTy::Ptr,
+                                };
+                                let raw = lo.fresh(op::LOAD_SLOT, ty, obj, 0, 0, 0, slot as u32);
+                                // Bool slots are I64; array Bool
+                                // elements are f64 SSA (ArrayNew).
+                                let val = if fk == Kind::Bool {
+                                    lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                                } else {
+                                    raw
+                                };
+                                if *mode == 1 {
+                                    val
+                                } else {
+                                    let inner = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 2);
+                                    let z = lo.const_i(0);
+                                    lo.emit(LInst::new(
+                                        op::STORE_ARR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        inner,
+                                        z,
+                                        key,
+                                        0,
+                                        0,
+                                    ));
+                                    let one = lo.const_i(1);
+                                    lo.emit(LInst::new(
+                                        op::STORE_ARR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        inner,
+                                        one,
+                                        val,
+                                        0,
+                                        0,
+                                    ));
+                                    inner
+                                }
+                            }
+                        };
+                        let ia = lo.const_i(pos as i64);
+                        lo.emit(LInst::new(
+                            op::STORE_ARR,
+                            LTy::Void,
+                            u32::MAX,
+                            arr,
+                            ia,
+                            elem,
+                            0,
+                            0,
+                        ));
+                    }
+                    lo.push_k(arr, result_kind);
+                }
                 ByteInst::JsonStringify {
                     indent,
                     has_replacer,
@@ -6627,6 +6808,53 @@ mod tests {
         assert!(e.contains("binop operand"), "got: {e}");
         let e = err_of("function f(c) { const s = 'hi'; const q = c ? 1 : s[0]; return q; }\n");
         assert!(!e.is_empty(), "got: {e}");
+    }
+
+    #[test]
+    fn d1_object_keys_values_entries() {
+        use anagama_cg::Backend as _;
+        // Batch PW: decomposed Object.keys/values/entries over the
+        // static shape — canonical integer-first order, uniform
+        // values, Str-only entries. RefVm + Clif + Patch.
+        let src = "function show(o) { console.log(Object.keys(o).length); console.log(Object.keys(o)[0]); console.log(Object.values(o)[1]); }\nshow({a: 1, b: 2});\nconst s = {x: 'p', y: 'q'};\nconsole.log(Object.entries(s)[1][1]);\nconst ints = {'2': 20, a: 1, '1': 10};\nconsole.log(Object.keys(ints)[0]);\nconsole.log(Object.values(ints)[0]);\nconst bools = {p: true, q: false};\nconsole.log(Object.values(bools)[1]);\n";
+        let expect = "2\na\n2\nq\n1\n10\nfalse\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        // Err pins: mixed values, non-Str entries, Arr target.
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { const o = {a: 1, b: 'x'}; return Object.values(o)[0]; }\n");
+        assert!(e.contains("heterogeneous field kinds"), "got: {e}");
+        let e = err_of("function f() { const o = {a: 1}; return Object.entries(o)[0][1]; }\n");
+        assert!(e.contains("non-string fields"), "got: {e}");
+        let e = err_of("function f() { const a = [1, 2]; return Object.keys(a).length; }\n");
+        assert!(
+            e.contains("Object.keys/values/entries on kind Arr"),
+            "got: {e}"
+        );
     }
 
     #[test]

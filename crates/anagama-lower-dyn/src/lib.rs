@@ -127,6 +127,10 @@ pub enum ByteInst {
     JsonParseShape {
         shape: u32,
     },
+    /// Object.keys(0)/values(1)/entries(2) — pop obj -> Arr.
+    ObjectKeys {
+        mode: u8,
+    },
     /// Object.is(a, b) SameValue -> Bool.
     ObjectIs,
     SetupTry {
@@ -1435,6 +1439,23 @@ impl Lower {
                     {
                         self.expr(&args[0]);
                         self.emit(ByteInst::ArrayIsArray);
+                        return;
+                    }
+                    // Batch PW: Object.keys/values/entries intercept
+                    // (arity 1, no spread; other arities fall through
+                    // to the generic sentinel path — PU2 precedent).
+                    if matches!(m.as_str(), "keys" | "values" | "entries")
+                        && matches!(&**obj, Expr::Ident(n) if n == "Object")
+                        && spread_counts.is_none()
+                        && args.len() == 1
+                    {
+                        let mode = match m.as_str() {
+                            "keys" => 0,
+                            "values" => 1,
+                            _ => 2,
+                        };
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::ObjectKeys { mode });
                         return;
                     }
                     if m == "is" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
@@ -6635,6 +6656,78 @@ impl<'m> DynVm<'m> {
         self.builtin_dispatch(cl.func, argv)
     }
 
+    /// Batch PW: shared Object.keys(0)/values(1)/entries(2)
+    /// body (extracted from the FF80-82 sentinel arm so the
+    /// ByteInst::ObjectKeys exec arm delegates identically).
+    fn object_keys_values_entries(&self, mode: u8, target: &Value) -> Result<Value, DynFlow> {
+        // Object.keys/values/entries (Batch GB).
+        let mut keys: Vec<Value> = Vec::new();
+        let mut vals: Vec<Value> = Vec::new();
+        match target {
+            Value::Fn(cl) => {
+                for (n, v) in cl.props.borrow().iter() {
+                    keys.push(Value::Str(n.clone()));
+                    vals.push(v.clone());
+                }
+            }
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                // Batch NK: integer-like keys enumerate
+                // first in ascending numeric order.
+                for i in ordered_field_indices(&names) {
+                    let n = &names[i];
+                    // Batch LB: symbol-keyed fields are not
+                    // string keys (JS Object.keys excludes them).
+                    if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    keys.push(Value::Str(n.clone()));
+                    vals.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void));
+                }
+            }
+            Value::Arr(a) => {
+                let b = a.borrow();
+                for (i, v) in b.elems.iter().enumerate() {
+                    keys.push(Value::Str(i.to_string()));
+                    vals.push(v.clone());
+                }
+                for (n, v) in &b.props {
+                    if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    keys.push(Value::Str(n.clone()));
+                    vals.push(v.clone());
+                }
+            }
+            Value::Str(s) => {
+                for (i, _) in s.chars().enumerate() {
+                    keys.push(Value::Str(i.to_string()));
+                    vals.push(Value::Str(s.chars().nth(i).unwrap().to_string()));
+                }
+            }
+            _ => {
+                return Err("TypeError: Object.keys/values/entries called on non-object".into());
+            }
+        }
+        let out = match mode {
+            0 => keys,
+            1 => vals,
+            _ => keys
+                .iter()
+                .cloned()
+                .zip(vals.iter().cloned())
+                .map(|(k, v)| {
+                    Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(vec![
+                        k, v,
+                    ]))))
+                })
+                .collect(),
+        };
+        Ok(Value::Arr(Rc::new(RefCell::new(
+            anagama_interp::ArrVal::new(out),
+        ))))
+    }
+
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
             0xFFFF_FFC3 => {
@@ -8946,75 +9039,9 @@ impl<'m> DynVm<'m> {
                 return Ok(target);
             }
             0xFFFF_FF80..=0xFFFF_FF82 => {
-                // Object.keys/values/entries (Batch GB).
+                // Batch PW: delegate to the shared helper.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
-                let mut keys: Vec<Value> = Vec::new();
-                let mut vals: Vec<Value> = Vec::new();
-                match &target {
-                    Value::Fn(cl) => {
-                        for (n, v) in cl.props.borrow().iter() {
-                            keys.push(Value::Str(n.clone()));
-                            vals.push(v.clone());
-                        }
-                    }
-                    Value::Obj { shape, fields } => {
-                        let names = self.shape_names(shape.get());
-                        // Batch NK: integer-like keys enumerate
-                        // first in ascending numeric order.
-                        for i in ordered_field_indices(&names) {
-                            let n = &names[i];
-                            // Batch LB: symbol-keyed fields are not
-                            // string keys (JS Object.keys excludes them).
-                            if n.starts_with("__sym_") {
-                                continue;
-                            }
-                            keys.push(Value::Str(n.clone()));
-                            vals.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void));
-                        }
-                    }
-                    Value::Arr(a) => {
-                        let b = a.borrow();
-                        for (i, v) in b.elems.iter().enumerate() {
-                            keys.push(Value::Str(i.to_string()));
-                            vals.push(v.clone());
-                        }
-                        for (n, v) in &b.props {
-                            if n.starts_with("__sym_") {
-                                continue;
-                            }
-                            keys.push(Value::Str(n.clone()));
-                            vals.push(v.clone());
-                        }
-                    }
-                    Value::Str(s) => {
-                        for (i, _) in s.chars().enumerate() {
-                            keys.push(Value::Str(i.to_string()));
-                            vals.push(Value::Str(s.chars().nth(i).unwrap().to_string()));
-                        }
-                    }
-                    _ => {
-                        return Err(
-                            "TypeError: Object.keys/values/entries called on non-object".into()
-                        );
-                    }
-                }
-                let out = match code {
-                    0xFFFF_FF80 => keys,
-                    0xFFFF_FF81 => vals,
-                    _ => keys
-                        .iter()
-                        .cloned()
-                        .zip(vals.iter().cloned())
-                        .map(|(k, v)| {
-                            Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(vec![
-                                k, v,
-                            ]))))
-                        })
-                        .collect(),
-                };
-                return Ok(Value::Arr(Rc::new(RefCell::new(
-                    anagama_interp::ArrVal::new(out),
-                ))));
+                return self.object_keys_values_entries((code - 0xFFFF_FF80) as u8, &target);
             }
             0xFFFF_FF83 => {
                 // Object.assign(target, ...srcs)
@@ -14218,6 +14245,12 @@ impl<'m> DynVm<'m> {
                         Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
                         Err(e) => return Err(e),
                     }
+                }
+                ByteInst::ObjectKeys { mode } => {
+                    // Batch PW: delegate to the shared FF80-82 body
+                    // (D0 semantics byte-identical to the sentinel).
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(self.object_keys_values_entries(mode, &v)?);
                 }
                 ByteInst::ObjectIs => {
                     let b = stack.pop().ok_or("D0 stack underflow")?;

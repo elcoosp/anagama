@@ -445,6 +445,24 @@ pub fn map_ty(t: &anagama_tir::Ty) -> LTy {
 
 /// Element-type chain for an array type: [elem, elem-of-elem, ...] as LIR
 /// types. E.g. Arr(Arr(Obj)) -> [Ptr, Ptr]; Arr(Num) -> [F64].
+/// Batch PW: canonical array-index-first field ordering —
+/// duplicate of anagama-lower-dyn's ordered_field_indices (that
+/// crate depends on this one, so it cannot be imported here).
+fn ordered_field_indices_lir(names: &[String]) -> Vec<usize> {
+    fn canon(s: &str) -> Option<u64> {
+        if s.is_empty()
+            || (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        s.parse::<u64>().ok().filter(|n| *n < 4_294_967_295)
+    }
+    let mut idx: Vec<usize> = (0..names.len()).collect();
+    idx.sort_by_key(|&i| canon(&names[i]).map(|n| (0, n)).unwrap_or((1, 0)));
+    idx
+}
+
 fn ty_chain(t: &anagama_tir::Ty) -> Vec<LTy> {
     let mut v = Vec::new();
     let mut cur = t;
@@ -828,6 +846,115 @@ fn lower_inst(
             // argc encoded in arg_pool slice length: store in c = argc
             let n = em.blocks[em.cur].insts.len() - 1;
             em.blocks[em.cur].insts[n].c = largs.len() as u32;
+        }
+        T::ObjectKeys { obj, shape, mode } => {
+            // Batch PW: decompose over the static shape (no new
+            // opcode): ALLOC_ARR + CONST_STR/LOAD_SLOT/STORE_ARR,
+            // inner pairs for entries. Canonical integer-first
+            // order; __sym_ fields are not string keys.
+            let lo = a(idmap, *obj);
+            let fields = m
+                .shapes
+                .get(*shape as usize)
+                .map(|s| s.fields.clone())
+                .unwrap_or_default();
+            let names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
+            let kept: Vec<usize> = ordered_field_indices_lir(&names)
+                .into_iter()
+                .filter(|&i| !fields[i].0.starts_with("__sym_"))
+                .collect();
+            let elem_ty = match mode {
+                2 => anagama_tir::Ty::Arr(Box::new(anagama_tir::Ty::Str)),
+                1 => kept
+                    .first()
+                    .map(|&i| fields[i].1.clone())
+                    .unwrap_or(anagama_tir::Ty::Num),
+                _ => anagama_tir::Ty::Str,
+            };
+            let result_ty = anagama_tir::Ty::Arr(Box::new(elem_ty));
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            if d != NO_DST {
+                tir_ty.insert(d, result_ty.clone());
+                let ch = ty_chain(&result_ty);
+                if !ch.is_empty() {
+                    arr_chains.insert(d, ch);
+                }
+            }
+            em.emit(Inst::new(
+                op::ALLOC_ARR,
+                LTy::Ptr,
+                d,
+                0,
+                0,
+                0,
+                0,
+                kept.len() as u32,
+            ));
+            for (pos, &slot) in kept.iter().enumerate() {
+                let (name, fty) = &fields[slot];
+                if !em.strings.iter().any(|x| x == name) {
+                    em.strings.push(name.clone());
+                }
+                let sidx = em.strings.iter().position(|x| x == name).unwrap() as u32;
+                let kid = em.alloc_id();
+                em.emit(Inst::new(op::CONST_STR, LTy::Ptr, kid, 0, 0, 0, 0, sidx));
+                let elem = match mode {
+                    0 => kid,
+                    _ => {
+                        let vid = em.alloc_id();
+                        em.emit(Inst::new(
+                            op::LOAD_SLOT,
+                            map_ty(fty),
+                            vid,
+                            lo,
+                            0,
+                            0,
+                            0,
+                            slot as u32,
+                        ));
+                        if *mode == 1 {
+                            vid
+                        } else {
+                            let inner = em.alloc_id();
+                            em.emit(Inst::new(op::ALLOC_ARR, LTy::Ptr, inner, 0, 0, 0, 0, 2));
+                            let z = em.const_int(0).plain().0;
+                            em.emit(Inst::new(
+                                op::STORE_ARR,
+                                LTy::Void,
+                                NO_DST,
+                                inner,
+                                z,
+                                kid,
+                                0,
+                                0,
+                            ));
+                            let one = em.const_int(1).plain().0;
+                            em.emit(Inst::new(
+                                op::STORE_ARR,
+                                LTy::Void,
+                                NO_DST,
+                                inner,
+                                one,
+                                vid,
+                                0,
+                                0,
+                            ));
+                            inner
+                        }
+                    }
+                };
+                let ia = em.const_int(pos as i64).plain().0;
+                em.emit(Inst::new(
+                    op::STORE_ARR,
+                    LTy::Void,
+                    NO_DST,
+                    d,
+                    ia,
+                    elem,
+                    0,
+                    0,
+                ));
+            }
         }
         T::FieldGet { obj, shape, offset } => {
             let lo = a(idmap, *obj);

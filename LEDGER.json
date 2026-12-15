@@ -5001,6 +5001,12 @@
       "value": "Corpus round 18 scout (agent18): 6 of 7 candidates already vendored. is-whole-number@1.1.0 probed DIVERGE on one line (custom valueOf not invoked during % coercion in D0 \u2014 same recorded ToPrimitive subset as `+`) and NOT vendored per corpus discipline. Corpus stays 269 libs / 165 run.",
       "unit": "bool",
       "source": "agent18-corpus scratch probe (34 lines, sole divergence obj-valOf3)"
+    },
+    {
+      "name": "object_keys_values_entries_all_tiers",
+      "value": "Object.keys/values/entries on every tier (Batch PW, agent16/17 designs): new ByteInst::ObjectKeys{mode} via converter intercept (arity-1/no-spread; other arities keep the D0 sentinel path byte-for-byte, PU2 fall-through precedent); D0 exec delegates to the FF80-82 body extracted into object_keys_values_entries (sentinel arm delegates identically \u2014 D0 behavior unchanged, probed byte-identical incl. integer-key canonical order). D1 decomposes over the static shape (probe dummy for Num params; canonical order + __sym_ filter; Bool slots I64->f64 convert back; values uniform-field-kinds only; entries Str-valued only -> Arr{2,Str}; ObjNull/ArrIdx/Arr/Str targets explicit Errs \u2014 recorded D1-only divergences vs D0). Sealed: TIR Op::ObjectKeys + shape-dependent infer + lower gates (mixed values / non-Str entries / any-operand / arity Errs are load-bearing: sealed ArrayLit and LIR ArrayNew type from element 0 only) + LIR decomposition (no new opcode; ordering helper duplicated in anagama-lir, documented) + T0 interp arm.",
+      "unit": "bool",
+      "source": "d1_object_keys_values_entries test (RefVm+Clif+Patch); test262 CASE object-keys-typed + sealed_object_keys_pins; okp2.ts d0==d1==Node; okp3.ts identical on clif/lir/t0/patch/d0"
     }
   ],
   "perf": {

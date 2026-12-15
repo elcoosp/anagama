@@ -210,6 +210,13 @@ pub enum Op {
     BoolToStr(u32),
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
+    /// Batch PW: Object.keys(0)/values(1)/entries(2) on a static
+    /// shape -> Arr; decomposed at LIR conversion (no new opcode).
+    ObjectKeys {
+        obj: u32,
+        shape: u32,
+        mode: u8,
+    },
     /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
     /// Decomposed to CMP_F/TO_INT_F at LIR conversion + in D1.
     NumPred(u32, u8),
@@ -481,6 +488,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*a);
             out.push(*b);
         }
+        Op::ObjectKeys { obj, .. } => out.push(*obj),
         Op::StrIncludes(a, b) => {
             out.push(*a);
             out.push(*b);

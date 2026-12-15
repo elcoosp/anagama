@@ -385,7 +385,7 @@ impl<'a> FnLower<'a> {
             Expr::ArrayLit(es) => Ty::Arr(Box::new(
                 es.first().map(|x| self.infer(env, x)).unwrap_or(Ty::Num),
             )),
-            Expr::Call(callee, _) => match &**callee {
+            Expr::Call(callee, args) => match &**callee {
                 // Batch OU: conversions / parsers -> Num.
                 Expr::Member(obj, m)
                     if matches!(&**obj, Expr::Ident(x) if x == "Number")
@@ -412,6 +412,43 @@ impl<'a> FnLower<'a> {
                         && env_get(env, n).is_none() =>
                 {
                     Ty::Bool
+                }
+                // Batch PW: Object.keys/values/entries result types
+                // from the operand shape (uniformity gates in
+                // lower_call keep Arr(elem) honest).
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Object")
+                        && matches!(m.as_str(), "keys" | "values" | "entries") =>
+                {
+                    let shape = args.first().and_then(|a0| match self.infer(env, a0) {
+                        Ty::Obj(sid) => Some(sid),
+                        _ => None,
+                    });
+                    match shape {
+                        Some(sid) => {
+                            let fs = &self.sb.shape(sid).fields;
+                            match m.as_str() {
+                                "keys" => Ty::Arr(Box::new(Ty::Str)),
+                                "values" => {
+                                    let first =
+                                        fs.first().map(|(_, t)| t.clone()).unwrap_or(Ty::Num);
+                                    if fs.iter().all(|(_, t)| *t == first) {
+                                        Ty::Arr(Box::new(first))
+                                    } else {
+                                        Ty::Any
+                                    }
+                                }
+                                _ => {
+                                    if fs.iter().all(|(_, t)| *t == Ty::Str) {
+                                        Ty::Arr(Box::new(Ty::Arr(Box::new(Ty::Str))))
+                                    } else {
+                                        Ty::Any
+                                    }
+                                }
+                            }
+                        }
+                        None => Ty::Any,
+                    }
                 }
                 Expr::Ident(n) => self.sigs.get(n).map(|(_, r)| r.clone()).unwrap_or(Ty::Any),
                 // Batch OT: string search methods on Str
@@ -1290,6 +1327,50 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::ConstBool(false), true));
                 }
                 return Err("Object.is on union/any operands unsupported in sealed tier".into());
+            }
+            // Batch PW: Object.keys/values/entries on a static
+            // shape. Uniformity gates are load-bearing (sealed
+            // ArrayLit/LIR ArrayNew type from element 0 only).
+            if matches!(m.as_str(), "keys" | "values" | "entries")
+                && matches!(&**obj, Expr::Ident(n) if n == "Object")
+            {
+                if args.len() != 1 {
+                    return Err(format!("Object.{m} expects 1 arg in sealed tier"));
+                }
+                let Ty::Obj(sid) = self.infer(env, &args[0]) else {
+                    return Err(format!(
+                        "Object.{m} on non-object/any/union operand unsupported in sealed tier (D0 only)"
+                    ));
+                };
+                let fs = self.sb.shape(sid).fields.clone();
+                match m.as_str() {
+                    "values" if fs.len() > 1 && fs.iter().any(|(_, t)| *t != fs[0].1) => {
+                        return Err(
+                            "Object.values on mixed-kind fields unsupported in sealed tier".into(),
+                        );
+                    }
+                    "entries" if fs.iter().any(|(_, t)| *t != Ty::Str) => {
+                        return Err(
+                            "Object.entries with non-string fields unsupported in sealed tier"
+                                .into(),
+                        );
+                    }
+                    _ => {}
+                }
+                let mode = match m.as_str() {
+                    "keys" => 0,
+                    "values" => 1,
+                    _ => 2,
+                };
+                let v = self.lower_expr(env, &args[0], None)?;
+                return Ok(self.emit(
+                    Op::ObjectKeys {
+                        obj: v,
+                        shape: sid,
+                        mode,
+                    },
+                    true,
+                ));
             }
             // Batch PU2: Array.isArray const-folds on the inferred
             // operand type (arg still lowers for effects). The

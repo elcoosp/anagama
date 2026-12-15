@@ -211,6 +211,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { const a: number[] = [1, 2]; const s: string = \"x\"; return (Array.isArray(a) ? 1 : 0) + (Array.isArray(s) ? 2 : 0) + (Array.isArray(a[0]) ? 4 : 0); }\nconsole.log(calc());\n",
     },
     Case {
+        name: "object-keys-typed",
+        ts: "export type P = {a: number, b: number};\nexport function calc(): number { const o: P = {a: 20, b: 22}; const ks = Object.keys(o); const vs = Object.values(o); const tag = ks[1] === \"b\" ? 1 : 0; return ks.length * 1000 + vs[0] + vs[1] + tag; }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "member-incdec-typed",
         ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
     },
@@ -421,6 +425,34 @@ fn sealed_isarray_incdec_pins() {
         "export function f(): number { const a: number[] = [1]; a.length++; return a.length; }\nconsole.log(f());\n",
     );
     assert!(r.is_err(), "sealed a.length++ must Err explicitly");
+}
+
+#[test]
+fn sealed_object_keys_pins() {
+    // Batch PW: sealed Object.keys/values/entries run on static
+    // shapes; mixed-kind values, non-Str entries, any operands and
+    // wrong arity Err explicitly.
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    let r = compile_source(
+        "export type P = {a: number, b: number};\nexport function f(): number { const o: P = {a: 1, b: 2}; return Object.keys(o).length + Object.values(o)[1]; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed Object.keys/values must run");
+    let r = compile_source(
+        "export type P = {a: number, b: string};\nexport function f(): number { const o: P = {a: 1, b: \"x\"}; return Object.values(o)[0]; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed values on mixed fields must Err");
+    let r = compile_source(
+        "export type P = {a: number};\nexport function f(): number { const o: P = {a: 1}; return Object.entries(o).length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed entries on Num fields must Err");
+    let r = compile_source(
+        "export function f(x: any): number { return Object.keys(x).length; }\nconsole.log(f({}));\n",
+    );
+    assert!(r.is_err(), "sealed keys on any must Err");
+    let r = compile_source(
+        "export type P = {a: number};\nexport function f(): number { const o: P = {a: 1}; return Object.keys(o, o).length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed keys arity must Err");
 }
 
 #[test]

@@ -894,6 +894,55 @@ impl<'m> Vm<'m> {
                 let r = self.call(func, &argv)?;
                 set(r, vals);
             }
+            // Batch PW: Object.keys/values/entries over the static
+            // shape (canonical order, __sym_ skipped).
+            Op::ObjectKeys { obj, shape, mode } => {
+                let ov = vals[*obj as usize].clone();
+                let fields = self
+                    .module
+                    .shapes
+                    .get(*shape as usize)
+                    .map(|s| s.fields.clone())
+                    .unwrap_or_default();
+                fn canon(s: &str) -> Option<u64> {
+                    if s.is_empty()
+                        || (s.len() > 1 && s.starts_with('0'))
+                        || !s.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    s.parse::<u64>().ok().filter(|n| *n < 4_294_967_295)
+                }
+                let mut idx: Vec<usize> = (0..fields.len()).collect();
+                idx.sort_by_key(|&i| canon(&fields[i].0).map(|n| (0, n)).unwrap_or((1, 0)));
+                let mut keys: Vec<Value> = Vec::new();
+                let mut fvals: Vec<Value> = Vec::new();
+                for i in idx {
+                    let (name, fty) = &fields[i];
+                    if name.starts_with("__sym_") {
+                        continue;
+                    }
+                    let v = match &ov {
+                        Value::ObjRt { rref, .. } => self.rt_decode(*rref, i as u32, fty),
+                        Value::Obj { fields: fl, .. } => {
+                            fl.borrow().get(i).cloned().unwrap_or(Value::Void)
+                        }
+                        _ => return Err("Object.keys/values/entries on non-object".into()),
+                    };
+                    keys.push(Value::Str(name.clone()));
+                    fvals.push(v);
+                }
+                let out = match mode {
+                    0 => keys,
+                    1 => fvals,
+                    _ => keys
+                        .into_iter()
+                        .zip(fvals)
+                        .map(|(k, v)| Value::Arr(Rc::new(RefCell::new(ArrVal::new(vec![k, v])))))
+                        .collect(),
+                };
+                set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(out)))), vals);
+            }
             Op::FieldGet { obj, shape, offset } => {
                 let ov = vals[*obj as usize].clone();
                 let v = match &ov {
