@@ -4953,6 +4953,12 @@
       "value": "Corpus round 15 (Batch PR2, agent15 scout): 266 libs, 165 pinned-run \u2014 is-integer and is-prime run byte-identical in D0 (with vendored dep-only dirs is-finite and number-is-integer); is-regex and is-arguments pinned Err (TDZ ReferenceError through the get-intrinsic dep chain, 14 dep dirs vendored). Six candidates were already vendored (is-plain-object/is-obj/is-buffer/lodash.isfinite/lodash.isnan/lodash.isinteger).",
       "unit": "bool",
       "source": "pristine corpus harness green (266 libs); integrity verified vs npm view at integration; Node outputs captured in harness flat-vendor mode"
+    },
+    {
+      "name": "continuation_closeout_counts_ps2",
+      "value": "Close-out at Batch PS2: 820 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 266 pristine corpus libs (165 pinned-run, 101 pinned Errs), cold-target check green. Rows PH/PM/PO/PQ/PR/PS/PT/PR2 landed after PK counts; supersedes PK (and the intermediate PU/PG counts).",
+      "unit": "bool",
+      "source": "STATUS.md Batch PS2 row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {

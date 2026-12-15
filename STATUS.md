@@ -335,7 +335,7 @@ shape tables).
   stringify/parse slices all landed (Batches FC-FK).
 - **Tests (pre-rename counts)**: 25 lib suites; differential (11);
   test262 skeleton (22 tests: 47 typed + 123 D0 cases vs Node);
-  wasm-e2e cg-patch 33 / driver 15. LEDGER: 819 claims.
+  wasm-e2e cg-patch 33 / driver 15. LEDGER: 820 claims.
 - **Deferred/NO-GO unchanged**: Forge-IR, LLVM, prototypes/
   instanceof, tagged scalar unions, full test262/top-1000, PGO,
   Verus toolchain, self-hosting. D1 closures and dynamic
@@ -5546,10 +5546,18 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     is-integer/is-prime run; is-regex/is-arguments
     pinned Err (TDZ dep chain, deps vendored).
 
+## Batch PS2 rows landed this session
+
+750. **Wrap-up refresh**: counts at HEAD after PR2
+    (supersedes PK): final claims, 266 corpus libs
+    (165 run). Cold-target green.
+
 ## Next 3 contiguous rows (pre-pinned, not started)
 
-1. **Wrap-up refresh**: close-out counts.
-2. **D1 Obj|Null unions**: agent15-objnull recipe.
+1. **D1 Obj|Null unions**: agent15-objnull recipe
+   (Kind::ObjNull + Pair machinery, one file).
+2. **D1 split done — next**: Array.isArray +
+   sealed a[i]++ (agent15-isarr designs).
 3. **Corpus expansion**: next scout round.
 
 Explicitly NOT started (per mission): Q2+ work, dynamic D-tier, GC, npm resolver,
@@ -5576,6 +5584,11 @@ the two open requests above remain open and unacted-on.
 None locally. The GitHub matrix (ubuntu/macos/windows) has not run yet — first push
 will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find`
 (tools/tsgo-dist) and JIT symbol registration are untested off macOS.
+
+## Handoff log
+
+- 2026-12-15 Batch PS2 landed (continuation "until everything implemented"):
+  final wrap-up counts (see LEDGER claim).
 
 ## Handoff log
 
