@@ -5085,6 +5085,12 @@
       "value": "Close-out at Batch PZ3: 841 claims (0 dupes), 25 crates anagama-*, 142 D0 + 52 typed skeleton CASES vs Node, 275 pristine corpus libs (169 pinned-run, 106 pinned Errs), cold-target check green. Rows PAA/PAB/PAB2/PV4 landed after PZ2; supersedes PZ2.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ3 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round21",
+      "value": "Corpus round 21 (Batch PR6, agent21 scout): 276 libs, 169 pinned-run \u2014 is-date vendored pinned Err (lookahead (?=...) in its date regex, rejected by the regex crate on every call; recorded no-lookahead subset). 7 candidates already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (276 libs); integrity re-verified via npm view"
     }
   ],
   "perf": {
