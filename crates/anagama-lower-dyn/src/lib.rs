@@ -4946,6 +4946,42 @@ fn make_symbol_value(desc: &str) -> Value {
 }
 
 /// Synthesized shape/prop key for a symbol value (Batch LB).
+/// Batch PAE: direct-symbol test (Cell-unwrapped tag check),
+/// mirroring prim_value's unwrap discipline.
+fn symbol_direct(v: &Value) -> bool {
+    match v {
+        Value::Cell(c) => symbol_direct(&c.borrow().clone()),
+        _ => symbol_desc(v).is_some(),
+    }
+}
+
+/// Batch PAE: contains a symbol anywhere (direct or nested in
+/// Arr/Cell) — used by the coercion throw guards.
+fn symbol_contains(v: &Value) -> bool {
+    match v {
+        Value::Cell(c) => symbol_contains(&c.borrow().clone()),
+        Value::Arr(a) => symbol_desc(v).is_some() || a.borrow().elems.iter().any(symbol_contains),
+        _ => false,
+    }
+}
+
+/// Batch PAE: nested (non-direct) symbol presence.
+fn symbol_nested(v: &Value) -> bool {
+    symbol_contains(v) && !symbol_direct(v)
+}
+
+/// Batch PAE: would prim_value(v) land in the string domain?
+/// (symbol-safe: never calls prim_value itself).
+fn symbol_prim_is_str(v: &Value) -> bool {
+    match v {
+        Value::Cell(c) => symbol_prim_is_str(&c.borrow().clone()),
+        Value::Str(_) | Value::Arr(_) | Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn symbol_key(v: &Value) -> Option<String> {
     let Value::Arr(a) = v else {
         return None;
@@ -5025,6 +5061,11 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
     let a_obj = matches!(a, Value::Arr(_) | Value::Obj { .. } | Value::ObjRt { .. });
     let b_obj = matches!(b, Value::Arr(_) | Value::Obj { .. } | Value::ObjRt { .. });
     if a_obj != b_obj {
+        // Batch PAE (G8): a direct symbol never loosely equals a
+        // primitive (kills the "s,12" join false-positive).
+        if symbol_desc(a).is_some() || symbol_desc(b).is_some() {
+            return false;
+        }
         let pa = prim_value(a);
         let pb = prim_value(b);
         return match (&pa, &pb) {
@@ -5524,6 +5565,10 @@ impl<'m> DynVm<'m> {
             }
             Value::Bool(b) => Some(b.to_string()),
             Value::Str(s) => Some(json_quote(s)),
+            // Batch PAE (G1): symbol values serialize as
+            // undefined (top-level / omitted in objects / null
+            // in arrays via the callers' None handling).
+            Value::Arr(_) if symbol_desc(v).is_some() => None,
             Value::Arr(a) if Self::is_uint8(v) || Self::buffer_bytes(v).is_some() => {
                 // Batch NT: Uint8Array serializes as an object
                 // with numeric keys; Buffer as {type,data}.
@@ -6076,6 +6121,10 @@ impl<'m> DynVm<'m> {
     }
 
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        // Batch PAE (G7): writes to a symbol receiver are ignored.
+        if symbol_desc(arr).is_some() {
+            return Ok(());
+        }
         // Batch LB: computed symbol keys use synthesized names.
         if let Some(k) = symbol_key(idx) {
             return self.dyn_array_set(arr, &Value::Str(k), val);
@@ -6208,6 +6257,10 @@ impl<'m> DynVm<'m> {
     }
 
     fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
+        // Batch PAE (G7): writes to a symbol receiver are ignored.
+        if symbol_desc(obj).is_some() {
+            return Ok(());
+        }
         if let Value::Arr(a) = obj {
             if name == "length" && (Self::is_uint8(obj) || Self::buffer_bytes(obj).is_some()) {
                 return Ok(());
@@ -6750,6 +6803,10 @@ impl<'m> DynVm<'m> {
     /// ByteInst::ObjectKeys exec arm delegates identically).
     fn object_keys_values_entries(&self, mode: u8, target: &Value) -> Result<Value, DynFlow> {
         // Object.keys/values/entries (Batch GB).
+        // Batch PAE (G7): symbol receivers enumerate nothing.
+        if symbol_desc(target).is_some() {
+            return Ok(Self::arr_value(vec![]));
+        }
         let mut keys: Vec<Value> = Vec::new();
         let mut vals: Vec<Value> = Vec::new();
         match target {
@@ -12146,6 +12203,19 @@ impl<'m> DynVm<'m> {
                 }
             },
         };
+        // Batch PAE (G6): `in` on a symbol receiver throws.
+        if let Some(desc) = symbol_desc(obj) {
+            let key_s = match symbol_desc(key) {
+                Some(d) => format!("Symbol({d})"),
+                None => name.to_string(),
+            };
+            return Err(DynFlow::Throw(self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(format!(
+                    "Cannot use 'in' operator to search for '{key_s}' in Symbol({desc})"
+                ))],
+            )));
+        }
         Ok(match obj {
             Value::Obj { shape, .. } => {
                 let names = self.shape_names(shape.get());
@@ -14390,9 +14460,57 @@ impl<'m> DynVm<'m> {
                 ByteInst::BinOp(op) => {
                     let y = stack.pop().ok_or("D0 stack underflow")?;
                     let x = stack.pop().ok_or("D0 stack underflow")?;
-                    if op == anagama_syntax::BinOpKind::In {
-                        let r = self.in_op(&x, &y)?;
-                        stack.push(Value::Bool(r));
+                    // Batch PAE (G2): Symbol coercion throws catchably
+                    // (direct -> number/string by Add domain; nested
+                    // in an Arr operand -> string via join). Eq/Ne
+                    // strict, In, Instanceof exempt (own branches).
+                    let sym_throw: Option<String> = {
+                        use anagama_syntax::BinOpKind as BK;
+                        let (dx, dy) = (symbol_direct(&x), symbol_direct(&y));
+                        let (nx, ny) = (symbol_nested(&x), symbol_nested(&y));
+                        if matches!(op, BK::LooseEq | BK::LooseNe) {
+                            if nx || ny {
+                                Some("Cannot convert a Symbol value to a string".into())
+                            } else {
+                                None
+                            }
+                        } else if matches!(op, BK::Eq | BK::Ne | BK::In | BK::Instanceof) {
+                            None
+                        } else if nx || ny {
+                            Some("Cannot convert a Symbol value to a string".into())
+                        } else if dx || dy {
+                            Some(
+                                if matches!(op, BK::Add)
+                                    && (symbol_prim_is_str(&x) || symbol_prim_is_str(&y))
+                                {
+                                    "Cannot convert a Symbol value to a string".into()
+                                } else {
+                                    "Cannot convert a Symbol value to a number".into()
+                                },
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(msg) = sym_throw {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
+                        )?;
+                    } else if op == anagama_syntax::BinOpKind::In {
+                        // Batch PAE (G6): catchable Throws from in_op
+                        // unwind locally (returning Err would bypass
+                        // this frame's handlers).
+                        match self.in_op(&x, &y) {
+                            Ok(r) => stack.push(Value::Bool(r)),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     } else if op == anagama_syntax::BinOpKind::Instanceof {
                         let r = self.instance_of(&x, &y)?;
                         stack.push(Value::Bool(r));
@@ -14426,8 +14544,36 @@ impl<'m> DynVm<'m> {
                 }
                 // Batch PAD (U2): unary minus coerces via
                 // ToNumber like unary plus (was as_num-only).
+                // Batch PAE (G3): symbol operands throw catchably.
                 ByteInst::Neg => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if symbol_direct(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a number".into(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    } else if symbol_nested(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a string".into(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
                     stack.push(Value::Num(-to_number_js(&v)));
                 }
                 ByteInst::Not => {
@@ -14472,6 +14618,31 @@ impl<'m> DynVm<'m> {
                     };
                     let radix_f = to_number_js(&radix);
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAE (G3): Number()/parseInt/parseFloat on
+                    // symbols throw catchably (mode 0 direct -> number
+                    // wording; modes 1/2 stringify first).
+                    let sym_msg = if mode == 0 {
+                        if symbol_direct(&v) {
+                            Some("Cannot convert a Symbol value to a number")
+                        } else if symbol_nested(&v) {
+                            Some("Cannot convert a Symbol value to a string")
+                        } else {
+                            None
+                        }
+                    } else if symbol_contains(&v) {
+                        Some("Cannot convert a Symbol value to a string")
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = sym_msg {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg.into())]),
+                        )?;
+                        continue;
+                    }
                     let n = match mode {
                         0 => to_number_js(&v),
                         1 => parse_float_js(&v),
@@ -15783,6 +15954,21 @@ impl<'m> DynVm<'m> {
                     let Value::Arr(a) = &arr else {
                         return Err("D0 index on non-array".into());
                     };
+                    // Batch PAE (G4): computed reads on a symbol
+                    // receiver (description/toString/valueOf only).
+                    if symbol_desc(&arr).is_some() {
+                        let v = match &idx {
+                            Value::Str(k) if k == "description" => match a.borrow().elems.first() {
+                                Some(Value::Str(s)) => Value::Str(s.clone()),
+                                _ => Value::Void,
+                            },
+                            Value::Str(k) if k == "toString" => Self::sentinel_fn(0xFFFF_FF1D),
+                            Value::Str(k) if k == "valueOf" => Self::sentinel_fn(0xFFFF_FF1E),
+                            _ => Value::Void,
+                        };
+                        stack.push(v);
+                        continue;
+                    }
                     if let Value::Str(name) = &idx {
                         // Batch NT: canonical string indices read
                         // elements on byte-tagged arrays.
@@ -15874,6 +16060,11 @@ impl<'m> DynVm<'m> {
                 ByteInst::MemberLength => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     match &v {
+                        // Batch PAE (G4): symbol .length is undefined.
+                        Value::Arr(a) if symbol_desc(&v).is_some() => {
+                            let _ = a;
+                            stack.push(Value::Void)
+                        }
                         Value::Arr(a) => stack.push(Value::Num(a.borrow().elems.len() as f64)),
                         Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
                         Value::Obj { shape, fields } => {
@@ -15914,6 +16105,22 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::ToString => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAE: String([symbol]) throws (nested);
+                    // direct String(symbol) stays "Symbol(desc)".
+                    if symbol_nested(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a string".into(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
                     // Batch LE: String(symbol) -> "Symbol(desc)".
                     let s = match symbol_desc(&v) {
                         Some(desc) => format!("Symbol({desc})"),
@@ -15928,11 +16135,42 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::ToNumber => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAE (G3): unary + on symbols throws.
+                    if symbol_direct(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a number".into(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    } else if symbol_nested(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a string".into(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
                     stack.push(Value::Num(to_number_js(&v)));
                 }
                 ByteInst::CollLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = match &v {
+                        // Batch PAE (G4): for-in over a symbol
+                        // enumerates nothing (CollLen 0).
+                        Value::Arr(_) if symbol_desc(&v).is_some() => 0.0,
                         Value::Arr(a) => a.borrow().elems.len() as f64,
                         Value::Str(s) => s.chars().count() as f64,
                         // Batch NS: own + inherited enumerable keys.
@@ -16849,8 +17087,21 @@ impl<'m> DynVm<'m> {
                                     stack.push(Self::sentinel_fn(0xFFFF_FF1E));
                                     continue;
                                 }
+                                // Batch PAE (G5): s.constructor === Symbol.
+                                "constructor" => {
+                                    let v = self.symbol_ctor();
+                                    stack.push(v);
+                                    continue;
+                                }
                                 _ => {}
                             }
+                        }
+                        // Batch PAE (G5): other fields on a symbol
+                        // receiver read undefined (no splice sentinels,
+                        // no Array constructor fallback, no prop leak).
+                        if symbol_desc(&obj).is_some() {
+                            stack.push(Value::Void);
+                            continue;
                         }
                         // Batch HF: splice/slice/shift/unshift/
                         // reverse sentinels (own props win).
@@ -17251,6 +17502,40 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_symbol_leak_guards() {
+        // Batch PAE: JSON omission/null, catchable coercion
+        // TypeErrors, symbol-receiver reads, loose-eq, for-in.
+        let (_v, out) = run(
+            "const s = Symbol('s');\nconsole.log(JSON.stringify({a: s, b: 1}));\nconsole.log(JSON.stringify([s, 1]));\nconsole.log(JSON.stringify(s));\nconsole.log(s.length);\nconsole.log(s[0]);\nconsole.log(s['description']);\nconsole.log(s['toString']());\nconsole.log(s.constructor === Symbol);\nconsole.log(Object.keys(s).length);\nconsole.log(s.length = 99);\nconsole.log(s.length);\ntry { console.log(s + 1); } catch (e) { console.log('E1:' + e.name); }\ntry { console.log(s + ''); } catch (e) { console.log('E2:' + e.name); }\ntry { console.log(Number(s)); } catch (e) { console.log('E3:' + e.message); }\ntry { console.log('length' in s); } catch (e) { console.log('E4:' + e.message); }\nconsole.log(s == 's,12');\nconsole.log(String(s));\nlet n = 0;\nfor (const k in s) { n++; }\nconsole.log(n);\ntry { console.log(String([s])); } catch (e) { console.log('E5:' + e.name); }\ntry { console.log(-s); } catch (e) { console.log('E6:' + e.name); }\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "{\"b\":1}",
+                "[null,1]",
+                "undefined",
+                "undefined",
+                "undefined",
+                "s",
+                "Symbol(s)",
+                "true",
+                "0",
+                "99",
+                "undefined",
+                "E1:TypeError",
+                "E2:TypeError",
+                "E3:Cannot convert a Symbol value to a number",
+                "E4:Cannot use 'in' operator to search for 'length' in Symbol(s)",
+                "false",
+                "Symbol(s)",
+                "0",
+                "E5:TypeError",
+                "E6:TypeError"
+            ]
         );
     }
 

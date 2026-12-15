@@ -5139,6 +5139,12 @@
       "value": "Corpus round 23 (Batch PR8, agent23 scout): 284 libs, 174 pinned-run \u2014 is-fn, is-plain-obj (ESM) and is-relative run byte-identical in D0; is-path-cwd pinned Err (Cannot find module 'node:process'). is-obj already vendored; is-key-of/is-direct-or-ancestor do not exist on npm (404).",
       "unit": "bool",
       "source": "pristine corpus harness green (284 libs); integrities re-verified via npm view"
+    },
+    {
+      "name": "d0_symbol_leak_guards_pae",
+      "value": "D0 Symbol tag-leak guards (Batch PAE, agent23 design): JSON.stringify treats symbol values as undefined (omitted in objects, null in arrays, undefined top-level) via one json_ser arm; loose equality direct-symbol vs primitive is false (kills the \"s,12\" join false-positive); BinOp/Neg/ToNumber/ParseNum/ToString guard sites raise catchable TypeErrors with JS message-domain rules (direct symbol -> number wording, nested-in-Arr -> string wording, Add chooses by other operand's primitive domain); in_op on a symbol receiver throws catchably (unwound locally in the BinOp In arm); symbol-receiver reads (.length, computed, FieldGet residuals) yield undefined except description/toString/valueOf/constructor; Object.keys/values/entries(symbol) -> [], for-in enumerates nothing (CollLen 0); writes to symbol receivers silently ignored. Catchability lesson: after a successful unwind the exec arm MUST continue the loop (fallthrough pushed the computed value over the thrown error, corrupting catch bindings) \u2014 applied at all guard sites.",
+      "unit": "bool",
+      "source": "d0_symbol_leak_guards test; sym1.ts byte-identical d0 vs Node"
     }
   ],
   "perf": {
