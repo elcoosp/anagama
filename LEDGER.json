@@ -5163,6 +5163,12 @@
       "value": "Corpus round 24 (Batch PR9, agent24 scout): 286 libs, 175 pinned-run \u2014 is-extglob (promoted from dep-only) runs byte-identical in D0; is-number-object pinned Err (TDZ dep chain). 5 candidates already vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (286 libs); integrities re-verified via npm view"
+    },
+    {
+      "name": "d0_array_holes_phase2_paf2",
+      "value": "D0 array holes Phase 2 (Batch PAF2, agent24 recipe): sort partitions defined/present-undefined/holes (comparator and default string keys see defined only; write-back defined ++ undefineds ++ holes, holes stay absent); toSorted same partition but dense write-back (holes materialize to present undefined at the end, length preserved \u2014 V8-verified); callback methods skip holes (filter/forEach/some/every), map pre-sizes with holes at their indices, flatMap skips hole sources and drops holes in mapped arrays, reduce/reduceRight iterate present indices only (first-present seed), flat drops holes at visited levels; find family visits holes as present undefined (normalized arg + found value); with/toReversed/toSpliced materialize holes in the copy; Object.assign Arr source skips holes. Slice/concat/splice/reverse already preserve holes via sentinel clones (probe-verified).",
+      "unit": "bool",
+      "source": "d0_array_holes_phase2 test (incl. cmp call-log); holes3.ts byte-identical d0 vs Node"
     }
   ],
   "perf": {

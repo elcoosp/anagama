@@ -4310,7 +4310,19 @@ fn arr_method_value(
             if rel < 0 || rel >= len {
                 return Err("RangeError: Invalid index".into());
             }
-            let mut elems = a.borrow().elems.clone();
+            // Batch PAF2: with() materializes holes (dense copy).
+            let mut elems: Vec<Value> = a
+                .borrow()
+                .elems
+                .iter()
+                .map(|v| {
+                    if matches!(v, Value::Hole) {
+                        Value::Void
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
             elems[rel as usize] = args[1].clone();
             Ok(Value::Arr(Rc::new(RefCell::new(
                 anagama_interp::ArrVal::new(elems),
@@ -4387,6 +4399,9 @@ fn arr_method_value(
             fn flatten_into(out: &mut Vec<Value>, elems: &[Value], depth: i64) {
                 for v in elems {
                     match v {
+                        // Batch PAF2: holes drop at visited levels
+                        // (un-flattened inner arrays keep theirs).
+                        Value::Hole => {}
                         Value::Arr(inner) if depth > 0 => {
                             flatten_into(out, &inner.borrow().elems.clone(), depth - 1)
                         }
@@ -9340,7 +9355,11 @@ impl<'m> DynVm<'m> {
                         }
                         Value::Arr(a) => {
                             let snapshot: Vec<Value> = a.borrow().elems.clone();
+                            // Batch PAF2: holes are not copied.
                             for (i, v) in snapshot.iter().enumerate() {
+                                if matches!(v, Value::Hole) {
+                                    continue;
+                                }
                                 self.dyn_field_set(&target, &i.to_string(), v.clone())?;
                             }
                         }
@@ -16666,6 +16685,10 @@ impl<'m> DynVm<'m> {
                         let elems = a.borrow().elems.clone();
                         let mut kept: Vec<Value> = Vec::new();
                         for (i, el) in elems.iter().enumerate() {
+                            // Batch PAF2: callbacks skip holes.
+                            if matches!(el, Value::Hole) {
+                                continue;
+                            }
                             let r = self.call_fn_value(
                                 &cb,
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
@@ -16707,6 +16730,10 @@ impl<'m> DynVm<'m> {
                         };
                         let elems = a.borrow().elems.clone();
                         for (i, el) in elems.iter().enumerate() {
+                            // Batch PAF2: callbacks skip holes.
+                            if matches!(el, Value::Hole) {
+                                continue;
+                            }
                             self.call_fn_value(
                                 &cb,
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
@@ -16729,7 +16756,20 @@ impl<'m> DynVm<'m> {
                         let Value::Arr(a) = &recv else {
                             return Err("D0 toReversed/toSpliced on non-array".into());
                         };
-                        let mut elems = a.borrow().elems.clone();
+                        // Batch PAF2: immutable variants materialize
+                        // holes to present undefined (dense result).
+                        let mut elems: Vec<Value> = a
+                            .borrow()
+                            .elems
+                            .iter()
+                            .map(|v| {
+                                if matches!(v, Value::Hole) {
+                                    Value::Void
+                                } else {
+                                    v.clone()
+                                }
+                            })
+                            .collect();
                         if method == "toReversed" {
                             elems.reverse();
                         } else {
@@ -16753,7 +16793,17 @@ impl<'m> DynVm<'m> {
                         let Value::Arr(a) = &recv else {
                             return Err("D0 toSorted on non-array".into());
                         };
-                        let mut elems = a.borrow().elems.clone();
+                        // Batch PAF2: partition defined values;
+                        // toSorted writes dense (holes -> undefined).
+                        let orig = a.borrow().elems.clone();
+                        let trailing = orig
+                            .iter()
+                            .filter(|v| matches!(v, Value::Void | Value::Hole))
+                            .count();
+                        let mut elems: Vec<Value> = orig
+                            .into_iter()
+                            .filter(|v| !matches!(v, Value::Void | Value::Hole))
+                            .collect();
                         match argv0.first() {
                             Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
                                 let cmp_fn = argv0[0].clone();
@@ -16777,6 +16827,7 @@ impl<'m> DynVm<'m> {
                                 elems.sort_by_cached_key(|x| x.to_display());
                             }
                         }
+                        elems.extend(std::iter::repeat_n(Value::Void, trailing));
                         stack.push(Self::arr_value(elems));
                         continue;
                     }
@@ -16790,7 +16841,16 @@ impl<'m> DynVm<'m> {
                         let Value::Arr(a) = &recv else {
                             return Err("D0 sort on non-array".into());
                         };
-                        let mut elems = a.borrow().elems.clone();
+                        // Batch PAF2: partition defined/undefined/
+                        // holes; comparator and default key see
+                        // defined values only.
+                        let orig = a.borrow().elems.clone();
+                        let undef_n = orig.iter().filter(|v| matches!(v, Value::Void)).count();
+                        let hole_n = orig.iter().filter(|v| matches!(v, Value::Hole)).count();
+                        let mut elems: Vec<Value> = orig
+                            .into_iter()
+                            .filter(|v| !matches!(v, Value::Void | Value::Hole))
+                            .collect();
                         match argv0.first() {
                             Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
                                 let cmp_fn = argv0[0].clone();
@@ -16816,6 +16876,8 @@ impl<'m> DynVm<'m> {
                                 elems.sort_by_cached_key(|x| x.to_display());
                             }
                         }
+                        elems.extend(std::iter::repeat_n(Value::Void, undef_n));
+                        elems.extend(std::iter::repeat_n(Value::Hole, hole_n));
                         a.borrow_mut().elems = elems;
                         stack.push(recv);
                         continue;
@@ -16836,14 +16898,24 @@ impl<'m> DynVm<'m> {
                         let elems = a.borrow().elems.clone();
                         let mut out: Vec<Value> = Vec::new();
                         for (i, el) in elems.iter().enumerate() {
+                            // Batch PAF2: flatMap skips hole sources;
+                            // holes in mapped arrays drop (flat(1)).
+                            if matches!(el, Value::Hole) {
+                                continue;
+                            }
                             let r = self.call_fn_value(
                                 &cb,
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             match &r {
-                                Value::Arr(inner) => {
-                                    out.extend(inner.borrow().elems.iter().cloned())
-                                }
+                                Value::Arr(inner) => out.extend(
+                                    inner
+                                        .borrow()
+                                        .elems
+                                        .iter()
+                                        .filter(|v| !matches!(v, Value::Hole))
+                                        .cloned(),
+                                ),
                                 other => out.push(other.clone()),
                             }
                         }
@@ -16866,10 +16938,16 @@ impl<'m> DynVm<'m> {
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
                         let elems = a.borrow().elems.clone();
                         let backwards = method == "reduceRight";
+                        // Batch PAF2: present indices only (seed is
+                        // the first present in direction; present
+                        // undefined counts).
+                        let present: Vec<usize> = (0..elems.len())
+                            .filter(|&i| !matches!(elems[i], Value::Hole))
+                            .collect();
                         let order: Vec<usize> = if backwards {
-                            (0..elems.len()).rev().collect()
+                            present.into_iter().rev().collect()
                         } else {
-                            (0..elems.len()).collect()
+                            present
                         };
                         let mut idx_iter = order.iter();
                         let mut acc =
@@ -16908,6 +16986,10 @@ impl<'m> DynVm<'m> {
                         let is_some = method == "some";
                         let mut result = !is_some;
                         for (i, el) in elems.iter().enumerate() {
+                            // Batch PAF2: callbacks skip holes.
+                            if matches!(el, Value::Hole) {
+                                continue;
+                            }
                             let r = self.call_fn_value(
                                 &cb,
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
@@ -16946,12 +17028,18 @@ impl<'m> DynVm<'m> {
                         let mut found: Option<(usize, Value)> = None;
                         for i in order {
                             let el = &elems[i];
+                            // Batch PAF2: find visits holes as undefined.
+                            let el_norm = if matches!(el, Value::Hole) {
+                                Value::Void
+                            } else {
+                                el.clone()
+                            };
                             let r = self.call_fn_value(
                                 &cb,
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                                &[el_norm.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) {
-                                found = Some((i, el.clone()));
+                                found = Some((i, el_norm));
                                 break;
                             }
                         }
@@ -16978,13 +17066,18 @@ impl<'m> DynVm<'m> {
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
                         let elems = a.borrow().elems.clone();
-                        let mut mapped: Vec<Value> = Vec::new();
+                        // Batch PAF2: map preserves holes at their
+                        // indices (pre-sized Hole vec).
+                        let mut mapped: Vec<Value> = vec![Value::Hole; elems.len()];
                         for (i, el) in elems.iter().enumerate() {
+                            if matches!(el, Value::Hole) {
+                                continue;
+                            }
                             let r = self.call_fn_value(
                                 &cb,
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
-                            mapped.push(r);
+                            mapped[i] = r;
                         }
                         stack.push(Value::Arr(Rc::new(RefCell::new(
                             anagama_interp::ArrVal::new(mapped),
@@ -17667,6 +17760,37 @@ mod tests {
                 "-2--",
                 "0",
                 "-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_holes_phase2() {
+        // Batch PAF2: sort partitioning (defined only to cmp/default
+        // keys), callback hole-skipping, find visits holes as
+        // undefined, flat drops holes, toSorted dense, with dense,
+        // Object.assign skips holes.
+        let (_v, out) = run(
+            "const a = [3, , 1, undefined, 2];\na.sort();\nconsole.log(a.join('|'));\nconsole.log(Object.keys(a).join(','));\nconst b = [3, , 1, undefined, 2];\nconst log = [];\nb.sort((x, y) => { log.push(String(x) + ',' + String(y)); return x - y; });\nconsole.log(b.join('|'));\nconsole.log(log.join(';'));\nconst c = [3, , 1, , 2];\nconsole.log(c.map(x => x * 10).join('|'));\nconsole.log(Object.keys(c.map(x => x * 10)).join(','));\nconsole.log(c.filter(x => x > 1).join('|'));\nconsole.log(c.reduce((acc, x) => acc + x, 0));\nconsole.log(c.flat().join('|'));\nconsole.log(c.find(x => x === undefined));\nconsole.log([undefined, , 5].reduceRight((acc, x) => acc + '|' + String(x), 'init'));\nconst orig = [3, , 1, undefined, 2];\nconst ts = orig.toSorted();\nconsole.log(ts.join('|') + ':' + Object.keys(ts).length);\nconsole.log(orig.join('|'));\nconsole.log([1, , 2].with(0, 9).join('|'));\nconst tgt = {};\ntgt[1] = 'keep';\nObject.assign(tgt, [9, , 8]);\nconsole.log(tgt[1]);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "1|2|3||",
+                "0,1,2,3",
+                "1|2|3||",
+                "1,3;2,3;2,1",
+                "30||10||20",
+                "0,2,4",
+                "3|2",
+                "6",
+                "3|1|2",
+                "undefined",
+                "init|5|undefined",
+                "1|2|3||:5",
+                "3||1||2",
+                "9||2",
+                "keep"
             ]
         );
     }
