@@ -5025,6 +5025,12 @@
       "value": "D1 array indexOf/includes/join loop lowering (Batch PY, agent18 recipe): emit_array_search clones emit_array_stringify's head-guarded LOAD_ARR discipline (only load in body dominated by idx<len) with found/cont exit blocks; fromIndex branchless clamp via MUL-select (negative->max(len+pos,0), NaN->0 via TO_INT_F, +/-Inf saturate); strict eq for indexOf (NaN never matches, -0==+0), SameValueZero both-NaN arm for includes; needle kind must match elem kind else explicit Err (ArrIdx/PhiBool/ObjNull/NumStr needles Err \u2014 no valid SSA). emit_array_join clones the stringify accumulator loop with JS semantics (Str elems unescaped, Obj->[object Object], nested arrays recurse with comma separator, sep gate idx>0; argc<=1 and Str sep only else Err \u2014 D0-consistent). ArrCall probe dummy generalized to join (Str dummy) so param/global inference runs; concrete-Arr branches emit real loops in pass A too (fixes inline-includes unresolved-placeholder class via a new StrCall Arr-includes branch before the non-Str check). Spread forms stay Err (no D1 spread arms, recorded). d1_rejects_arr_methods updated (join/indexOf removed; push/pop remain).",
       "unit": "bool",
       "source": "d1_array_search_join test (RefVm+Clif+Patch+D0 oracle); as1.ts identical d1/d0/Node; mismatch/sep/arity Err pins"
+    },
+    {
+      "name": "continuation_closeout_counts_pv2",
+      "value": "Close-out at Batch PZ: 832 claims (0 dupes), 25 crates anagama-*, 142 D0 skeleton cases + 50 typed CASES (added array-isarray-typed, member-incdec-typed, object-keys-typed) vs Node, 270 pristine corpus libs (166 pinned-run, 104 pinned Errs), cold-target check green. Rows PU2/PV/PV2/PW/PX/PY landed after PS2; supersedes PS2.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PZ row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
