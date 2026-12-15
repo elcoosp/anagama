@@ -4857,6 +4857,12 @@
       "value": "Corpus round 11 (agent11 scout): 5 vendored to 257 libs, 161 pinned-run: lodash.eq/tostring/ntharg/tolower/toupper all run byte-identical in D0. lt/gt/toarray/iteratee/isarguments were already vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (257 libs); integrity verified vs npm view at integration"
+    },
+    {
+      "name": "continuation_closeout_counts_pg",
+      "value": "Close-out at Batch PG: 804 claims (0 dupes), 25 crates anagama-*, 142 D0 + 47 typed skeleton cases vs Node, 257 pristine corpus libs (161 pinned-run, 96 pinned Errs), cold-target check green. Row PF added charAt and corpus round 11; supersedes PE counts.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PG row; cold-target spot check 2026-12-15"
     }
   ],
   "perf": {
