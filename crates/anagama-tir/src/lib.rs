@@ -115,7 +115,13 @@ pub enum Op {
     StrEq(u32, u32),
     /// Batch OT: string search (agent9 slices 2-3).
     /// `from` is an optional position value id.
-    StrIncludes(u32, u32),
+    /// Batch PAC: includes with optional fromIndex (conversion
+    /// routes Some(_) via STR_INDEX_OF >= 0).
+    StrIncludes {
+        recv: u32,
+        needle: u32,
+        from: Option<u32>,
+    },
     StrIndexOf {
         recv: u32,
         needle: u32,
@@ -505,11 +511,8 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*b);
         }
         Op::ObjectKeys { obj, .. } => out.push(*obj),
-        Op::StrIncludes(a, b) => {
-            out.push(*a);
-            out.push(*b);
-        }
-        Op::StrIndexOf { recv, needle, from }
+        Op::StrIncludes { recv, needle, from }
+        | Op::StrIndexOf { recv, needle, from }
         | Op::StrLastIndexOf { recv, needle, from }
         | Op::StrStartsWith { recv, needle, from }
         | Op::StrEndsWith { recv, needle, from } => {

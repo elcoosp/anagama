@@ -5115,6 +5115,12 @@
       "value": "Corpus round 22 (Batch PR7, agent22 scout): 280 libs, 171 pinned-run \u2014 is-module and is-valid-path run byte-identical in D0; is-npm pinned Err (optional chaining unsupported at parse); is-path-inside pinned Err (uncatchable path TypeError on cross-type args). is-core-module (ERR bind sentinel at load) and is-subdir (ERR path TypeError) probed but NOT vendored: the harness cannot resolve their bare-specifier dep chains from the flat vendor tree (multi_file resolution + ESM realpath), recorded as probed-not-vendored.",
       "unit": "bool",
       "source": "pristine corpus harness green (280 libs); integrities re-verified via npm view"
+    },
+    {
+      "name": "runners_up_bundle_pac",
+      "value": "Runner-up bundle (Batch PAC, agent22 detail): (1) D0 Array.join renders Null/Void/Tdz elements as empty via shared arr_join_elem helper (nested arrays recurse with comma; Cell unwraps) \u2014 direct .join() previously rendered \"null\" and nested values via to_display. (2) D1 entry-module exports writes dropped: LoadExports pushes a provenance-tagged Void (exports_void set), FieldSet on it no-ops with keep/dup semantics preserved, StoreExports pops \u2014 unobservable since D1 has no Require; same-module exports reads still Err, exported function declarations still Err via closure-as-value (recorded). (3) Str.includes fromIndex on sealed + D1: TIR StrIncludes gains from: Option; sealed gates 1..=2; conversion routes Some(_) via STR_INDEX_OF>=0 (STR_INCLUDES is 2-operand on every backend \u2014 no host sig changes); interp mirrors via str_index_of helper (empty needle hits at clamped pos).",
+      "unit": "bool",
+      "source": "d0_array_join_null_elems + d1_exports_skip_and_includes_from tests; ru1/ru3 probes identical vs Node on d0/d1/clif/lir/t0/patch"
     }
   ],
   "perf": {

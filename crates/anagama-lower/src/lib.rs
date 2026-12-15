@@ -1723,12 +1723,10 @@ impl<'a> FnLower<'a> {
                 "includes" | "indexOf" | "lastIndexOf" | "startsWith" | "endsWith"
             ) && self.infer(env, obj) == Ty::Str
             {
-                let max_args = if m == "includes" { 1 } else { 2 };
-                if args.is_empty() || args.len() > max_args {
-                    return Err(format!(
-                        "String.{m} expects {} arg(s) in sealed tier",
-                        if max_args == 1 { "1" } else { "1..=2" }
-                    ));
+                // Batch PAC: includes accepts fromIndex like its
+                // siblings (conversion routes via STR_INDEX_OF).
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!("String.{m} expects 1..=2 args in sealed tier"));
                 }
                 let nt = self.infer(env, &args[0]);
                 if nt != Ty::Str {
@@ -1747,7 +1745,11 @@ impl<'a> FnLower<'a> {
                 let nv = self.lower_expr(env, &args[0], Some(&Ty::Str))?;
                 return Ok(self.emit(
                     match m.as_str() {
-                        "includes" => Op::StrIncludes(rv, nv),
+                        "includes" => Op::StrIncludes {
+                            recv: rv,
+                            needle: nv,
+                            from,
+                        },
                         "indexOf" => Op::StrIndexOf {
                             recv: rv,
                             needle: nv,

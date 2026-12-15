@@ -1341,10 +1341,19 @@ impl<'m> Vm<'m> {
                 };
                 set(Value::Num(parse_str_to_num(&s, *mode as u32, r)), vals);
             }
-            Op::StrIncludes(recv, needle) => {
+            Op::StrIncludes { recv, needle, from } => {
                 let s = vals[*recv as usize].to_display();
                 let n = vals[*needle as usize].to_display();
-                set(Value::Bool(s.contains(&n)), vals);
+                // Batch PAC: fromIndex via the indexOf helper
+                // (clamps; empty needle hits at clamped pos).
+                let hit = match from {
+                    Some(f) => {
+                        let pos = vals[*f as usize].as_num()?;
+                        Self::str_index_of(&s, &n, pos) >= 0
+                    }
+                    None => s.contains(&n),
+                };
+                set(Value::Bool(hit), vals);
             }
             Op::StrIndexOf { recv, needle, from } => {
                 let s = vals[*recv as usize].to_display();

@@ -1379,10 +1379,25 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::F64);
             em.emit(Inst::new(op::PARSE_NUM, LTy::F64, d, ls, lr, lm, 0, 0));
         }
-        T::StrIncludes(recv, needle) => {
+        // Batch PAC: includes with fromIndex routes via
+        // STR_INDEX_OF >= 0 (STR_INCLUDES is 2-operand everywhere).
+        T::StrIncludes { recv, needle, from } => {
             let (lr, ln) = (a(idmap, *recv), a(idmap, *needle));
             let d = dst_lid(em, idmap, tymap, LTy::I64);
-            em.emit(Inst::new(op::STR_INCLUDES, LTy::I64, d, lr, ln, 0, 0, 0));
+            match from {
+                None => {
+                    em.emit(Inst::new(op::STR_INCLUDES, LTy::I64, d, lr, ln, 0, 0, 0));
+                }
+                Some(f) => {
+                    let lf = a(idmap, *f);
+                    let lc = em.alloc_id();
+                    em.emit(Inst::new(op::TO_INT_F, LTy::I64, lc, lf, 0, 0, 0, 0));
+                    let tmp = em.alloc_id();
+                    em.emit(Inst::new(op::STR_INDEX_OF, LTy::I64, tmp, lr, ln, lc, 0, 0));
+                    let zero = em.const_int(0).plain().0;
+                    em.emit(Inst::new(op::CMP_I, LTy::I64, d, tmp, zero, 0, 0, 5));
+                }
+            }
         }
         T::StrIndexOf { recv, needle, from } => {
             let lr = a(idmap, *recv);

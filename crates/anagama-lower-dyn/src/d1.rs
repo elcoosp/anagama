@@ -199,6 +199,10 @@ struct FnLower {
     /// splits append blocks past the leader blocks, so fallthrough is
     /// tracked explicitly rather than cur+1).
     resume: Option<usize>,
+    /// Batch PAC: SSA ids produced by the LoadExports skip arm
+    /// (provenance for the FieldSet no-op; a plain Void receiver
+    /// not in this set still Errs).
+    exports_void: std::collections::HashSet<u32>,
     /// ArrIdx dummy value id -> (flag_slot, elem_slot, elem_kind).
     idx_results: HashMap<u32, (u32, u32, Kind)>,
     /// STR_CHAR_AT provenance: result SSA id -> (string SSA, index SSA),
@@ -1783,6 +1787,7 @@ fn lower_fn_full(
         tmp_used: 0,
         resume: None,
         idx_results: HashMap::new(),
+        exports_void: std::collections::HashSet::new(),
         charat_sites: HashMap::new(),
         local_charat: HashMap::new(),
         local_idx_pairs: HashMap::new(),
@@ -1892,6 +1897,20 @@ fn lower_fn_full(
                 ByteInst::ConstVoid => {
                     let v = lo.const_f(0.0);
                     lo.push_k(v, Kind::Void);
+                }
+                // Batch PAC: entry-module exports writes are
+                // unobservable in D1 (single-module lowering; no
+                // Require), so LoadExports yields a provenance-
+                // tagged Void that FieldSet no-ops, and
+                // StoreExports drops its value. Same-module reads
+                // of own exports still Err (FieldGet on Void).
+                ByteInst::LoadExports => {
+                    let v = lo.const_f(0.0);
+                    lo.exports_void.insert(v);
+                    lo.push_k(v, Kind::Void);
+                }
+                ByteInst::StoreExports => {
+                    let _ = lo.pop_k()?;
                 }
                 ByteInst::ConstNull => {
                     let v = lo.const_f(0.0);
@@ -3821,7 +3840,10 @@ fn lower_fn_full(
                             let v = lo.fresh(opcode, LTy::Ptr, recv, 0, 0, 0, 0);
                             lo.push_k(v, Kind::Str);
                         }
-                        "includes" if *argc == 1 => {
+                        // Batch PAC: includes argc 1..=2 — argc2
+                        // routes via STR_INDEX_OF >= 0 (STR_INCLUDES
+                        // is 2-operand on every backend).
+                        "includes" if (1..=2).contains(argc) => {
                             let (arg, karg) = argvk[0];
                             if !matches!(karg, Kind::Str | Kind::IdxStr) {
                                 return Err(format!(
@@ -3829,7 +3851,17 @@ fn lower_fn_full(
                                     f.name
                                 ));
                             }
-                            let e = lo.fresh(op::STR_INCLUDES, LTy::I64, recv, arg, 0, 0, 0);
+                            let e = if *argc == 2 {
+                                let (parg, pk) = argvk[1];
+                                lo.no_str("includes position", pk)?;
+                                let pos = lo.fresh(op::TO_INT_F, LTy::I64, parg, 0, 0, 0, 0);
+                                let idx =
+                                    lo.fresh(op::STR_INDEX_OF, LTy::I64, recv, arg, pos, 0, 0);
+                                let zero = lo.const_i(0);
+                                lo.fresh(op::CMP_I, LTy::I64, idx, zero, 0, 0, 5)
+                            } else {
+                                lo.fresh(op::STR_INCLUDES, LTy::I64, recv, arg, 0, 0, 0)
+                            };
                             let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                             lo.push_k(v, Kind::Bool);
                         }
@@ -4379,6 +4411,18 @@ fn lower_fn_full(
                         (0, Kind::Void)
                     };
                     let (obj, kobj) = lo.pop_k()?;
+                    // Batch PAC: FieldSet on the LoadExports skip
+                    // Void drops the store (exports_assign_stmt shape:
+                    // LoadExports; val; FieldSetKeep), preserving the
+                    // keep/dup result semantics of the success path.
+                    if kobj == Kind::Void && lo.exports_void.contains(&obj) {
+                        if keep_old {
+                            lo.push_k(old_v, kold);
+                        } else if dup_val {
+                            lo.push_k(val, kval);
+                        }
+                        continue;
+                    }
                     if kobj == Kind::Num && lo.probe_obj {
                         lo.probe_used = true;
                         if keep_old {
@@ -7717,6 +7761,42 @@ mod tests {
         let _ = c.call("main", &[]);
         anagama_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), expect);
+    }
+
+    #[test]
+    fn d1_exports_skip_and_includes_from() {
+        use anagama_cg::Backend as _;
+        // Batch PAC: entry-module exports writes dropped in D1
+        // (unobservable; Require unsupported), provenance-tagged
+        // FieldSet no-op; Str.includes fromIndex via STR_INDEX_OF.
+        let src = "export const x = 1;\nconsole.log(x);\nconst y = 9;\nexport { y as yy };\nconsole.log(y);\nconsole.log('hello'.includes('l', -3));\nconsole.log('hello'.includes('', 99));\nconsole.log('hello'.includes('l', 99));\n";
+        let expect = "1\n9\ntrue\ntrue\nfalse\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        // Pins: own-exports reads and require stay Errs; exported
+        // function declarations still hit closure-as-value Err.
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("export const x = 1;\nfunction f() { return exports.x; }\n");
+        assert!(e.contains("field access on kind Void"), "got: {e}");
+        let e = err_of("export function f() { return 7; }\nconsole.log(f());\n");
+        assert!(e.contains("MakeClosureMemo"), "got: {e}");
     }
 
     #[test]

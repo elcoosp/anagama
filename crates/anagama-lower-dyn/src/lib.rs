@@ -4098,19 +4098,30 @@ fn decode_uri_js(s: &str, component: bool) -> Result<String, String> {
 /// joined with ",", null/undefined rendered empty, nested
 /// arrays recursed. Object elems use the display form
 /// (custom toString ignored — recorded subset).
+/// Batch PAC: JS join element rendering (Null/Void/Tdz -> "",
+/// nested Arr recurses with ","; Cell unwraps). Shared by
+/// arr_join_js (comma) and the join method arm (custom sep) —
+/// fixes Null rendering as "null" in direct .join().
+fn arr_join_elem(v: &Value, _sep: &str) -> String {
+    match v {
+        Value::Null | Value::Void | Value::Tdz => String::new(),
+        Value::Arr(inner) => inner
+            .borrow()
+            .elems
+            .iter()
+            .map(|e| arr_join_elem(e, ","))
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Cell(c) => arr_join_elem(&c.borrow().clone(), _sep),
+        other => other.to_display(),
+    }
+}
+
 fn arr_join_js(a: &Rc<std::cell::RefCell<anagama_interp::ArrVal>>) -> String {
     a.borrow()
         .elems
         .iter()
-        .map(|e| match e {
-            Value::Null | Value::Void | Value::Tdz => String::new(),
-            Value::Arr(inner) => arr_join_js(inner),
-            Value::Cell(c) => match &*c.borrow() {
-                Value::Arr(inner) => arr_join_js(inner),
-                other => other.to_display(),
-            },
-            other => other.to_display(),
-        })
+        .map(|e| arr_join_elem(e, ","))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -4216,14 +4227,13 @@ fn arr_method_value(
                     ));
                 }
             };
+            // Batch PAC: JS element rendering via the shared
+            // helper (Null -> "", nested recursion with ",").
             let parts: Vec<String> = a
                 .borrow()
                 .elems
                 .iter()
-                .map(|v| match v {
-                    Value::Void => String::new(),
-                    _ => v.to_display(),
-                })
+                .map(|v| arr_join_elem(v, &sep))
                 .collect();
             Ok(Value::Str(parts.join(&sep)))
         }
@@ -17153,6 +17163,16 @@ mod tests {
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
         );
+    }
+
+    #[test]
+    fn d0_array_join_null_elems() {
+        // Batch PAC: JS join rendering — Null/Void elems -> "",
+        // nested arrays recurse with ",".
+        let (_v, out) = run(
+            "console.log([1, null, 2].join(','));\nconsole.log([1, undefined, 2].join(','));\nconsole.log([[null, undefined], 3].join(';'));\nconsole.log([null].join());\nconsole.log([null, null].join('-'));\n",
+        );
+        assert_eq!(out, vec!["1,,2", "1,,2", ",;3", "", "-"]);
     }
 
     #[test]
