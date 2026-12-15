@@ -199,6 +199,9 @@ struct FnLower {
     /// Local index -> (flag_slot, elem_slot, elem_kind) for locals
     /// holding a stored ArrIdx (pair copied at StoreLocal, Batch AD).
     local_idx_pairs: HashMap<u32, (u32, u32, Kind)>,
+    /// Batch PL: ArrIdx/PhiBool pair slots per global index
+    /// (mirrors local_idx_pairs for global-backed locals).
+    global_idx_pairs: HashMap<u32, (u32, u32, Kind)>,
     /// Leader-merge snapshots: successor block -> (pred block, stack
     /// values, stack kinds) recorded at branch-outs (Batch AG).
     phi_preds: HashMap<usize, Vec<PhiPred>>,
@@ -976,9 +979,20 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 for (gi, gk) in &gsk2 {
                     // Batch PJ: probe-round discoveries overwrite the
                     // pass-A Num seed; genuine non-Num conflicts are
-                    // still errors (the strict pass re-checks).
+                    // still errors (the strict pass re-checks). Any
+                    // merge delta also marks the round changed so
+                    // seeds refresh for the next probe round.
+                    let before = merged_global_kinds.get(gi).copied();
+                    if before != Some(*gk) {
+                        changed = true;
+                    }
                     match merged_global_kinds.get(gi) {
-                        Some(prev) if *prev != *gk && *prev != Kind::Num => {
+                        // Batch PL: an ArrIdx placeholder (probe dummy
+                        // for a string-index global) may be overwritten
+                        // by the concrete kind.
+                        Some(prev)
+                            if *prev != *gk && *prev != Kind::Num && *prev != Kind::ArrIdx =>
+                        {
                             return Err(format!(
                                 "D1 v0: global {gi} kind conflict ({prev:?} vs {gk:?})"
                             ));
@@ -994,6 +1008,13 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             }
             if !changed || _round >= 16 {
                 break;
+            }
+        }
+        // Batch PL: rebuild the seed from the refreshed merge so
+        // strict lowering sees probe-discovered global kinds.
+        for (gi, gk) in merged_global_kinds.iter() {
+            if let Some(slot) = global_seed.get_mut(*gi as usize) {
+                *slot = *gk;
             }
         }
         let mut fns: Vec<LirFunction> = Vec::new();
@@ -1204,6 +1225,7 @@ fn lower_fn_full(
         charat_sites: HashMap::new(),
         local_charat: HashMap::new(),
         local_idx_pairs: HashMap::new(),
+        global_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
         dyn_shapes: module.shapes.clone(),
         module_shape_kinds: module.shape_kinds.clone(),
@@ -4237,6 +4259,30 @@ fn lower_fn_full(
                         .get(*i as usize)
                         .copied()
                         .unwrap_or(Kind::Num);
+                    // Batch PL: ArrIdx/PhiBool globals reload their
+                    // persisted pair (same-fn stores only).
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                        match lo.global_idx_pairs.get(i).copied() {
+                            Some(pair) => {
+                                let dummy = lo.alloc();
+                                lo.idx_results.insert(dummy, pair);
+                                lo.push_k(dummy, k);
+                                continue;
+                            }
+                            None => {
+                                if lo.probe_obj {
+                                    lo.probe_used = true;
+                                    let v = lo.alloc();
+                                    lo.push_k(v, Kind::Num);
+                                    continue;
+                                }
+                                return Err(format!(
+                                    "D1 v0: ArrIdx global read before store in this fn (cross-fn ArrIdx globals unsupported) in {}",
+                                    f.name
+                                ));
+                            }
+                        }
+                    }
                     let ty = match k {
                         Kind::Num | Kind::Bool => LTy::F64,
                         _ => LTy::Ptr,
@@ -4262,6 +4308,32 @@ fn lower_fn_full(
                     lo.global_store_kinds.insert(*i, k);
                     if lo.probe_obj && lo.global_kinds.is_empty() {
                         lo.probe_used = true;
+                        continue;
+                    }
+                    // Batch PL: ArrIdx/PhiBool globals persist their
+                    // flag/elem pair into stable per-global temp slots
+                    // (mirrors the StoreLocal persistence); no host emit.
+                    if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                        let (flag_slot, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&v)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        let (nf, ne) = match lo.global_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
+                        let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                        lo.store_local(nf, flag);
+                        let elem = lo.load_local_typed(
+                            elem_slot,
+                            if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                                LTy::Ptr
+                            } else {
+                                LTy::F64
+                            },
+                        );
+                        lo.store_local(ne, elem);
+                        lo.global_idx_pairs.insert(*i, (nf, ne, ek));
                         continue;
                     }
                     let seed_k = lo
