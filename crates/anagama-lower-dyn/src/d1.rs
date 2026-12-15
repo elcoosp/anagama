@@ -3940,6 +3940,48 @@ fn lower_fn_full(
                     };
                     lo.push_k(out, Kind::Num);
                 }
+                // Batch PU2: Array.isArray — static-kind fold.
+                // D1 Arr kinds arise only from ArrayNew (Buffer/
+                // Uint8Array values cannot exist in D1), so Arr ->
+                // true is sound; ArrIdx(Arr) reads its flag.
+                ByteInst::ArrayIsArray => {
+                    let (v, k) = lo.pop_k()?;
+                    let r = match k {
+                        Kind::Arr { .. } => lo.const_f(1.0),
+                        Kind::ArrIdx => {
+                            let (flag_slot, _es, ek) = *lo
+                                .idx_results
+                                .get(&v)
+                                .ok_or("D1 internal: ArrIdx without slots")?;
+                            if matches!(ek, Kind::Arr { .. }) {
+                                let zero_i = lo.const_i(0);
+                                let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                                let c = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 1);
+                                lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                            } else {
+                                lo.const_f(0.0)
+                            }
+                        }
+                        Kind::Str
+                        | Kind::IdxStr
+                        | Kind::Bool
+                        | Kind::Obj { .. }
+                        | Kind::ObjNull { .. }
+                        | Kind::Null
+                        | Kind::Void => lo.const_f(0.0),
+                        Kind::Num if lo.probe_obj => {
+                            lo.probe_used = true;
+                            lo.const_f(0.0)
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: Array.isArray on kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    };
+                    lo.push_k(r, Kind::Bool);
+                }
                 ByteInst::NumPred(pred) => {
                     // Batch OQ: predicate decomposition (mirrors
                     // the LIR conversion of TIR NumPred). Strict

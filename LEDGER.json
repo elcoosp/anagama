@@ -4971,6 +4971,18 @@
       "value": "Corpus round 16 scout (agent16): 7 of 8 candidates already vendored; is-ci@4.1.0 (+ci-info@4.5.0) probed RUN byte-identical in D0 across 7 env scenarios but NOT vendored \u2014 its export freezes process.env at load, incompatible with the splice-probe harness (CI envs would flip the pinned output). Recorded as probed-not-vendored; corpus stays 266 libs / 165 run.",
       "unit": "bool",
       "source": "agent16-corpus scratch probe (7 scenarios, stdout+stderr identical both runs)"
+    },
+    {
+      "name": "array_isarray_all_tiers",
+      "value": "Array.isArray on every tier (Batch PU2, agent15-isarr design): sealed const-folds on the inferred operand type (arg still lowered for effects; Any/Union operand and arity!=1 are explicit Errs; Ident(Array) is unambiguously the builtin post force-rename); new ByteInst::ArrayIsArray (converter intercept arity-1/no-spread, other arities keep the D0 sentinel path byte-for-byte, D0 exec delegates to FF30); D1 static fold (Arr true, ArrIdx(Arr) flag read, Str/Bool/Obj/ObjNull/Null/Void false soundly, Num only probe-dummy else Err \u2014 recorded cost: D1 Array.isArray(42) literal Errs). Probes: ia1b.ts d1==Node, ia1.ts d0==Node, sealed ia2/ia3 identical on clif/lir/patch/t0.",
+      "unit": "bool",
+      "source": "test262 CASES array-isarray-typed + sealed_isarray_incdec_pins; ia probes"
+    },
+    {
+      "name": "sealed_member_incdec_num",
+      "value": "Sealed member inc/dec (Batch PU2): a[i]++/++a[i] on Num arrays and o.x++ on Obj Num fields, obj+idx lowered exactly once (SSA reuse, matches D0 single-eval \u2014 a[i++]++ counter probe identical); OOB flat read NaN + no-op store (recorded sealed checked-store divergence); Str/Bool elems, .length++, missing fields and non-Num fields Err explicitly (sealed never coerces, avoiding D0's string-concat divergence). infer returns elem/field type so inc/dec composes in typed positions.",
+      "unit": "bool",
+      "source": "test262 CASE member-incdec-typed (113 on t0/clif/patch/lir/d0 + Node); ia3 single-eval probe 123"
     }
   ],
   "perf": {

@@ -87,6 +87,8 @@ pub enum ByteInst {
     /// (mirrors anagama-tir NUMPRED_*), 4/5 coercing global
     /// isNaN/isFinite. D0 delegates to the existing sentinels.
     NumPred(u8),
+    /// Batch PU2: Array.isArray(x) -> Bool (FF30 sentinel).
+    ArrayIsArray,
     /// Batch OU: parse/conversion of a string value.
     /// mode 0 ToNumber, 1 parseFloat, 2 parseInt; has_radix
     /// means a radix value sits under the source on the stack.
@@ -1421,6 +1423,18 @@ impl Lower {
                             indent,
                             has_replacer,
                         });
+                        return;
+                    }
+                    // Batch PU2: Array.isArray intercept (arity 1,
+                    // no spread; other arities fall through to the
+                    // generic sentinel path, preserving D0 semantics).
+                    if m == "isArray"
+                        && matches!(&**obj, Expr::Ident(n) if n == "Array")
+                        && spread_counts.is_none()
+                        && args.len() == 1
+                    {
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::ArrayIsArray);
                         return;
                     }
                     if m == "is" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
@@ -14145,6 +14159,12 @@ impl<'m> DynVm<'m> {
                         _ => parse_int_js(&v, radix_f),
                     };
                     stack.push(Value::Num(n));
+                }
+                ByteInst::ArrayIsArray => {
+                    // Batch PU2: delegate to the FF30 sentinel arm
+                    // (Buffer/Uint8Array exclusion comes free).
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    stack.push(Self::builtin_call(0xFFFF_FF30, &[v])?);
                 }
                 ByteInst::NumPred(pred) => {
                     // Batch OQ: delegate to the existing sentinel

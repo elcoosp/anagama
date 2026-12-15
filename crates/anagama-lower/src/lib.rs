@@ -1,7 +1,7 @@
 //! `anagama-lower`: SyntaxModule + resolved types -> TIR v0 (ADR-11/29 stratum-M ABI).
 //! Stratum M: `number`->F64, `boolean`->i64, `string`->ptr, objects->fixed shapes.
 
-use anagama_syntax::{BinOpKind, Expr, Stmt, StmtKind, SyntaxModule, TyExpr};
+use anagama_syntax::{BinOpKind, Expr, MemberKey, Stmt, StmtKind, SyntaxModule, TyExpr};
 use anagama_tir::{
     BinOp, Block, BranchTarget, CmpOp, Function, Inst, Module as TirModule, Op, Shape, Terminator,
     Ty,
@@ -469,6 +469,12 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Bool
                 }
+                // Batch PU2: Array.isArray -> Bool.
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Array") && m == "isArray" =>
+                {
+                    Ty::Bool
+                }
                 // Batch OJ: Math intrinsic calls return Num, so
                 // nested Math (floor(abs(x))) passes the outer
                 // gate's exact-Num check.
@@ -497,7 +503,17 @@ impl<'a> FnLower<'a> {
                 }
             }
             Expr::Spread(_) => Ty::Any,
-            Expr::IncDecMember { .. } => Ty::Any,
+            // Batch PU2: member inc/dec yields the element/field type.
+            Expr::IncDecMember { obj, key, .. } => match key {
+                MemberKey::Index(_) => match self.infer(env, obj) {
+                    Ty::Arr(t) => *t,
+                    _ => Ty::Num,
+                },
+                MemberKey::Field(f) => match self.infer(env, obj) {
+                    Ty::Obj(sid) => self.sb.shape(sid).field_ty(f).unwrap_or(Ty::Num),
+                    _ => Ty::Num,
+                },
+            },
             Expr::Delete(_) => Ty::Bool,
             Expr::AssignVal(..) => Ty::Any,
             Expr::LogicalAssign { .. } => Ty::Any,
@@ -590,8 +606,77 @@ impl<'a> FnLower<'a> {
             Expr::Spread(_) => {
                 Err("spread expressions unsupported in sealed tier (D0 only)".into())
             }
-            Expr::IncDecMember { .. } => {
-                Err("member inc/dec unsupported in sealed tier (D0 only)".into())
+            // Batch PU2: sealed member inc/dec (Num only; the sealed
+            // tier never coerces). Obj and idx lower exactly once
+            // (SSA ids reused for get/set) — matches D0 single-eval.
+            Expr::IncDecMember {
+                obj,
+                key,
+                delta,
+                prefix,
+            } => {
+                let binop = if *delta >= 0.0 {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let one = self.emit(Op::ConstNum(delta.abs()), true);
+                match key {
+                    MemberKey::Index(idx) => {
+                        let oty = self.infer(env, obj);
+                        let Ty::Arr(elem) = oty else {
+                            return Err(format!(
+                                "member inc/dec on {oty:?} unsupported in sealed tier (Num arrays, D0 only)"
+                            ));
+                        };
+                        if *elem != Ty::Num {
+                            return Err(format!(
+                                "member inc/dec on {elem:?} element unsupported in sealed tier (Num only, D0 only)"
+                            ));
+                        }
+                        let ov = self.lower_expr(env, obj, None)?;
+                        let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
+                        let iv = self.emit(Op::ToInt(iv), true);
+                        let old = self.emit(Op::ArrayGet { arr: ov, idx: iv }, true);
+                        let nv = self.emit(Op::BinOp(binop, old, one), true);
+                        self.emit(Op::ArraySet { arr: ov, idx: iv, val: nv }, false);
+                        Ok(if *prefix { nv } else { old })
+                    }
+                    MemberKey::Field(f) => {
+                        let oty = self.infer(env, obj);
+                        let Ty::Obj(sid) = oty else {
+                            return Err(format!(
+                                "member inc/dec on {oty:?} unsupported in sealed tier (Obj Num fields, D0 only)"
+                            ));
+                        };
+                        let off = self
+                            .sb
+                            .shape(sid)
+                            .offset(f)
+                            .ok_or_else(|| format!("no field {f}"))?
+                            as u32;
+                        let fty = self.sb.shape(sid).field_ty(f).unwrap_or(Ty::Any);
+                        if fty != Ty::Num {
+                            return Err(format!(
+                                "member inc/dec on {fty:?} field unsupported in sealed tier (Num only, D0 only)"
+                            ));
+                        }
+                        let ov = self.lower_expr(env, obj, None)?;
+                        let old =
+                            self.emit(Op::FieldGet { obj: ov, shape: sid, offset: off }, true);
+                        let nv = self.emit(Op::BinOp(binop, old, one), true);
+                        self.emit(
+                            Op::FieldSet {
+                                obj: ov,
+                                shape: sid,
+                                offset: off,
+                                val: nv,
+                            },
+                            false,
+                        );
+                        Ok(if *prefix { nv } else { old })
+                    }
+                }
             }
             Expr::Delete(_) => Err("delete operator unsupported in sealed tier (D0 only)".into()),
             Expr::AssignVal(..) => {
@@ -1205,6 +1290,25 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::ConstBool(false), true));
                 }
                 return Err("Object.is on union/any operands unsupported in sealed tier".into());
+            }
+            // Batch PU2: Array.isArray const-folds on the inferred
+            // operand type (arg still lowers for effects). The
+            // converter force-renames user `Array` bindings, so
+            // Ident("Array") here is unambiguously the builtin.
+            if m == "isArray" && matches!(&**obj, Expr::Ident(n) if n == "Array") {
+                if args.len() != 1 {
+                    return Err("Array.isArray expects 1 arg in sealed tier".into());
+                }
+                let t = self.infer(env, &args[0]);
+                if matches!(t, Ty::Any | Ty::Union(_)) {
+                    return Err(
+                        "Array.isArray on any/union operand unsupported in sealed tier (D0 only)"
+                            .into(),
+                    );
+                }
+                let is_arr = matches!(t, Ty::Arr(_));
+                let _ = self.lower_expr(env, &args[0], None)?;
+                return Ok(self.emit(Op::ConstBool(is_arr), true));
             }
             // Batch OQ: Number.is* predicates (strict; the
             // sealed tier never coerces — Str/Bool args Err).

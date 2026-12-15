@@ -206,6 +206,14 @@ const CASES: &[Case] = &[
         name: "switch-typed",
         ts: "export function calc(): number { let r: number = 0; switch (2) { case 1: r = 10; break; case 2: r = 20; break; default: r = 30; break; } switch (9) { case 1: r = 1; break; default: r = 99; break; } return r; }\nconsole.log(calc());\n",
     },
+    Case {
+        name: "array-isarray-typed",
+        ts: "export function calc(): number { const a: number[] = [1, 2]; const s: string = \"x\"; return (Array.isArray(a) ? 1 : 0) + (Array.isArray(s) ? 2 : 0) + (Array.isArray(a[0]) ? 4 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "member-incdec-typed",
+        ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {
@@ -390,6 +398,29 @@ fn sealed_string_method_err() {
         "export function f(): number { const s: string = \"a1\"; const t = s.match(\"1\"); return t === null ? 0 : 1; }\nconsole.log(f());\n",
     );
     assert!(r.is_err(), "sealed match must Err explicitly");
+}
+
+#[test]
+fn sealed_isarray_incdec_pins() {
+    // Batch PU2: sealed Array.isArray folds on inferred types;
+    // sealed member inc/dec is Num-only. Explicit Errs pinned.
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1]; a[0]++; return Array.isArray(a) ? 1 : 0; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_ok(), "sealed isArray + a[i]++ must run");
+    let r = compile_source(
+        "export function f(x: any): boolean { return Array.isArray(x); }\nconsole.log(f([]));\n",
+    );
+    assert!(r.is_err(), "sealed isArray on any must Err explicitly");
+    let r = compile_source(
+        "export function f(): number { const a: string[] = [\"5\"]; a[0]++; return 1; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed Str-elem inc/dec must Err explicitly");
+    let r = compile_source(
+        "export function f(): number { const a: number[] = [1]; a.length++; return a.length; }\nconsole.log(f());\n",
+    );
+    assert!(r.is_err(), "sealed a.length++ must Err explicitly");
 }
 
 #[test]
