@@ -5157,6 +5157,12 @@
       "value": "Close-out at Batch PZ6: 853 claims (0 dupes), 25 crates anagama-*, 142 D0 + 54 typed skeleton CASES vs Node, 284 pristine corpus libs (174 pinned-run, 110 pinned Errs), cold-target check green. Rows PAE/PAF landed after PZ5; supersedes PZ5.",
       "unit": "bool",
       "source": "STATUS.md Batch PZ6 row; cold-target spot check 2026-12-15"
+    },
+    {
+      "name": "corpus_expansion_round24",
+      "value": "Corpus round 24 (Batch PR9, agent24 scout): 286 libs, 175 pinned-run \u2014 is-extglob (promoted from dep-only) runs byte-identical in D0; is-number-object pinned Err (TDZ dep chain). 5 candidates already vendored.",
+      "unit": "bool",
+      "source": "pristine corpus harness green (286 libs); integrities re-verified via npm view"
     }
   ],
   "perf": {

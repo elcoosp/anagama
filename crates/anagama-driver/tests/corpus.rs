@@ -48,7 +48,7 @@ fn node_bin() -> Option<String> {
 #[test]
 fn pristine_corpus_outcomes_pinned() {
     let libs = parse_manifest();
-    assert_eq!(libs.len(), 284, "skeleton pins exactly 284 libs");
+    assert_eq!(libs.len(), 286, "skeleton pins exactly 286 libs");
     let node = node_bin();
     let dir = std::env::temp_dir().join(format!("anagama-corpus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
