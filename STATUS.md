@@ -5900,6 +5900,18 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+825. **`toPrecision`** (Number.prototype): canonical
+    `js_num_to_precision` in anagama-interp (exponent from the
+    rounded exponential form so carry cases keep p significant
+    digits; binary-rounded like Rust's formatter, edge divergences
+    possible), sentinel FE21 with the Num receiver prefix in both
+    call paths, FieldGet intercept. Matrix identical to Node.
+826. **`Math.log10`/`Math.log2`** (D0): ln(x)/ln(10) and ln(x)/ln(2)
+    via the existing Log intrinsic domain; sentinels FE22/FE23 also
+    in the ToNumber pre-conversion list (sealed still Errs, noted).
+827. **Corpus**: pretty-bytes 5.6.0 vendored (integrity
+    re-verified, Node parity): 309 libs (196 run).
+
 823. **Minimal `os` shim** (require('os')): platform() (new sentinel
     code FE20) + EOL; other members read undefined (subset
     recorded).

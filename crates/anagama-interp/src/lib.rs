@@ -96,6 +96,41 @@ pub enum Value {
 /// JS Number::toString (radix 10) subset (Batch NF):
 /// shortest round-trip decimal, exponential form for
 /// |n| >= 1e21 or 0 < |n| < 1e-6, "Infinity"/"NaN", -0 -> "0".
+/// Batch PAH11: Number.prototype.toPrecision (p significant digits).
+/// Fixed form when -6 <= e < p, exponential otherwise; exact-decimal
+/// rounding is approximated by Rust's formatter (binary rounding) and
+/// the exponent is taken from the rounded exponential form so carry
+/// cases (9.99 -> 10) keep p significant digits.
+pub fn js_num_to_precision(x: f64, p: usize) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-Infinity" } else { "Infinity" }.to_string();
+    }
+    let neg = x < 0.0;
+    let ax = x.abs();
+    if ax == 0.0 {
+        let mut s = String::from("0");
+        if p > 1 {
+            s.push('.');
+            s.push_str(&"0".repeat(p - 1));
+        }
+        return s;
+    }
+    let ex = format!("{:.*e}", p - 1, ax);
+    let (mant, exp) = ex.split_once('e').unwrap();
+    let e: i64 = exp.parse().unwrap();
+    let body = if e < -6 || e >= p as i64 {
+        let sign = if e < 0 { "-" } else { "+" };
+        format!("{mant}e{sign}{}", e.abs())
+    } else {
+        let frac = (p as i64 - (e + 1)).max(0) as usize;
+        format!("{:.*}", frac, ax)
+    };
+    if neg { format!("-{body}") } else { body }
+}
+
 /// Batch PAH3: JS-exact pow (NaN exponent -> NaN, unlike IEEE
 /// which returns 1 for pow(1, NaN)).
 pub fn js_pow(a: f64, b: f64) -> f64 {

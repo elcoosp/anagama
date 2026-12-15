@@ -9870,6 +9870,31 @@ impl<'m> DynVm<'m> {
                 let b = argv.get(1).and_then(Self::buffer_bytes).unwrap_or_default();
                 return Ok(Value::Bool(a == b));
             }
+            0xFFFF_FE21 => {
+                // Batch PAH11: Number.prototype.toPrecision.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Num(n) = recv else {
+                    return Err(self.throw_class_str("TypeError: toPrecision on non-number"));
+                };
+                match argv.get(1) {
+                    None | Some(Value::Void) => {
+                        return Ok(Value::Str(anagama_interp::js_num_to_string(n)));
+                    }
+                    Some(pv) => {
+                        let p = to_number_js(pv);
+                        let pi = if p.is_nan() { 0.0 } else { p.trunc() };
+                        if !(1.0..=100.0).contains(&pi) {
+                            return Err(self.throw_class_str(
+                                "RangeError: toPrecision precision out of range (subset 1..=100)",
+                            ));
+                        }
+                        return Ok(Value::Str(anagama_interp::js_num_to_precision(
+                            n,
+                            pi as usize,
+                        )));
+                    }
+                }
+            }
             0xFFFF_FFC7 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Num(n) = recv else {
@@ -10103,6 +10128,8 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FFAE
             | 0xFFFF_FFB3
             | 0xFFFF_FFDE
+            | 0xFFFF_FE22
+            | 0xFFFF_FE23
             | 0xFFFF_FF40
             | 0xFFFF_FF41 => {
                 converted = argv
@@ -12089,6 +12116,9 @@ impl<'m> DynVm<'m> {
             ("sin", 0xFFFF_FFAE),
             ("cos", 0xFFFF_FFB3),
             ("tan", 0xFFFF_FFDE),
+            // Batch PAH11: log10/log2 as ln/ln(10), ln/ln(2).
+            ("log10", 0xFFFF_FE22),
+            ("log2", 0xFFFF_FE23),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -12169,6 +12199,8 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
             0xFFFF_FF29 => Value::Num(n0.ln()),
+            0xFFFF_FE22 => Value::Num(n0.ln() / std::f64::consts::LN_10),
+            0xFFFF_FE23 => Value::Num(n0.ln() / std::f64::consts::LN_2),
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
             // Batch OJ: exp/sin/cos/tan (codes reused from
             // cache-key-only space; see builtin_math).
@@ -16676,6 +16708,7 @@ impl<'m> DynVm<'m> {
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
+                            || cl.func == 0xFFFF_FE21
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -16802,6 +16835,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
+                            || cl.func == 0xFFFF_FE21
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -18779,6 +18813,10 @@ impl<'m> DynVm<'m> {
                     }
                     if name == "toFixed" && matches!(obj, Value::Num(_)) {
                         stack.push(Self::sentinel_fn(0xFFFF_FFC7));
+                        continue;
+                    }
+                    if name == "toPrecision" && matches!(obj, Value::Num(_)) {
+                        stack.push(Self::sentinel_fn(0xFFFF_FE21));
                         continue;
                     }
                     if name == "toString" && matches!(obj, Value::Num(_) | Value::Bool(_)) {
