@@ -10130,6 +10130,7 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FFDE
             | 0xFFFF_FE22
             | 0xFFFF_FE23
+            | 0xFFFF_FE24..=0xFFFF_FE2F
             | 0xFFFF_FF40
             | 0xFFFF_FF41 => {
                 converted = argv
@@ -12119,6 +12120,19 @@ impl<'m> DynVm<'m> {
             // Batch PAH11: log10/log2 as ln/ln(10), ln/ln(2).
             ("log10", 0xFFFF_FE22),
             ("log2", 0xFFFF_FE23),
+            // Batch PAH15: remaining common Math functions.
+            ("atan2", 0xFFFF_FE24),
+            ("atan", 0xFFFF_FE25),
+            ("asin", 0xFFFF_FE26),
+            ("acos", 0xFFFF_FE27),
+            ("cbrt", 0xFFFF_FE28),
+            ("log1p", 0xFFFF_FE29),
+            ("expm1", 0xFFFF_FE2A),
+            ("fround", 0xFFFF_FE2B),
+            ("clz32", 0xFFFF_FE2C),
+            ("sinh", 0xFFFF_FE2D),
+            ("cosh", 0xFFFF_FE2E),
+            ("tanh", 0xFFFF_FE2F),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -12201,6 +12215,29 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF29 => Value::Num(n0.ln()),
             0xFFFF_FE22 => Value::Num(n0.ln() / std::f64::consts::LN_10),
             0xFFFF_FE23 => Value::Num(n0.ln() / std::f64::consts::LN_2),
+            0xFFFF_FE24 => Value::Num(n0.atan2(argv.get(1).map(to_number_js).unwrap_or(0.0))),
+            0xFFFF_FE25 => Value::Num(n0.atan()),
+            0xFFFF_FE26 => Value::Num(n0.asin()),
+            0xFFFF_FE27 => Value::Num(n0.acos()),
+            0xFFFF_FE28 => Value::Num(n0.cbrt()),
+            0xFFFF_FE29 => Value::Num(n0.ln_1p()),
+            0xFFFF_FE2A => Value::Num(n0.exp_m1()),
+            // JS fround = round to the nearest f32, returned as f64.
+            0xFFFF_FE2B => Value::Num((n0 as f32) as f64),
+            // JS clz32: ToUint32 then leading zeros (32 for 0).
+            0xFFFF_FE2C => {
+                // ToUint32: non-finite -> 0 (Rust's saturating cast would
+                // give u32::MAX for +Inf), then leading zeros.
+                let u = if n0.is_finite() {
+                    (n0.trunc() as i64) as u32
+                } else {
+                    0
+                };
+                Value::Num(u.leading_zeros() as f64)
+            }
+            0xFFFF_FE2D => Value::Num(n0.sinh()),
+            0xFFFF_FE2E => Value::Num(n0.cosh()),
+            0xFFFF_FE2F => Value::Num(n0.tanh()),
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
             // Batch OJ: exp/sin/cos/tan (codes reused from
             // cache-key-only space; see builtin_math).

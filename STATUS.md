@@ -5900,6 +5900,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+832. **D0 Math breadth**: atan2/atan/asin/acos/cbrt/log1p/expm1/
+    fround/clz32/sinh/cosh/tanh (sentinels FE24-FE2F, ToNumber
+    pre-conversion). clz32 is JS ToUint32 (non-finite -> 0). The
+    transcendental results may differ from V8 in the last ULP
+    (ECMA-262 allows implementation-approximated Math; recorded).
+
 831. **`typeof` pseudo-globals folded statically** in the converter:
     JSON/console/Math/process/... -> "object", eval/require/... ->
     "function", NaN/Infinity -> "number", undefined -> "undefined";
