@@ -5900,6 +5900,11 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+836. **D0 sweep fixes 2** (agent28 findings 5/16): `substr(start,
+    undefined)` means to the end, and `charAt()`/`codePointAt()`/
+    `at()`/`repeat()` accept zero arguments (position/count default
+    via ToNumber of the missing argument). Probe-verified vs Node.
+
 834. **D0 sweep fixes** (agent28): `Number.MIN_VALUE` is the smallest
     subnormal (5e-324; was MIN_POSITIVE), array `join(undefined)` is
     the default "," and other separators are ToString-coerced, and

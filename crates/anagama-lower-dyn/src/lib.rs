@@ -4779,8 +4779,8 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         "codePointAt" => {
             // Batch IE: UTF-16 code-unit indexing with
             // surrogate-pair combination.
-            arity(1..=1)?;
-            let pos = arg_num(0)?.trunc();
+            arity(0..=1)?;
+            let pos = args.first().map(to_number_js).unwrap_or(0.0).trunc();
             if pos < 0.0 {
                 return Ok(Value::Void);
             }
@@ -4832,8 +4832,8 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         }
         "repeat" => {
             // Batch HT: String.prototype.repeat(count).
-            arity(1..=1)?;
-            let n = arg_num(0)?;
+            arity(0..=1)?;
+            let n = args.first().map(to_number_js).unwrap_or(0.0);
             let count = if n.is_nan() { 0.0 } else { n.trunc() };
             if count < 0.0 || !count.is_finite() || count > 1_000_000.0 {
                 return Err("RangeError: Invalid count value".into());
@@ -4842,8 +4842,8 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         }
         "at" => {
             // Batch IK: String.prototype.at (char-indexed subset).
-            arity(1..=1)?;
-            let raw = arg_num(0)?;
+            arity(0..=1)?;
+            let raw = args.first().map(to_number_js).unwrap_or(0.0);
             let len = s.chars().count() as i64;
             let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
             let i = if idx < 0 { len + idx } else { idx };
@@ -4858,8 +4858,8 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             return Ok(ch);
         }
         "charAt" => {
-            arity(1..=1)?;
-            let i = arg_num(0)?.trunc();
+            arity(0..=1)?;
+            let i = args.first().map(to_number_js).unwrap_or(0.0).trunc();
             let ch = if i < 0.0 {
                 String::new()
             } else {
@@ -4993,9 +4993,10 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             if start < 0 {
                 start = (len_chars + start).max(0);
             }
+            // JS: an explicit undefined length means "to the end".
             let take = match args.get(1) {
+                None | Some(Value::Void) => len_chars,
                 Some(v) => (to_number_js(v) as i64).max(0),
-                None => len_chars,
             };
             let out: String = s.chars().skip(start as usize).take(take as usize).collect();
             Value::Str(out)
