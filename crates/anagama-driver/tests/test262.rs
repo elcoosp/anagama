@@ -870,6 +870,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const g = function has(v) { return v === 0 ? 1 : has(v - 1) + 1; };\nconsole.log(g(3));\n",
     ),
     (
+        "d0-object-spread",
+        "const a = { x: 1, y: 2 };\nconst b = { z: 3, ...a };\nconsole.log(JSON.stringify(b));\nconst c = { ...a, x: 5 };\nconsole.log(JSON.stringify(c));\nconst g = { get k() { return 7; } };\nconsole.log(JSON.stringify({ ...g }));\n",
+    ),
+    (
+        "d0-array-destructuring",
+        "const [a, b] = [1, 2];\nconsole.log(a + \":\" + b);\nconst [x = 5, y = 7] = [undefined, 3];\nconsole.log(x + \":\" + y);\nconst [p, , q] = [1, 2, 3];\nconsole.log(p + \":\" + q);\nconst [m, n = 9] = [null];\nconsole.log(String(m) + \":\" + n);\n",
+    ),
+    (
         "d0-primitive-props-split",
         "const n = 5;\nconsole.log(String(n.foo));\nconsole.log(JSON.stringify(\"a1b1c\".split(1)));\nconsole.log(JSON.stringify(\"abc\".split(undefined)));\nconsole.log(\"abc\".toLocaleUpperCase());\nconst a = [];\nconst k = \"0\";\na[k] = 7;\nconsole.log(a[0]);\nconsole.log(JSON.stringify(/re/g));\n",
     ),
