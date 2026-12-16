@@ -5900,6 +5900,24 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+837. **String method values in D0** (agent29-split diagnosis):
+    `s.split`/`s.trim`/... read as undefined broke every
+    `s.split && ...` guard (dlv, dset). FieldGet on Str for the
+    StrCall method-name set now yields a FE30 sentinel carrying the
+    name; dispatch_sentinel FE30 applies `str_method_value` to the
+    receiver (receiver prefix added to both call allowlists).
+    `typeof s.split === "function"` and dlv/dset repros match Node.
+    Identity `s.split === s.split` not cached (recorded).
+838. **Corpus round 29** (scout29): 329 libs (216 run):
+    clamp/hex-color-regex/uniq/just-group-by/just-partition/
+    just-range/just-unique run with exact Node parity, integrity
+    re-verified. json5 skipped at integration (Node harness probe
+    failed in my environment); xtend not vendored (known array-index
+    merge divergence from an earlier round); divergences and
+    rejections recorded in the scout report (deepmerge,
+    json-stringify-safe, sprintf-js, wordwrap, just-flatten-it,
+    just-kebab/snake-case regex split, shell-quote lookahead).
+
 836. **D0 sweep fixes 2** (agent28 findings 5/16): `substr(start,
     undefined)` means to the end, and `charAt()`/`codePointAt()`/
     `at()`/`repeat()` accept zero arguments (position/count default

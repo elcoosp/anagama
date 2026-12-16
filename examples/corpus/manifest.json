@@ -6479,6 +6479,117 @@
         "op:set:{\"x\":{\"y\":5}}"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "clamp",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-kgMuFyE78OC6Dyu3Dy7vcx4uy97EIbVxJB/B0eJ3bUNAkwdNcxYzgKltnyADiYwsR7SEqkkUPsEUT//OVS6XMA==",
+      "entry": "vendor/clamp/index.js",
+      "entry_bytes": 187,
+      "entry_sha256": "f65ee1588ca8b80057383c94fa4bf2d92df364b335e2284780a7bee49b3a57b8",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(module.exports(5, 0, 10));\nconsole.log(module.exports(-3, 0, 10));\nconsole.log(module.exports(42, 0, 10));\nconsole.log(module.exports(5, 10, 0));\nconsole.log(module.exports(15, 10, 0));\n",
+      "expected_node_output": [
+        "5",
+        "0",
+        "10",
+        "5",
+        "10"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "hex-color-regex",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-l9sfDFsuqtOqKDsQdqrMRk0U85RZc0RtOR9yPI7mRVOa4FsR/BVnZ0shmQRM96Ji99kYZP/7hn1cedc1+ApsTQ==",
+      "entry": "vendor/hex-color-regex/index.js",
+      "entry_bytes": 459,
+      "entry_sha256": "ef5ce30fb57a7f65921559e2b4706027268208f3ffd578e4897fc9543f7459d8",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(JSON.stringify('#abc #A1B2C3 #zzz'.match(module.exports())));\nconsole.log(JSON.stringify('#abc #123456'.match(module.exports({ strict: true }))));\nconsole.log(module.exports({ strict: true }).test('#a1b2c3'));\n",
+      "expected_node_output": [
+        "[\"#abc\",\"#A1B2C3\"]",
+        "null",
+        "true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "uniq",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-Gw+zz50YNKPDKXs+9d+aKAjVwpjNwqzvNpLigIruT4HA9lMZNdMqs9x07kKHB/L9WRzqp4+DlTU5s4wG2esdoA==",
+      "entry": "vendor/uniq/uniq.js",
+      "entry_bytes": 910,
+      "entry_sha256": "fffd2ae3b1127d948532909920fc23844614556d99fe40501d5fbddda6939baa",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(JSON.stringify(module.exports([3, 1, 2, 1, 3, 2])));\nconsole.log(JSON.stringify(module.exports([1, '1', 2, 1], false, true)));\nvar objs = [{ a: 1 }, { a: 1 }, { b: 2 }];\nconsole.log(JSON.stringify(module.exports(objs, function (x, y) { return x.a === y.a; }).length));\n",
+      "expected_node_output": [
+        "[1,2,3]",
+        "[1,\"1\",2,1]",
+        "2"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-group-by",
+      "version": "2.2.0",
+      "integrity_sha512": "sha512-brZocDSmkvDYc+FOr07GiTar4cp7K6OB9huVOrj5LX+iXfCe3hTvn2KGM811LE/SBQkCzuYDDEcG8HA/dKDrnw==",
+      "entry": "vendor/just-group-by/index.cjs",
+      "entry_bytes": 571,
+      "entry_sha256": "b1dd72dc49435d54bc6ef30b444de8ab7134544b0be0dc2259ef578c03a6bc42",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(JSON.stringify(module.exports([1, 2, 3, 4, 5], function (n) { return n % 2 ? 'odd' : 'even'; })));\nconsole.log(JSON.stringify(module.exports(['aa', 'bb', 'cc', 'dd'], function (s) { return s[0] < 'c' ? 'early' : 'late'; })));\n",
+      "expected_node_output": [
+        "{\"odd\":[1,3,5],\"even\":[2,4]}",
+        "{\"early\":[\"aa\",\"bb\"],\"late\":[\"cc\",\"dd\"]}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-partition",
+      "version": "2.2.0",
+      "integrity_sha512": "sha512-h4FbIqJJHZtEtJm/P+MqlvmRVrhzpPpaY/dIUda5KqSOa0bVW1m4UegDzGXVe9MWZwa9MPTBAy+toLc0scVg2g==",
+      "entry": "vendor/just-partition/index.cjs",
+      "entry_bytes": 1018,
+      "entry_sha256": "b4935558b580d6cf546cbbaa2f029e8551a789fd57cfb2e004d0e1f3bbcb344a",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(JSON.stringify(module.exports([1, 5, 2, 4, 3], function (n) { return n > 3; })));\nconsole.log(JSON.stringify(module.exports([], function (n) { return n > 3; })));\n",
+      "expected_node_output": [
+        "[[5,4],[1,2,3]]",
+        "[[],[]]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-range",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-z2Ip8H2j7a9Vr8rKFi0IZf4IXn2Yuq2lGZFS41GjfPwksoHWTaTx1xIjU6C0HyQ1jBXEoz/FzjS5eyVXeW19tg==",
+      "entry": "vendor/just-range/index.cjs",
+      "entry_bytes": 893,
+      "entry_sha256": "fd91fbef75c4c668b986a6d95eb9863dfe240a0e8d510a804a359302ca5db904",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(JSON.stringify(module.exports(0, 20, 5)));\nconsole.log(JSON.stringify(module.exports(-5)));\nconsole.log(JSON.stringify(module.exports(5, 0, -2)));\n",
+      "expected_node_output": [
+        "[0,5,10,15]",
+        "[0,-1,-2,-3,-4]",
+        "[5,3,1]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-unique",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-cxQGGUiit6CGUpuuiezY8N4m1wgF4o7127rXEXDFcxeDUFfdV7gSkwA26Fe2wWBiNQq2SZOgN4gSmMxB/StA8Q==",
+      "entry": "vendor/just-unique/index.cjs",
+      "entry_bytes": 1693,
+      "entry_sha256": "1ae769d295adbf73e686ba6302edf8d4ace5a6793a9d12e5aea885a2b77f799a",
+      "node_ext": "cjs",
+      "probe_suffix": "console.log(JSON.stringify(module.exports([1, 2, 3, 2, 3, 4, 3, 2, 1, 3])));\nconsole.log(JSON.stringify(module.exports(['a', 'c', 'b', 'c', 'a'], false, true)));\n",
+      "expected_node_output": [
+        "[1,2,3,4]",
+        "[\"a\",\"c\",\"b\"]"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

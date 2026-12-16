@@ -4583,6 +4583,43 @@ fn number_pred_code(name: &str) -> Option<u8> {
     }
 }
 
+/// Batch PAH19: String.prototype methods that also exist as
+/// first-class values in D0 (mirrors the StrCall lowering list).
+/// Reads produce a FE30 sentinel carrying the name; dispatch applies
+/// it to the receiver.
+fn is_str_method_name(n: &str) -> bool {
+    matches!(
+        n,
+        "toUpperCase"
+            | "toLowerCase"
+            | "toLocaleUpperCase"
+            | "toLocaleLowerCase"
+            | "trim"
+            | "trimStart"
+            | "trimEnd"
+            | "includes"
+            | "startsWith"
+            | "endsWith"
+            | "slice"
+            | "charAt"
+            | "substring"
+            | "replace"
+            | "replaceAll"
+            | "match"
+            | "matchAll"
+            | "search"
+            | "split"
+            | "charCodeAt"
+            | "lastIndexOf"
+            | "substr"
+            | "repeat"
+            | "codePointAt"
+            | "at"
+            | "padStart"
+            | "padEnd"
+    )
+}
+
 fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, String> {
     // Batch FT: String.match(regex) + explicit Err for regex
     // replace/search patterns (no silent display coercion).
@@ -6982,6 +7019,23 @@ impl<'m> DynVm<'m> {
         if cl.func == 0xFFFF_FF08 {
             // `Function('return this')` fn (Batch HN).
             return Ok(self.global_object());
+        }
+        if cl.func == 0xFFFF_FE30 {
+            // Batch PAH19: String.prototype method value.
+            let name = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .unwrap_or_default();
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            let Value::Str(s) = recv else {
+                return Err(format!(
+                    "TypeError: String.prototype.{name} called on incompatible receiver"
+                )
+                .into());
+            };
+            return Ok(str_method_value(&s, &name, &argv[1..])?);
         }
         if cl.func == 0xFFFF_FF4E {
             // Bound-function call (Batch HF): captures =
@@ -16746,6 +16800,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                             || cl.func == 0xFFFF_FE21
+                            || cl.func == 0xFFFF_FE30
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -16873,6 +16928,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                             || cl.func == 0xFFFF_FE21
+                            || cl.func == 0xFFFF_FE30
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -18813,6 +18869,11 @@ impl<'m> DynVm<'m> {
                                 Some(v) => v,
                                 None => self.proto_lookup(&obj, &name, 0),
                             }
+                        } else if is_str_method_name(&name) {
+                            // String method as a value (typeof
+                            // s.split === "function", dlv/dset
+                            // guards); dispatch FE30 applies it.
+                            Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str(name.clone())])
                         } else {
                             Value::Void
                         };
