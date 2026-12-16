@@ -5900,6 +5900,18 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+833. **Corpus round 28** (scout28): 322 libs (209 run):
+    isobject/is-promise/fast-deep-equal/natural-compare/mitt/
+    tiny-emitter/mri/statuses/trim-right/strip-bom(ESM)/
+    eventemitter3/object-path run with exact Node parity,
+    integrity re-verified at integration. Divergences recorded,
+    not vendored: dlv/dset (string `.split` in a truthiness
+    guard: dotted paths not traversed, chars iterated) and
+    seedrandom (module export shape reinterpreted). Rejections in
+    the scout report (destructuring/params patterns, `??`,
+    do-while break/continue, backref regex, missing async_hooks,
+    class body, env-dependent).
+
 832. **D0 Math breadth**: atan2/atan/asin/acos/cbrt/log1p/expm1/
     fround/clz32/sinh/cosh/tanh (sentinels FE24-FE2F, ToNumber
     pre-conversion). clz32 is JS ToUint32 (non-finite -> 0). The
