@@ -4287,15 +4287,11 @@ fn arr_method_value(
             if args.len() > 1 {
                 return Err("D0 array join bad arity".into());
             }
+            // JS: undefined separator means the default ",";
+            // any other value is ToString-coerced.
             let sep = match args.first() {
-                None => ",".to_string(),
-                Some(Value::Str(s)) => s.clone(),
-                Some(other) => {
-                    return Err(format!(
-                        "D0 array join separator must be string, got {}",
-                        other.kind_name()
-                    ));
-                }
+                None | Some(Value::Void) => ",".to_string(),
+                Some(v) => v.to_display(),
             };
             // Batch PAC: JS element rendering via the shared
             // helper (Null -> "", nested recursion with ",").
@@ -4966,8 +4962,10 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             } else {
                 len as f64
             };
+            // Batch PAH16: NaN pos means +inf for lastIndexOf
+            // (spec), i.e. search from the end (was 0).
             let pos = if pos_f.is_nan() {
-                0
+                len as usize
             } else {
                 (pos_f.trunc() as i64).clamp(0, len) as usize
             };
@@ -12072,7 +12070,8 @@ impl<'m> DynVm<'m> {
             ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
             ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
             ("MAX_VALUE", f64::MAX),
-            ("MIN_VALUE", f64::MIN_POSITIVE),
+            // JS MIN_VALUE is the smallest subnormal (5e-324), not MIN_POSITIVE.
+            ("MIN_VALUE", f64::from_bits(1)),
             ("EPSILON", f64::EPSILON),
             ("POSITIVE_INFINITY", f64::INFINITY),
             ("NEGATIVE_INFINITY", f64::NEG_INFINITY),

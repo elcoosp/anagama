@@ -42,9 +42,17 @@ Options:
    id-based arrays on CG tiers (a full ABI change). Both are L-sized.
 3. **Keep the skip.** Silent data loss; rejected as an end state.
 
-Decision: option 1 is the planned direction (Perf cost must be
-measured against the ADR-46 budgets), option 2 is not planned.
-Recorded subset until then.
+Decision: option 1 (Batch PAH17 design, agent28): one shared abort host
+`anagama_array_oob(idx, len)` printing T0's exact message and exiting 3;
+Clif branches to a cold trap block (never touching the `blocks` vec,
+sealing only the two fresh single-predecessor blocks, leaving the
+builder in the continuation block); patch stencils redirect their
+existing bounds branch to an abort tail (18 words aarch64 / 65 bytes
+x86); wasm uses `Else Unreachable` inside its existing `If`; RefVm
+returns the T0 Err. No corpus lib flips (the corpus runs D0, which
+already does JS length extension and is untouched; D1 skips upstream
+until changed separately). Option 2 is not planned. Recorded subset
+until this lands.
 
 ## D7 — out-of-bounds array read
 

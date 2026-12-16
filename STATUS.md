@@ -5900,6 +5900,22 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+834. **D0 sweep fixes** (agent28): `Number.MIN_VALUE` is the smallest
+    subnormal (5e-324; was MIN_POSITIVE), array `join(undefined)` is
+    the default "," and other separators are ToString-coerced, and
+    `String.lastIndexOf` treats a NaN position as +inf (search from
+    end). Probe-verified against Node. Recorded residuals from the
+    sweep (not yet fixed): toFixed tie rounding, array HOF mutation
+    snapshots, slice/substr explicit-undefined, defineProperty
+    descriptor attributes, Object.assign boxing/string sources, gOPN
+    strings/symbol leak, Object.hasOwn holes, null-receiver throws,
+    wrapper tag leak in Object.keys, strict arg_num/arg_str on Void
+    (fatal where JS coerces), array-callback thisArg, string concat
+    routing, zero-arg arities.
+835. **D6 design integrated** into docs/array-string-boundaries.md:
+    shared abort host + Clif cold trap block + stencil abort tails +
+    wasm un reachable + RefVm Err.
+
 833. **Corpus round 28** (scout28): 322 libs (209 run):
     isobject/is-promise/fast-deep-equal/natural-compare/mitt/
     tiny-emitter/mri/statuses/trim-right/strip-bom(ESM)/
