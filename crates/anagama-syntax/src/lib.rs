@@ -3092,8 +3092,25 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "NaN",
                         "Infinity",
                     ];
-                    if !ctx.is_declared(raw) && !builtins.contains(&raw) {
-                        return Some(Expr::Str("undefined".to_string()));
+                    if !ctx.is_declared(raw) {
+                        // Batch PAH14: known pseudo-globals/builtins
+                        // answer statically on every tier (bare
+                        // JSON/console/eval have no Ident lowering;
+                        // previously folded to "undefined" or a TDZ
+                        // load). Declared names keep runtime TDZ
+                        // semantics.
+                        let s = match raw {
+                            "module" | "exports" | "Math" | "JSON" | "console" | "process"
+                            | "global" | "globalThis" | "crypto" | "Reflect" => "object",
+                            "NaN" | "Infinity" => "number",
+                            // direct-call only, but typeof eval is
+                            // "function" in JS (feature detection).
+                            "eval" => "function",
+                            "undefined" => "undefined",
+                            n if builtins.contains(&n) => "function",
+                            _ => "undefined",
+                        };
+                        return Some(Expr::Str(s.to_string()));
                     }
                 }
                 Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?)))

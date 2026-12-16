@@ -5900,6 +5900,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+831. **`typeof` pseudo-globals folded statically** in the converter:
+    JSON/console/Math/process/... -> "object", eval/require/... ->
+    "function", NaN/Infinity -> "number", undefined -> "undefined";
+    declared names keep runtime TDZ semantics. Fixes `typeof
+    JSON/console/eval` (were "undefined") on every tier. Matrix
+    identical to Node.
+
 828. **Object spread in D0**: `{...a, b: v}` desugars in the
     converter to `((t) => (t = {}, Object.assign(t, ...), t.k = v, t))({})`
     (order preserved, duplicate keys last-wins, source getters invoked).
