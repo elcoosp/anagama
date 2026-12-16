@@ -5900,6 +5900,17 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+840. **Corpus round 30** (scout30): 345 libs (232 run):
+    dlv/dset (now run after the string-method-value fix),
+    forwarded/klona/path-is-absolute/shallowequal/unpipe/seedrandom
+    (multi-file)/array-union/strip-final-newline/p-try/trim-left/
+    array-uniq/is-fullwidth-code-point/number-is-nan/p-finally run
+    with exact Node parity, integrity re-verified. Divergences
+    recorded in the scout report (code-point-at astral indexing,
+    he surrogate regex, rfdc/jsonc-parser undefined-call,
+    url-join/ini regex split, on-headers http shim, quick-lru/
+    yocto-queue class features, semver/cookie do-while, ...).
+
 839. **D0 builtin sweep #2 queue** (agent29): recorded, not yet
     fixed. A-tier (fatal where Node returns): this never bound for
     plain calls/call/apply (sloppy this coercion), arguments.callee
