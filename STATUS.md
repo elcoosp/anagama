@@ -5900,6 +5900,24 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `continuation_closeout_counts_pah4`; cold-target check green
     (3.4s).
 
+839. **D0 builtin sweep #2 queue** (agent29): recorded, not yet
+    fixed. A-tier (fatal where Node returns): this never bound for
+    plain calls/call/apply (sloppy this coercion), arguments.callee
+    poisoned in sloppy fns, Map/Set iterator objects lack .next /
+    Symbol.iterator, Buffer.write/compare missing, invalid RegExp
+    pattern fatal instead of catchable SyntaxError, Date
+    toDateString/toTimeString/toUTCString missing, bound fn as
+    constructor crashes, [].slice.call("abc"), symbol read on array
+    crashes, top-level this and arrow this, Promise.allSettled/any
+    missing. B-tier (silent): defineProperty ignores
+    writable/enumerable/configurable, arguments does not alias
+    params, Map/Set forEach thisArg + mutation, Date local-time
+    ctor/parse/UTC, RegExp sticky y + flag validation, Buffer view
+    sharing/indexOf string needles/alloc(-1), Promise.resolve
+    thenable assimilation, JSON lone surrogates + parse(undefined)
+    class, gOPD getter/setter, bind length/name. Each has a minimal
+    repro in the agent report.
+
 837. **String method values in D0** (agent29-split diagnosis):
     `s.split`/`s.trim`/... read as undefined broke every
     `s.split && ...` guard (dlv, dset). FieldGet on Str for the
