@@ -5932,6 +5932,18 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+847. **Promise thenable assimilation (D0)**: `resolve_promise` is now
+    spec ResolvePromise - already-settled promises ignore later
+    resolutions, direct self-resolution rejects with Node's
+    "Chaining cycle detected" message, and any object with a callable
+    `then` (native promises included) is assimilated via a queued
+    `Job::Thenable` (NewPromiseResolveThenableJob), which fixes
+    adoption ordering (a returned promise used to adopt one tick
+    early). `Promise.resolve` routes through resolve. FFC9/FFCA accept
+    bare promise ids via `promise_target_key`. Test
+    `d0_promise_thenable_assimilation`; lib/test262/differential/
+    corpus green.
+
 846. **Bound-function metadata (D0)**: `fn_arity`/`fn_display_name`
     (recursive over bind sentinels: length = max(0, target -
     presets), name = "bound " + target; the bind sentinel itself is

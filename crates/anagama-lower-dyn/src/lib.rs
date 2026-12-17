@@ -5406,6 +5406,12 @@ enum Job {
     StreamPump {
         key: usize,
     },
+    /// Batch PAH23: NewPromiseResolveThenableJob (thenable assimilation).
+    Thenable {
+        key: usize,
+        thenable: Value,
+        then: Value,
+    },
     /// Batch OS: FinalizationRegistry callback (microtask tail).
     Finalize {
         cb: Value,
@@ -7017,7 +7023,7 @@ impl<'m> DynVm<'m> {
         }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
-            if let Some(k) = self.promise_key(&target) {
+            if let Some(k) = self.promise_target_key(&target) {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 if cl.func == 0xFFFF_FFC9 {
                     self.resolve_promise(k, v);
@@ -8670,7 +8676,9 @@ impl<'m> DynVm<'m> {
                 }
                 let p = self.new_promise();
                 let k = self.promise_key(&p).unwrap();
-                self.settle_promise(k, true, v);
+                // Batch PAH23: resolve (assimilates thenables), not a
+                // direct fulfil.
+                self.resolve_promise(k, v);
                 return Ok(p);
             }
             0xFFFF_FFD6 => {
@@ -11698,6 +11706,10 @@ impl<'m> DynVm<'m> {
                     work.push(value.clone())
                 }
                 Job::StreamPump { .. } => {}
+                Job::Thenable { thenable, then, .. } => {
+                    work.push(thenable.clone());
+                    work.push(then.clone());
+                }
                 Job::Finalize { cb, held } => {
                     work.push(cb.clone());
                     work.push(held.clone());
@@ -13351,7 +13363,7 @@ impl<'m> DynVm<'m> {
         };
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
-            if let Some(k) = self.promise_key(&target) {
+            if let Some(k) = self.promise_target_key(&target) {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 if cl.func == 0xFFFF_FFC9 {
                     self.resolve_promise(k, v);
@@ -14495,34 +14507,42 @@ impl<'m> DynVm<'m> {
 
     /// Resolve with thenable assimilation (subset: our promises).
     fn resolve_promise(&mut self, key: usize, value: Value) {
-        if let Some(vk) = self.promise_key(&value) {
-            if vk == key {
+        // Batch PAH23: spec ResolvePromise. Already-settled promises
+        // ignore later resolutions; direct self-resolution rejects;
+        // any object with a callable `then` (native promises
+        // included) is assimilated on a later microtask
+        // (NewPromiseResolveThenableJob), which fixes the adoption
+        // ordering (a returned promise used to adopt one tick early).
+        if self
+            .promises
+            .get(&key)
+            .map(|s| s.status != 0)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if let Some(vk) = self.promise_key(&value)
+            && vk == key
+        {
+            let e = self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(
+                    "Chaining cycle detected for promise #<Promise>".to_string(),
+                )],
+            );
+            self.reject_promise(key, e);
+            return;
+        }
+        if matches!(value, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+            let then = self.field_get_value(&value, "then");
+            if matches!(then, Value::Fn(_)) {
+                self.microtasks.push_back(Job::Thenable {
+                    key,
+                    thenable: value,
+                    then,
+                });
                 return;
             }
-            if let Some(st) = self.promises.get(&vk) {
-                match st.status {
-                    1 => {
-                        let v = st.value.clone();
-                        self.settle_promise(key, true, v);
-                        return;
-                    }
-                    2 => {
-                        let v = st.value.clone();
-                        self.settle_promise(key, false, v);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            // Pending: forward its settlement via pass-through reaction.
-            if let Some(st) = self.promises.get_mut(&vk) {
-                st.reactions.push(PromiseReaction {
-                    derived_key: key,
-                    on_fulfilled: Self::sentinel_fn(0xFFFF_FFD4),
-                    on_rejected: Self::sentinel_fn(0xFFFF_FFD4),
-                });
-            }
-            return;
         }
         self.settle_promise(key, true, value);
     }
@@ -14692,6 +14712,22 @@ impl<'m> DynVm<'m> {
             Job::Call(f, args) => {
                 self.call_fn_value(&f, &args)?;
                 Ok(())
+            }
+            Job::Thenable {
+                key,
+                thenable,
+                then,
+            } => {
+                let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![Value::Num(key as f64)]);
+                let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![Value::Num(key as f64)]);
+                match self.call_json_hook(&then, &thenable, vec![resolve, reject]) {
+                    Ok(_) => Ok(()),
+                    Err(DynFlow::Throw(v)) => {
+                        self.reject_promise(key, v);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Job::Reaction {
                 derived_key,
@@ -15218,6 +15254,15 @@ impl<'m> DynVm<'m> {
         };
         self.depth -= 1;
         r
+    }
+
+    /// FFC9/FFCA captures: a promise object (executor/withResolvers)
+    /// or a bare promise id (ThenableJob). Batch PAH23.
+    fn promise_target_key(&self, target: &Value) -> Option<usize> {
+        match target {
+            Value::Num(n) => Some(*n as usize),
+            other => self.promise_key(other),
+        }
     }
 
     /// Current CJS exports value (Batch PAH21): active cell, else
@@ -19673,6 +19718,24 @@ mod tests {
                 "nested-arrlen:CAUGHT:RangeError",
                 "arrow-require-type:OK:TypeError",
                 "done"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_promise_thenable_assimilation() {
+        // Batch PAH23: a callable `then` is assimilated on a later
+        // microtask (spec NewPromiseResolveThenableJob), which fixes
+        // adoption ordering; direct self-resolution rejects with the
+        // Node message instead of hanging.
+        let (_v, out) = run(
+            "const log = [];\nPromise.resolve(5).then(() => Promise.resolve('inner')).then(v => log.push('adopted:' + v));\nPromise.resolve().then(() => log.push('a')).then(() => log.push('b'));\nsetTimeout(() => console.log(log.join(' ')), 0);\nlet resolve;\nconst p = new Promise((r) => { resolve = r; });\nresolve(p);\np.then(() => console.log('ok'), (e) => console.log(e.name + ':' + e.message));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "TypeError:Chaining cycle detected for promise #<Promise>",
+                "a b adopted:inner"
             ]
         );
     }
