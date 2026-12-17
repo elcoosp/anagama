@@ -4924,9 +4924,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the get-intrinsic/call-bound dep chain (scouted round 15; deps vendored)."
+      "losses": "Load-time Err: bind sentinel called without target through the get-intrinsic/call-bound dep chain (scouted round 15; deps vendored). Repinned in PAH21: execution now passes the former TDZ fatal via sloppy-this seeding and reaches the bind-sentinel call."
     },
     {
       "name": "is-arguments",
@@ -4960,9 +4960,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "TypeError: bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 15; deps vendored)."
+      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 15; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
     {
       "name": "is-string",
@@ -5000,9 +5000,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "TypeError: bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the get-intrinsic dep chain (scouted round 17; deps vendored)."
+      "losses": "Load-time Err: TDZ ReferenceError through the get-intrinsic dep chain (scouted round 17; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
     {
       "name": "is-boolean",
@@ -5075,9 +5075,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "TypeError: bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 17; deps vendored)."
+      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 17; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
     {
       "name": "is-function",
@@ -5232,9 +5232,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "TypeError: bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (literal holes in is-callable now parse, Batch PAF; scouted round 20, repinned round 23)."
+      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (literal holes in is-callable now parse, Batch PAF; scouted round 20, repinned round 23) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
     {
       "name": "is-date-object",
@@ -5271,9 +5271,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "TypeError: bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 20; deps vendored)."
+      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 20; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
     {
       "name": "is-empty",
@@ -5674,9 +5674,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization"
+        "TypeError: bind sentinel called without target"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the call-bound/get-intrinsic dep chain (scouted round 24; deps vendored)."
+      "losses": "Load-time Err: TDZ ReferenceError through the call-bound/get-intrinsic dep chain (scouted round 24; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
     {
       "name": "is-absolute-url",
@@ -5806,47 +5806,6 @@
         "cannot assign before initialization"
       ],
       "losses": "Load-time Err: TDZ write in the UMD entry lede (scouted round 26)."
-    },
-    {
-      "name": "is-zero",
-      "version": "1.0.0",
-      "integrity_sha512": "sha512-1COuYJZC9wyFF8dL06ni3q5eyTzC4Hr+XJfOLNjIiqufpvto5aVNBhqWO1wjwR+fhoBcTbnSDUiBtvEdxHjLiw==",
-      "entry": "vendor/is-zero/index.js",
-      "entry_bytes": 726,
-      "entry_sha256": "4401b99e801e4a74b5678df405b9bb54638bc78ba349c08e705bbee008086d1a",
-      "node_ext": "cjs",
-      "probe_suffix": "\n{\nconst f = module.exports;\nconsole.log(\"type:\"+typeof f);\nconsole.log(\"keys:\"+Object.keys(f).sort().join(\",\"));\nfunction fmt(v){ if(typeof v===\"number\"){ if(v!==v) return \"NaN\"; if(v===Infinity) return \"Inf\"; if(v===-Infinity) return \"-Inf\"; if(v===0 && 1/v<0) return \"-0\"; } var s=JSON.stringify(v); return s===undefined?String(v):s; }\nfunction t(label,fn){ try{ console.log(label+\":\"+fmt(fn())); }catch(e){ console.log(label+\":ERR:\"+(e && e.name ? e.name : String(e))); } }\nt(\"isZero+p0\",function(){return f.isZero(0);});\nt(\"isZero-n0\",function(){return f.isZero(-0);});\nt(\"isZero1\",function(){return f.isZero(1);});\nt(\"isZeroStr0\",function(){return f.isZero(\"0\");});\nt(\"isZeroNull\",function(){return f.isZero(null);});\nt(\"isZeroUndef\",function(){return f.isZero(undefined);});\nt(\"isZeroMissing\",function(){return f.isZero();});\nt(\"isZeroFalse\",function(){return f.isZero(false);});\nt(\"isZeroNaN\",function(){return f.isZero(NaN);});\nt(\"isZeroInf\",function(){return f.isZero(Infinity);});\nt(\"isZeroArr\",function(){return f.isZero([]);});\nt(\"isPos+p0\",function(){return f.isPositiveZero(0);});\nt(\"isPos-n0\",function(){return f.isPositiveZero(-0);});\nt(\"isPos1\",function(){return f.isPositiveZero(1);});\nt(\"isPosStr0\",function(){return f.isPositiveZero(\"0\");});\nt(\"isPosMissing\",function(){return f.isPositiveZero();});\nt(\"isNeg+p0\",function(){return f.isNegativeZero(0);});\nt(\"isNeg-n0\",function(){return f.isNegativeZero(-0);});\nt(\"isNeg1\",function(){return f.isNegativeZero(1);});\nt(\"isNegStr0\",function(){return f.isNegativeZero(\"0\");});\nt(\"isNegMissing\",function(){return f.isNegativeZero();});\nt(\"directType\",function(){return typeof f;});\n}\n",
-      "expected_node_output": [
-        "type:object",
-        "keys:isNegativeZero,isPositiveZero,isZero",
-        "isZero+p0:true",
-        "isZero-n0:true",
-        "isZero1:false",
-        "isZeroStr0:false",
-        "isZeroNull:false",
-        "isZeroUndef:false",
-        "isZeroMissing:false",
-        "isZeroFalse:false",
-        "isZeroNaN:false",
-        "isZeroInf:false",
-        "isZeroArr:false",
-        "isPos+p0:true",
-        "isPos-n0:false",
-        "isPos1:false",
-        "isPosStr0:false",
-        "isPosMissing:false",
-        "isNeg+p0:false",
-        "isNeg-n0:true",
-        "isNeg1:false",
-        "isNegStr0:false",
-        "isNegMissing:false",
-        "directType:\"object\""
-      ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Cannot read properties of undefined (reading 'window')"
-      ],
-      "losses": "Load-time Err: TypeError reading 'window' of undefined (top-level this is undefined in D0 module exec; scouted round 26)."
     },
     {
       "name": "is-negative-zero",

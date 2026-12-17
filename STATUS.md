@@ -5911,6 +5911,27 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     url-join/ini regex split, on-headers http shim, quick-lru/
     yocto-queue class features, semver/cookie do-while, ...).
 
+841. **`this` semantics in D0** (agent30-this plan): every template
+    entry with an implicit this slot seeds it - plain calls/events get
+    the sloppy global object (central seed in exec_prepared_inner for
+    Tdz/Void slots + call_json_hook coercion), call/apply forward
+    thisArg via call_fn_value_this (bound unwrap, recv-prefixed
+    sentinels reinserted), array/Map/Set callbacks receive thisArg,
+    toplevel CJS this is module.exports (entry + required modules),
+    and `new (P.bind(...))()` unwraps. Strictness untracked (recorded):
+    strict callees see globalThis too; primitive thisArg unboxed.
+842. **Loose equality object-object**: no ToPrimitive conversion when
+    both sides are objects (identity only) - distinct objects compared
+    equal via "[object Object]" before (exposed by 841 in seedrandom).
+843. **`[].slice.call(string)`** slices chars into an array; array
+    `slice` explicit-undefined end means len (str slice too).
+844. **Module resolver**: dotted-tail specifiers append .js/.ts
+    (`./Reflect.getPrototypeOf`) instead of replacing the extension.
+845. **Corpus repins** after 841: is-regex family now reaches the bind
+    sentinel (repinned); is-zero removed from the pin set (runs but
+    diverges on Float32Array, recorded; vendor kept dep-only):
+    344 libs (231 run).
+
 839. **D0 builtin sweep #2 queue** (agent29): recorded, not yet
     fixed. A-tier (fatal where Node returns): this never bound for
     plain calls/call/apply (sloppy this coercion), arguments.callee

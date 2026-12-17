@@ -4519,8 +4519,13 @@ fn arr_method_value(
             let b = a.borrow();
             let len = b.elems.len() as i64;
             let norm = |v: &Value, default: i64| -> usize {
+                // JS: an explicit undefined argument uses the default
+                // (0 for start, len for end); previously NaN as i64 = 0
+                // made slice(1, undefined) empty.
+                if matches!(v, Value::Void) {
+                    return default.clamp(0, len) as usize;
+                }
                 let n = to_number_js(v) as i64;
-                let _ = default;
                 if n < 0 {
                     (len + n).max(0) as usize
                 } else {
@@ -4801,11 +4806,13 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 let v = if v < 0 { len + v } else { v };
                 v.clamp(0, len) as usize
             };
-            let start = norm(arg_num(0)?);
-            let end = if args.len() > 1 {
-                norm(arg_num(1)?)
-            } else {
-                len as usize
+            // JS: explicit undefined start -> 0, end -> len
+            // (arg_num rejects Void; to_number_js gives NaN -> norm 0
+            // for start but end must stay len).
+            let start = norm(args.first().map(to_number_js).unwrap_or(0.0));
+            let end = match args.get(1) {
+                None | Some(Value::Void) => len as usize,
+                Some(v) => norm(to_number_js(v)),
             };
             if start >= end {
                 Value::Str(String::new())
@@ -5699,7 +5706,11 @@ impl<'m> DynVm<'m> {
         let tmpl = tmpl.clone();
         let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
         if tmpl.this_offset == 1 && !locals2.is_empty() {
-            locals2[0] = this_arg.clone();
+            // Batch PAH21: sloppy coercion for template callees.
+            locals2[0] = match this_arg {
+                Value::Void | Value::Tdz | Value::Null => self.global_object(),
+                v => v.clone(),
+            };
         }
         let ncopy = argv
             .len()
@@ -7273,6 +7284,15 @@ impl<'m> DynVm<'m> {
                 // Array splice/slice/shift/unshift/reverse
                 // (Batch HF); argv = [recv, ...args].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
+                // Batch PAH21 (sweep A8): [].slice.call("abc") -
+                // slice on array-likes (strings) slices by chars.
+                if code == 0xFFFF_FF49
+                    && let Value::Str(s) = &recv
+                {
+                    let elems: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
+                    let av = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems)));
+                    return Ok(arr_method_value(&av, "slice", &argv[1..])?);
+                }
                 let Value::Arr(a) = &recv else {
                     return Err(self.throw_class_str("TypeError: array method on non-array"));
                 };
@@ -8342,7 +8362,11 @@ impl<'m> DynVm<'m> {
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 let entries = self.map_states.get(&id).cloned().unwrap_or_default();
                 for (k, v) in entries {
-                    self.call_fn_value(&cb, &[v, k, recv.clone()])?;
+                    self.call_fn_value_this(
+                        &cb,
+                        argv.get(2).unwrap_or(&Value::Void),
+                        &[v, k, recv.clone()],
+                    )?;
                 }
                 return Ok(Value::Void);
             }
@@ -8433,7 +8457,11 @@ impl<'m> DynVm<'m> {
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 let vals = self.set_states.get(&id).cloned().unwrap_or_default();
                 for v in vals {
-                    self.call_fn_value(&cb, &[v.clone(), v, recv.clone()])?;
+                    self.call_fn_value_this(
+                        &cb,
+                        argv.get(2).unwrap_or(&Value::Void),
+                        &[v.clone(), v, recv.clone()],
+                    )?;
                 }
                 return Ok(Value::Void);
             }
@@ -9751,7 +9779,11 @@ impl<'m> DynVm<'m> {
                     }
                     return self.builtin_dispatch(code, &a2[1..]);
                 }
-                return self.call_fn_value(&fv, &arr);
+                return self.call_fn_value_this(
+                    &fv,
+                    &argv.get(1).cloned().unwrap_or(Value::Void),
+                    &arr,
+                );
             }
             0xFFFF_FF71 => {
                 // Function.prototype.call(thisArg, ...args)
@@ -9796,7 +9828,11 @@ impl<'m> DynVm<'m> {
                     return self.builtin_dispatch(code, &a2);
                 }
                 let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
-                return self.call_fn_value(&fv, &rest);
+                return self.call_fn_value_this(
+                    &fv,
+                    &argv.get(1).cloned().unwrap_or(Value::Void),
+                    &rest,
+                );
             }
             0xFFFF_FF90..=0xFFFF_FF95 => {
                 return Ok(self.make_error(code, argv));
@@ -13168,6 +13204,90 @@ impl<'m> DynVm<'m> {
 
     /// Call a function value (sentinel or closure) — shared by
     /// callback intercepts (replace/map, Batch FX).
+    /// Sloppy `this` coercion (Batch PAH21): undefined/null become
+    /// the global object; strictness is not tracked (recorded).
+    fn this_arg_or_global(&mut self, this_arg: &Value) -> Value {
+        match this_arg {
+            Value::Void | Value::Tdz | Value::Null => self.global_object(),
+            v => v.clone(),
+        }
+    }
+
+    /// Unwrap bound-function sentinels: returns (target, bound this,
+    /// preset ++ args). Stops at an empty-capture bind sentinel
+    /// (the `bind` method itself).
+    fn unwrap_bound(
+        mut target: Value,
+        mut this_v: Value,
+        mut args: Vec<Value>,
+    ) -> (Value, Value, Vec<Value>) {
+        while let Value::Fn(cl) = &target {
+            if cl.func != 0xFFFF_FF4E {
+                break;
+            }
+            let caps = cl.captures.borrow().clone();
+            let Some(inner) = caps.first().cloned() else {
+                break;
+            };
+            let mut a: Vec<Value> = caps.iter().skip(2).cloned().collect();
+            a.extend(args);
+            args = a;
+            this_v = caps.get(1).cloned().unwrap_or(Value::Void);
+            target = inner;
+        }
+        (target, this_v, args)
+    }
+
+    /// Call with an explicit `this` (Batch PAH21): bound targets keep
+    /// the bound this; templates seed slot 0 (sloppy-coerced);
+    /// recv-taking sentinels get the receiver prefix.
+    fn call_fn_value_this(
+        &mut self,
+        fv: &Value,
+        this_arg: &Value,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let (target, this_v, args) =
+            Self::unwrap_bound(fv.clone(), this_arg.clone(), argv.to_vec());
+        let Value::Fn(cl) = &target else {
+            return Err("D0 callback is not a function".into());
+        };
+        if cl.func == 0xFFFF_FF4E {
+            // `bind` itself (no captures): existing error path.
+            return self.call_fn_value(&target, &args);
+        }
+        if cl.func >= 0xFFFF_FE00 {
+            if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
+                return self.call_fn_value(&target, &args);
+            }
+            let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
+                || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                || cl.func == 0xFFFF_FFDF
+                || cl.func == 0xFFFF_FE11
+                || cl.func == 0xFFFF_FE13
+                || cl.func == 0xFFFF_FE14
+                || cl.func == 0xFFFF_FFDC
+                || cl.func == 0xFFFF_FE30
+                || cl.func == 0xFFFF_FE21
+                || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD);
+            if recv_prefixed {
+                let this_v = self.this_arg_or_global(&this_v);
+                let mut a2 = vec![this_v];
+                a2.extend(args);
+                return if cl.func == 0xFFFF_FFDF {
+                    self.dispatch_sentinel(cl, &a2)
+                } else {
+                    self.builtin_dispatch(cl.func, &a2)
+                };
+            }
+            return self.call_fn_value(&target, &args);
+        }
+        let this_v = self.this_arg_or_global(&this_v);
+        self.call_json_hook(&target, &this_v, args)
+    }
+
     fn call_fn_value(&mut self, fv: &Value, argv: &[Value]) -> Result<Value, DynFlow> {
         let Value::Fn(cl) = fv else {
             return Err("D0 callback is not a function".into());
@@ -14722,6 +14842,10 @@ impl<'m> DynVm<'m> {
             candidates.push(p.clone());
             candidates.push(p.with_extension("js"));
             candidates.push(p.with_extension("ts"));
+            // Node appends .js/.ts when the specifier already has a
+            // dotted tail (./Reflect.getPrototypeOf -> .js file).
+            candidates.push(std::path::PathBuf::from(format!("{}.js", p.display())));
+            candidates.push(std::path::PathBuf::from(format!("{}.ts", p.display())));
             candidates.push(p.join("index.js"));
             if spec.ends_with(".json") {
                 candidates.insert(0, p);
@@ -14733,6 +14857,7 @@ impl<'m> DynVm<'m> {
                 let nm = dir.join("node_modules").join(spec);
                 candidates.push(nm.join("index.js"));
                 candidates.push(nm.with_extension("js"));
+                candidates.push(std::path::PathBuf::from(format!("{}.js", nm.display())));
                 candidates.push(nm.clone());
                 anc = dir.parent();
             }
@@ -14892,7 +15017,18 @@ impl<'m> DynVm<'m> {
             self.dir_stack.push(parent.to_path_buf());
         }
         self.depth += 1;
-        let r = self.exec_prepared(&main_tmpl, Vec::new(), &[]);
+        // Batch PAH21: required-module toplevel `this` is the new
+        // module's exports object.
+        let mut main_locals = vec![Value::Void; main_tmpl.locals.len()];
+        if main_tmpl.this_offset == 1 && !main_locals.is_empty() {
+            let ev = self
+                .exports_cells
+                .get(exports_cell_idx)
+                .map(|c| c.borrow().clone())
+                .unwrap_or(Value::Void);
+            main_locals[0] = ev;
+        }
+        let r = self.exec_prepared(&main_tmpl, main_locals, &[]);
         self.depth -= 1;
         if !self.dir_stack.is_empty() {
             // Only pop if we pushed (parent existed). The push
@@ -15016,13 +15152,46 @@ impl<'m> DynVm<'m> {
             })
             .ok_or_else(|| format!("no function {name}"))?;
         self.depth += 1;
-        let r = self.exec(&f, args);
+        // Batch PAH21: CJS toplevel `this` is module.exports.
+        let r = if f.name == "__anagama_toplevel__" {
+            let ev = self.current_exports_value();
+            self.exec_with_this(&f, args, Some(ev))
+        } else {
+            self.exec(&f, args)
+        };
         self.depth -= 1;
         r
     }
 
+    /// Current CJS exports value (Batch PAH21): active cell, else
+    /// the require stack top, else cell 0 (the entry module).
+    fn current_exports_value(&self) -> Value {
+        let idx = self
+            .active_exports
+            .or_else(|| self.exports_stack.last().copied())
+            .or(Some(0));
+        idx.and_then(|i| self.exports_cells.get(i))
+            .map(|c| c.borrow().clone())
+            .unwrap_or(Value::Void)
+    }
+
     fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
+        self.exec_with_this(f, args, None)
+    }
+
+    fn exec_with_this(
+        &mut self,
+        f: &DynFn,
+        args: &[Value],
+        this_value: Option<Value>,
+    ) -> Result<Value, DynFlow> {
         let mut locals: Vec<Value> = vec![Value::Tdz; f.locals.len()];
+        if let Some(v) = this_value
+            && f.this_offset == 1
+            && !locals.is_empty()
+        {
+            locals[0] = v;
+        }
         // Args land after the implicit `this` slot when the
         // template has one (Batch GB fix: nested-`this` templates
         // otherwise shift every argument by one).
@@ -15062,6 +15231,13 @@ impl<'m> DynVm<'m> {
     ) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Tdz);
+        }
+        // Batch PAH21: the implicit `this` slot is never Tdz/Void on
+        // entry - plain calls seed the sloppy global object here
+        // (callers that bind a receiver already wrote a real value).
+        if f.this_offset == 1 && !locals.is_empty() && matches!(locals[0], Value::Tdz | Value::Void)
+        {
+            locals[0] = self.global_object();
         }
         // `arguments` binding (unless a parameter occupies the
         // name): the full argv slice, extras included.
@@ -15488,13 +15664,28 @@ impl<'m> DynVm<'m> {
                         // null-proto operand must not throw here.
                         let undef_side =
                             |v: &Value| matches!(v, Value::Null | Value::Void | Value::Tdz);
+                        // Batch PAH21: object-vs-object loose equality
+                        // is identity - never ToPrimitive either side
+                        // (both converting to "[object Object]" made
+                        // distinct objects compare equal).
+                        let is_obj = |v: &Value| {
+                            matches!(
+                                v,
+                                Value::Obj { .. }
+                                    | Value::ObjRt { .. }
+                                    | Value::Arr(_)
+                                    | Value::Fn(_)
+                            )
+                        };
                         let (px, py) = if matches!(
                             op,
                             anagama_syntax::BinOpKind::Eq | anagama_syntax::BinOpKind::Ne
                         ) || (matches!(
                             op,
                             anagama_syntax::BinOpKind::LooseEq | anagama_syntax::BinOpKind::LooseNe
-                        ) && (undef_side(&x) || undef_side(&y)))
+                        ) && (undef_side(&x)
+                            || undef_side(&y)
+                            || (is_obj(&x) && is_obj(&y))))
                         {
                             (x, y)
                         } else {
@@ -16236,6 +16427,9 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAH21: `new (P.bind(...))()` unwraps to the
+                    // target with preset args (bound this discarded).
+                    let (fv, _bound_this, argv) = Self::unwrap_bound(fv, Value::Void, argv);
                     // Batch GB: `new Array(n)` on the Array builtin.
                     if let Some(arr_obj) = self.closure_cache0.get(&0xFFFF_FF11).cloned()
                         && dyn_eq(&fv, &arr_obj)
@@ -18156,8 +18350,9 @@ impl<'m> DynVm<'m> {
                             if matches!(el, Value::Hole) {
                                 continue;
                             }
-                            let r = self.call_fn_value(
+                            let r = self.call_fn_value_this(
                                 &cb,
+                                &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) {
@@ -18181,9 +18376,14 @@ impl<'m> DynVm<'m> {
                         // Batch HE: Map/Set forEach arrive via the
                         // ArrCall method-name list; delegate.
                         if self.coll_key(&recv, "__anagama_map_id").is_some() {
-                            let r = match self
-                                .builtin_dispatch(0xFFFF_FFF5, &[recv.clone(), cb.clone()])
-                            {
+                            let r = match self.builtin_dispatch(
+                                0xFFFF_FFF5,
+                                &[
+                                    recv.clone(),
+                                    cb.clone(),
+                                    argv0.get(1).cloned().unwrap_or(Value::Void),
+                                ],
+                            ) {
                                 Ok(r) => r,
                                 Err(DynFlow::Throw(tv)) => {
                                     unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -18195,9 +18395,14 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if self.coll_key(&recv, "__anagama_set_id").is_some() {
-                            let r = match self
-                                .builtin_dispatch(0xFFFF_FFFC, &[recv.clone(), cb.clone()])
-                            {
+                            let r = match self.builtin_dispatch(
+                                0xFFFF_FFFC,
+                                &[
+                                    recv.clone(),
+                                    cb.clone(),
+                                    argv0.get(1).cloned().unwrap_or(Value::Void),
+                                ],
+                            ) {
                                 Ok(r) => r,
                                 Err(DynFlow::Throw(tv)) => {
                                     unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -18217,8 +18422,9 @@ impl<'m> DynVm<'m> {
                             if matches!(el, Value::Hole) {
                                 continue;
                             }
-                            self.call_fn_value(
+                            self.call_fn_value_this(
                                 &cb,
+                                &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                         }
@@ -18386,8 +18592,9 @@ impl<'m> DynVm<'m> {
                             if matches!(el, Value::Hole) {
                                 continue;
                             }
-                            let r = self.call_fn_value(
+                            let r = self.call_fn_value_this(
                                 &cb,
+                                &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             match &r {
@@ -18484,8 +18691,9 @@ impl<'m> DynVm<'m> {
                             if matches!(el, Value::Hole) {
                                 continue;
                             }
-                            let r = self.call_fn_value(
+                            let r = self.call_fn_value_this(
                                 &cb,
+                                &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) == is_some {
@@ -18528,8 +18736,9 @@ impl<'m> DynVm<'m> {
                             } else {
                                 el.clone()
                             };
-                            let r = self.call_fn_value(
+                            let r = self.call_fn_value_this(
                                 &cb,
+                                &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el_norm.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) {
@@ -18567,8 +18776,9 @@ impl<'m> DynVm<'m> {
                             if matches!(el, Value::Hole) {
                                 continue;
                             }
-                            let r = self.call_fn_value(
+                            let r = self.call_fn_value_this(
                                 &cb,
+                                &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             mapped[i] = r;
@@ -19434,6 +19644,23 @@ mod tests {
                 "nested-arrlen:CAUGHT:RangeError",
                 "arrow-require-type:OK:TypeError",
                 "done"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_this_semantics() {
+        // Batch PAH21: plain calls get sloppy globalThis, call/apply
+        // forward thisArg, bound fns keep theirs (incl. as ctors),
+        // array/Map/Set callbacks receive thisArg, toplevel this is
+        // module.exports (Node CJS mode).
+        let (_v, out) = run(
+            "function f() { return typeof this; }\nconsole.log(f.call({x:1}));\nconsole.log(f());\nconst o = {v: 5, m: function() { return this.v; }};\nconsole.log(o.m.call({v: 7}));\nconsole.log(o.m.apply({v: 8}));\nfunction g() { return this === globalThis; }\nconsole.log(g());\nfunction P(x) { this.x = x; }\nconsole.log(new (P.bind(null, 5))().x);\nconst c = {tag: 't'};\nconsole.log([1,2].map(function(x){return this.tag+x;}, c).join());\nnew Map([['k',1]]).forEach(function(v,k){ console.log(this.tag+k+v); }, c);\nconsole.log(this === module.exports);\nconst a = () => this;\nconsole.log(a() === module.exports);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "object", "object", "7", "8", "true", "5", "t1,t2", "tk1", "true", "true"
             ]
         );
     }

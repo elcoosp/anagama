@@ -10480,13 +10480,15 @@ mod tests {
 
     #[test]
     fn detached_method_this_errs() {
-        // Detached call: `this` slot is Void (no receiver), so
-        // this.v Errs (Node strict: TypeError on undefined this).
+        // Batch PAH21: detached sloppy call binds globalThis, so
+        // this.v reads undefined (no Err). Node CJS sloppy matches;
+        // strict ESM would TypeError (strictness untracked, recorded).
         let src = "function outer() { const o = {v: 41}; o.m = function () { return this.v; }; const f = o.m; return f(); }\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
-        assert!(d0.call("outer", &[]).is_err());
+        let r = d0.call("outer", &[]).unwrap();
+        assert_eq!(r.to_display(), "undefined");
     }
 
     #[test]
