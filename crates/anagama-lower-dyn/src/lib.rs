@@ -12112,6 +12112,17 @@ impl<'m> DynVm<'m> {
     /// (`({}).toString === Object.prototype.toString`, the
     /// is-empty guard). Dedicated map (closure_cache0 keys ctor
     /// singletons and protos).
+    /// Symbol.iterator singleton (Batch PAH24).
+    fn iterator_symbol(&mut self) -> Value {
+        let ctor = self.symbol_ctor();
+        self.field_get_value(&ctor, "iterator")
+    }
+
+    fn is_iterator_symbol(&mut self, v: &Value) -> bool {
+        let sym = self.iterator_symbol();
+        dyn_eq(v, &sym)
+    }
+
     /// Declared name of a sentinel builtin (Batch PAH22).
     fn sentinel_fn_name(code: u32) -> Option<&'static str> {
         Some(match code {
@@ -12317,6 +12328,10 @@ impl<'m> DynVm<'m> {
             // Batch PAH10: minimal `os` shim (platform only; other
             // properties read undefined).
             0xFFFF_FE20 => Value::Str(std::env::consts::OS.to_string()),
+            // Batch PAH24: Array/String @@iterator factory - the value
+            // is already iterable by the engine's own machinery, so the
+            // iterator is the receiver itself (subset: no .next object).
+            0xFFFF_FE42 => argv.first().cloned().unwrap_or(Value::Void),
             0xFFFF_FF00 => Value::Num(if argv.is_empty() { 0.0 } else { n0 }),
             0xFFFF_FFBD => {
                 // Number.isNaN (Batch NJ): no coercion.
@@ -14234,6 +14249,10 @@ impl<'m> DynVm<'m> {
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
+        // Batch PAH24: @@iterator is entries (same value in JS).
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let _ = self.dyn_field_set(&m, &sk, Self::sentinel_fn(0xFFFF_FFF4));
+        }
         self.closure_cache0
             .insert(0xFFFF_FFEB ^ 0x1111_1111, m.clone());
         m
@@ -14261,6 +14280,10 @@ impl<'m> DynVm<'m> {
             ("forEach", 0xFFFF_FFFC),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        // Batch PAH24: @@iterator is values (same value in JS).
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let _ = self.dyn_field_set(&m, &sk, Self::sentinel_fn(0xFFFF_FFFA));
         }
         self.closure_cache0
             .insert(0xFFFF_FFEC ^ 0x1111_1111, m.clone());
@@ -17097,6 +17120,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC7
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
+                            || cl.func == 0xFFFF_FE42
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -17225,6 +17249,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC7
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
+                            || cl.func == 0xFFFF_FE42
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -17494,6 +17519,13 @@ impl<'m> DynVm<'m> {
                                     .map(|c| Value::Str(c.to_string()))
                                     .unwrap_or(Value::Void)
                             }
+                            _ if symbol_key(&idx).is_some() => {
+                                if self.is_iterator_symbol(&idx) {
+                                    self.sentinel_cached(0xFFFF_FE42)
+                                } else {
+                                    Value::Void
+                                }
+                            }
                             _ => Value::Void,
                         };
                         stack.push(ch);
@@ -17701,6 +17733,21 @@ impl<'m> DynVm<'m> {
                                 "constructor" => self.builtin_array(),
                                 _ => Value::Void,
                             },
+                        };
+                        stack.push(v);
+                        continue;
+                    }
+                    // Batch PAH24: symbol keys never ToString (that
+                    // threw). Own __sym_N wins; @@iterator is the
+                    // self-iterable factory; other symbols undefined.
+                    if let Some(sk) = symbol_key(&idx) {
+                        let own = a.borrow().prop(&sk);
+                        let v = match own {
+                            Some(v) => v,
+                            None if self.is_iterator_symbol(&idx) => {
+                                self.sentinel_cached(0xFFFF_FE42)
+                            }
+                            None => Value::Void,
                         };
                         stack.push(v);
                         continue;

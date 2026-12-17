@@ -5932,6 +5932,15 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+848. **`Symbol.iterator` breadth (D0)**: Array/Str `[Symbol.iterator]`
+    is a self-iterable factory (sentinel FE42, receiver-prefixed) and
+    Map/Set prototypes expose @@iterator (entries/values respectively,
+    the same sentinel value as the named method). Symbol-keyed reads on
+    array/string receivers no longer ToString the symbol (was a fatal
+    TypeError): own __sym_N wins, @@iterator resolves, others read
+    undefined. Recorded subset: the iterator is the receiver itself
+    (no `.next` object; JSON prints the array).
+
 847. **Promise thenable assimilation (D0)**: `resolve_promise` is now
     spec ResolvePromise - already-settled promises ignore later
     resolutions, direct self-resolution rejects with Node's
