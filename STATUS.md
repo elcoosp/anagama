@@ -5932,6 +5932,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+846. **Bound-function metadata (D0)**: `fn_arity`/`fn_display_name`
+    (recursive over bind sentinels: length = max(0, target -
+    presets), name = "bound " + target; the bind sentinel itself is
+    1/"bind"), wired into FieldGet Fn length/name and the
+    MemberLength Fn arm. Test `d0_bound_function_metadata`.
+    Residual: sentinel names like Math.floor are not in the name
+    table (pre-existing).
+
 839. **D0 builtin sweep #2 queue** (agent29): recorded, not yet
     fixed. A-tier (fatal where Node returns): this never bound for
     plain calls/call/apply (sloppy this coercion), arguments.callee

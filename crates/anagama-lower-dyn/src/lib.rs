@@ -12100,6 +12100,63 @@ impl<'m> DynVm<'m> {
     /// (`({}).toString === Object.prototype.toString`, the
     /// is-empty guard). Dedicated map (closure_cache0 keys ctor
     /// singletons and protos).
+    /// Declared name of a sentinel builtin (Batch PAH22).
+    fn sentinel_fn_name(code: u32) -> Option<&'static str> {
+        Some(match code {
+            0xFFFF_FF90 => "Error",
+            0xFFFF_FF91 => "TypeError",
+            0xFFFF_FF92 => "RangeError",
+            0xFFFF_FF93 => "SyntaxError",
+            0xFFFF_FF94 => "ReferenceError",
+            0xFFFF_FF95 => "URIError",
+            0xFFFF_FFAF => "Buffer",
+            0xFFFF_FFC8 => "Promise",
+            0xFFFF_FFEB => "Map",
+            0xFFFF_FFEC => "Set",
+            0xFFFF_FE10 => "WeakRef",
+            0xFFFF_FE12 => "FinalizationRegistry",
+            0xFFFF_FFFD => "WeakMap",
+            0xFFFF_FFFE => "WeakSet",
+            0xFFFF_FF4F => "Date",
+            0xFFFF_FFA9 => "Uint8Array",
+            _ => return None,
+        })
+    }
+
+    /// Function arity (Batch PAH22): template params minus `this`;
+    /// bound functions subtract preset count recursively (the bare
+    /// bind sentinel has length 1).
+    fn fn_arity(&self, f: &Value) -> Option<usize> {
+        let Value::Fn(cl) = f else { return None };
+        if cl.func == 0xFFFF_FF4E {
+            let (target, preset) = {
+                let caps = cl.captures.borrow();
+                (caps.first().cloned(), caps.len().saturating_sub(2))
+            };
+            let Some(target) = target else { return Some(1) };
+            return Some(self.fn_arity(&target).unwrap_or(0).saturating_sub(preset));
+        }
+        self.tmpl_by_idx(cl.func)
+            .map(|t| t.params.len().saturating_sub(t.this_offset))
+    }
+
+    /// Function .name (Batch PAH22), composing "bound " recursively.
+    fn fn_display_name(&self, f: &Value) -> Option<String> {
+        let Value::Fn(cl) = f else { return None };
+        if cl.func == 0xFFFF_FF4E {
+            let target = cl.captures.borrow().first().cloned();
+            let Some(target) = target else {
+                return Some("bind".to_string());
+            };
+            let base = self.fn_display_name(&target).unwrap_or_default();
+            return Some(format!("bound {base}"));
+        }
+        if let Some(t) = self.tmpl_by_idx(cl.func) {
+            return Some(t.name.clone());
+        }
+        Self::sentinel_fn_name(cl.func).map(|s| s.to_string())
+    }
+
     fn sentinel_cached(&mut self, code: u32) -> Value {
         if let Some(v) = self.sentinel_singletons.get(&code) {
             return v.clone();
@@ -17739,14 +17796,10 @@ impl<'m> DynVm<'m> {
                                 None => stack.push(Value::Void),
                             }
                         }
-                        Value::Fn(cl) => {
-                            // Batch LX: function arity (mirrors the
-                            // FieldGet Fn length rule; sentinel fns
-                            // have no template and read undefined).
-                            let n = self
-                                .tmpl_by_idx(cl.func)
-                                .map(|t| t.params.len().saturating_sub(t.this_offset));
-                            match n {
+                        Value::Fn(_) => {
+                            // Batch PAH22: function arity incl. bound
+                            // length rule (mirrors FieldGet Fn length).
+                            match self.fn_arity(&v) {
                                 Some(n) => stack.push(Value::Num(n as f64)),
                                 None => stack.push(Value::Void),
                             }
@@ -19138,9 +19191,8 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "length"
-                            && let Some(t) = self.tmpl_by_idx(cl.func)
+                            && let Some(n) = self.fn_arity(&obj)
                         {
-                            let n = t.params.len().saturating_sub(t.this_offset);
                             stack.push(Value::Num(n as f64));
                             continue;
                         }
@@ -19150,34 +19202,11 @@ impl<'m> DynVm<'m> {
                             stack.push(v);
                             continue;
                         }
-                        if name == "name" {
-                            if let Some(t) = self.tmpl_by_idx(cl.func) {
-                                stack.push(Value::Str(t.name.clone()));
-                                continue;
-                            }
-                            let sentinel_name = match cl.func {
-                                0xFFFF_FF90 => Some("Error"),
-                                0xFFFF_FF91 => Some("TypeError"),
-                                0xFFFF_FF92 => Some("RangeError"),
-                                0xFFFF_FF93 => Some("SyntaxError"),
-                                0xFFFF_FF94 => Some("ReferenceError"),
-                                0xFFFF_FF95 => Some("URIError"),
-                                0xFFFF_FFAF => Some("Buffer"),
-                                0xFFFF_FFC8 => Some("Promise"),
-                                0xFFFF_FFEB => Some("Map"),
-                                0xFFFF_FFEC => Some("Set"),
-                                0xFFFF_FE10 => Some("WeakRef"),
-                                0xFFFF_FE12 => Some("FinalizationRegistry"),
-                                0xFFFF_FFFD => Some("WeakMap"),
-                                0xFFFF_FFFE => Some("WeakSet"),
-                                0xFFFF_FF4F => Some("Date"),
-                                0xFFFF_FFA9 => Some("Uint8Array"),
-                                _ => None,
-                            };
-                            if let Some(sn) = sentinel_name {
-                                stack.push(Value::Str(sn.to_string()));
-                                continue;
-                            }
+                        if name == "name"
+                            && let Some(nm) = self.fn_display_name(&obj)
+                        {
+                            stack.push(Value::Str(nm));
+                            continue;
                         }
                         if name == "groupBy" && cl.func == 0xFFFF_FFEB {
                             // Batch NP: Map.groupBy static.
@@ -19645,6 +19674,20 @@ mod tests {
                 "arrow-require-type:OK:TypeError",
                 "done"
             ]
+        );
+    }
+
+    #[test]
+    fn d0_bound_function_metadata() {
+        // Batch PAH22: bound length = max(0, target - presets),
+        // name = "bound " + target name (recursive); bind itself
+        // has length 1 / name "bind".
+        let (_v, out) = run(
+            "function f(a, b, c) {}\nconst g = f.bind(null, 7);\nconsole.log(g.length);\nconsole.log(g.name);\nconst h = g.bind(null, 8);\nconsole.log(h.length);\nconsole.log(h.name);\nconsole.log(f.bind.length);\nconsole.log(f.bind.name);\nconsole.log(f.length);\nconsole.log(f.name);\n",
+        );
+        assert_eq!(
+            out,
+            vec!["2", "bound f", "1", "bound bound f", "1", "bind", "3", "f"]
         );
     }
 
