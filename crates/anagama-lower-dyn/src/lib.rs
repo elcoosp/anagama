@@ -9455,7 +9455,7 @@ impl<'m> DynVm<'m> {
                         b.prop(&name).is_some()
                             || name
                                 .parse::<usize>()
-                                .map(|i| i < b.elems.len())
+                                .map(|i| matches!(b.elems.get(i), Some(v) if !matches!(v, Value::Hole)))
                                 .unwrap_or(false)
                             || name == "length"
                     }
@@ -16135,21 +16135,18 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::JsonParse | ByteInst::JsonParseShape { .. } => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    // Batch PAH2: JSON.parse errors are catchable
-                    // (TypeError on non-string arg — coercion is a
-                    // recorded divergence; SyntaxError on bad input).
-                    let Value::Str(text) = &v else {
-                        unwind(
-                            &mut handlers,
-                            &mut stack,
-                            &mut pc,
-                            self.make_error(
-                                0xFFFF_FF91,
-                                &[Value::Str("D0 JSON.parse arg must be string".to_string())],
-                            ),
-                        )?;
-                        continue;
+                    // Batch PAH25: JS ToString's the argument
+                    // (JSON.parse(42) is 42; undefined parses as
+                    // "undefined" -> SyntaxError).
+                    let text = match self.to_string_vm(&v) {
+                        Ok(s) => s,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     };
+                    let text = &text;
                     let parsed = match anagama_interp::parse_json(text) {
                         Ok(p) => p,
                         Err(e) => {

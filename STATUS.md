@@ -5932,6 +5932,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+849. **D0 sweep v2 fixes** (first slice): `Object.hasOwn` on arrays
+    reports holes as absent (element read checks the Hole sentinel),
+    and `JSON.parse` ToString's its argument (JSON.parse(42) is 42;
+    undefined parses as "undefined" -> SyntaxError) instead of a
+    TypeError. Probe-verified vs Node.
+
 848. **`Symbol.iterator` breadth (D0)**: Array/Str `[Symbol.iterator]`
     is a self-iterable factory (sentinel FE42, receiver-prefixed) and
     Map/Set prototypes expose @@iterator (entries/values respectively,
