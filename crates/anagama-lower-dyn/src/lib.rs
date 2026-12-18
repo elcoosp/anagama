@@ -8960,8 +8960,12 @@ impl<'m> DynVm<'m> {
                 let mut names: Vec<Value> = Vec::new();
                 match &target {
                     Value::Obj { shape, .. } => {
+                        // Batch PAH26: synthesized symbol keys are
+                        // not string keys.
                         for n in self.shape_names(shape.get()) {
-                            names.push(Value::Str(n));
+                            if !n.starts_with("__sym_") {
+                                names.push(Value::Str(n));
+                            }
                         }
                     }
                     Value::Arr(a) => {
@@ -8973,7 +8977,17 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         for (n, _) in &b.props {
-                            names.push(Value::Str(n.clone()));
+                            if !n.starts_with("__sym_") {
+                                names.push(Value::Str(n.clone()));
+                            }
+                        }
+                        names.push(Value::Str("length".to_string()));
+                    }
+                    // Batch PAH26: string primitives expose their
+                    // indices and length.
+                    Value::Str(s) => {
+                        for i in 0..s.chars().count() {
+                            names.push(Value::Str(i.to_string()));
                         }
                         names.push(Value::Str("length".to_string()));
                     }
@@ -9997,8 +10011,11 @@ impl<'m> DynVm<'m> {
                 let Value::Num(n) = recv else {
                     return Err(self.throw_class_str("TypeError: toFixed on non-number"));
                 };
+                // Batch PAH26: JS ToIntegerOrInfinity (2.9 -> 2,
+                // undefined/NaN -> 0); only the range is an error.
                 let digits = argv.get(1).map(to_number_js).unwrap_or(0.0);
-                if !(0.0..=100.0).contains(&digits) || digits != digits.trunc() {
+                let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+                if !(0.0..=100.0).contains(&digits) {
                     return Err(self.throw_class_str(
                         "RangeError: toFixed digits out of range (subset 0..=100)",
                     ));

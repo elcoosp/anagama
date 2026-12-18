@@ -5932,6 +5932,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+850. **D0 sweep v2 fixes 2**: `toFixed` digits use ToIntegerOrInfinity
+    (2.9 -> 2, undefined/NaN -> 0; only out-of-range is a RangeError),
+    and `Object.getOwnPropertyNames` filters synthesized `__sym_N`
+    keys and lists string-primitive indices + length. Probe-verified
+    vs Node.
+
 849. **D0 sweep v2 fixes** (first slice): `Object.hasOwn` on arrays
     reports holes as absent (element read checks the Hole sentinel),
     and `JSON.parse` ToString's its argument (JSON.parse(42) is 42;
