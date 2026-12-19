@@ -5070,8 +5070,11 @@ fn lower_fn_full(
                 ByteInst::JsonStringify {
                     indent,
                     has_replacer,
+                    space,
                 } => {
-                    if *has_replacer || !indent.is_empty() {
+                    // D0 handles the runtime gap; the sealed tier keeps
+                    // its explicit Err for any space/replacer/indent.
+                    if *has_replacer || *space || !indent.is_empty() {
                         return Err(format!(
                             "D1 v0: JSON.stringify indent/replacer unsupported in {}",
                             f.name

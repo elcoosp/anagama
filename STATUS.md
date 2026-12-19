@@ -5932,7 +5932,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-866. **Corpus round 36** (scout36): 410 libs (297 run):
+867. **JSON.stringify space computed** (agent36-json patch applied):
+    ByteInst::JsonStringify carries a `space: bool`; a non-literal
+    space expression is evaluated in argument order and popped, then
+    `json_gap` unwraps Number/String wrappers, applies
+    ToIntegerOrInfinity (numeric clamp 0..=10) or truncates a string to
+    10 chars. Sealed keeps an explicit Err. Test
+    d0_json_stringify_space_matrix. Remaining subset: scalar (not
+    UTF-16) truncation, Proxy holders unmodeled.
+
+866. **Corpus round 36 (scout36): 410 libs (297 run):
     ip-regex/detect-newline/xtend/assign-symbols/array-find-index/
     array-last/array-initial/is-integer/just-capitalize/just-split/
     just-typeof/just-zip-it run with exact Node parity, integrity

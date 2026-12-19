@@ -116,10 +116,13 @@ pub enum ByteInst {
         counts: Vec<u32>,
     },
     /// JSON.stringify pop -> serialized string (or Void at top level);
-    /// indent is the per-level unit (empty = compact).
+    /// indent is the per-level unit (empty = compact) for a literal
+    /// space; `space` means the raw space value was pushed instead and
+    /// the gap is derived at runtime (json_gap).
     JsonStringify {
         indent: String,
         has_replacer: bool,
+        space: bool,
     },
     /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
     JsonParse,
@@ -1459,25 +1462,27 @@ impl Lower {
                             return;
                         }
                         let has_replacer = args.len() >= 2;
-                        let indent = match args.get(2) {
-                            None => String::new(),
-                            Some(Expr::Num(n)) => " ".repeat((*n as usize).min(10)),
-                            Some(Expr::Str(s)) => s.chars().take(10).collect(),
-                            Some(Expr::Ident(n)) if n == "undefined" => String::new(),
-                            _ => {
-                                self.errors
-                                    .push("D0: JSON.stringify space must be a literal".into());
-                                self.emit(ByteInst::ConstVoid);
-                                return;
-                            }
+                        // Literal spaces keep the precomputed gap; any
+                        // other value is evaluated and converted at
+                        // runtime by the spec's gap step (json_gap).
+                        let (indent, space) = match args.get(2) {
+                            None => (String::new(), false),
+                            Some(Expr::Num(n)) => (" ".repeat((*n as usize).min(10)), false),
+                            Some(Expr::Str(s)) => (s.chars().take(10).collect(), false),
+                            Some(Expr::Ident(n)) if n == "undefined" => (String::new(), false),
+                            Some(_) => (String::new(), true),
                         };
                         self.expr(&args[0]);
                         if has_replacer {
                             self.expr(&args[1]);
                         }
+                        if space {
+                            self.expr(&args[2]);
+                        }
                         self.emit(ByteInst::JsonStringify {
                             indent,
                             has_replacer,
+                            space,
                         });
                         return;
                     }
@@ -5717,6 +5722,60 @@ impl<'m> DynVm<'m> {
         self
     }
 
+    /// ECMA-262 JSON.stringify gap: only Number/String wrapper objects
+    /// unwrap (a plain object is no indent), numeric space is
+    /// ToIntegerOrInfinity-clamped to 0..=10, string space is cut to its
+    /// first 10 chars. Everything else yields the empty gap.
+    fn json_gap(&self, space: &Value) -> String {
+        let space = match space {
+            Value::Cell(c) => return self.json_gap(&c.borrow()),
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                if names.len() == 1 && names[0] == "__anagama_number" {
+                    match fields.borrow().first() {
+                        Some(Value::Num(n)) => Value::Num(*n),
+                        _ => return String::new(),
+                    }
+                } else {
+                    // String wrapper: index fields 0..n-1 plus length.
+                    let core: Vec<usize> = (0..names.len())
+                        .filter(|&i| !names[i].starts_with("__sym_"))
+                        .collect();
+                    let cn = core.len();
+                    let is_str_wrapper = cn >= 1
+                        && names[core[cn - 1]] == "length"
+                        && (0..cn - 1).all(|j| names[core[j]] == j.to_string());
+                    if !is_str_wrapper {
+                        return String::new();
+                    }
+                    let s: String = (0..cn - 1)
+                        .map(|j| {
+                            fields
+                                .borrow()
+                                .get(core[j])
+                                .map(|v| v.to_display())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    Value::Str(s)
+                }
+            }
+            v => v.clone(),
+        };
+        match space {
+            Value::Num(n) => {
+                // ToIntegerOrInfinity: NaN -> 0, truncate toward zero.
+                let n = if n.is_nan() { 0.0 } else { n.trunc() };
+                if n < 1.0 {
+                    String::new()
+                } else {
+                    " ".repeat(n.min(10.0) as usize)
+                }
+            }
+            Value::Str(s) => s.chars().take(10).collect(),
+            _ => String::new(),
+        }
+    }
     fn json_stringify_top(
         &mut self,
         v: &Value,
@@ -16652,13 +16711,25 @@ impl<'m> DynVm<'m> {
                 ByteInst::JsonStringify {
                     indent,
                     has_replacer,
+                    space,
                 } => {
+                    // Space was pushed last (argument order), so pop
+                    // it first; non-space calls keep the literal gap.
+                    let space_v = if space {
+                        Some(stack.pop().ok_or("D0 stack underflow")?)
+                    } else {
+                        None
+                    };
                     let replacer = if has_replacer {
                         stack.pop().ok_or("D0 stack underflow")?
                     } else {
                         Value::Void
                     };
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let indent = match space_v {
+                        Some(sv) => self.json_gap(&sv),
+                        None => indent.clone(),
+                    };
                     // Batch NK: JS-level throws (circular, replacer
                     // throws) unwind to handlers instead of aborting.
                     match self.json_stringify_top(&v, &indent, &replacer) {
@@ -20283,6 +20354,36 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_json_stringify_space_matrix() {
+        // Gap step: numeric space clamps to 0..10 via
+        // ToIntegerOrInfinity, string space truncates to 10 chars,
+        // Number/String wrappers unwrap, everything else is no indent.
+        // Expected output verified against Node.
+        let (_v, out) = run(
+            "const o = {a: 1};\nconsole.log(JSON.stringify(o, null, 2));\nconsole.log(JSON.stringify(o, null, 0));\nconsole.log(JSON.stringify(o, null, -1));\nconsole.log(JSON.stringify(o, null, 11));\nconsole.log(JSON.stringify(o, null, 2.5));\nconsole.log(JSON.stringify(o, null, 'abcd'));\nconsole.log(JSON.stringify(o, null, 'abcdefghijklmn'));\nconsole.log(JSON.stringify(o, null, null));\nconsole.log(JSON.stringify(o, null, undefined));\nconsole.log(JSON.stringify(o, null, true));\nconsole.log(JSON.stringify(o, null, {}));\nconsole.log(JSON.stringify(o, null, new Number(2)));\nconsole.log(JSON.stringify(o, null, new String('ab')));\nconst n = 1;\nconsole.log(JSON.stringify(o, null, n + 1));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "{\n  \"a\": 1\n}",
+                "{\"a\":1}",
+                "{\"a\":1}",
+                "{\n          \"a\": 1\n}",
+                "{\n  \"a\": 1\n}",
+                "{\nabcd\"a\": 1\n}",
+                "{\nabcdefghij\"a\": 1\n}",
+                "{\"a\":1}",
+                "{\"a\":1}",
+                "{\"a\":1}",
+                "{\"a\":1}",
+                "{\n  \"a\": 1\n}",
+                "{\nab\"a\": 1\n}",
+                "{\n  \"a\": 1\n}",
+            ]
         );
     }
 
