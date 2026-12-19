@@ -1541,6 +1541,26 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-strict-inherit-module",
         "'use strict';\nfunction f() { return typeof this; }\nconsole.log(f());\nfunction g() { function h() { return typeof this; } return h(); }\nconsole.log(g());\n",
     ),
+    (
+        "d0-missing-date-strings",
+        "const d = new Date(0);\nconsole.log(d.toDateString());\nconsole.log(d.toTimeString().slice(0, 17));\nconsole.log(d.toUTCString());\nconst d2 = new Date(Date.UTC(2021, 4, 6, 7, 8, 9));\nconsole.log(d2.toDateString());\nconsole.log(d2.toTimeString().slice(0, 17));\nconsole.log(d2.toUTCString());\nconst bad = new Date(NaN);\nconsole.log(bad.toDateString());\nconsole.log(bad.toTimeString());\nconsole.log(bad.toUTCString());\n",
+    ),
+    (
+        "d0-missing-array-methods",
+        "const a = [1, 2, 3, 4, 5];\nconsole.log(a.fill(9, 1, 3).join(\",\"));\nconsole.log(a.join(\",\"));\nconst b = [1, 2, 3, 4, 5];\nconsole.log(b.copyWithin(0, 3).join(\",\"));\nconst c = [1, 2, 3, 4, 5];\nconsole.log(c.copyWithin(-2, -3, -1).join(\",\"));\nconst d = [1, 2, 3];\nconsole.log(d.fill(7).join(\",\"));\nfor (const k of [\"x\", \"y\"].keys()) { console.log(k); }\nfor (const v of [\"x\", \"y\"].values()) { console.log(v); }\nfor (const e of [\"x\", \"y\"].entries()) { console.log(e[0] + \":\" + e[1]); }\n",
+    ),
+    (
+        "d0-missing-buffer",
+        "const b = Buffer.alloc(8, 46);\nconsole.log(b.write(\"hello\"));\nconsole.log(b.toString());\nconst c = Buffer.alloc(10, 46);\nconsole.log(c.write(\"ab\", 3));\nconsole.log(c.toString());\nconst d = Buffer.alloc(10, 46);\nconsole.log(d.write(\"abcdef\", 2, 3));\nconsole.log(d.toString());\nconst e = Buffer.alloc(2, 46);\nconsole.log(e.write(\"€\"));\nconsole.log(e.toString());\nconsole.log(Buffer.compare(Buffer.from(\"abc\"), Buffer.from(\"abd\")));\nconsole.log(Buffer.compare(Buffer.from(\"abc\"), Buffer.from(\"abc\")));\nconsole.log(Buffer.compare(Buffer.from(\"abd\"), Buffer.from(\"abc\")));\nconsole.log(Buffer.compare(Buffer.from(\"ab\"), Buffer.from(\"abc\")));\n",
+    ),
+    (
+        "d0-missing-object-guards",
+        "try { Object.getPrototypeOf(null); } catch (e) { console.log(e.name); }\ntry { Object.getPrototypeOf(undefined); } catch (e) { console.log(e.name); }\ntry { Object.prototype.hasOwnProperty.call(null, \"k\"); } catch (e) { console.log(e.name); }\nconst o = {a: 1};\nconsole.log(Object.prototype.hasOwnProperty.call(o, \"a\"));\nconsole.log(Object.prototype.hasOwnProperty.call(o, \"b\"));\nconsole.log(Object.getPrototypeOf(o) !== null);\n",
+    ),
+    (
+        "d0-missing-promises",
+        "Promise.allSettled([Promise.resolve(1), Promise.reject(new Error(\"x\")), 3]).then((v) => {\n  for (const e of v) { console.log(e.status + \":\" + (e.status === \"fulfilled\" ? e.value : e.reason.message)); }\n});\nPromise.any([Promise.reject(1), Promise.resolve(2)]).then((v) => console.log(\"any:\" + v));\nPromise.any([Promise.reject(1), Promise.reject(new Error(\"b\"))]).catch((e) => { console.log(e.message); console.log(e.errors.length); });\nPromise.any([]).catch((e) => console.log(e.message));\nconsole.log(\"sync\");\n",
+    ),
 ];
 
 #[test]

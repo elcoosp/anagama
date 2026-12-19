@@ -5932,7 +5932,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-875. **Map/Set forEach live + Object.assign ToObject** (agent37-coll
+877. **Missing builtins bundle** (agent37-missing patch applied):
+    Promise.allSettled/any (AggregateError-like with name/errors and
+    Node's message), Date toDateString/toTimeString/toUTCString,
+    Buffer.prototype.write (in-place UTF-8, returns bytes) and
+    Buffer.compare, Array fill/copyWithin/entries/keys/values (snapshot
+    iterators), and catchable TypeErrors for getPrototypeOf(null) and
+    hasOwnProperty.call(null). Subsets recorded (array-only promise
+    iterables, zone name parenthetical, snapshot iterators).
+
+875. **Map/Set forEach live + Object.assign ToObject (agent37-coll
     patch applied): forEach walks a live cursor (deleted entries skipped,
     added visited, clear stops); sloppy primitive `this` boxes (strict
     keeps it); Object.assign ToObjects the target and copies string

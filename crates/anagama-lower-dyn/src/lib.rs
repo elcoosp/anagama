@@ -3463,6 +3463,12 @@ pub struct DynVm<'m> {
     next_promise_id: usize,
     /// Promise.all accumulators: derived key -> (remaining, results).
     promise_all: std::collections::HashMap<usize, (usize, Vec<Value>)>,
+    /// Promise.allSettled accumulators: derived key ->
+    /// (remaining, settled result objects).
+    promise_all_settled: std::collections::HashMap<usize, (usize, Vec<Value>)>,
+    /// Promise.any accumulators: derived key ->
+    /// (remaining rejections, rejection reasons by index).
+    promise_any: std::collections::HashMap<usize, (usize, Vec<Value>)>,
     /// Stream states by instance key (Batch GR).
     stream_states: std::collections::HashMap<usize, StreamState>,
     /// crypto Hash states (Batch GJ): instance key -> (algo, buffered bytes).
@@ -5588,6 +5594,18 @@ enum Job {
         value: Value,
         fulfilled: bool,
     },
+    AllSettledStep {
+        derived_key: usize,
+        index: usize,
+        value: Value,
+        fulfilled: bool,
+    },
+    AnyStep {
+        derived_key: usize,
+        index: usize,
+        value: Value,
+        fulfilled: bool,
+    },
     StreamPump {
         key: usize,
     },
@@ -5769,6 +5787,8 @@ impl<'m> DynVm<'m> {
             promises: std::collections::HashMap::new(),
             next_promise_id: 1,
             promise_all: std::collections::HashMap::new(),
+            promise_all_settled: std::collections::HashMap::new(),
+            promise_any: std::collections::HashMap::new(),
             map_states: std::collections::HashMap::new(),
             set_states: std::collections::HashMap::new(),
             next_map_id: 1,
@@ -8722,6 +8742,19 @@ impl<'m> DynVm<'m> {
                     }),
                 });
             }
+            0xFFFF_FE48..=0xFFFF_FE4A => {
+                // Date.prototype.toDateString/toTimeString/
+                // toUTCString (Batch D0-missing).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(ms) = self.date_time_of(&recv) else {
+                    return Err(self.throw_class_str("TypeError: Date method called on non-Date"));
+                };
+                return Ok(Value::Str(match code {
+                    0xFFFF_FE48 => Self::date_to_date_string(ms),
+                    0xFFFF_FE49 => Self::date_to_time_string(ms),
+                    _ => Self::date_to_utc_string(ms),
+                }));
+            }
             0xFFFF_FFEB | 0xFFFF_FFEC => {
                 let name = if code == 0xFFFF_FFEB { "Map" } else { "Set" };
                 return Err(format!(
@@ -9207,6 +9240,91 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Void);
             }
+            0xFFFF_FE4D..=0xFFFF_FE51 => {
+                // Array.prototype.fill/copyWithin/keys/values/entries
+                // (Batch D0-missing). Subset: Arr receivers only;
+                // keys/values/entries return the snapshot iterator
+                // object (new_iter), not a live array iterator.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Arr(a) = &recv else {
+                    return Err(self
+                        .throw_class_str("TypeError: Array method called on non-array (subset)"));
+                };
+                let a = a.clone();
+                if code == 0xFFFF_FE4D || code == 0xFFFF_FE4E {
+                    let len = a.borrow().elems.len();
+                    let rel = |v: Option<&Value>, dflt: i64| -> usize {
+                        let n = match v {
+                            None | Some(Value::Void) => dflt,
+                            Some(v) => {
+                                let f = to_number_js(v);
+                                if f.is_nan() {
+                                    0
+                                } else if f == f64::INFINITY {
+                                    len as i64
+                                } else if f == f64::NEG_INFINITY {
+                                    0
+                                } else {
+                                    f.trunc() as i64
+                                }
+                            }
+                        };
+                        if n < 0 {
+                            (len as i64 + n).max(0) as usize
+                        } else {
+                            n.min(len as i64) as usize
+                        }
+                    };
+                    if code == 0xFFFF_FE4D {
+                        let val = argv.get(1).cloned().unwrap_or(Value::Void);
+                        let start = rel(argv.get(2), 0);
+                        let end = rel(argv.get(3), len as i64);
+                        let mut b = a.borrow_mut();
+                        #[allow(clippy::needless_range_loop)] // index also drives the callback
+                        for i in start..end {
+                            b.elems[i] = val.clone();
+                        }
+                    } else {
+                        let target = rel(argv.get(1), 0);
+                        let start = rel(argv.get(2), 0);
+                        let end = rel(argv.get(3), len as i64);
+                        let count = if end > start {
+                            (end - start).min(len - target)
+                        } else {
+                            0
+                        };
+                        let src: Vec<Value> = a.borrow().elems[start..start + count].to_vec();
+                        let mut b = a.borrow_mut();
+                        for (i, v) in src.into_iter().enumerate() {
+                            b.elems[target + i] = v;
+                        }
+                    }
+                    return Ok(recv);
+                }
+                // holes read as undefined in all three snapshots.
+                let elems: Vec<Value> = a
+                    .borrow()
+                    .elems
+                    .iter()
+                    .map(|v| {
+                        if matches!(v, Value::Hole) {
+                            Value::Void
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect();
+                let items: Vec<Value> = match code {
+                    0xFFFF_FE4F => (0..elems.len()).map(|i| Value::Num(i as f64)).collect(),
+                    0xFFFF_FE50 => elems,
+                    _ => elems
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| Self::arr_value(vec![Value::Num(i as f64), v]))
+                        .collect(),
+                };
+                return Ok(self.new_iter(items));
+            }
             0xFFFF_FFE6 => {
                 // Readable.from(iterable subset: arrays)
                 let elems: Vec<Value> = match argv.first() {
@@ -9541,6 +9659,132 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(derived);
             }
+            0xFFFF_FE52 => {
+                // Promise.allSettled(iterable) subset: array input.
+                let derived = self.new_promise();
+                let dk = self.promise_key(&derived).unwrap();
+                let elems: Vec<Value> = match argv.first() {
+                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: Promise.allSettled expects an array (subset)",
+                        ));
+                    }
+                };
+                if elems.is_empty() {
+                    self.settle_promise(dk, true, Self::arr_value(Vec::new()));
+                    return Ok(derived);
+                }
+                self.promise_all_settled
+                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
+                for (i, el) in elems.iter().enumerate() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(
+                                0xFFFF_FE46,
+                                vec![derived.clone(), Value::Num(i as f64)],
+                            );
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::AllSettledStep {
+                                    derived_key: dk,
+                                    index: i,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::AllSettledStep {
+                                derived_key: dk,
+                                index: i,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FE53 => {
+                // Promise.any(iterable) subset: array input; rejects
+                // with an AggregateError-like Error once every input
+                // rejects (Node message "All promises were rejected").
+                let derived = self.new_promise();
+                let dk = self.promise_key(&derived).unwrap();
+                let elems: Vec<Value> = match argv.first() {
+                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
+                    _ => {
+                        return Err(self
+                            .throw_class_str("TypeError: Promise.any expects an array (subset)"));
+                    }
+                };
+                if elems.is_empty() {
+                    let err = self.make_aggregate_error(Vec::new());
+                    self.settle_promise(dk, false, err);
+                    return Ok(derived);
+                }
+                self.promise_any
+                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
+                for (i, el) in elems.iter().enumerate() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(
+                                0xFFFF_FE47,
+                                vec![derived.clone(), Value::Num(i as f64)],
+                            );
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::AnyStep {
+                                    derived_key: dk,
+                                    index: i,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::AnyStep {
+                                derived_key: dk,
+                                index: i,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
             0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 => {
                 return Err(
                     self.throw_class_str("TypeError: internal promise sentinel called directly")
@@ -9763,6 +10007,12 @@ impl<'m> DynVm<'m> {
                 } else {
                     argv.first().cloned().unwrap_or(Value::Void)
                 };
+                // Batch D0-missing: Object.getPrototypeOf(null or
+                // undefined) is a catchable TypeError, not Null.
+                if matches!(target, Value::Null | Value::Void) {
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert undefined or null to object"));
+                }
                 // Batch IY2: direct null-prototype -> Null.
                 if let Some(mp) = self.null_proto.as_ref()
                     && let Some(k) = Self::obj_key(&target)
@@ -10305,6 +10555,12 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF8C => {
                 // hasOwnProperty subset (Batch GV): recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
+                // Batch D0-missing: .call(null/undefined, k) throws
+                // the spec's catchable TypeError.
+                if matches!(recv, Value::Null | Value::Void) {
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert undefined or null to object"));
+                }
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
                     Some(other) => match symbol_key(other) {
@@ -10522,7 +10778,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -10570,7 +10826,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -10720,6 +10976,89 @@ impl<'m> DynVm<'m> {
                     .unwrap_or_default();
                 let b = argv.get(1).and_then(Self::buffer_bytes).unwrap_or_default();
                 return Ok(Value::Bool(a == b));
+            }
+            0xFFFF_FE4B => {
+                // Buffer.prototype.write(string, offset?, length?,
+                // encoding?) (Batch D0-missing). Writes in place and
+                // returns the byte count. Subset: the utf8 truncation
+                // rule (never split a character) is honored; other
+                // encodings go through encode_bytes. Range checks are
+                // simplified to catchable RangeErrors.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::buffer_bytes(&recv).is_none() {
+                    return Err(self.throw_class_str("TypeError: write on non-Buffer"));
+                }
+                let text = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.throw_class_str("TypeError: argument must be a string")),
+                };
+                let Value::Arr(a) = &recv else { unreachable!() };
+                let len = a.borrow().elems.len();
+                let off = match argv.get(2) {
+                    None | Some(Value::Void) => 0,
+                    Some(v) => {
+                        let n = to_number_js(v);
+                        if !n.is_finite() || n.trunc() != n || n < 0.0 || n > len as f64 {
+                            return Err(self.throw_class_str("RangeError: offset out of range"));
+                        }
+                        n as usize
+                    }
+                };
+                let max = len - off;
+                let want = match argv.get(3) {
+                    None | Some(Value::Void) => max,
+                    Some(v) => {
+                        let n = to_number_js(v);
+                        if !n.is_finite() || n.trunc() != n || n < 0.0 {
+                            return Err(self.throw_class_str("RangeError: length out of range"));
+                        }
+                        (n as usize).min(max)
+                    }
+                };
+                let enc = argv
+                    .get(4)
+                    .map(|v| v.to_display())
+                    .unwrap_or_else(|| "utf8".to_string());
+                let bytes = encode_bytes(&text, &enc).map_err(|e| self.throw_class_str(&e))?;
+                let mut n = bytes.len().min(want);
+                if matches!(enc.as_str(), "utf8" | "utf-8") && n < bytes.len() {
+                    // Do not write a partial UTF-8 sequence.
+                    while n > 0 && (bytes[n] & 0xC0) == 0x80 {
+                        n -= 1;
+                    }
+                }
+                {
+                    let mut b = a.borrow_mut();
+                    for (i, byte) in bytes[..n].iter().enumerate() {
+                        b.elems[off + i] = Value::Num(*byte as f64);
+                    }
+                }
+                return Ok(Value::Num(n as f64));
+            }
+            0xFFFF_FE4C => {
+                // Buffer.compare(a, b) (Batch D0-missing):
+                // lexicographic byte order (-1/0/1). Accepts Buffer
+                // or Uint8Array like Node.
+                let first = argv.first().and_then(Self::byte_bytes);
+                let second = argv.get(1).and_then(Self::byte_bytes);
+                let (x, y) = match (first, second) {
+                    (Some(x), Some(y)) => (x, y),
+                    (None, _) => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"buf1\" argument must be an instance of Buffer or Uint8Array",
+                        ));
+                    }
+                    (_, None) => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"buf2\" argument must be an instance of Buffer or Uint8Array",
+                        ));
+                    }
+                };
+                return Ok(Value::Num(match x.cmp(&y) {
+                    std::cmp::Ordering::Less => -1.0,
+                    std::cmp::Ordering::Equal => 0.0,
+                    std::cmp::Ordering::Greater => 1.0,
+                }));
             }
             0xFFFF_FE21 => {
                 // Batch PAH11: Number.prototype.toPrecision.
@@ -11061,6 +11400,8 @@ impl<'m> DynVm<'m> {
             ("byteLength", 0xFFFF_FF9B),
             ("isBuffer", 0xFFFF_FF9C),
             ("isEncoding", 0xFFFF_FF9D),
+            // Batch D0-missing: static byte-order comparison.
+            ("compare", 0xFFFF_FE4C),
         ] {
             let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
         }
@@ -11085,6 +11426,8 @@ impl<'m> DynVm<'m> {
             ("toString", 0xFFFF_FFA0u32),
             ("slice", 0xFFFF_FFA1),
             ("equals", 0xFFFF_FFA2),
+            // Batch D0-missing: in-place string write.
+            ("write", 0xFFFF_FE4B),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -11336,6 +11679,7 @@ impl<'m> DynVm<'m> {
             ("byteLength", 0xFFFF_FF9B),
             ("isBuffer", 0xFFFF_FF9C),
             ("isEncoding", 0xFFFF_FF9D),
+            ("compare", 0xFFFF_FE4C),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -11694,6 +12038,19 @@ impl<'m> DynVm<'m> {
             }
         }
         obj
+    }
+
+    /// Promise.any rejection value (Batch D0-missing): an
+    /// AggregateError-like Error carrying Node's exact message and
+    /// the per-input rejection reasons under `errors`.
+    fn make_aggregate_error(&mut self, reasons: Vec<Value>) -> Value {
+        let err = self.make_error(
+            0xFFFF_FF90,
+            &[Value::Str("All promises were rejected".to_string())],
+        );
+        let _ = self.dyn_field_set(&err, "name", Value::Str("AggregateError".to_string()));
+        let _ = self.dyn_field_set(&err, "errors", Self::arr_value(reasons));
+        err
     }
 
     /// Field read helper (own + proto chain) for stream wiring.
@@ -12390,6 +12747,12 @@ impl<'m> DynVm<'m> {
             if let Some((_, results)) = self.promise_all.get(&pid) {
                 work.extend(results.iter().cloned());
             }
+            if let Some((_, results)) = self.promise_all_settled.get(&pid) {
+                work.extend(results.iter().cloned());
+            }
+            if let Some((_, results)) = self.promise_any.get(&pid) {
+                work.extend(results.iter().cloned());
+            }
         }
     }
 
@@ -12440,9 +12803,10 @@ impl<'m> DynVm<'m> {
                     work.push(cb.clone());
                     work.push(arg.clone());
                 }
-                Job::AllStep { value, .. } | Job::RaceStep { value, .. } => {
-                    work.push(value.clone())
-                }
+                Job::AllStep { value, .. }
+                | Job::RaceStep { value, .. }
+                | Job::AllSettledStep { value, .. }
+                | Job::AnyStep { value, .. } => work.push(value.clone()),
                 Job::StreamPump { .. } => {}
                 Job::Thenable { thenable, then, .. } => {
                     work.push(thenable.clone());
@@ -12950,6 +13314,18 @@ impl<'m> DynVm<'m> {
         let proto = self.ensure_proto(&cl);
         let _ = self.dyn_field_set(&proto, "slice", Self::sentinel_fn(0xFFFF_FF49));
         let _ = self.dyn_field_set(&proto, "splice", Self::sentinel_fn(0xFFFF_FF86));
+        // Batch D0-missing: mutators and iterator-valued methods on
+        // the Array prototype so both `a.fill(...)` and
+        // `Array.prototype.fill.call(a, ...)` reach the same sentinel.
+        for (name, code) in [
+            ("fill", 0xFFFF_FE4Du32),
+            ("copyWithin", 0xFFFF_FE4E),
+            ("keys", 0xFFFF_FE4F),
+            ("values", 0xFFFF_FE50),
+            ("entries", 0xFFFF_FE51),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
         self.closure_cache0.insert(0xFFFF_FF11, a.clone());
         a
     }
@@ -14138,7 +14514,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44);
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
@@ -15012,6 +15388,68 @@ impl<'m> DynVm<'m> {
         )
     }
 
+    /// Date.prototype.toDateString (Batch D0-missing): local calendar
+    /// date only, e.g. "Thu Jan 01 1970"; "Invalid Date" otherwise.
+    fn date_to_date_string(ms: f64) -> String {
+        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let off_ms = Self::local_offset_ms(ms);
+        match Self::date_parts(ms + off_ms as f64) {
+            Some((y, mo, d, wd, _, _, _, _)) => {
+                format!(
+                    "{} {} {:02} {}",
+                    WDAYS[wd as usize], MONS[mo as usize], d, y
+                )
+            }
+            None => "Invalid Date".to_string(),
+        }
+    }
+
+    /// Date.prototype.toTimeString (Batch D0-missing): local wall
+    /// clock plus numeric GMT offset. Recorded subset: Node appends
+    /// the ICU zone name in parentheses; we print the numeric
+    /// "(GMT+01:00)" form used by Date.prototype.toString, so the
+    /// "HH:MM:SS GMT+HHMM" prefix matches exactly.
+    fn date_to_time_string(ms: f64) -> String {
+        let off_ms = Self::local_offset_ms(ms);
+        let Some((_, _, _, _, h, mi, s, _)) = Self::date_parts(ms + off_ms as f64) else {
+            return "Invalid Date".to_string();
+        };
+        let mins = off_ms / 60_000;
+        let sign = if mins < 0 { '-' } else { '+' };
+        let a = mins.abs();
+        format!(
+            "{:02}:{:02}:{:02} GMT{}{:02}{:02} (GMT{}{:02}:{:02})",
+            h,
+            mi,
+            s,
+            sign,
+            a / 60,
+            a % 60,
+            sign,
+            a / 60,
+            a % 60
+        )
+    }
+
+    /// Date.prototype.toUTCString (Batch D0-missing):
+    /// "Thu, 01 Jan 1970 00:00:00 GMT" from UTC parts.
+    fn date_to_utc_string(ms: f64) -> String {
+        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        match Self::date_parts(ms) {
+            Some((y, mo, d, wd, h, mi, s, _)) => format!(
+                "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+                WDAYS[wd as usize], d, MONS[mo as usize], y, h, mi, s
+            ),
+            None => "Invalid Date".to_string(),
+        }
+    }
+
     /// Date constructor sentinel (memoized, Batch JJ).
     fn date_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF4F) {
@@ -15057,6 +15495,10 @@ impl<'m> DynVm<'m> {
             ("getMilliseconds", 0xFFFF_FF7B),
             ("toString", 0xFFFF_FF3C),
             ("toJSON", 0xFFFF_FF3D),
+            // Batch D0-missing: date/time string forms.
+            ("toDateString", 0xFFFF_FE48),
+            ("toTimeString", 0xFFFF_FE49),
+            ("toUTCString", 0xFFFF_FE4A),
             // Batch JP: setters (local names alias UTC codes;
             // local-time semantics recorded subset).
             ("setTime", 0xFFFF_FF69),
@@ -15402,6 +15844,8 @@ impl<'m> DynVm<'m> {
             ("resolve", 0xFFFF_FFD5u32),
             ("reject", 0xFFFF_FFD6),
             ("all", 0xFFFF_FFD7),
+            ("allSettled", 0xFFFF_FE52),
+            ("any", 0xFFFF_FE53),
             ("race", 0xFFFF_FFD8),
             ("withResolvers", 0xFFFF_FFCE),
             ("try", 0xFFFF_FFCF),
@@ -15729,6 +16173,29 @@ impl<'m> DynVm<'m> {
             } => {
                 // Internal step sentinels (all/race/finally markers).
                 if let Value::Fn(cl) = &cb {
+                    if cl.func == 0xFFFF_FE46 || cl.func == 0xFFFF_FE47 {
+                        let caps = cl.captures.borrow().clone();
+                        let dk = caps
+                            .first()
+                            .and_then(|v| self.promise_key(v))
+                            .unwrap_or(derived_key);
+                        let idx = caps.get(1).map(to_number_js).unwrap_or(0.0) as usize;
+                        return if cl.func == 0xFFFF_FE46 {
+                            self.run_job(Job::AllSettledStep {
+                                derived_key: dk,
+                                index: idx,
+                                value: arg,
+                                fulfilled,
+                            })
+                        } else {
+                            self.run_job(Job::AnyStep {
+                                derived_key: dk,
+                                index: idx,
+                                value: arg,
+                                fulfilled,
+                            })
+                        };
+                    }
                     if cl.func == 0xFFFF_FFD2 {
                         let caps = cl.captures.borrow().clone();
                         let dk = caps
@@ -15886,6 +16353,69 @@ impl<'m> DynVm<'m> {
                 fulfilled,
             } => {
                 self.settle_promise(derived_key, fulfilled, value);
+                Ok(())
+            }
+            Job::AllSettledStep {
+                derived_key,
+                index,
+                value,
+                fulfilled,
+            } => {
+                let result = self.empty_obj();
+                if fulfilled {
+                    let _ = self.dyn_field_set(&result, "status", Value::Str("fulfilled".into()));
+                    let _ = self.dyn_field_set(&result, "value", value);
+                } else {
+                    let _ = self.dyn_field_set(&result, "status", Value::Str("rejected".into()));
+                    let _ = self.dyn_field_set(&result, "reason", value);
+                }
+                let done = match self.promise_all_settled.get_mut(&derived_key) {
+                    Some((remaining, results)) => {
+                        if index < results.len() {
+                            results[index] = result;
+                        }
+                        *remaining -= 1;
+                        *remaining == 0
+                    }
+                    None => true,
+                };
+                if done {
+                    let (_, results) = self
+                        .promise_all_settled
+                        .remove(&derived_key)
+                        .unwrap_or((0, Vec::new()));
+                    self.settle_promise(derived_key, true, Self::arr_value(results));
+                }
+                Ok(())
+            }
+            Job::AnyStep {
+                derived_key,
+                index,
+                value,
+                fulfilled,
+            } => {
+                if fulfilled {
+                    self.settle_promise(derived_key, true, value);
+                    return Ok(());
+                }
+                let done = match self.promise_any.get_mut(&derived_key) {
+                    Some((remaining, reasons)) => {
+                        if index < reasons.len() {
+                            reasons[index] = value;
+                        }
+                        *remaining -= 1;
+                        *remaining == 0
+                    }
+                    None => true,
+                };
+                if done {
+                    let (_, reasons) = self
+                        .promise_any
+                        .remove(&derived_key)
+                        .unwrap_or((0, Vec::new()));
+                    let err = self.make_aggregate_error(reasons);
+                    self.settle_promise(derived_key, false, err);
+                }
                 Ok(())
             }
         }
@@ -18214,6 +18744,8 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF2A..=0xFFFF_FF2F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
+                            || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
+                            || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -18347,6 +18879,8 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF2A..=0xFFFF_FF2F).contains(&cl.func)
                             || cl.func == 0xFFFF_FF0F
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
+                            || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
+                            || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -20402,6 +20936,12 @@ impl<'m> DynVm<'m> {
                                 _ => {}
                             }
                         }
+                        // Batch D0-missing: Buffer.prototype.write
+                        // read off a Buffer instance.
+                        if name == "write" && Self::buffer_bytes(&obj).is_some() {
+                            stack.push(Self::sentinel_fn(0xFFFF_FE4B));
+                            continue;
+                        }
                         // Batch LE: Symbol.prototype surface
                         // (description/toString/valueOf on tagged
                         // symbol values).
@@ -20454,6 +20994,13 @@ impl<'m> DynVm<'m> {
                                 "shift" => Some(0xFFFF_FF4A),
                                 "unshift" => Some(0xFFFF_FF4B),
                                 "reverse" => Some(0xFFFF_FF4C),
+                                // Batch D0-missing: Array.prototype
+                                // methods read off an array value.
+                                "fill" => Some(0xFFFF_FE4D),
+                                "copyWithin" => Some(0xFFFF_FE4E),
+                                "keys" => Some(0xFFFF_FE4F),
+                                "values" => Some(0xFFFF_FE50),
+                                "entries" => Some(0xFFFF_FE51),
                                 _ => None,
                             };
                             if let Some(code) = code {
