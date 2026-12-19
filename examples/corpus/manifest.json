@@ -7639,6 +7639,192 @@
         "false"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "ip-regex",
+      "version": "5.0.0",
+      "integrity_sha512": "sha512-fOCG6lhoKKakwv+C6KdsOnGvgXnmgfmp0myi3bcNwj3qfwPAxRKWEuFhvEFF7ceYIz6+1jRZ+yguLFAmUNPEfw==",
+      "entry": "vendor/ip-regex/index.js",
+      "entry_bytes": 2311,
+      "entry_sha256": "e10638de3077d9e8019bdc287748cc602051b71f9f5b09399b4ca75659ffcb5f",
+      "node_ext": "mjs",
+      "probe_suffix": "\n\nconst exact = ipRegex({exact: true});\nconsole.log(exact.test(\"127.0.0.1\"));\nconsole.log(exact.test(\"999.1.1.1\"));\nconsole.log(ipRegex.v4({exact: true}).test(\"10.0.0.1\"));\nconsole.log(ipRegex.v6({exact: true}).test(\"::1\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true",
+        "true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "detect-newline",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-qE3Veg1YXzGHQhlA6jzebZN2qVf6NX+A7m7qlhCGG30dJixrAQhYOsJjsnBjJkCSmuOPpCk30145fr8FV0bzog==",
+      "entry": "vendor/detect-newline/index.js",
+      "entry_bytes": 485,
+      "entry_sha256": "c2a8777c8f0d4e019ad88f67c4a162e00a413e274d61d8bd6104955d038cdde5",
+      "node_ext": "mjs",
+      "probe_suffix": "\n\nconsole.log(JSON.stringify(detectNewline(\"a\\r\\nb\\nc\")));\nconsole.log(JSON.stringify(detectNewline(\"a\\nb\\nc\")));\nconsole.log(JSON.stringify(detectNewlineGraceful(5)));\n",
+      "expected_node_output": [
+        "\"\\n\"",
+        "\"\\n\"",
+        "\"\\n\""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "xtend",
+      "version": "4.0.2",
+      "integrity_sha512": "sha512-LKYU1iAXJXUgAXn9URjiu+MWhyUXHsvfp7mcuYm9dSUKK0/CjtrUwFAxD82/mCWbtLsGjFIad0wIsod4zrTAEQ==",
+      "entry": "vendor/xtend/immutable.js",
+      "entry_bytes": 384,
+      "entry_sha256": "04986f168b8f16f4f25237d0608cdf57b6ca14f100fed62c0295bda2559ab24b",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconst out = module.exports({a: 1}, {b: 2}, {a: 3});\nconsole.log(JSON.stringify(out));\nconsole.log(JSON.stringify({a: 1}));\n",
+      "expected_node_output": [
+        "{\"a\":3,\"b\":2}",
+        "{\"a\":1}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "assign-symbols",
+      "version": "2.0.2",
+      "integrity_sha512": "sha512-9sBQUQZMKFKcO/C3Bo6Rx4CQany0R0UeVcefNGRRdW2vbmaMOhV1sbmlXcQLcD56juLXbSGTBm0GGuvmrAF8pA==",
+      "entry": "vendor/assign-symbols/index.js",
+      "entry_bytes": 924,
+      "entry_sha256": "aff2e4936f39eb505cba397d69c041e22e1b6510a8773610371c3296fc59e338",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconst target = {x: 1};\nconst out = module.exports(target, {y: 2});\nconsole.log(out.y);\nconsole.log(out === target);\nconsole.log(JSON.stringify(out));\n",
+      "expected_node_output": [
+        "undefined",
+        "true",
+        "{\"x\":1}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "array-find-index",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-M1HQyIXcBGtVywBt8WVdim+lrNaK7VHp99Qt5pSNziXznKHViIBbXWtfRTpEFpF/c4FdfxNAsCCwPp5phBYJtw==",
+      "entry": "vendor/array-find-index/index.js",
+      "entry_bytes": 464,
+      "entry_sha256": "f0401d794cda27d9da1eedc08818407c0f92b8afe5e363ea4325cc93daf8eefa",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(module.exports([1, 2, 3, 4], function (x) { return x === 3; }));\nconsole.log(module.exports([1, 2, 3], function (x) { return x > 5; }));\n",
+      "expected_node_output": [
+        "2",
+        "-1"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "array-last",
+      "version": "1.3.0",
+      "integrity_sha512": "sha512-eOCut5rXlI6aCOS7Z7kCplKRKyiFQ6dHFBem4PwlwKeNFk2/XxTrhRh5T9PyaEWGy/NHTZWbY+nsZlNFJu9rYg==",
+      "entry": "vendor/array-last/index.js",
+      "entry_bytes": 559,
+      "entry_sha256": "b175970aa24ff0d8c9fd87c1d0757ad7642fdeecf953473dc724e08f33cd6598",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(module.exports([1, 2, 3, 4, 5]));\nconsole.log(JSON.stringify(module.exports([1, 2, 3, 4, 5], 2)));\n",
+      "expected_node_output": [
+        "5",
+        "[4,5]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "array-initial",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-BC4Yl89vneCYfpLrs5JU2aAu9/a+xWbeKhvISg9PT7eWFB9UlRvI+rKEtk6mgxWr3dSkk9gQ8hCrdqt06NXPdw==",
+      "entry": "vendor/array-initial/index.js",
+      "entry_bytes": 517,
+      "entry_sha256": "66ccf0645a18582cf4fb8a4f4ddc0fdd822f50e518cd104a032fcc465a7f0a6a",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(JSON.stringify(module.exports([1, 2, 3, 4, 5])));\nconsole.log(JSON.stringify(module.exports([1, 2, 3, 4, 5], 2)));\n",
+      "expected_node_output": [
+        "[1,2,3,4]",
+        "[1,2,3]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-capitalize",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-FK8U9A5AHCIGxlEXg3RFJkb9Nz/fS9luJlrfRf0bFBZU6xnIQ6tbwl+HitMJLwCFszZqVaXQcyeoy8/PYABS6A==",
+      "entry": "vendor/just-capitalize/index.cjs",
+      "entry_bytes": 435,
+      "entry_sha256": "89cee47784c4785f22dcfb7d2abf72210e1ea28473c7f3394ec6192aad774cca",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(module.exports(\"CapiTALS\"));\nconsole.log(module.exports(\"many Words\"));\n",
+      "expected_node_output": [
+        "Capitals",
+        "Many words"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-split",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-hh57dN5koTBkmg3T6gBFISVVaW5bgZ6Ct1W5KODD5M7hQJKqGzTKkfMwOil8MBxyztLQEjh/v6UGXE8cP5tnqQ==",
+      "entry": "vendor/just-split/index.cjs",
+      "entry_bytes": 937,
+      "entry_sha256": "2dd9e9b4b0058953dbc5560e43b7bd20a7ea8cb79744870fa3681ce9a31ee6e6",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(JSON.stringify(module.exports([1, 2, 3, 4, 5], 2)));\nconsole.log(JSON.stringify(module.exports([])));\n",
+      "expected_node_output": [
+        "[[1,2],[3,4],[5]]",
+        "[]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-typeof",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-nOKazfzrQDEGNwXPfWEB64QD+ATZUnpOTJn0xMnCk41p297P9Emt3BlsRyWbu+CErMjopnFTGcYHJnvFX97ZIQ==",
+      "entry": "vendor/just-typeof/index.cjs",
+      "entry_bytes": 695,
+      "entry_sha256": "3daabef0ee65b18471fe647a797cf314e67630d2b3f3f378118e5fda6548dc0c",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(module.exports({}));\nconsole.log(module.exports([]));\nconsole.log(module.exports(/a/));\nconsole.log(module.exports(null));\n",
+      "expected_node_output": [
+        "object",
+        "array",
+        "regexp",
+        "null"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-zip-it",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-ZJxc8mLz8XkaoOegJ237Xuo3ZQB5zUN/8BTXqalBJbh/uj+ahfJbOJKadJPmXDBbxHzh+MQYH43VxV5TlQvlfw==",
+      "entry": "vendor/just-zip-it/index.cjs",
+      "entry_bytes": 1143,
+      "entry_sha256": "9d4cf742e15f1655f41f96b045bc745ea66eabeb9bb95cd1b42a785628adfd66",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(JSON.stringify(module.exports([1, 2], [\"a\", \"b\"], [true, false])));\nconsole.log(JSON.stringify(module.exports([1, 2, 3], [\"a\"])));\n",
+      "expected_node_output": [
+        "[[1,\"a\",true],[2,\"b\",false]]",
+        "[[1,\"a\"],[2,null],[3,null]]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-index",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-9XhfeX7FDpV+OQWf6OV40IylqbFFWZ2vDGo9rcrK2gTVtXQsuWpgiwtF+A6tS5nyqx+rv9XPZViZBDFLNCaUhQ==",
+      "entry": "vendor/just-index/index.cjs",
+      "entry_bytes": 771,
+      "entry_sha256": "8838f4613e03c45be6960d54d1bc20a12ebb0b9f9c54fded359c97cbce536789",
+      "node_ext": "cjs",
+      "probe_suffix": "\n\nconsole.log(JSON.stringify(module.exports([{id: \"a\", v: 1}, {id: \"b\", v: 2}], \"id\")));\nconsole.log(JSON.stringify(module.exports([{id: \"a\"}, null], \"id\")));\n",
+      "expected_node_output": [
+        "{\"a\":{\"id\":\"a\",\"v\":1},\"b\":{\"id\":\"b\",\"v\":2}}",
+        "{\"a\":{\"id\":\"a\"}}"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

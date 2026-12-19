@@ -5932,7 +5932,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-865. **Sweep v3 B-fixes** (agent35-fixb patch applied): `[] instanceof
+866. **Corpus round 36** (scout36): 410 libs (297 run):
+    ip-regex/detect-newline/xtend/assign-symbols/array-find-index/
+    array-last/array-initial/is-integer/just-capitalize/just-split/
+    just-typeof/just-zip-it run with exact Node parity, integrity
+    re-verified. just-index also reached parity (13th, cap). No
+    divergences; rejections in the scout report.
+
+865. **Sweep v3 B-fixes (agent35-fixb patch applied): `[] instanceof
     Array` / `(function(){}) instanceof Function` true via intrinsic
     prototype fallback (explicit links and user chains still win);
     `Math.imul` uses JS ToInt32 wrapping and is installed (typeof
