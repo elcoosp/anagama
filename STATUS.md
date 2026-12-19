@@ -5932,6 +5932,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+857. **Corpus round 33** (scout33): 377 libs (265 run):
+    longest/repeat-element/shallow-copy/stackframe/pad-left/pad-right/
+    trim-off-newlines/just-compact/just-last/just-pick/just-omit run
+    with exact Node parity, integrity re-verified. upper-case-first/
+    lower-case-first skipped (exports-map entry resolution). Divergences
+    in the scout report (wordwrap, cssesc, deepmerge, is-arrayish, ...).
+
 856. **D0 sweep v3 queue** (agent32-sweep3): recorded, not yet fixed.
     A: function-local `var` read before declaration is a TDZ throw (must
     be undefined); `delete obj[1]` on a numeric key unsupported;

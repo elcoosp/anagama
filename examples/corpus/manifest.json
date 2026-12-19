@@ -7143,6 +7143,180 @@
         "5"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "longest",
+      "version": "2.0.1",
+      "integrity_sha512": "sha512-Ajzxb8CM6WAnFjgiloPsI3bF+WCxcvhdIG3KNA2KN962+tdBsHcuQ4k4qX/EcS/2CRkcc0iAkR956Nib6aXU/Q==",
+      "entry": "vendor/longest/index.js",
+      "entry_bytes": 807,
+      "entry_sha256": "ad164ca8cc4a261cb282fed663afab9be1c5624594e91ebae384803bbfd23956",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports([\"a\",\"bbb\",\"cc\"]));\nconsole.log(module.exports([\"x\"]));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "bbb",
+        "x",
+        "undefined"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "repeat-element",
+      "version": "1.1.4",
+      "integrity_sha512": "sha512-LFiNfRcSu7KK3evMyYOuCzv3L10TW7yC1G2/+StMjK8Y6Vqd2MG7r/Qjw4ghtuCOjFvlnms/iMmLqpvW/ES/WQ==",
+      "entry": "vendor/repeat-element/index.js",
+      "entry_bytes": 397,
+      "entry_sha256": "fe76d99b49764af4e989a2e9486fbe5514ed833ac6e8be273f2fe2930490ef37",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports(\"ab\", 3)));\nconsole.log(JSON.stringify(module.exports(7, 0)));\nconsole.log(JSON.stringify(module.exports([1], 2)));\n",
+      "expected_node_output": [
+        "[\"ab\",\"ab\",\"ab\"]",
+        "[]",
+        "[[1],[1]]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "shallow-copy",
+      "version": "0.0.1",
+      "integrity_sha512": "sha512-b6i4ZpVuUxB9h5gfCxPiusKYkqTMOjEbBs4wMaFbkfia4yFv92UKZ6Df8WXcKbn08JNL/abvg3FnMAOfakDvUw==",
+      "entry": "vendor/shallow-copy/index.js",
+      "entry_bytes": 798,
+      "entry_sha256": "7a6bf9781d6fe0d69ae1196ac2072af330e52902b463b64209692354c406adfe",
+      "node_ext": "js",
+      "probe_suffix": "\nvar o = {a:1,b:[1,2]};\nvar c = module.exports(o);\nc.b.push(3);\nconsole.log(JSON.stringify(c));\nconsole.log(o.b.length);\nconsole.log(JSON.stringify(module.exports([1,2,3])));\n",
+      "expected_node_output": [
+        "{\"a\":1,\"b\":[1,2,3]}",
+        "3",
+        "[1,2,3]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "stackframe",
+      "version": "1.3.4",
+      "integrity_sha512": "sha512-oeVtt7eWQS+Na6F//S4kJ2K2VbRlS9D43mAlMyVpVWovy9o+jfgH8O9agzANzaiLjclA0oYzUXEM4PurhSUChw==",
+      "entry": "vendor/stackframe/./stackframe.js",
+      "entry_bytes": 4944,
+      "entry_sha256": "017b970c9964edccaf02e87a656c11959e0149aa1a54f873a86442dc4257aeb9",
+      "node_ext": "js",
+      "probe_suffix": "\nvar StackFrame = module.exports;\nvar f = new StackFrame({fileName:\"a.js\", lineNumber:10, columnNumber:2, functionName:\"foo\"});\nconsole.log(f.toString());\nconsole.log(f.getFileName());\nconsole.log(f.getLineNumber());\nvar g = StackFrame.fromString(\"bar@b.js:3:4\");\nconsole.log(g.getFunctionName());\nconsole.log(g.toString());\n",
+      "expected_node_output": [
+        "foo (a.js:10:2)",
+        "a.js",
+        "10",
+        "",
+        "::"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "pad-left",
+      "version": "2.1.0",
+      "integrity_sha512": "sha512-HJxs9K9AztdIQIAIa/OIazRAUW/L6B9hbQDxO4X07roW3eo9XqZc2ur9bn1StH9CnbbI9EgvejHQX7CBpCF1QA==",
+      "entry": "vendor/pad-left/index.js",
+      "entry_bytes": 487,
+      "entry_sha256": "db3dbb458fde0cbaccc4942fd3902388ccc7c68306edb61fd7f8918355f2fe96",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"1\", 3, \"0\"));\nconsole.log(module.exports(\"abc\", 5));\nconsole.log(module.exports(\"hello\", 3, \"x\"));\n",
+      "expected_node_output": [
+        "001",
+        "  abc",
+        "hello"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "pad-right",
+      "version": "0.2.2",
+      "integrity_sha512": "sha512-4cy8M95ioIGolCoMmm2cMntGR1lPLEbOMzOKu8bzjuJP6JpzEMQcDHmh7hHLYGgob+nKe1YHFMaG4V59HQa89g==",
+      "entry": "vendor/pad-right/index.js",
+      "entry_bytes": 489,
+      "entry_sha256": "260b757c5aaea257255fcf4e07455081b1449b2dcd05bc113184a154e7d75f69",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"1\", 3, \"0\"));\nconsole.log(module.exports(\"abc\", 5));\nconsole.log(module.exports(\"hello\", 3, \"x\"));\n",
+      "expected_node_output": [
+        "100",
+        "abc00",
+        "hello"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "trim-off-newlines",
+      "version": "1.0.3",
+      "integrity_sha512": "sha512-kh6Tu6GbeSNMGfrrZh6Bb/4ZEHV1QlB4xNDBeog8Y9/QwFlKTRyWvY3Fs9tRDAMZliVUwieMgEdIeL/FtqjkJg==",
+      "entry": "vendor/trim-off-newlines/index.js",
+      "entry_bytes": 335,
+      "entry_sha256": "ad387815506f0cdc54c97193f8efc82471903bac4fcbfbf05c30c3225c0dd8cf",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports(\"\\n\\na b\\n\\n\")));\nconsole.log(JSON.stringify(module.exports(\"\\n\\n\")));\nconsole.log(JSON.stringify(module.exports(\"x\")));\n",
+      "expected_node_output": [
+        "\"a b\"",
+        "\"\"",
+        "\"x\""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-compact",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-sOrec92s8U4hzuj8FhbwLYxgvqS+BqGoU+LjgqW0r1MpXLJ7xkKwiFnt5Jr9Se3A62DCJ18+14Jvc1euzmWwbA==",
+      "entry": "vendor/just-compact/index.cjs",
+      "entry_bytes": 482,
+      "entry_sha256": "76a751535329458a6d41ab438abf20629e4d107afcb017d729067ef156326b06",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([0, 1, false, 2, \"\", 3, null, \"a\"])));\nconsole.log(JSON.stringify(module.exports([])));\n",
+      "expected_node_output": [
+        "[1,2,3,\"a\"]",
+        "[]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-last",
+      "version": "3.2.0",
+      "integrity_sha512": "sha512-QaJijOUJDKEV++2o1H2iKaQuBRXPFhb6beFhzIwjKF57HbLAfYQXw4JBAjMOhjOVfeq0nBhRonMgLGu7MCReKQ==",
+      "entry": "vendor/just-last/index.cjs",
+      "entry_bytes": 330,
+      "entry_sha256": "cb782cd2020a21efb86df767120d499ea92f9c4075d0836a652ec4048897559e",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports([1, 2, 3, 4, 5]));\nconsole.log(JSON.stringify(module.exports([{a: 1}, {b: 1}, {c: 1}])));\n",
+      "expected_node_output": [
+        "5",
+        "{\"c\":1}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-pick",
+      "version": "4.2.0",
+      "integrity_sha512": "sha512-m6bi0P/gFq5GEQJGYfHFsdod6fogViNIhsKbPBYavqF9SKFfMKPz7kf6ROL2PblkOdaib9vN/wJ7VXhCJre5Hw==",
+      "entry": "vendor/just-pick/index.cjs",
+      "entry_bytes": 521,
+      "entry_sha256": "0e349648420c83868523a9be6bdde8f92c79ecc70ac8364f73e9310c0514d8b6",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports({a: 3, b: 5, c: 9}, [\"a\", \"c\"])));\nconsole.log(JSON.stringify(module.exports({a: 3, b: 5, c: 9}, \"a\", \"b\", \"d\")));\n",
+      "expected_node_output": [
+        "{\"a\":3,\"c\":9}",
+        "{\"a\":3,\"b\":5}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-omit",
+      "version": "2.2.0",
+      "integrity_sha512": "sha512-Js7+HxDOGcB3RhI38Mird/RgyMf3t0DAJFda1QWqqlAKTa36NeSYIufJXxrZUbysFTRcTOFcoMCiFK5FwCoI7Q==",
+      "entry": "vendor/just-omit/index.cjs",
+      "entry_bytes": 535,
+      "entry_sha256": "e4261d9b43d53dfc3c9acd99aa221831e80612c9e9e4b252870258d2cef84f9b",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports({a: 3, b: 5, c: 9}, [\"a\", \"c\"])));\nconsole.log(JSON.stringify(module.exports({a: 3, b: 5, c: 9}, \"a\", \"b\", \"d\")));\n",
+      "expected_node_output": [
+        "{\"b\":5}",
+        "{\"c\":9}"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }
