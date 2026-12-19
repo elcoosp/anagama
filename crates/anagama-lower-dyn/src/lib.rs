@@ -13467,6 +13467,18 @@ impl<'m> DynVm<'m> {
         Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems))))
     }
 
+    /// Batch HOF: read array index `i` live (HasProperty semantics):
+    /// `None` when the index is beyond the current length or is a hole.
+    /// The borrow is scoped to this call, so a callback may re-enter the
+    /// same array (nested HOF, splice, sort, ...) without a RefCell panic.
+    fn arr_index_live(a: &Rc<RefCell<anagama_interp::ArrVal>>, i: usize) -> Option<Value> {
+        let b = a.borrow();
+        match b.elems.get(i) {
+            Some(Value::Hole) | None => None,
+            Some(v) => Some(v.clone()),
+        }
+    }
+
     /// The global object singleton (Batch HN): `global` /
     /// `globalThis` and the `Function('return this')()` idiom.
     /// Fields: Object, global, globalThis (self-refs).
@@ -18501,20 +18513,22 @@ impl<'m> DynVm<'m> {
                             return Err("D0 filter on non-array".into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        let elems = a.borrow().elems.clone();
+                        // Batch HOF: capture the length once; read each
+                        // index live (holes/deleted indices are skipped)
+                        // and keep the pre-callback element value.
+                        let len = a.borrow().elems.len();
                         let mut kept: Vec<Value> = Vec::new();
-                        for (i, el) in elems.iter().enumerate() {
-                            // Batch PAF2: callbacks skip holes.
-                            if matches!(el, Value::Hole) {
+                        for i in 0..len {
+                            let Some(el) = Self::arr_index_live(a, i) else {
                                 continue;
-                            }
+                            };
                             let r = self.call_fn_value_this(
                                 &cb,
                                 &argv0.get(1).cloned().unwrap_or(Value::Void),
                                 &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) {
-                                kept.push(el.clone());
+                                kept.push(el);
                             }
                         }
                         stack.push(Value::Arr(Rc::new(RefCell::new(
@@ -18574,16 +18588,17 @@ impl<'m> DynVm<'m> {
                         let Value::Arr(a) = &recv else {
                             return Err("D0 forEach on non-array".into());
                         };
-                        let elems = a.borrow().elems.clone();
-                        for (i, el) in elems.iter().enumerate() {
-                            // Batch PAF2: callbacks skip holes.
-                            if matches!(el, Value::Hole) {
+                        // Batch HOF: capture the length once; read each
+                        // index live (holes/deleted indices are skipped).
+                        let len = a.borrow().elems.len();
+                        for i in 0..len {
+                            let Some(el) = Self::arr_index_live(a, i) else {
                                 continue;
-                            }
+                            };
                             self.call_fn_value_this(
                                 &cb,
                                 &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                                &[el, Value::Num(i as f64), recv.clone()],
                             )?;
                         }
                         stack.push(Value::Void);
@@ -18725,7 +18740,20 @@ impl<'m> DynVm<'m> {
                         }
                         elems.extend(std::iter::repeat_n(Value::Void, undef_n));
                         elems.extend(std::iter::repeat_n(Value::Hole, hole_n));
-                        a.borrow_mut().elems = elems;
+                        // Batch HOF: write back per index over the range
+                        // captured at entry; a length change during the
+                        // comparator (push/splice/length=) leaves the tail
+                        // untouched instead of being discarded.
+                        {
+                            let mut cur = a.borrow_mut();
+                            for (i, v) in elems.into_iter().enumerate() {
+                                if i < cur.elems.len() {
+                                    cur.elems[i] = v;
+                                } else {
+                                    cur.elems.push(v);
+                                }
+                            }
+                        }
                         stack.push(recv);
                         continue;
                     }
@@ -18742,18 +18770,18 @@ impl<'m> DynVm<'m> {
                             return Err("D0 flatMap on non-array".into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        let elems = a.borrow().elems.clone();
+                        // Batch HOF: capture the length once; read each
+                        // index live (hole sources are skipped).
+                        let len = a.borrow().elems.len();
                         let mut out: Vec<Value> = Vec::new();
-                        for (i, el) in elems.iter().enumerate() {
-                            // Batch PAF2: flatMap skips hole sources;
-                            // holes in mapped arrays drop (flat(1)).
-                            if matches!(el, Value::Hole) {
+                        for i in 0..len {
+                            let Some(el) = Self::arr_index_live(a, i) else {
                                 continue;
-                            }
+                            };
                             let r = self.call_fn_value_this(
                                 &cb,
                                 &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                                &[el, Value::Num(i as f64), recv.clone()],
                             )?;
                             match &r {
                                 Value::Arr(inner) => out.extend(
@@ -18784,46 +18812,58 @@ impl<'m> DynVm<'m> {
                             return Err(format!("D0 {method} on non-array").into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        let elems = a.borrow().elems.clone();
                         let backwards = method == "reduceRight";
-                        // Batch PAF2: present indices only (seed is
-                        // the first present in direction; present
-                        // undefined counts).
-                        let present: Vec<usize> = (0..elems.len())
-                            .filter(|&i| !matches!(elems[i], Value::Hole))
-                            .collect();
-                        let order: Vec<usize> = if backwards {
-                            present.into_iter().rev().collect()
+                        // Batch HOF: capture the length once; read each
+                        // index live. Absent indices are skipped with
+                        // `continue` (never `break`); indices appended
+                        // past the captured length are never visited.
+                        let len = a.borrow().elems.len();
+                        let mut order: Box<dyn Iterator<Item = usize>> = if backwards {
+                            Box::new((0..len).rev())
                         } else {
-                            present
+                            Box::new(0..len)
                         };
-                        let mut idx_iter = order.iter();
                         let mut acc = match argv0.get(1) {
                             Some(init) => init.clone(),
-                            None => match idx_iter.next() {
-                                Some(&i) => elems[i].clone(),
-                                None => {
-                                    // Batch PAH3: catchable TypeError.
-                                    unwind(
-                                        &mut handlers,
-                                        &mut stack,
-                                        &mut pc,
-                                        self.make_error(
-                                            0xFFFF_FF91,
-                                            &[Value::Str(
-                                                "Reduce of empty array with no initial value"
-                                                    .to_string(),
-                                            )],
-                                        ),
-                                    )?;
-                                    continue;
+                            None => {
+                                // Seed is the first present index in
+                                // direction (present undefined counts),
+                                // scanned live.
+                                let mut seed = None;
+                                for i in order.by_ref() {
+                                    if let Some(v) = Self::arr_index_live(a, i) {
+                                        seed = Some(v);
+                                        break;
+                                    }
                                 }
-                            },
+                                match seed {
+                                    Some(v) => v,
+                                    None => {
+                                        // Batch PAH3: catchable TypeError.
+                                        unwind(
+                                            &mut handlers,
+                                            &mut stack,
+                                            &mut pc,
+                                            self.make_error(
+                                                0xFFFF_FF91,
+                                                &[Value::Str(
+                                                    "Reduce of empty array with no initial value"
+                                                        .to_string(),
+                                                )],
+                                            ),
+                                        )?;
+                                        continue;
+                                    }
+                                }
+                            }
                         };
-                        for &i in idx_iter {
+                        for i in order {
+                            let Some(v) = Self::arr_index_live(a, i) else {
+                                continue;
+                            };
                             acc = self.call_fn_value(
                                 &cb,
-                                &[acc, elems[i].clone(), Value::Num(i as f64), recv.clone()],
+                                &[acc, v, Value::Num(i as f64), recv.clone()],
                             )?;
                         }
                         stack.push(acc);
@@ -18841,18 +18881,19 @@ impl<'m> DynVm<'m> {
                             return Err(format!("D0 {method} on non-array").into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        let elems = a.borrow().elems.clone();
+                        // Batch HOF: capture the length once; read each
+                        // index live (holes/deleted indices are skipped).
+                        let len = a.borrow().elems.len();
                         let is_some = method == "some";
                         let mut result = !is_some;
-                        for (i, el) in elems.iter().enumerate() {
-                            // Batch PAF2: callbacks skip holes.
-                            if matches!(el, Value::Hole) {
+                        for i in 0..len {
+                            let Some(el) = Self::arr_index_live(a, i) else {
                                 continue;
-                            }
+                            };
                             let r = self.call_fn_value_this(
                                 &cb,
                                 &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                                &[el, Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) == is_some {
                                 result = truthy(&r);
@@ -18878,29 +18919,27 @@ impl<'m> DynVm<'m> {
                             return Err(format!("D0 {method} on non-array").into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        let elems = a.borrow().elems.clone();
+                        // Batch HOF: capture the length once; read each
+                        // index live. Unlike the other HOFs, find visits
+                        // absent indices as undefined and returns the
+                        // pre-callback value.
+                        let len = a.borrow().elems.len();
                         let backwards = method.ends_with("Last") || method.ends_with("LastIndex");
-                        let order: Vec<usize> = if backwards {
-                            (0..elems.len()).rev().collect()
+                        let order: Box<dyn Iterator<Item = usize>> = if backwards {
+                            Box::new((0..len).rev())
                         } else {
-                            (0..elems.len()).collect()
+                            Box::new(0..len)
                         };
                         let mut found: Option<(usize, Value)> = None;
                         for i in order {
-                            let el = &elems[i];
-                            // Batch PAF2: find visits holes as undefined.
-                            let el_norm = if matches!(el, Value::Hole) {
-                                Value::Void
-                            } else {
-                                el.clone()
-                            };
+                            let el = Self::arr_index_live(a, i).unwrap_or(Value::Void);
                             let r = self.call_fn_value_this(
                                 &cb,
                                 &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el_norm.clone(), Value::Num(i as f64), recv.clone()],
+                                &[el.clone(), Value::Num(i as f64), recv.clone()],
                             )?;
                             if truthy(&r) {
-                                found = Some((i, el_norm));
+                                found = Some((i, el));
                                 break;
                             }
                         }
@@ -18926,18 +18965,21 @@ impl<'m> DynVm<'m> {
                             return Err("D0 map on non-array".into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        let elems = a.borrow().elems.clone();
-                        // Batch PAF2: map preserves holes at their
-                        // indices (pre-sized Hole vec).
-                        let mut mapped: Vec<Value> = vec![Value::Hole; elems.len()];
-                        for (i, el) in elems.iter().enumerate() {
-                            if matches!(el, Value::Hole) {
+                        // Batch HOF: capture the length once; read each
+                        // index live. Holes/deleted indices stay holes in
+                        // the pre-sized result; only visited indices
+                        // assign.
+                        let len = a.borrow().elems.len();
+                        let mut mapped: Vec<Value> = vec![Value::Hole; len];
+                        #[allow(clippy::needless_range_loop)] // index is the cb arg + live read
+                        for i in 0..len {
+                            let Some(el) = Self::arr_index_live(a, i) else {
                                 continue;
-                            }
+                            };
                             let r = self.call_fn_value_this(
                                 &cb,
                                 &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
+                                &[el, Value::Num(i as f64), recv.clone()],
                             )?;
                             mapped[i] = r;
                         }
@@ -20337,6 +20379,31 @@ mod tests {
         assert!(e.contains("break outside loop"), "got: {e}");
         let e = err_of("foo: { continue foo; }\n");
         assert!(e.contains("non-loop label"), "got: {e}");
+    }
+
+    #[test]
+    fn d0_array_hof_live_iteration() {
+        // HOFs capture length once and read each index live; a callback
+        // may mutate (or re-enter) the array. find visits absent indices
+        // as undefined and returns the pre-callback value; filter keeps
+        // the pre-callback element; sort writes back per index and keeps
+        // a tail appended by the comparator.
+        let (_v, out) = run(
+            "let a = [1, 2, 3];\nconst m = a.map(function (x, i) { if (i === 0) a[2] = 99; return x; });\nconsole.log('map=' + m.join(','));\nlet h = [1, , 3];\nconst hm = h.map(function (x, i) { if (i === 0) h[1] = 22; return x; });\nconsole.log('hole=' + hm.join(',') + ':' + (1 in hm));\nlet b = [1, 2, 3, 4];\nconst seen = [];\nb.forEach(function (x, i) { seen.push(x); if (i === 1) b.length = 2; });\nconsole.log('forEach=' + seen.join(','));\nlet c = [1, 2, 3];\nconst f = c.filter(function (x, i) { if (i === 0) c[0] = 99; return true; });\nconsole.log('filter=' + f.join(',') + ':' + c.join(','));\nlet d = [1, 2, 3];\nconst found = d.find(function (x, i) { if (i === 0) delete d[1]; return x === undefined; });\nconsole.log('find=' + found);\nlet e = [1, 2, 3];\nconst sum = e.reduce(function (acc, x, i) { if (i === 0) delete e[2]; return acc + x; }, 0);\nconsole.log('reduce=' + sum);\nlet g = [1, 2, 3];\nconst nested = [];\ng.forEach(function (x, i) { nested.push(x); g.forEach(function () { if (i === 0) g[2] = 99; }); });\nconsole.log('nested=' + nested.join(','));\nlet s = [3, 1, 2];\nlet pushed = false;\ns.sort(function (p, q) { if (!pushed) { pushed = true; s.push(7); } return p - q; });\nconsole.log('sort=' + s.join(','));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "map=1,2,99",
+                "hole=1,22,3:true",
+                "forEach=1,2",
+                "filter=1,2,3:99,2,3",
+                "find=undefined",
+                "reduce=3",
+                "nested=1,2,99",
+                "sort=1,2,3,7",
+            ]
+        );
     }
 
     #[test]

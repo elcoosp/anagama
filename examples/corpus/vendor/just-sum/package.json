@@ -1,0 +1,19 @@
+{
+  "name": "just-sum",
+  "version": "0.0.1",
+  "description": "",
+  "main": "dist/sum.js",
+  "module": "dist/sum.js",
+  "files": [
+    "/dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "typescript": "^5.3.3"
+  }
+}

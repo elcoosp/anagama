@@ -6990,6 +6990,159 @@
         "a/b"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "classnames",
+      "version": "2.5.1",
+      "integrity_sha512": "sha512-saHYOzhIQs6wy2sVxTM6bUDsQO4F50V9RQ22qBpEdCW+I+/Wmke2HOl6lS6dTpdxVhb88/I6+Hs+438c3lfUow==",
+      "entry": "vendor/classnames/./index.js",
+      "entry_bytes": 1530,
+      "entry_sha256": "c15dcff094566d7119b447bc7484a93e09256b8309282b0d629d756de87fa948",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"a\", {b: true, c: false}, [\"d\", [\"e\"]]));\nconsole.log(module.exports(0, 1, \"\"));\nconsole.log(module.exports(null, undefined, false, \"x\"));\n",
+      "expected_node_output": [
+        "a b d e",
+        "1",
+        "x"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "kebab-case",
+      "version": "2.0.2",
+      "integrity_sha512": "sha512-NhIP7vecGtqJfNZ85ct0yRQfx//gCJHapJCBZP6/BBcBw/U218Jw7YX7rO6TI5/cCp5dJvlIjN3vbcRTqq7nWA==",
+      "entry": "vendor/kebab-case/index.js",
+      "entry_bytes": 1124,
+      "entry_sha256": "6db4b3b3cc94c3b2f30a2d7f781e51d692c0fd8cdd571982a1a793c9d3c389f6",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(kebabCase(\"Foo Bar\"));\nconsole.log(kebabCase.reverse(\"foo-bar\"));\n",
+      "expected_node_output": [
+        "-foo -bar",
+        "fooBar"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "parseqs",
+      "version": "0.0.6",
+      "integrity_sha512": "sha512-jeAGzMDbfSHHA091hr0r31eYfTig+29g3GKKE/PPbEQ65X0lmMwlEoqmhzu0iztID5uJpZsFlUPDP8ThPL7M8w==",
+      "entry": "vendor/parseqs/index.js",
+      "entry_bytes": 708,
+      "entry_sha256": "148e2d4442f023922dcfe724c11fa6ed410ff2be77c6da7025e23cfb581940dc",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports.decode(\"a=1&b=x%20y\")));\nconsole.log(module.exports.encode({a: 1, b: \"x y\"}));\n",
+      "expected_node_output": [
+        "{\"a\":\"1\",\"b\":\"x y\"}",
+        "a=1&b=x%20y"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "pretty-hrtime",
+      "version": "1.0.3",
+      "integrity_sha512": "sha512-66hKPCr+72mlfiSjlEB1+45IjXSqvVAIy6mocupoww4tBFE9R9IhwwUGoI4G++Tc9Aq+2rxOt0RFU6gPcrte0A==",
+      "entry": "vendor/pretty-hrtime/./index.js",
+      "entry_bytes": 2363,
+      "entry_sha256": "e705e0d4900ad8386d2f62fefdeb800013af5c00e73f3fbebf1c24230a9d5ccc",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([1, 234567000]));\nconsole.log(module.exports([0, 1500000], {verbose: true}));\n",
+      "expected_node_output": [
+        "1.23 s",
+        "1 millisecond 500 microseconds"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "querystringify",
+      "version": "2.2.0",
+      "integrity_sha512": "sha512-FIqgj2EUvTa7R50u0rGsyTftzjYmv/a3hO345bZNrqabNqjtgiDMgmo4mkUjd+nzU5oF3dClKqFIPUKybUyqoQ==",
+      "entry": "vendor/querystringify/index.js",
+      "entry_bytes": 2564,
+      "entry_sha256": "f7154ff748b206631dd5d5ca12059f103770be321e016c48e675c57b7b9c6918",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.stringify({a: 1, b: \"x y\"}));\nconsole.log(JSON.stringify(module.exports.parse(\"?a=1&b=x%20y\")));\n",
+      "expected_node_output": [
+        "a=1&b=x%20y",
+        "{\"a\":\"1\",\"b\":\"x y\"}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "requires-port",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-KigOCHcocU3XODJxsu8i/j8T9tzT4adHiecwORRQ0ZZFcp7ahwXuRU1m+yuO90C5ZUyGeGfocHDI14M3L3yDAQ==",
+      "entry": "vendor/requires-port/index.js",
+      "entry_bytes": 753,
+      "entry_sha256": "c5c743d2806552171012249fcf5f0dafd2f3ad04e296d1929c86c8c71fe689c3",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(80, \"http\"));\nconsole.log(module.exports(8080, \"http\"));\nconsole.log(module.exports(443, \"https\"));\n",
+      "expected_node_output": [
+        "false",
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "strict-uri-encode",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-QwiXZgpRcKkhTj2Scnn++4PKtWsH0kpzZ62L2R6c/LUVYv7hVnZqcg2+sMuT6R7Jusu1vviK/MFsu6kNJfWlEQ==",
+      "entry": "vendor/strict-uri-encode/index.js",
+      "entry_bytes": 138,
+      "entry_sha256": "2e79d29c51095cde58c3cf83f7a4330c58e9fcc57dd3169c82cb4954fbc24530",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"foo bar:baz/qux!*'()\"));\n",
+      "expected_node_output": [
+        "foo%20bar%3Abaz%2Fqux%21%2A%27%28%29"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "arrify",
+      "version": "3.0.0",
+      "integrity_sha512": "sha512-tLkvA81vQG/XqE2mjDkGQHoOINtMHtysSnemrmoGe6PydDPMRbVugqyk4A6V/WDWEfm3l+0d8anA9r8cv/5Jaw==",
+      "entry": "vendor/arrify/index.js",
+      "entry_bytes": 305,
+      "entry_sha256": "cd39571b2afe607b0b26fa25be031e86b73f80db20497328c7099c86e55cca6b",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(arrify(\"x\")));\nconsole.log(JSON.stringify(arrify([\"a\"])));\nconsole.log(JSON.stringify(arrify(null)));\n",
+      "expected_node_output": [
+        "[\"x\"]",
+        "[\"a\"]",
+        "[]"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "inflection",
+      "version": "3.0.2",
+      "integrity_sha512": "sha512-+Bg3+kg+J6JUWn8J6bzFmOWkTQ6L/NHfDRSYU+EVvuKHDxUDHAXgqixHfVlzuBQaPOTac8hn43aPhMNk6rMe3g==",
+      "entry": "vendor/inflection/./lib/inflection.js",
+      "entry_bytes": 26557,
+      "entry_sha256": "5c3ad07e7a516ee7a18fd830ff648278f888e746d02c1390ad5c8aa15af45da5",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.pluralize(\"person\"));\nconsole.log(module.exports.singularize(\"geese\"));\nconsole.log(module.exports.camelize(\"foo_bar-baz\", true));\nconsole.log(module.exports.titleize(\"man from the boondocks\"));\n",
+      "expected_node_output": [
+        "people",
+        "goose",
+        "fooBar-baz",
+        "Man from the Boondocks"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-sum",
+      "version": "0.0.1",
+      "integrity_sha512": "sha512-Q1hywe8drOJJkzmqmqoqdhVr3k/nsyi5hx8TcyMJHQ6u6Nd/DlzSZd8lQy+d1E/eP6RqNoB3bLWmlh+izkPEMg==",
+      "entry": "vendor/just-sum/dist/sum.js",
+      "entry_bytes": 56,
+      "entry_sha256": "23c6f8c033edaec4772650ff8b6c0349f213a30d924c8b071d5ba8a7f242e60d",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(sum(2, 3));\n",
+      "expected_node_output": [
+        "5"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

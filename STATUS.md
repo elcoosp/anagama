@@ -5932,6 +5932,25 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+854. **Array HOF live iteration** (agent32-hofpatch, applied): every
+    HOF captures length once and re-reads each index live with a
+    scoped borrow (no RefCell double-borrow when a callback re-enters
+    the same array); map keeps a pre-sized Hole result assigning only
+    visited indices; filter keeps the pre-callback value; find-family
+    visits absent indices as undefined and returns the pre-callback
+    value; reduce/reduceRight re-check per index (continue, never
+    break) with a live seed scan; sort writes back per index so a tail
+    appended by the comparator survives. Remaining recorded: sort is
+    insertion-sort vs TimSort comparator sequence, sorted holes stay
+    Hole.
+855. **Corpus round 32** (scout32): 366 libs (254 run):
+    classnames/kebab-case/parseqs/pretty-hrtime/querystringify/
+    requires-port/strict-uri-encode/arrify/inflection/just-sum run
+    with exact Node parity, integrity re-verified. just-compact/
+    just-pick/just-omit/upper-case/lower-case skipped (probe/entry
+    resolution in the integration). Divergences in the scout report
+    (just-kebab-case regex split, deep-freeze, humanize-duration).
+
 852. **`toFixed` exact rounding** (agent31 design, validated 8924/8924
     vs Node): canonical `js_num_to_fixed` in anagama-interp uses Rust's
     correctly rounded expansion and corrects exact ties (odd mantissa
