@@ -5932,6 +5932,20 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+856. **D0 sweep v3 queue** (agent32-sweep3): recorded, not yet fixed.
+    A: function-local `var` read before declaration is a TDZ throw (must
+    be undefined); `delete obj[1]` on a numeric key unsupported;
+    String.raw / tagged-template `.raw` missing; Object.defineProperties
+    missing; Object.freeze/isFrozen missing; Array.of missing;
+    Math.asinh/acosh/atanh missing. B: `&&`/`||` double-evaluate the kept
+    operand; for-loop closure capture inverted between var and let;
+    `++`/`--` on strings concatenates instead of ToNumeric; `instanceof
+    Array/Function` false; Math.log10/log2 precision (ln division);
+    Math.imul saturating cast + not installed; defineProperty ignores
+    writable/configurable; gOPD accessors reported as data descriptors;
+    defineProperty accessor on an array index ignored. Each has a
+    minimal repro in the agent report.
+
 854. **Array HOF live iteration** (agent32-hofpatch, applied): every
     HOF captures length once and re-reads each index live with a
     scoped borrow (no RefCell double-borrow when a callback re-enters
