@@ -5932,6 +5932,20 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+852. **`toFixed` exact rounding** (agent31 design, validated 8924/8924
+    vs Node): canonical `js_num_to_fixed` in anagama-interp uses Rust's
+    correctly rounded expansion and corrects exact ties (odd mantissa
+    1 mod 4) to JS's round-half-up on the magnitude; was
+    `(x*10^d+0.5).floor()` (wrong ties like 2.55 -> "2.6", and u128
+    saturation at high digits). Adjacent, not folded: `toPrecision`
+    has the same tie issue (recorded).
+853. **Corpus round 31** (scout31): 356 libs (244 run): hash-sum/
+    string-hash/arr-flatten/bech32/compare-versions/extend/is-digit/
+    just-memoize/just-truncate/just-clone/is-thenable/slash run with
+    exact Node parity, integrity re-verified. Divergence recorded:
+    dayjs (Date parse hour offset). Err-pinned alternates in the scout
+    report.
+
 851. **Wrapper keys (D0)**: Object.keys/values/entries and
     getOwnPropertyNames hide the internal __anagama_number/bool tag
     fields, and a String wrapper's non-enumerable `length` is

@@ -131,6 +131,74 @@ pub fn js_num_to_precision(x: f64, p: usize) -> String {
     if neg { format!("-{body}") } else { body }
 }
 
+/// Batch PAH28: Number.prototype.toFixed with exact rounding.
+/// Rust's formatter gives the correctly rounded decimal expansion
+/// (ties to even); JS rounds ties (on the exact binary value) up, so
+/// an exact tie whose odd mantissa is 1 mod 4 gets one ulp added.
+pub fn js_num_to_fixed(x: f64, d: usize) -> String {
+    if !x.is_finite() || x.abs() >= 1e21 {
+        return js_num_to_string(x);
+    }
+    let neg = x.is_sign_negative() && x != 0.0;
+    let ax = x.abs();
+    let mut s = if ax == 0.0 {
+        if d == 0 {
+            "0".to_string()
+        } else {
+            format!("0.{}", "0".repeat(d))
+        }
+    } else {
+        format!("{:.*}", d, ax)
+    };
+    if exact_tie_odd_quarter(ax, d) {
+        s = incr_decimal(&s, d);
+    }
+    if neg { format!("-{s}") } else { s }
+}
+
+/// ax = m * 2^e with m odd. ax*10^d is a half-integer iff e == -(d+1);
+/// its floor is then even iff m % 4 == 1, and Rust rounds half to
+/// even (down), so JS (always up) needs a +1.
+fn exact_tie_odd_quarter(ax: f64, d: usize) -> bool {
+    if ax <= 0.0 || !ax.is_finite() {
+        return false;
+    }
+    let bits = ax.to_bits();
+    let mut m = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let mut e = ((bits >> 52) & 0x7FF) as i64 - 1023 - 52;
+    while m & 1 == 0 {
+        m >>= 1;
+        e += 1;
+    }
+    e == -(d as i64) - 1 && m % 4 == 1
+}
+
+/// Add one unit in the last printed decimal place.
+fn incr_decimal(s: &str, d: usize) -> String {
+    let mut digits: Vec<u8> = s.bytes().filter(|b| *b != b'.').map(|b| b - b'0').collect();
+    let mut i = digits.len();
+    loop {
+        if i == 0 {
+            digits.insert(0, 1);
+            break;
+        }
+        i -= 1;
+        if digits[i] == 9 {
+            digits[i] = 0;
+        } else {
+            digits[i] += 1;
+            break;
+        }
+    }
+    let ds: String = digits.iter().map(|x| (b'0' + x) as char).collect();
+    if d == 0 {
+        ds
+    } else {
+        let split = ds.len() - d;
+        format!("{}.{}", &ds[..split], &ds[split..])
+    }
+}
+
 /// Batch PAH3: JS-exact pow (NaN exponent -> NaN, unlike IEEE
 /// which returns 1 for pow(1, NaN)).
 pub fn js_pow(a: f64, b: f64) -> f64 {

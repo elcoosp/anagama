@@ -6804,6 +6804,192 @@
         "err x"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "hash-sum",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-WdZTbAByD+pHfl/g9QSsBIIwy8IT+EsPiKDs0KNX+zSHhdDLFKdZu0BQHljvO+0QI/BasbMSUa8wYNCZTvhslg==",
+      "entry": "vendor/hash-sum/hash-sum.js",
+      "entry_bytes": 1542,
+      "entry_sha256": "65864885ec40d747a8d8be777d2785636bab4c180d668da9e2b64d580af02e7f",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"hello\"));\nconsole.log(module.exports(\"\"));\n",
+      "expected_node_output": [
+        "7769969c",
+        "bba68bf6"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "string-hash",
+      "version": "1.1.3",
+      "integrity_sha512": "sha512-kJUvRUFK49aub+a7T1nNE66EJbZBMnBgoC1UbCZ5n6bsZKBRga4KgBRTMn/pFkeCZSYtNeSyMxPDM0AXWELk2A==",
+      "entry": "vendor/string-hash/./index.js",
+      "entry_bytes": 408,
+      "entry_sha256": "c3e668295d58ec41962e617c6eb3f7a9944109bb87b6838c1588db8cbdf5a7b8",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"hello\"));\nconsole.log(module.exports(\"\"));\n",
+      "expected_node_output": [
+        "181380007",
+        "5381"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "arr-flatten",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-L3hKV5R/p5o81R7O02IGnwpDmkp6E982XhtbuwSe3O4qOtMMMtodicASA1Cny2U+aCXcNpml+m4dPsvsJ3jatg==",
+      "entry": "vendor/arr-flatten/index.js",
+      "entry_bytes": 418,
+      "entry_sha256": "69d5763ad59ce6caba72556398e4468c90de09cfae19b05008804014820819f1",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports([1, [2, [3]], 4]).join(\",\"));\n",
+      "expected_node_output": [
+        "1,2,3,4"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "bech32",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-LcknSilhIGatDAsY1ak2I8VtGaHNhgMSYVxFrGLXv+xLHytaKZKcaUJJUE7qmBr7h33o5YQwP55pMI0xmkpJwg==",
+      "entry": "vendor/bech32/dist/index.js",
+      "entry_bytes": 5231,
+      "entry_sha256": "7e389c4495ce1fc3a0024485d1554494a959735c68caf8e677951275b15ea3cc",
+      "node_ext": "js",
+      "probe_suffix": "\nconst enc = module.exports.bech32.encode(\"bc\", module.exports.bech32.toWords([0, 1, 2, 3]));\nconsole.log(enc);\nconst dec = module.exports.bech32.decode(enc);\nconsole.log(dec.prefix);\nconsole.log(dec.words.join(\",\"));\n",
+      "expected_node_output": [
+        "bc1qqqsyqchwlpdw",
+        "bc",
+        "0,0,0,16,4,0,24"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "compare-versions",
+      "version": "6.1.1",
+      "integrity_sha512": "sha512-4hm4VPpIecmlg59CHXnRDnqGplJFrbLG4aFEl5vl6cK1u76ws3LLvX7ikFnTDl5vo39sjWD6AaDPYodJp/NNHg==",
+      "entry": "vendor/compare-versions/./lib/umd/index.js",
+      "entry_bytes": 8436,
+      "entry_sha256": "83b1d434cc5c10bfa059128c1e29a5a05bf31a6856c275ff768b930c829883aa",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports.compareVersions(\"1.2.3\", \"1.2.4\"));\nconsole.log(module.exports.compareVersions(\"1.2.4\", \"1.2.3\"));\nconsole.log(module.exports.validateStrict(\"1.0.0\"));\n",
+      "expected_node_output": [
+        "-1",
+        "1",
+        "true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "extend",
+      "version": "3.0.2",
+      "integrity_sha512": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
+      "entry": "vendor/extend/index.js",
+      "entry_bytes": 3321,
+      "entry_sha256": "b4879ec38a11a2458846788b91be630e6b1d06eb07f9515adc1ff9030af0b00b",
+      "node_ext": "js",
+      "probe_suffix": "\nconst out = module.exports(true, {}, {a: {b: 1}}, {a: {c: 2}});\nconsole.log(out.a.b);\nconsole.log(out.a.c);\n",
+      "expected_node_output": [
+        "1",
+        "2"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-digit",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-R+w82kLfxzZqkc62IJjKYpj38X3j3bHObHmr6RDO3xKBWwPr+VBd4Epd6zhxY/umlZ9UvNmTfATyLZteu5oLbQ==",
+      "entry": "vendor/is-digit/index.js",
+      "entry_bytes": 75,
+      "entry_sha256": "e73569780b9630db49c0e5e635d9f272a9cb67c5a6fd49d95388675f98929f10",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"5\"));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(5));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-memoize",
+      "version": "2.2.0",
+      "integrity_sha512": "sha512-zriv+MY+61RXT0QsrO1ZJtL5umouqqSWmCGBkp2wJm35kniunBAA4qhUKx8Lvg/QcwrF9xuw9E6PkevKFf4boQ==",
+      "entry": "vendor/just-memoize/index.cjs",
+      "entry_bytes": 1016,
+      "entry_sha256": "b8c5d6f0afe7cb54ad38f177d7e69e350d5b1bd2d73defcfa65b29748f608042",
+      "node_ext": "js",
+      "probe_suffix": "\nlet calls = 0;\nconst f = module.exports(function(x) { calls = calls + 1; return x + 1; });\nconsole.log(f(10));\nconsole.log(f(10));\nconsole.log(f(20));\nconsole.log(calls);\n",
+      "expected_node_output": [
+        "11",
+        "11",
+        "21",
+        "2"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-truncate",
+      "version": "2.2.0",
+      "integrity_sha512": "sha512-s7RX8ARl3SBPBPT5z9BRh4pNtHfmWIOiG3OiOisON8gPXjAhKaL9SFgUhGdrwcr6PpQQR6otNrRzCgbozi9qpQ==",
+      "entry": "vendor/just-truncate/index.cjs",
+      "entry_bytes": 558,
+      "entry_sha256": "a666b782b4fdca8d5b139959b16fe64d877a190de696843e36c230abef201fce",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"when shall we three meet again\", 9));\nconsole.log(module.exports(\"short\", 15));\n",
+      "expected_node_output": [
+        "when s...",
+        "short"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "just-clone",
+      "version": "6.2.0",
+      "integrity_sha512": "sha512-1IynUYEc/HAwxhi3WDpIpxJbZpMCvvrrmZVqvj9EhpvbH8lls7HhdhiByjL7DkAaWlLIzpC0Xc/VPvy/UxLNjA==",
+      "entry": "vendor/just-clone/index.cjs",
+      "entry_bytes": 1428,
+      "entry_sha256": "a9f295a9e69a82c0fd4d0e8ed3e8f0f1318458b2a16386c0e02e855d419b541e",
+      "node_ext": "js",
+      "probe_suffix": "\nconst orig = {a: 1, nested: {b: 2}};\nconst c = module.exports(orig);\norig.nested.b = 99;\nconsole.log(c.a);\nconsole.log(c.nested.b);\nconsole.log(orig.nested.b);\n",
+      "expected_node_output": [
+        "1",
+        "2",
+        "99"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-thenable",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-9R5CGLCRp5pB3fG5twrafqKH623jPRbzQWC3+KPOEgVGCiA7K3bvHl+xVL2hd/EfpkuW0M1Y4aNaUz71J4Or/g==",
+      "entry": "vendor/is-thenable/./dist/index.cjs",
+      "entry_bytes": 538,
+      "entry_sha256": "74cf2b0785a6cc5e4521ea3774c17f487a2d9cfb4c195ff23afe0759dab088b4",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports.isThenable({then: function() {}}));\nconsole.log(module.exports.isThenable(null));\nconsole.log(module.exports.isThenable({}));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "slash",
+      "version": "5.1.0",
+      "integrity_sha512": "sha512-ZA6oR3T/pEyuqwMgAKT0/hAv8oAXckzbkmR0UkUosQ+Mc4RxGoJkRmwHgHufaenlyAgE1Mxgpdcrf75y6XcnDg==",
+      "entry": "vendor/slash/index.js",
+      "entry_bytes": 181,
+      "entry_sha256": "15953f678446055ba16dccaf790392e7a1e8f54559ad8a3d293203f1a45b44c2",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(slash(\"a\\\\b\\\\c\"));\nconsole.log(slash(\"a/b\"));\n",
+      "expected_node_output": [
+        "a/b/c",
+        "a/b"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

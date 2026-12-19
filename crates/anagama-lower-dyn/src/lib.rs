@@ -10040,30 +10040,10 @@ impl<'m> DynVm<'m> {
                     ));
                 }
                 let d = digits as usize;
-                // Batch PAD (S6): non-finite and >=1e21 use the
-                // JS number-to-string forms.
-                if !n.is_finite() || n.abs() >= 1e21 {
-                    return Ok(Value::Str(anagama_interp::js_num_to_string(n)));
-                }
-                // JS tie rule on magnitude: separate sign, round
-                // |n| half-up (toward +inf on the signed value was
-                // wrong for negative ties: -2.5 -> "-2" not "-3").
-                let neg = n.is_sign_negative() && n != 0.0;
-                let scale = 10f64.powi(d as i32);
-                let rounded = (n.abs() * scale + 0.5).floor();
-                let mag = rounded as u128;
-                let int_part = mag / (scale as u128);
-                let frac_part = mag % (scale as u128);
-                let mut s = String::new();
-                if neg {
-                    s.push('-');
-                }
-                s.push_str(&int_part.to_string());
-                if d > 0 {
-                    s.push('.');
-                    s.push_str(&format!("{:0>width$}", frac_part, width = d));
-                }
-                return Ok(Value::Str(s));
+                // Batch PAH28: exact rounding (ties judged on the exact
+                // binary value, half-up on the magnitude); non-finite and
+                // >=1e21 fall through to the JS number string.
+                return Ok(Value::Str(anagama_interp::js_num_to_fixed(n, d)));
             }
             0xFFFF_FFC6 => {
                 return Ok(Value::Bool(truthy(
