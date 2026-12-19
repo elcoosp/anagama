@@ -5932,6 +5932,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+851. **Wrapper keys (D0)**: Object.keys/values/entries and
+    getOwnPropertyNames hide the internal __anagama_number/bool tag
+    fields, and a String wrapper's non-enumerable `length` is
+    excluded from keys (indices still enumerate). Probe-verified vs
+    Node (`Object.keys(new Number(5))` is []).
+
 850. **D0 sweep v2 fixes 2**: `toFixed` digits use ToIntegerOrInfinity
     (2.9 -> 2, undefined/NaN -> 0; only out-of-range is a RangeError),
     and `Object.getOwnPropertyNames` filters synthesized `__sym_N`

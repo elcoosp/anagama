@@ -7089,6 +7089,14 @@ impl<'m> DynVm<'m> {
             }
             Value::Obj { shape, fields } => {
                 let names = self.shape_names(shape.get());
+                // Batch PAH27: wrapper tag fields are internal, and a
+                // String wrapper's length is non-enumerable.
+                let is_str_wrapper = names.len() > 1
+                    && names[names.len() - 1] == "length"
+                    && names[..names.len() - 1]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, n)| n == &i.to_string());
                 // Batch NK: integer-like keys enumerate
                 // first in ascending numeric order.
                 for i in ordered_field_indices(&names) {
@@ -7096,6 +7104,12 @@ impl<'m> DynVm<'m> {
                     // Batch LB: symbol-keyed fields are not
                     // string keys (JS Object.keys excludes them).
                     if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool") {
+                        continue;
+                    }
+                    if is_str_wrapper && *n == "length" {
                         continue;
                     }
                     keys.push(Value::Str(n.clone()));
@@ -8961,11 +8975,16 @@ impl<'m> DynVm<'m> {
                 match &target {
                     Value::Obj { shape, .. } => {
                         // Batch PAH26: synthesized symbol keys are
-                        // not string keys.
-                        for n in self.shape_names(shape.get()) {
-                            if !n.starts_with("__sym_") {
-                                names.push(Value::Str(n));
+                        // not string keys. PAH27: wrapper tags neither.
+                        for (i, n) in self.shape_names(shape.get()).iter().enumerate() {
+                            if n.starts_with("__sym_") {
+                                continue;
                             }
+                            if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool")
+                            {
+                                continue;
+                            }
+                            names.push(Value::Str(n.clone()));
                         }
                     }
                     Value::Arr(a) => {
