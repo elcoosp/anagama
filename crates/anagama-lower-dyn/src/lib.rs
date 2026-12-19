@@ -7226,8 +7226,29 @@ impl<'m> DynVm<'m> {
     }
 
     /// Own-field presence on an Obj (Batch IY2 guard helper).
+    /// Validate/normalize JS RegExp flags: only d g i m s u v y,
+    /// no duplicates, and u/v are mutually exclusive (ECMA-262
+    /// 22.2.3.2); result is the canonical sorted order used by
+    /// `RegExp.prototype.flags`.
+    fn normalize_regex_flags(flags: &str) -> Result<String, String> {
+        const ORDER: &str = "dgimsuvy";
+        let mut seen = String::new();
+        for c in flags.chars() {
+            let dup = seen.contains(c);
+            let uv = (c == 'u' && seen.contains('v')) || (c == 'v' && seen.contains('u'));
+            if !ORDER.contains(c) || dup || uv {
+                return Err(format!(
+                    "SyntaxError: Invalid flags supplied to RegExp constructor '{flags}'"
+                ));
+            }
+            seen.push(c);
+        }
+        Ok(ORDER.chars().filter(|c| seen.contains(*c)).collect())
+    }
+
     /// Compile a JS regex (subset) via the regex crate (Batch FT).
     fn compile_js_regex(pattern: &str, flags: &str) -> Result<regex::Regex, String> {
+        let flags = Self::normalize_regex_flags(flags)?;
         let mut pat = String::new();
         if flags.contains('i') {
             pat.push_str("(?i)");
@@ -7378,6 +7399,9 @@ impl<'m> DynVm<'m> {
     }
 
     fn make_regex_value(&mut self, pattern: &str, flags: &str) -> Value {
+        // Callers validate first; normalize so `.flags` is canonical
+        // even for literals written as /a/ygi.
+        let flags = Self::normalize_regex_flags(flags).unwrap_or_else(|_| flags.to_string());
         let mut av = anagama_interp::ArrVal::new(vec![
             Value::Str(pattern.to_string()),
             Value::Str(flags.to_string()),
@@ -7402,7 +7426,12 @@ impl<'m> DynVm<'m> {
         if let Some(first) = argv.first()
             && let Some((pat, src_flags)) = Self::regex_of(first)
         {
-            let flags = argv.get(1).map(|v| v.to_display()).unwrap_or(src_flags);
+            // JS: an explicit undefined flags argument copies the
+            // source RegExp's flags; any other value is ToString'd.
+            let flags = match argv.get(1) {
+                None | Some(Value::Void) => src_flags,
+                Some(v) => v.to_display(),
+            };
             return (pat, flags);
         }
         let pattern = match argv.first() {
@@ -7431,6 +7460,49 @@ impl<'m> DynVm<'m> {
         Some((pat, flags))
     }
 
+    /// Collect captures for String.replace, honoring JS matching
+    /// state: sticky anchors every attempt at the cursor, global
+    /// keeps scanning, plain does one match at 0. Returns the
+    /// captures and the post-match lastIndex.
+    fn regex_collect_caps<'r>(
+        re: &'r regex::Regex,
+        subject: &'r str,
+        flags: &str,
+        start_at: usize,
+    ) -> (Vec<regex::Captures<'r>>, usize) {
+        let sticky = flags.contains('y');
+        let global = flags.contains('g');
+        let mut out: Vec<regex::Captures<'r>> = Vec::new();
+        let mut pos = start_at.min(subject.len());
+        loop {
+            if pos > subject.len() {
+                break;
+            }
+            match re.captures_at(subject, pos) {
+                Some(c) => {
+                    let m = c.get(0).unwrap();
+                    if sticky && m.start() != pos {
+                        return (out, 0);
+                    }
+                    let (s, e) = (m.start(), m.end());
+                    out.push(c);
+                    pos = e;
+                    if !global {
+                        return (out, pos);
+                    }
+                    if s == e {
+                        match subject[pos..].chars().next() {
+                            Some(ch) => pos += ch.len_utf8(),
+                            None => break,
+                        }
+                    }
+                }
+                None => return (out, 0),
+            }
+        }
+        (out, pos)
+    }
+
     /// exec/test/match core (Batch FT): subject coerced via
     /// display for scalars; global exec/match returns all full
     /// matches for String.match, first-match captures for exec.
@@ -7443,11 +7515,40 @@ impl<'m> DynVm<'m> {
         exec_mode: bool,
     ) -> Result<(Value, usize), String> {
         let re = Self::compile_js_regex(pattern, flags)?;
+        // lastIndex only participates for global/sticky regexes;
+        // a plain /a/ starts at 0 no matter what lastIndex holds.
+        let anchored = flags.contains('g') || flags.contains('y');
+        let start_at = if anchored { start_at } else { 0 };
         if global && !exec_mode {
-            let all: Vec<Value> = re
-                .find_iter(subject)
-                .map(|m| Value::Str(m.as_str().to_string()))
-                .collect();
+            let mut all: Vec<Value> = Vec::new();
+            if flags.contains('y') {
+                // Sticky: matches must start exactly at the cursor.
+                let mut pos = start_at.min(subject.len());
+                while pos <= subject.len() {
+                    match re.captures_at(subject, pos) {
+                        Some(c) => {
+                            let m = c.get(0).unwrap();
+                            if m.start() != pos {
+                                break;
+                            }
+                            all.push(Value::Str(m.as_str().to_string()));
+                            pos = m.end();
+                            if m.start() == m.end() {
+                                match subject[pos..].chars().next() {
+                                    Some(ch) => pos += ch.len_utf8(),
+                                    None => break,
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            } else {
+                all = re
+                    .find_iter(subject)
+                    .map(|m| Value::Str(m.as_str().to_string()))
+                    .collect();
+            }
             if all.is_empty() {
                 return Ok((Value::Null, 0));
             }
@@ -7470,6 +7571,12 @@ impl<'m> DynVm<'m> {
         match re.captures_at(subject, start_at) {
             None => Ok((Value::Null, 0)),
             Some(caps) => {
+                let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                // Sticky is an anchored match: a hit later in the
+                // subject means failure at this lastIndex.
+                if flags.contains('y') && start != start_at {
+                    return Ok((Value::Null, 0));
+                }
                 let mut elems: Vec<Value> = Vec::new();
                 for i in 0..caps.len() {
                     match caps.get(i) {
@@ -7477,16 +7584,11 @@ impl<'m> DynVm<'m> {
                         None => elems.push(Value::Void),
                     }
                 }
-                let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
                 let end = caps.get(0).map(|m| m.end()).unwrap_or(start);
                 let mut av = anagama_interp::ArrVal::new(elems);
                 av.set_prop("index", Value::Num(start as f64));
                 av.set_prop("input", Value::Str(subject.to_string()));
-                let next = if flags.contains('g') || flags.contains('y') {
-                    end
-                } else {
-                    start_at
-                };
+                let next = if anchored { end } else { start_at };
                 Ok((Value::Arr(Rc::new(RefCell::new(av))), next))
             }
         }
@@ -8322,7 +8424,9 @@ impl<'m> DynVm<'m> {
                 };
                 let g = |i: usize, def: f64| argv.get(i).map(to_number_js).unwrap_or(def);
                 let y = g(0, f64::NAN);
-                let mo = g(1, f64::NAN);
+                // Batch D0: the month defaults to January so
+                // Date.UTC(2020) is valid (Node 1577836800000).
+                let mo = g(1, 0.0);
                 if y.is_nan()
                     || mo.is_nan()
                     || argv
@@ -8446,8 +8550,10 @@ impl<'m> DynVm<'m> {
                         day_ms + tod(h, mi, s, milli)
                     }
                 };
-                let guess = local_new - Self::local_offset_ms(ms0) as f64;
-                let utc = local_new - Self::local_offset_ms(guess) as f64;
+                // Batch D0: resolve the wall-clock result with the
+                // compatible disambiguation (earlier instant on
+                // overlap, pre-transition offset in a gap).
+                let utc = Self::local_ms_to_utc(local_new);
                 let _ = self.dyn_field_set(&recv, "__anagama_time", Value::Num(utc));
                 return Ok(Value::Num(utc));
             }
@@ -9537,7 +9643,13 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF87 => {
                 // RegExp(pattern[, flags]) callable form.
                 let (pattern, flags) = Self::regexp_ctor_parts(argv);
-                Self::compile_js_regex(&pattern, &flags)?;
+                let flags = match Self::normalize_regex_flags(&flags) {
+                    Ok(f) => f,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
+                if let Err(e) = Self::compile_js_regex(&pattern, &flags) {
+                    return Err(self.throw_class_str(&e));
+                }
                 return Ok(self.make_regex_value(&pattern, &flags));
             }
             0xFFFF_FF88 => {
@@ -14222,7 +14334,11 @@ impl<'m> DynVm<'m> {
                     y0
                 };
                 let mo0 = mo.trunc() as i64;
-                Self::days_from_civil(
+                // Batch D0: multi-arg construction reads the
+                // components as LOCAL time (Node), so build the
+                // civil wall-clock ms then resolve it through the
+                // host TZif offset.
+                let local_ms = Self::days_from_civil(
                     y0 + mo0.div_euclid(12),
                     mo0.rem_euclid(12) + 1,
                     g(2, 1.0).trunc() as i64,
@@ -14231,7 +14347,8 @@ impl<'m> DynVm<'m> {
                     + g(3, 0.0) * 3_600_000.0
                     + g(4, 0.0) * 60_000.0
                     + g(5, 0.0) * 1000.0
-                    + g(6, 0.0)
+                    + g(6, 0.0);
+                Self::local_ms_to_utc(local_ms)
             }
         }
     }
@@ -14372,6 +14489,52 @@ impl<'m> DynVm<'m> {
             }
         }
         off * 1000
+    }
+
+    /// Resolve a LOCAL wall-clock ms to an epoch-ms instant via the
+    /// host TZif transition table (Batch D0). Ambiguous (fall-back)
+    /// local times resolve to the earlier instant and non-existent
+    /// (spring-forward gap) times use the pre-transition offset,
+    /// matching ECMA-262's compatible disambiguation and Node.
+    fn local_ms_to_utc(local_ms: f64) -> f64 {
+        if local_ms.is_nan() || !local_ms.is_finite() {
+            return local_ms;
+        }
+        let tr = Self::tz_transitions();
+        if tr.is_empty() {
+            return local_ms;
+        }
+        // Interval of entry i in local time: [start + off, next + off).
+        // Iterating in UTC order means an overlap matches the
+        // pre-transition entry first (the earlier instant).
+        for i in 0..tr.len() {
+            let off = tr[i].1 as i64;
+            let start = if tr[i].0 == i64::MIN {
+                f64::NEG_INFINITY
+            } else {
+                tr[i].0 as f64 * 1000.0 + off as f64 * 1000.0
+            };
+            let end = match tr.get(i + 1) {
+                Some((s, _)) => *s as f64 * 1000.0 + off as f64 * 1000.0,
+                None => f64::INFINITY,
+            };
+            if local_ms >= start && local_ms < end {
+                return local_ms - off as f64 * 1000.0;
+            }
+        }
+        // Gap: no entry contains the local time; use the offset in
+        // effect before the transition (ECMA-262 compatible rule).
+        for i in 1..tr.len() {
+            let before = tr[i - 1].1 as i64;
+            let after = tr[i].1 as i64;
+            let at = tr[i].0 as f64 * 1000.0;
+            let lo = at + before.min(after) as f64 * 1000.0;
+            let hi = at + before.max(after) as f64 * 1000.0;
+            if local_ms >= lo && local_ms < hi {
+                return local_ms - before as f64 * 1000.0;
+            }
+        }
+        local_ms - Self::local_offset_ms(local_ms) as f64
     }
 
     /// Days-from-civil (Hinnant), m in 1..=12 (Batch JJ Date math).
@@ -14644,29 +14807,31 @@ impl<'m> DynVm<'m> {
             if tp.is_empty() {
                 return f64::NAN;
             }
-            // Zone suffix split.
-            let (clock, offset_ms): (&str, f64) = if let Some(stripped) = tp.strip_suffix('Z') {
-                (stripped, 0.0)
-            } else if let Some(pos) = tp.rfind(['+', '-'])
-                && pos > 0
-            {
-                let z = &tp[pos..];
-                let zdig = z[1..].replace(':', "");
-                match digits(&zdig, 3, 4) {
-                    Some(v) => {
-                        let sign = if z.starts_with('-') { -1.0 } else { 1.0 };
-                        let zh = v / 100;
-                        let zm = v % 100;
-                        if zh > 23 || zm > 59 {
-                            return f64::NAN;
+            // Zone suffix split. Batch D0: a date-time WITHOUT a
+            // zone is local time (Node); date-only stays UTC.
+            let (clock, offset_ms): (&str, Option<f64>) =
+                if let Some(stripped) = tp.strip_suffix('Z') {
+                    (stripped, Some(0.0))
+                } else if let Some(pos) = tp.rfind(['+', '-'])
+                    && pos > 0
+                {
+                    let z = &tp[pos..];
+                    let zdig = z[1..].replace(':', "");
+                    match digits(&zdig, 3, 4) {
+                        Some(v) => {
+                            let sign = if z.starts_with('-') { -1.0 } else { 1.0 };
+                            let zh = v / 100;
+                            let zm = v % 100;
+                            if zh > 23 || zm > 59 {
+                                return f64::NAN;
+                            }
+                            (&tp[..pos], Some(sign * ((zh * 60 + zm) as f64) * 60_000.0))
                         }
-                        (&tp[..pos], sign * ((zh * 60 + zm) as f64) * 60_000.0)
+                        None => return f64::NAN,
                     }
-                    None => return f64::NAN,
-                }
-            } else {
-                (tp, 0.0)
-            };
+                } else {
+                    (tp, None)
+                };
             let tsegs: Vec<&str> = clock.split(':').collect();
             if tsegs.len() > 3 {
                 return f64::NAN;
@@ -14703,7 +14868,11 @@ impl<'m> DynVm<'m> {
             {
                 return f64::NAN;
             }
-            ms += (hh * 3600 + mm * 60 + ss) as f64 * 1000.0 + frac_ms - offset_ms;
+            let wall_ms = ms + (hh * 3600 + mm * 60 + ss) as f64 * 1000.0 + frac_ms;
+            ms = match offset_ms {
+                Some(off) => wall_ms - off,
+                None => Self::local_ms_to_utc(wall_ms),
+            };
         }
         ms
     }
@@ -14746,19 +14915,41 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// JS Date.prototype.toString form (UTC rendering subset).
+    /// JS Date.prototype.toString form (Batch D0): the host-local
+    /// wall clock plus its GMT offset. The trailing zone name is a
+    /// numeric offset, not ICU's localized long name (recorded
+    /// subset).
     fn date_string(ms: f64) -> String {
         const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const MONS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        match Self::date_parts(ms) {
-            None => "Invalid Date".to_string(),
-            Some((y, mo, d, wd, h, mi, s, _)) => format!(
-                "{} {} {:02} {} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
-                WDAYS[wd as usize], MONS[mo as usize], d, y, h, mi, s
-            ),
+        if Self::date_parts(ms).is_none() {
+            return "Invalid Date".to_string();
         }
+        let off_ms = Self::local_offset_ms(ms);
+        let Some((y, mo, d, wd, h, mi, s, _)) = Self::date_parts(ms + off_ms as f64) else {
+            return "Invalid Date".to_string();
+        };
+        let mins = off_ms / 60_000;
+        let sign = if mins < 0 { '-' } else { '+' };
+        let a = mins.abs();
+        format!(
+            "{} {} {:02} {} {:02}:{:02}:{:02} GMT{}{:02}{:02} (GMT{}{:02}:{:02})",
+            WDAYS[wd as usize],
+            MONS[mo as usize],
+            d,
+            y,
+            h,
+            mi,
+            s,
+            sign,
+            a / 60,
+            a % 60,
+            sign,
+            a / 60,
+            a % 60
+        )
     }
 
     /// Date constructor sentinel (memoized, Batch JJ).
@@ -17081,6 +17272,10 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::MakeRegExp { pattern, flags } => {
                     // Validate now (JS SyntaxError at literal eval).
+                    // Literal failures stay fatal: a bad literal is a
+                    // compile-time error, so no runtime handler can
+                    // observe it (corpus outcomes pin this).
+                    let flags = Self::normalize_regex_flags(&flags)?;
                     Self::compile_js_regex(&pattern, &flags)?;
                     stack.push(self.make_regex_value(&pattern, &flags));
                 }
@@ -17098,8 +17293,10 @@ impl<'m> DynVm<'m> {
                             other => other.to_display(),
                         };
                         // Batch GE: lastIndex read/update (g/y).
+                        // Non-global, non-sticky regexes ignore it.
+                        let anchored = flags.contains('g') || flags.contains('y');
                         let start_at = match &recv {
-                            Value::Arr(a) => match a.borrow().prop("lastIndex") {
+                            Value::Arr(a) if anchored => match a.borrow().prop("lastIndex") {
                                 Some(Value::Num(n)) => n.max(0.0) as usize,
                                 _ => 0,
                             },
@@ -17113,7 +17310,7 @@ impl<'m> DynVm<'m> {
                             start_at,
                             true,
                         )?;
-                        if let Value::Arr(a) = &recv {
+                        if anchored && let Value::Arr(a) = &recv {
                             a.borrow_mut()
                                 .set_prop("lastIndex", Value::Num(next as f64));
                         }
@@ -17674,8 +17871,18 @@ impl<'m> DynVm<'m> {
                     }
                     if cl.func == 0xFFFF_FF87 {
                         let (pattern, flags) = Self::regexp_ctor_parts(&argv);
-                        Self::compile_js_regex(&pattern, &flags)?;
-                        stack.push(self.make_regex_value(&pattern, &flags));
+                        let built = Self::normalize_regex_flags(&flags).and_then(|flags| {
+                            Self::compile_js_regex(&pattern, &flags).map(|_| flags)
+                        });
+                        match built {
+                            Ok(flags) => stack.push(self.make_regex_value(&pattern, &flags)),
+                            Err(e) => match self.throw_class_str(&e) {
+                                DynFlow::Throw(tv) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                }
+                                other => return Err(other),
+                            },
+                        }
                         continue;
                     }
                     if cl.func == u32::MAX {
@@ -19063,14 +19270,34 @@ impl<'m> DynVm<'m> {
                             stack.push(Value::Str(out));
                             continue;
                         }
+                        // Sticky anchors at lastIndex (read only when
+                        // not global); global resets it, then the loop
+                        // leaves lastIndex at 0 after the final miss.
+                        let sticky = flags.contains('y');
+                        let start_at = if sticky && !global {
+                            match &argv[0] {
+                                Value::Arr(a) => match a.borrow().prop("lastIndex") {
+                                    Some(Value::Num(n)) => n.max(0.0) as usize,
+                                    _ => 0,
+                                },
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        let (caps_list, next_index) =
+                            Self::regex_collect_caps(&re, &s, &flags, start_at);
+                        if let Value::Arr(a) = &argv[0] {
+                            if global {
+                                a.borrow_mut().set_prop("lastIndex", Value::Num(0.0));
+                            } else if sticky {
+                                a.borrow_mut()
+                                    .set_prop("lastIndex", Value::Num(next_index as f64));
+                            }
+                        }
                         let result = if matches!(repl, Value::Fn(_)) {
                             let mut out = String::new();
                             let mut last = 0usize;
-                            let caps_list: Vec<regex::Captures> = if global {
-                                re.captures_iter(&s).collect()
-                            } else {
-                                re.captures(&s).into_iter().collect()
-                            };
                             for caps in &caps_list {
                                 let m = caps.get(0).unwrap();
                                 out.push_str(&s[last..m.start()]);
@@ -19095,11 +19322,6 @@ impl<'m> DynVm<'m> {
                             // of the regex-crate template.
                             let mut out = String::new();
                             let mut last = 0usize;
-                            let caps_list: Vec<regex::Captures> = if global {
-                                re.captures_iter(&s).collect()
-                            } else {
-                                re.captures(&s).into_iter().collect()
-                            };
                             for caps in &caps_list {
                                 let m = caps.get(0).unwrap();
                                 out.push_str(&s[last..m.start()]);
@@ -19257,14 +19479,34 @@ impl<'m> DynVm<'m> {
                             stack.push(Value::Str(out));
                             continue;
                         }
+                        // Sticky anchors at lastIndex (read only when
+                        // not global); global resets it, then the loop
+                        // leaves lastIndex at 0 after the final miss.
+                        let sticky = flags.contains('y');
+                        let start_at = if sticky && !global {
+                            match &argv[0] {
+                                Value::Arr(a) => match a.borrow().prop("lastIndex") {
+                                    Some(Value::Num(n)) => n.max(0.0) as usize,
+                                    _ => 0,
+                                },
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        let (caps_list, next_index) =
+                            Self::regex_collect_caps(&re, &s, &flags, start_at);
+                        if let Value::Arr(a) = &argv[0] {
+                            if global {
+                                a.borrow_mut().set_prop("lastIndex", Value::Num(0.0));
+                            } else if sticky {
+                                a.borrow_mut()
+                                    .set_prop("lastIndex", Value::Num(next_index as f64));
+                            }
+                        }
                         let result = if matches!(repl, Value::Fn(_)) {
                             let mut out = String::new();
                             let mut last = 0usize;
-                            let caps_list: Vec<regex::Captures> = if global {
-                                re.captures_iter(&s).collect()
-                            } else {
-                                re.captures(&s).into_iter().collect()
-                            };
                             for caps in &caps_list {
                                 let m = caps.get(0).unwrap();
                                 out.push_str(&s[last..m.start()]);
@@ -19289,11 +19531,6 @@ impl<'m> DynVm<'m> {
                             // of the regex-crate template.
                             let mut out = String::new();
                             let mut last = 0usize;
-                            let caps_list: Vec<regex::Captures> = if global {
-                                re.captures_iter(&s).collect()
-                            } else {
-                                re.captures(&s).into_iter().collect()
-                            };
                             for caps in &caps_list {
                                 let m = caps.get(0).unwrap();
                                 out.push_str(&s[last..m.start()]);
@@ -20198,6 +20435,8 @@ impl<'m> DynVm<'m> {
                                     "sticky" => Value::Bool(flags.contains('y')),
                                     "unicode" => Value::Bool(flags.contains('u')),
                                     "dotAll" => Value::Bool(flags.contains('s')),
+                                    "hasIndices" => Value::Bool(flags.contains('d')),
+                                    "unicodeSets" => Value::Bool(flags.contains('v')),
                                     _ => v,
                                 },
                                 None => v,
@@ -20632,6 +20871,82 @@ mod tests {
                 "{\n  \"a\": 1\n}",
                 "{\nab\"a\": 1\n}",
                 "{\n  \"a\": 1\n}",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_date_local_semantics() {
+        // Batch D0: constructor components and zone-less ISO
+        // date-times are LOCAL; Date.UTC defaults the month; the
+        // toString GMT token matches getTimezoneOffset. Written to
+        // hold in any host zone (the exact Paris matrix is pinned
+        // in d0_date_paris_matrix).
+        let (_v, out) = run(
+            "const d = new Date(2020,0,1);\nconst tz = d.getTimezoneOffset();\nconsole.log(d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() + ' ' + d.getHours());\nconsole.log(d.getTime() === Date.UTC(2020,0,1) + tz*60000);\nconst s = new Date(2020,6,1);\nconsole.log(s.getHours());\nconsole.log(Date.parse('2020-01-01T12:00:00') === Date.UTC(2020,0,1,12) + tz*60000);\nconsole.log(new Date('2020-01-01T12:00:00').getHours());\nconsole.log(Date.UTC(2020) === Date.UTC(2020,0));\nconsole.log(Date.UTC(2020) === 1577836800000);\nconst str = d.toString();\nconst sign = tz <= 0 ? '+' : '-';\nconst pad = n => String(n).padStart(2,'0');\nconst zone = 'GMT' + sign + pad(Math.floor(Math.abs(tz)/60)) + pad(Math.abs(tz)%60);\nconsole.log(str.slice(0,33) === 'Wed Jan 01 2020 00:00:00 ' + zone);\nconsole.log(str.indexOf(zone) >= 0);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "2020-0-1 0",
+                "true",
+                "0",
+                "true",
+                "12",
+                "true",
+                "true",
+                "true",
+                "true"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_date_paris_matrix() {
+        // Exact matrix Node-verified with TZ=Europe/Paris (winter
+        // GMT+0100, summer GMT+0200, both DST edges). Guarded so a
+        // host in another zone only asserts the skip sentinel.
+        let (_v, out) = run(
+            "if (new Date(2020,0,1).getTimezoneOffset() !== -60) { console.log('skip'); } else {\nfunction p(l, v) { console.log(l + '=' + v); }\np('ctor-winter', new Date(2020,0,1).getTime());\np('ctor-summer', new Date(2020,6,1).getTime());\np('ctor-full', new Date(2020,0,1,12,34,56,789).getTime());\np('ctor-two', new Date(2020,0).getTime());\np('ctor-y99', new Date(99,0,1).getTime());\np('ctor-overflow', new Date(2020,12,1).getTime());\np('ctor-underflow', new Date(2020,-1,1).getTime());\np('ctor-num-single', new Date(2020).getTime());\np('ctor-hours', new Date(2020,0,1).getHours());\np('ctor-minutes', new Date(2020,0,1,12,34,56,789).getMinutes());\np('parse-local-winter', Date.parse('2020-01-01T12:00:00'));\np('parse-local-summer', Date.parse('2020-07-01T12:00:00'));\np('parse-z', Date.parse('2020-01-01T12:00:00Z'));\np('parse-offset', Date.parse('2020-01-01T12:00:00+01:00'));\np('parse-date-only', Date.parse('2020-01-01'));\np('parse-year-month', Date.parse('2020-01'));\np('new-parse-local', new Date('2020-01-01T12:00:00').getHours());\np('utc-one', Date.UTC(2020));\np('utc-eq', Date.UTC(2020) === Date.UTC(2020,0));\np('utc-full', Date.UTC(2020,0,1,12,34,56,789));\np('utc-y20', Date.UTC(20));\np('utc-empty-nan', isNaN(Date.UTC()));\np('tzo-winter', new Date(2020,0,1).getTimezoneOffset());\np('tzo-summer', new Date(2020,6,1).getTimezoneOffset());\np('tostring-prefix-winter', new Date(2020,0,1,5,6,7).toString().slice(0,33));\np('tostring-prefix-summer', new Date(2020,6,1,5,6,7).toString().slice(0,33));\np('dst-spring', new Date(2020,2,29,2,30).getTime());\np('dst-fall', new Date(2020,9,25,2,30).getTime());\np('dst-spring-parse', Date.parse('2020-03-29T02:30:00'));\np('dst-fall-parse', Date.parse('2020-10-25T02:30:00'));\np('set-hours-gap', new Date(2020,2,29,1,30,0).setHours(2,30));\np('set-hours-overlap', new Date(2020,9,25,3,30,0).setHours(2,30));\n}\n",
+        );
+        if out.len() == 1 && out[0] == "skip" {
+            return;
+        }
+        assert_eq!(
+            out,
+            vec![
+                "ctor-winter=1577833200000",
+                "ctor-summer=1593554400000",
+                "ctor-full=1577878496789",
+                "ctor-two=1577833200000",
+                "ctor-y99=915145200000",
+                "ctor-overflow=1609455600000",
+                "ctor-underflow=1575154800000",
+                "ctor-num-single=2020",
+                "ctor-hours=0",
+                "ctor-minutes=34",
+                "parse-local-winter=1577876400000",
+                "parse-local-summer=1593597600000",
+                "parse-z=1577880000000",
+                "parse-offset=1577876400000",
+                "parse-date-only=1577836800000",
+                "parse-year-month=1577836800000",
+                "new-parse-local=12",
+                "utc-one=1577836800000",
+                "utc-eq=true",
+                "utc-full=1577882096789",
+                "utc-y20=-1577923200000",
+                "utc-empty-nan=true",
+                "tzo-winter=-60",
+                "tzo-summer=-120",
+                "tostring-prefix-winter=Wed Jan 01 2020 05:06:07 GMT+0100",
+                "tostring-prefix-summer=Wed Jul 01 2020 05:06:07 GMT+0200",
+                "dst-spring=1585445400000",
+                "dst-fall=1603585800000",
+                "dst-spring-parse=1585445400000",
+                "dst-fall-parse=1603585800000",
+                "set-hours-gap=1585445400000",
+                "set-hours-overlap=1603585800000"
             ]
         );
     }
@@ -21659,6 +21974,61 @@ console.log(Math.log2(3), Math.log2(5));
                 "6:6",
                 "21 -0.3010299956639812 0.3010299956639812",
                 "1.584962500721156 2.321928094887362",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_regexp_sticky_and_flags() {
+        // Sticky `y` anchors at lastIndex; flags are validated and
+        // normalized to canonical order. Expected output from Node.
+        let (_v, out) = run(r#"const r = /a/y;
+console.log(r.test("ba") + ":" + r.lastIndex);
+r.lastIndex = 1;
+console.log(r.test("ba") + ":" + r.lastIndex);
+console.log(r.test("ba") + ":" + r.lastIndex);
+const rg = /a/gy;
+let m;
+const hits = [];
+while ((m = rg.exec("aaba")) !== null) { hits.push(m[0] + "@" + m.index + ":" + rg.lastIndex); }
+console.log(hits.join(","));
+console.log("baaa".replace(/a/y, "X"));
+console.log("aaa".replace(/a/y, "X"));
+console.log("aaba".replace(/a/gy, "X"));
+console.log(new RegExp("a", "ig").flags);
+console.log(new RegExp("a", "ygim").flags);
+console.log(/a/ygi.flags);
+function t(f) { try { f(); return "no"; } catch (e) { return e.name; } }
+console.log(t(() => new RegExp("a", "z")));
+console.log(t(() => new RegExp("a", "gg")));
+console.log(t(() => new RegExp("a", "uv")));
+console.log(t(() => new RegExp("[", "u")));
+console.log(new RegExp(/a/gi, undefined).flags);
+console.log(new RegExp(/a/gi, "").flags);
+console.log(new RegExp("a", "u").flags);
+console.log(new RegExp("\\p{L}", "u").test("x"));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "false:0",
+                "true:2",
+                "false:0",
+                "a@0:1,a@1:2",
+                "baaa",
+                "Xaa",
+                "XXba",
+                "gi",
+                "gimy",
+                "giy",
+                "SyntaxError",
+                "SyntaxError",
+                "SyntaxError",
+                "SyntaxError",
+                "gi",
+                "",
+                "u",
+                "true",
             ]
         );
     }

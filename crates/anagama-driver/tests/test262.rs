@@ -565,6 +565,68 @@ fn sealed_noncanonical_index_err() {
 }
 
 #[test]
+fn sealed_dynamic_noncanonical_index() {
+    // D8 dynamic guard: a computed non-canonical index never aliases an
+    // element. T0 keeps JS property semantics (undefined); the LIR tiers
+    // return the OOB sentinel (NaN). Node oracle: a[1.9] etc. -> undefined.
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    let src = "export function f(): number {\n\
+        const a: number[] = [10, 20, 30];\n\
+        const p: number = 1.9;\n\
+        const q: number = 0.5;\n\
+        const r: number = -0.5;\n\
+        const s: number = 2.9;\n\
+        const z: number = 0 / 0;\n\
+        console.log(a[p]); console.log(a[q]); console.log(a[r]);\n\
+        console.log(a[s]); console.log(a[z]);\n\
+        return 0; }\nconsole.log(f());\n";
+    let p = compile_source(src).unwrap();
+    let (_, t0) = anagama_driver::run_t0(&p, "main", &[]).unwrap();
+    assert_eq!(
+        t0,
+        vec![
+            "undefined",
+            "undefined",
+            "undefined",
+            "undefined",
+            "undefined",
+            "0"
+        ],
+        "T0 reads a non-canonical key as a named property"
+    );
+    let (_, lir) = anagama_driver::run_lir_ref(&p, "main", &[]).unwrap();
+    assert_eq!(
+        lir,
+        vec!["NaN", "NaN", "NaN", "NaN", "NaN", "0"],
+        "LIR returns the NaN OOB sentinel"
+    );
+    // Canonical dynamic indices still reach their element.
+    let src = "export function f(): number { const a: number[] = [10, 20, 30]; const i: number = 1; a[i] = 99; return a[i]; }\nconsole.log(f());\n";
+    let p = compile_source(src).unwrap();
+    let (_, lir) = anagama_driver::run_lir_ref(&p, "main", &[]).unwrap();
+    assert_eq!(lir, vec!["99"], "canonical dynamic index still aliases");
+    // A non-canonical store is rejected by the unsigned bounds guard
+    // (D6 policy: RefVm Err, CG abort) instead of writing element 1.
+    let src = "export function f(): number { const a: number[] = [10, 20, 30]; const p: number = 1.9; a[p] = 99; return a[1]; }\nconsole.log(f());\n";
+    let p = compile_source(src).unwrap();
+    let err = anagama_driver::run_lir_ref(&p, "main", &[]).unwrap_err();
+    assert!(
+        err.contains("out of bounds"),
+        "expected D6 OOB Err, got {err}"
+    );
+    // String property index uses the same guard; charAt keeps JS
+    // ToIntegerOrInfinity (fractional truncation).
+    let src = "export function f(): string { const s: string = \"hello\"; const p: number = 1.9; return s[p]; }\nconsole.log(f());\n";
+    let p = compile_source(src).unwrap();
+    let (_, lir) = anagama_driver::run_lir_ref(&p, "main", &[]).unwrap();
+    assert_eq!(lir, vec![""], "s[1.9] yields the empty-string sentinel");
+    let src = "export function f(): string { const s: string = \"hello\"; const p: number = 1.9; return s.charAt(p); }\nconsole.log(f());\n";
+    let p = compile_source(src).unwrap();
+    let (_, lir) = anagama_driver::run_lir_ref(&p, "main", &[]).unwrap();
+    assert_eq!(lir, vec!["e"], "charAt(1.9) still truncates to 1");
+}
+
+#[test]
 fn sealed_hetero_arraylit_err() {
     // Batch PAB4 (S3): heterogeneous literals Err explicitly
     // instead of elem-0 typing (garbage prints / join segfault).

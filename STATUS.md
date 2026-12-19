@@ -5932,7 +5932,26 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-871. **UTF-16 string length** (agent36-utf16 patch applied, D9 part):
+872. **Date local-time** (agent36-date patch applied): multi-arg ctor
+    builds local wall clock then TZif-resolves to UTC (ECMA disambiguation
+    for gaps/overlaps), zone-less ISO date-times parse local (date-only
+    stays UTC), Date.UTC defaults the month, toString shows GMT±HHMM.
+    Recorded: legacy non-ISO strings still UTC, trailing zone stays
+    numeric.
+873. **RegExp sticky/flags** (agent36-regex patch applied): `y` anchors
+    at lastIndex (test/exec/match/replace, lastIndex read/update/reset),
+    constructor validates/normalizes flags (unknown/duplicate/u+v ->
+    catchable SyntaxError, canonical d g i m s u v y order), u/v
+    accepted, unicodeSets/hasIndices exposed. Recorded: no
+    backrefs/lookaround (regex crate), split(RegExp) unsupported.
+874. **Dynamic non-canonical index** (agent36-index patch applied):
+    F64 indices are canonicality-guarded branchlessly before
+    LOAD/STORE_ARR (poison mask ORed so the bounds guard fails); I64
+    indices pass through; ToInt identity for I64. Recorded: LIR/CG
+    reads return the NaN sentinel (not undefined), non-canonical writes
+    hit the D6 OOB path, string non-canonical reads return "".
+
+871. **UTF-16 string length (agent36-utf16 patch applied, D9 part):
     `utf16_len` canonical helper; T0 and RefVm ARR_LEN on strings use
     it; new LIR `STR_LEN` (opcode 64) emitted when the operand is
     Str-typed, implemented in RefVm, Clif host, aarch64/x86 stencils

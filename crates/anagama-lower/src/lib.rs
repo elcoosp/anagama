@@ -784,7 +784,6 @@ impl<'a> FnLower<'a> {
                         Self::check_static_index(idx)?;
                         let ov = self.lower_expr(env, obj, None)?;
                         let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
-                        let iv = self.emit(Op::ToInt(iv), true);
                         let old = self.emit(Op::ArrayGet { arr: ov, idx: iv }, true);
                         let nv = self.emit(Op::BinOp(binop, old, one), true);
                         self.emit(Op::ArraySet { arr: ov, idx: iv, val: nv }, false);
@@ -948,16 +947,17 @@ impl<'a> FnLower<'a> {
             Expr::Index(obj, idx) => {
                 let oty = self.infer(env, obj);
                 let ov = self.lower_expr(env, obj, None)?;
-                // Batch PQ: string indexing goes through StrChar
-                // directly on the F64 index (its conversion applies
-                // TO_INT_F); arrays keep the TIR ToInt path.
+                // Batch PQ/D8: the numeric key stays a value until the
+                // element access. Arrays canonicality-guard it in
+                // T::ArrayGet (T0 reads a non-canonical key as a named
+                // property); strings convert here for StrChar.
                 if oty == Ty::Str {
                     let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
-                    return Ok(self.emit(Op::StrChar { src: ov, idx: iv }, true));
+                    let ii = self.emit(Op::ToInt(iv), true);
+                    return Ok(self.emit(Op::StrChar { src: ov, idx: ii }, true));
                 }
                 Self::check_static_index(idx)?;
                 let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
-                let iv = self.emit(Op::ToInt(iv), true);
                 match oty {
                     Ty::Arr(_) => Ok(self.emit(Op::ArrayGet { arr: ov, idx: iv }, true)),
                     _ => Err("indexing non-array in M1 subset".into()),
@@ -2277,7 +2277,6 @@ impl<'a> FnLower<'a> {
                         Self::check_static_index(idx)?;
                         let ov = self.lower_expr(env, obj, None)?;
                         let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
-                        let iv = self.emit(Op::ToInt(iv), true);
                         let v = self.lower_expr(env, value, Some(&elem))?;
                         self.emit(
                             Op::ArraySet {

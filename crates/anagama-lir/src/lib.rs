@@ -630,6 +630,27 @@ fn lower_function(
     })
 }
 
+/// D8: convert an F64 element index to a canonical I64 index.
+///
+/// `TO_INT_F` truncates and saturates, so a non-canonical key would alias
+/// an element (`1.9` and `NaN` both reach element 1/0). Compare the
+/// converted index with its F64 round-trip and OR a poison mask (-1) into
+/// it: the existing unsigned bounds guard then rejects it branchlessly
+/// (reads yield the OOB sentinel, stores hit the D6 out-of-bounds path).
+fn canon_index(em: &mut LirEmitter, x: u32, dst: u32) {
+    let dst = if dst == NO_DST { em.alloc_id() } else { dst };
+    let ti = em.alloc_id();
+    em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, x, 0, 0, 0, 0));
+    let back = em.alloc_id();
+    em.emit(Inst::new(op::TO_NUM_I, LTy::F64, back, ti, 0, 0, 0, 0));
+    let eq = em.alloc_id();
+    em.emit(Inst::new(op::CMP_F, LTy::I64, eq, back, x, 0, 0, 0));
+    let one = em.const_int(1).plain().0;
+    let mask = em.alloc_id();
+    em.emit(Inst::new(op::SUB_I, LTy::I64, mask, eq, one, 0, 0, 0));
+    em.emit(Inst::new(op::OR_I, LTy::I64, dst, ti, mask, 0, 0, 0));
+}
+
 fn lower_inst(
     em: &mut LirEmitter,
     m: &anagama_tir::Module,
@@ -872,7 +893,15 @@ fn lower_inst(
         T::ToInt(x) => {
             let lx = a(idmap, *x);
             let d = dst_lid(em, idmap, tymap, LTy::I64);
-            em.emit(Inst::new(op::TO_INT_F, LTy::I64, d, lx, 0, 0, 0, 0));
+            let xt = tymap.get(&lx).copied().unwrap_or(LTy::F64);
+            if d != NO_DST {
+                if xt == LTy::I64 {
+                    // Already an integer: canonical by construction.
+                    em.emit(Inst::new(op::COPY, LTy::I64, d, lx, 0, 0, 0, 0));
+                } else {
+                    canon_index(em, lx, d);
+                }
+            }
         }
         T::Guard { kind, value } => {
             let lv = a(idmap, *value);
@@ -1136,6 +1165,15 @@ fn lower_inst(
         }
         T::ArrayGet { arr, idx } => {
             let (la, li) = (a(idmap, *arr), a(idmap, *idx));
+            // D8: a computed F64 index is canonicality-guarded before the
+            // element access; an I64 index is already an integer.
+            let li = if tymap.get(&li) == Some(&LTy::I64) {
+                li
+            } else {
+                let gi = em.alloc_id();
+                canon_index(em, li, gi);
+                gi
+            };
             let chain = arr_chains.get(&la).cloned().unwrap_or_default();
             let et = chain.first().copied().unwrap_or(LTy::F64);
             let d = dst_lid(em, idmap, tymap, et);
@@ -1153,6 +1191,15 @@ fn lower_inst(
         }
         T::ArraySet { arr, idx, val } => {
             let (la, li, lv) = (a(idmap, *arr), a(idmap, *idx), a(idmap, *val));
+            // D8: same canonicality guard as ArrayGet; a poisoned index is
+            // rejected by the unsigned bounds guard (D6 store policy).
+            let li = if tymap.get(&li) == Some(&LTy::I64) {
+                li
+            } else {
+                let gi = em.alloc_id();
+                canon_index(em, li, gi);
+                gi
+            };
             em.emit(Inst::new(
                 op::STORE_ARR,
                 LTy::Void,
@@ -1375,16 +1422,29 @@ fn lower_inst(
         T::StrChar { src, idx } => {
             let ls = a(idmap, *src);
             let li = a(idmap, *idx);
-            let ti = em.alloc_id();
-            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, li, 0, 0, 0, 0));
+            // D8: a property index arrives already canonicality-guarded as
+            // I64; charAt's raw F64 key keeps plain truncation (JS
+            // ToIntegerOrInfinity).
+            let ti = if tymap.get(&li) == Some(&LTy::I64) {
+                li
+            } else {
+                let t = em.alloc_id();
+                em.emit(Inst::new(op::TO_INT_F, LTy::I64, t, li, 0, 0, 0, 0));
+                t
+            };
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
             em.emit(Inst::new(op::STR_CHAR, LTy::Ptr, d, ls, ti, 0, 0, 0));
         }
         T::StrCharCode { src, idx } => {
             let ls = a(idmap, *src);
             let li = a(idmap, *idx);
-            let ti = em.alloc_id();
-            em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, li, 0, 0, 0, 0));
+            let ti = if tymap.get(&li) == Some(&LTy::I64) {
+                li
+            } else {
+                let t = em.alloc_id();
+                em.emit(Inst::new(op::TO_INT_F, LTy::I64, t, li, 0, 0, 0, 0));
+                t
+            };
             let d = dst_lid(em, idmap, tymap, LTy::F64);
             em.emit(Inst::new(op::STR_CHAR_CODE, LTy::F64, d, ls, ti, 0, 0, 0));
         }
