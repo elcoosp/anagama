@@ -5932,6 +5932,15 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+863. **Corpus round 35** (scout35): 398 libs (285 run):
+    tinycolor2/spark-md5/eastasianwidth/collapse-white-space/
+    is-hexadecimal/is-decimal/is-word-character/ends-with/is-arrayish/
+    remove-trailing-separator/is-alphabetical run with exact Node
+    parity, integrity re-verified. ESM entries use multi_file (require
+    of the entry file). upper-case/lower-case family skipped
+    (exports-map entry resolution). Rejections in the scout report
+    (lookahead regex, BigInt, destructuring patterns, ...).
+
 862. **D6 OOB array store** (agent34-d6 patch applied): consistent
     loud out-of-bounds STORE_ARR on every tier - shared host
     `anagama_array_oob(idx,len)` (prints T0's exact message, exit 3),

@@ -7466,6 +7466,179 @@
         "a,altGlyph,altGlyphDef,altGlyphItem"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "tinycolor2",
+      "version": "1.6.0",
+      "integrity_sha512": "sha512-XPaBkWQJdsf3pLKJV9p4qN/S+fm2Oj8AIPo1BTUhg5oxkvm9+SVEGFdhyOz7tTdUTfvxMiAs4sp6/eZO2Ew+pw==",
+      "entry": "vendor/tinycolor2/./cjs/tinycolor.js",
+      "entry_bytes": 37584,
+      "entry_sha256": "641b5be2179618240bb9b186f359aad97195c2bc6ec9f4d07756c7e5718a42be",
+      "node_ext": "js",
+      "probe_suffix": "\nconst tc = module.exports;\nconsole.log(tc(\"#ff0000\").toHexString());\nconsole.log(tc(\"rgb(0, 128, 255)\").toHexString());\nconsole.log(tc(\"hsl(120, 100%, 50%)\").toHexString());\n",
+      "expected_node_output": [
+        "#ff0000",
+        "#0080ff",
+        "#00ff00"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "spark-md5",
+      "version": "3.0.2",
+      "integrity_sha512": "sha512-wcFzz9cDfbuqe0FZzfi2or1sgyIrsDwmPwfZC4hiNidPdPINjeUwNfv5kldczoEAcjl9Y1L3SM7Uz2PUEQzxQw==",
+      "entry": "vendor/spark-md5/spark-md5.js",
+      "entry_bytes": 22968,
+      "entry_sha256": "87f7f7804f9e5d55782065d799d75fc8d3b324100b198d1a415632255552736d",
+      "node_ext": "js",
+      "probe_suffix": "\nconst SparkMD5 = module.exports;\nconsole.log(SparkMD5.hash(\"hello\"));\nconsole.log(SparkMD5.hash(\"The quick brown fox jumps over the lazy dog\"));\n",
+      "expected_node_output": [
+        "5d41402abc4b2a76b9719d911017c592",
+        "9e107d9d372bb6826bd81d3542a419d6"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "eastasianwidth",
+      "version": "0.3.0",
+      "integrity_sha512": "sha512-JqasYqGO32J2c91uYKdhu1vNmXGADaLB7OOgjAhjMvpjdvGb0tsYcuwn381MwqCg4YBQDtByQcNlFYuv2kmOug==",
+      "entry": "vendor/eastasianwidth/eastasianwidth.js",
+      "entry_bytes": 12229,
+      "entry_sha256": "82cb2fa400c52c89608c52cafd338fc699c89d03ff050e5602b3ea2b14bdb101",
+      "node_ext": "js",
+      "probe_suffix": "\nconst e = module.exports;\nconsole.log(e.eastAsianWidth(\"A\"));\nconsole.log(e.eastAsianWidth(\"\u3042\"));\n",
+      "expected_node_output": [
+        "Na",
+        "W"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "collapse-white-space",
+      "version": "2.1.0",
+      "integrity_sha512": "sha512-loKTxY1zCOuG4j9f6EPnuyyYkf58RnhhWTvRoZEokgB+WbdXehfjFviyOVYkqzEWz1Q5kRiZdBYS5SwxbQYwzw==",
+      "entry": "vendor/collapse-white-space/index.js",
+      "entry_bytes": 1978,
+      "entry_sha256": "8556c235f90235b036ab86ebcea0dd6f17b043bfb6f0d21b22f246d6057377f3",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(JSON.stringify(__lib.collapseWhiteSpace(\" a  b\\n\\tc \")));\n",
+      "expected_node_output": [
+        "\" a b c \""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-hexadecimal",
+      "version": "2.0.1",
+      "integrity_sha512": "sha512-DgZQp241c8oO6cA1SbTEWiXeoxV42vlcJxgH+B3hi1AiqqKruZR3ZGF8In3fj4+/y/7rHvlOZLZtgJ/4ttYGZg==",
+      "entry": "vendor/is-hexadecimal/index.js",
+      "entry_bytes": 503,
+      "entry_sha256": "3e64e64d7287bd31e59069ce91c397be4901ffcf3949785c3db9e30ba7918439",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib.isHexadecimal(\"a\"));\nconsole.log(__lib.isHexadecimal(\"g\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-decimal",
+      "version": "2.0.1",
+      "integrity_sha512": "sha512-AAB9hiomQs5DXWcRB1rqsxGUstbRroFOPPVAomNk/3XHR5JyEZChOyTWe2oayKnsSsr/kcGqF+z6yuH6HHpN0A==",
+      "entry": "vendor/is-decimal/index.js",
+      "entry_bytes": 374,
+      "entry_sha256": "81abe32b4b7d4566ddae08dc0eed2526c50d76b792fd4a755013909df04f7d5f",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib.isDecimal(\"5\"));\nconsole.log(__lib.isDecimal(\"x\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-word-character",
+      "version": "2.0.1",
+      "integrity_sha512": "sha512-r4PBR9jSOIt26TaokU15DYzPZNogvnqwznkenAaP66pu3DKrO1tiuxIFd7sd+ssRkSEawmbhoKO1HPUj3zQ9nA==",
+      "entry": "vendor/is-word-character/index.js",
+      "entry_bytes": 390,
+      "entry_sha256": "9e1c125371c93091aa5b08e778b5bef31fca19d182fadecf5a16f75d7d5c137d",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib.isWordCharacter(\"a\"));\nconsole.log(__lib.isWordCharacter(\"-\"));\nconsole.log(__lib.isWordCharacter(\"!\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "ends-with",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-AijOYV6ATBeGfewUFWKamMkeMjLzdfI2zuIFvqMc/0TI5/yilDlOTVT49sOKtR4pBZvwKLADPyh05A+gAezeyA==",
+      "entry": "vendor/ends-with/index.js",
+      "entry_bytes": 392,
+      "entry_sha256": "f3b839411c9fc54b1197fffa056f36beab456eadc9b48c1e141d995b394a813a",
+      "node_ext": "js",
+      "probe_suffix": "\nconst f = module.exports;\nconsole.log(f(\"hello\", \"lo\"));\nconsole.log(f(\"hello\", \"he\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-arrayish",
+      "version": "0.3.4",
+      "integrity_sha512": "sha512-m6UrgzFVUYawGBh1dUsWR5M2Clqic9RVXC/9f8ceNlv2IcO9j9J/z8UoCLPqtsPBFNzEpfR3xftohbfqDx8EQA==",
+      "entry": "vendor/is-arrayish/index.js",
+      "entry_bytes": 318,
+      "entry_sha256": "9a0cb163890b6d87dd9d50ca48e0f11136248eb241c423340d6c0cb2da897cf5",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports({}));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports([]));\n",
+      "expected_node_output": [
+        "false",
+        "false",
+        "true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "remove-trailing-separator",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-/hS+Y0u3aOfIETiaiirUFwDBDzmXPvO+jAfKTitUngIPzdKc6Z0LoFjM/CK5PL4C+eKwHohlHAb6H0VFfmmUsw==",
+      "entry": "vendor/remove-trailing-separator/index.js",
+      "entry_bytes": 322,
+      "entry_sha256": "53f3d76abbea6c7eea30f06aeacc95a27e18bb08fb3d0c594def6f71381bb6dd",
+      "node_ext": "js",
+      "probe_suffix": "\nconst f = module.exports;\nconsole.log(f(\"/a/b/\"));\nconsole.log(f(\"a/b//\"));\nconsole.log(f(\"abc\"));\n",
+      "expected_node_output": [
+        "/a/b",
+        "a/b",
+        "abc"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-alphabetical",
+      "version": "2.0.1",
+      "integrity_sha512": "sha512-FWyyY60MeTNyeSRpkM2Iry0G9hpr7/9kD40mD/cGQEuilcZYS4okz8SN2Q6rLCJ8gbCt6fN+rC+6tMGS99LaxQ==",
+      "entry": "vendor/is-alphabetical/index.js",
+      "entry_bytes": 445,
+      "entry_sha256": "b2e416438ba183ce718705a37ff912e0f3db3ddca3f62f1dc159c7ccb7edfdab",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib.isAlphabetical(\"a\"));\nconsole.log(__lib.isAlphabetical(\"1\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }
