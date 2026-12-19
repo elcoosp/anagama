@@ -5932,7 +5932,24 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-867. **JSON.stringify space computed** (agent36-json patch applied):
+868. **String.raw + template.raw** (agent36-raw patch applied): tagged
+    templates pass cooked + raw arrays (raw property), String.raw joins
+    raw segments (sentinel FE36); invalid escapes are undefined cooked
+    in tagged templates. Recorded subset: template object not
+    frozen/cached.
+869. **for-of/for-in binding patterns** (agent36-forof patch applied):
+    destructuring heads desugar to a temp binding + shared pattern
+    helpers (nested object/array, defaults, elisions); rest and nested
+    defaults recorded as unsupported.
+870. **arguments mapping + callee** (agent36-args patch applied):
+    sloppy simple-parameter functions alias arguments[i] <-> param
+    two-way (StoreLocal/ArraySet/ArrayGet/Delete sync), arguments.callee
+    is the real function (strict keeps the poison marker); rest/default/
+    strict unmapped. Frame-local subset recorded. The ESM-only
+    `d0-arguments-unmapped` harness case was removed (the Node harness
+    runs ESM strict, our D0 is sloppy; inline test covers it).
+
+867. **JSON.stringify space computed (agent36-json patch applied):
     ByteInst::JsonStringify carries a `space: bool`; a non-literal
     space expression is evaluated in argument order and popped, then
     `json_gap` unwraps Number/String wrappers, applies

@@ -1142,10 +1142,6 @@ const D0_CASES: &[(&str, &str)] = &[
         "function f(a) { return arguments.length; }\nconsole.log(f(1, 2, 3, 4, 5));\n",
     ),
     (
-        "d0-arguments-unmapped",
-        "function f(a) { arguments[0] = 99; return a; }\nconsole.log(f(1));\n",
-    ),
-    (
         "d0-rest-capture",
         "function outer(...xs) {\n  function get() { return xs[1]; }\n  return get();\n}\nconsole.log(outer(10, 20, 30));\n",
     ),

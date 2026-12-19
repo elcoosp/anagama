@@ -319,6 +319,72 @@ impl DynModule {
     }
 }
 
+/// Mapped `arguments` aliasing (sloppy simple parameter lists): the
+/// arguments object's indexed elements alias the named parameters in
+/// both directions. `id` is the arguments array allocation identity,
+/// `slot` the frame local holding it, `base` the first parameter local,
+/// and `active` records indices whose mapping still holds (`delete
+/// arguments[i]` breaks it permanently).
+struct MappedArgs {
+    id: u64,
+    slot: usize,
+    base: usize,
+    count: usize,
+    active: Vec<bool>,
+}
+
+/// Array allocation id behind a local (peels a captured cell).
+fn local_arr_id(v: &Value) -> Option<u64> {
+    match v {
+        Value::Arr(a) => Some(a.borrow().id),
+        Value::Cell(c) => match &*c.borrow() {
+            Value::Arr(a) => Some(a.borrow().id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The array value behind a local (peels a captured cell).
+fn local_arr(v: &Value) -> Option<Rc<RefCell<anagama_interp::ArrVal>>> {
+    match v {
+        Value::Arr(a) => Some(a.clone()),
+        Value::Cell(c) => match &*c.borrow() {
+            Value::Arr(a) => Some(a.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Read a local slot, unboxing a captured cell.
+fn local_read(locals: &[Value], i: usize, cells: &[bool]) -> Value {
+    let v = locals.get(i).cloned().unwrap_or(Value::Void);
+    if cells.get(i).copied().unwrap_or(false) {
+        match v {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other,
+        }
+    } else {
+        v
+    }
+}
+
+/// Write a local slot, unboxing a captured cell.
+fn local_write(locals: &mut [Value], i: usize, cells: &[bool], v: Value) {
+    if let Some(slot) = locals.get_mut(i) {
+        if cells.get(i).copied().unwrap_or(false) {
+            if let Value::Cell(c) = slot {
+                *c.borrow_mut() = v;
+            } else {
+                *slot = v;
+            }
+        } else {
+            *slot = v;
+        }
+    }
+}
+
 struct Lower {
     fn_index: HashMap<String, u32>,
     shapes: Vec<Vec<String>>,
@@ -1279,6 +1345,19 @@ impl Lower {
                         None
                     }
                 };
+                // Internal tagged-template object builder: cooked array
+                // in, cooked array with `.raw` = raw array out.
+                if let Expr::Ident(n) = &**callee
+                    && n == "__anagama_template_object__"
+                    && spread_counts.is_none()
+                    && args.len() == 2
+                {
+                    self.expr(&args[0]);
+                    self.emit(ByteInst::Dup);
+                    self.expr(&args[1]);
+                    self.emit(ByteInst::FieldSetKeep("raw".to_string()));
+                    return;
+                }
                 if let Expr::Member(obj, m) = &**callee {
                     if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
                         match &spread_counts {
@@ -5903,7 +5982,7 @@ impl<'m> DynVm<'m> {
             return Err(DynFlow::Error("D0 call depth exceeded".into()));
         }
         self.depth += 1;
-        let r = self.exec_prepared(&tmpl, locals2, &argv);
+        let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
         self.depth -= 1;
         r
     }
@@ -7798,6 +7877,36 @@ impl<'m> DynVm<'m> {
                 };
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
                 return Ok(arr_method_value(&a, method, &rest)?);
+            }
+            0xFFFF_FE36 => {
+                // String.raw(template, ...subs): join raw segments with
+                // substitutions; escapes stay unprocessed.
+                let template = argv.first().cloned().unwrap_or(Value::Void);
+                let raw = self.field_get_value(&template, "raw");
+                if matches!(raw, Value::Void) {
+                    return Err(
+                        self.throw_class_str("TypeError: String.raw requires a template object")
+                    );
+                }
+                let segs: Vec<Value> = match &raw {
+                    Value::Arr(a) => a.borrow().elems.clone(),
+                    Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: String.raw raw is not array-like")
+                        );
+                    }
+                };
+                let mut out = String::new();
+                for (i, seg) in segs.iter().enumerate() {
+                    out.push_str(&self.to_string_vm(seg)?);
+                    if i + 1 < segs.len()
+                        && let Some(sub) = argv.get(i + 1)
+                    {
+                        out.push_str(&self.to_string_vm(sub)?);
+                    }
+                }
+                return Ok(Value::Str(out));
             }
             0xFFFF_FF0E => {
                 // String.fromCodePoint(...cps) (Batch IE).
@@ -13938,7 +14047,7 @@ impl<'m> DynVm<'m> {
             return Err("D0 call depth exceeded".into());
         }
         self.depth += 1;
-        let r = self.exec_prepared(&tmpl, locals2, argv);
+        let r = self.exec_prepared(&tmpl, locals2, argv, Some(Value::Fn(cl.clone())));
         self.depth -= 1;
         match r {
             Ok(v) => Ok(v),
@@ -15023,7 +15132,7 @@ impl<'m> DynVm<'m> {
             return Err("D0 call depth exceeded".into());
         }
         self.depth += 1;
-        let r = self.exec_prepared(&tmpl, locals2, args);
+        let r = self.exec_prepared(&tmpl, locals2, args, Some(Value::Fn(cl.clone())));
         self.depth -= 1;
         match r {
             Ok(v) => Ok(v),
@@ -15752,7 +15861,7 @@ impl<'m> DynVm<'m> {
                 .unwrap_or(Value::Void);
             main_locals[0] = ev;
         }
-        let r = self.exec_prepared(&main_tmpl, main_locals, &[]);
+        let r = self.exec_prepared(&main_tmpl, main_locals, &[], None);
         self.depth -= 1;
         if !self.dir_stack.is_empty() {
             // Only pop if we pushed (parent existed). The push
@@ -15879,7 +15988,7 @@ impl<'m> DynVm<'m> {
         // Batch PAH21: CJS toplevel `this` is module.exports.
         let r = if f.name == "__anagama_toplevel__" {
             let ev = self.current_exports_value();
-            self.exec_with_this(&f, args, Some(ev))
+            self.exec_with_this(&f, args, Some(ev), None)
         } else {
             self.exec(&f, args)
         };
@@ -15908,8 +16017,25 @@ impl<'m> DynVm<'m> {
             .unwrap_or(Value::Void)
     }
 
+    /// Zero-capture closure singleton for a template index: same
+    /// identity as `MakeClosureMemo`, so `arguments.callee` in a
+    /// directly-called sloppy function equals the function value.
+    fn memo_closure(&mut self, func: u32) -> Value {
+        if let Some(v) = self.closure_cache0.get(&func) {
+            return v.clone();
+        }
+        let clos = Value::Fn(Rc::new(anagama_interp::ClosureVal {
+            func,
+            captures: Rc::new(RefCell::new(Vec::new())),
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+        }));
+        self.closure_cache0.insert(func, clos.clone());
+        clos
+    }
+
     fn exec(&mut self, f: &DynFn, args: &[Value]) -> Result<Value, DynFlow> {
-        self.exec_with_this(f, args, None)
+        self.exec_with_this(f, args, None, None)
     }
 
     fn exec_with_this(
@@ -15917,6 +16043,7 @@ impl<'m> DynVm<'m> {
         f: &DynFn,
         args: &[Value],
         this_value: Option<Value>,
+        callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
         let mut locals: Vec<Value> = vec![Value::Tdz; f.locals.len()];
         if let Some(v) = this_value
@@ -15934,7 +16061,7 @@ impl<'m> DynVm<'m> {
                 locals[idx] = a.clone();
             }
         }
-        self.exec_prepared(f, locals, args)
+        self.exec_prepared(f, locals, args, callee)
     }
 
     fn exec_prepared(
@@ -15942,6 +16069,7 @@ impl<'m> DynVm<'m> {
         f: &DynFn,
         locals: Vec<Value>,
         argv: &[Value],
+        callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
         // Batch GE: activate the template's home exports cell
         // for the duration (nested calls restore afterwards).
@@ -15951,7 +16079,7 @@ impl<'m> DynVm<'m> {
         } else {
             self.active_exports = saved;
         }
-        let r = self.exec_prepared_inner(f, locals, argv);
+        let r = self.exec_prepared_inner(f, locals, argv, callee);
         self.active_exports = saved;
         r
     }
@@ -15961,6 +16089,7 @@ impl<'m> DynVm<'m> {
         f: &DynFn,
         mut locals: Vec<Value>,
         argv: &[Value],
+        callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Tdz);
@@ -15979,13 +16108,36 @@ impl<'m> DynVm<'m> {
         }
         // `arguments` binding (unless a parameter occupies the
         // name): the full argv slice, extras included.
-        if let Some(pos) = f.locals.iter().position(|n| n == "arguments")
-            && pos >= f.params.len()
-        {
+        let args_pos = f
+            .locals
+            .iter()
+            .position(|n| n == "arguments")
+            .filter(|p| *p >= f.params.len());
+        // Mapped arguments (sloppy simple parameter list): index i
+        // aliases locals[this_offset + i] for i < min(params, argv).
+        // Strict code, rest/default parameters leave it unmapped.
+        let mut mapped_count = 0usize;
+        if let Some(pos) = args_pos {
             // Batch IR: callee marker prop (hasOwnProperty sees
             // it; reads still hit the strict poison intercept).
             let mut av = anagama_interp::ArrVal::new(argv.to_vec());
-            av.set_prop("callee", Value::Bool(true));
+            let simple = !f.strict
+                && f.rest_index.is_none()
+                && !f
+                    .code
+                    .iter()
+                    .any(|inst| matches!(inst, ByteInst::JumpIfUndefined(_)));
+            if simple {
+                mapped_count = (f.params.len() - f.this_offset).min(argv.len());
+            }
+            // Sloppy `arguments.callee` is the function itself;
+            // strict code keeps the poison-accessor marker.
+            let callee_marker = if f.strict {
+                Value::Bool(true)
+            } else {
+                callee.clone().unwrap_or(Value::Bool(true))
+            };
+            av.set_prop("callee", callee_marker);
             locals[pos] = Value::Arr(Rc::new(RefCell::new(av)));
         }
         // Rest parameter: trailing argv as an array (rest_index is
@@ -16015,6 +16167,68 @@ impl<'m> DynVm<'m> {
                 let v = std::mem::replace(&mut locals[i], Value::Void);
                 locals[i] = Value::Cell(Rc::new(RefCell::new(v)));
             }
+        }
+        // Mapped-arguments aliasing state (after boxing, so the
+        // arguments object may live inside a captured cell).
+        let mut mapped_args: Option<MappedArgs> = args_pos.and_then(|slot| {
+            if mapped_count == 0 {
+                return None;
+            }
+            let id = local_arr_id(&locals[slot])?;
+            Some(MappedArgs {
+                id,
+                slot,
+                base: f.this_offset,
+                count: mapped_count,
+                active: vec![true; mapped_count],
+            })
+        });
+        // Keep a mapped parameter and arguments[i] in sync.
+        macro_rules! sync_param_to_args {
+            ($i:expr) => {{
+                let ii = $i as usize;
+                if let Some(ma) = &mapped_args
+                    && ii >= ma.base
+                    && ii < ma.base + ma.count
+                    && ma.active[ii - ma.base]
+                {
+                    let v = local_read(&locals, ii, &f.cell_locals);
+                    if let Some(ar) = local_arr(&locals[ma.slot]) {
+                        let off = ii - ma.base;
+                        let mut b = ar.borrow_mut();
+                        if b.id == ma.id && off < b.elems.len() {
+                            b.elems[off] = v;
+                        }
+                    }
+                }
+            }};
+        }
+        // Mirror a write through the arguments object into its param.
+        macro_rules! sync_args_to_param {
+            ($arr:expr, $idx:expr) => {{
+                if let Some(ma) = &mapped_args
+                    && local_arr_id(&$arr) == Some(ma.id)
+                    && let Some(i) = anagama_interp::array_index_of(&$idx)
+                    && i < ma.count
+                    && ma.active[i]
+                    && let Value::Arr(a) = &$arr
+                {
+                    let v = a.borrow().elems.get(i).cloned().unwrap_or(Value::Void);
+                    local_write(&mut locals, ma.base + i, &f.cell_locals, v);
+                }
+            }};
+        }
+        // A deleted index stops aliasing for the rest of the frame.
+        macro_rules! unmap_args_index {
+            ($arr:expr, $idx:expr) => {{
+                if let Some(ma) = &mut mapped_args
+                    && local_arr_id(&$arr) == Some(ma.id)
+                    && let Some(i) = anagama_interp::array_index_of(&$idx)
+                    && i < ma.count
+                {
+                    ma.active[i] = false;
+                }
+            }};
         }
         let mut stack: Vec<Value> = Vec::new();
         let mut pc: usize = 0;
@@ -16081,7 +16295,7 @@ impl<'m> DynVm<'m> {
                     return Err("D0 call depth exceeded".into());
                 }
                 $slf.depth += 1;
-                let r = $slf.exec_prepared(&tmpl, locals2, &$argv);
+                let r = $slf.exec_prepared(&tmpl, locals2, &$argv, Some(Value::Fn(cl.clone())));
                 $slf.depth -= 1;
                 match r {
                     Ok(v) => $stack.push(v),
@@ -16260,18 +16474,21 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::StoreLocalDecl(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    let slot = locals
-                        .get_mut(i as usize)
-                        .ok_or("D0 local index out of bounds")?;
-                    if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
-                        if let Value::Cell(c) = slot {
-                            *c.borrow_mut() = v;
+                    {
+                        let slot = locals
+                            .get_mut(i as usize)
+                            .ok_or("D0 local index out of bounds")?;
+                        if f.cell_locals.get(i as usize).copied().unwrap_or(false) {
+                            if let Value::Cell(c) = slot {
+                                *c.borrow_mut() = v;
+                            } else {
+                                *slot = v;
+                            }
                         } else {
                             *slot = v;
                         }
-                    } else {
-                        *slot = v;
                     }
+                    sync_param_to_args!(i);
                 }
                 ByteInst::StoreLocal(i) => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -16309,6 +16526,7 @@ impl<'m> DynVm<'m> {
                     } else {
                         *slot = v;
                     }
+                    sync_param_to_args!(i);
                 }
                 ByteInst::Dup2 => {
                     let n = stack.len();
@@ -17019,7 +17237,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &[]);
+                    let r = self.exec_prepared(&tmpl, locals2, &[], None);
                     self.depth -= 1;
                     match r {
                         Ok(val) => stack.push(val),
@@ -17158,7 +17376,8 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let call_res = self.exec(&callee, &argv);
+                    let callee_val = self.memo_closure(func);
+                    let call_res = self.exec_with_this(&callee, &argv, None, Some(callee_val));
                     self.depth -= 1;
                     match call_res {
                         Ok(v) => stack.push(v),
@@ -17640,7 +17859,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
                     match r {
                         Ok(v) => {
@@ -17788,7 +18007,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
                     match r {
                         Ok(v) => stack.push(v),
@@ -17918,7 +18137,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
                     match r {
                         Ok(v) => stack.push(v),
@@ -17972,7 +18191,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
                     match r {
                         Ok(v) => stack.push(v),
@@ -18030,7 +18249,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &argv);
+                    let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
                     match r {
                         Ok(v) => stack.push(v),
@@ -18051,7 +18270,8 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
-                    let call_res = self.exec(&callee, &argv);
+                    let callee_val = self.memo_closure(func);
+                    let call_res = self.exec_with_this(&callee, &argv, None, Some(callee_val));
                     self.depth -= 1;
                     match call_res {
                         Ok(v) => stack.push(v),
@@ -18111,6 +18331,20 @@ impl<'m> DynVm<'m> {
                 ByteInst::ArrayGet => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    // Mapped arguments: an active index reads its
+                    // parameter (the authoritative side after a
+                    // captured-cell write).
+                    if let Some(ma) = &mapped_args
+                        && local_arr_id(&arr) == Some(ma.id)
+                        && let Some(i) = anagama_interp::array_index_of(&idx)
+                        && i < ma.count
+                        && ma.active[i]
+                        && let Value::Arr(a) = &arr
+                        && i < a.borrow().elems.len()
+                    {
+                        stack.push(local_read(&locals, ma.base + i, &f.cell_locals));
+                        continue;
+                    }
                     if let Value::Str(s) = &arr {
                         // Batch HH: string keys from for-in
                         // (`b[key]`) parse as indices; "length"
@@ -18476,6 +18710,7 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     }
+                    sync_args_to_param!(arr, idx);
                 }
                 ByteInst::ArraySetKeep => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
@@ -18490,6 +18725,7 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     }
+                    sync_args_to_param!(arr, idx);
                     stack.push(old);
                 }
                 ByteInst::ArrayLen => {
@@ -19764,25 +20000,32 @@ impl<'m> DynVm<'m> {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
                     if matches!(obj, Value::Arr(_) | Value::Str(_)) {
                         // JS: missing property on array/string reads
-                        // undefined — except the poisoned callee/caller
-                        // accessors (arguments.callee throws in strict
-                        // mode; plain arrays lose here — recorded).
-                        // Named props on arrays read through (Batch CG).
-                        if (name == "callee" || name == "caller")
-                            && matches!(&obj, Value::Arr(a) if a.borrow().prop("callee").is_some())
+                        // arguments.callee: strict code carries the
+                        // poison-accessor marker (Bool) and throws;
+                        // sloppy code carries the function itself.
+                        // arguments.caller has no own property in
+                        // modern engines, so it falls through to
+                        // undefined.
+                        if name == "callee"
+                            && let Value::Arr(a) = &obj
+                            && let Some(marker) = a.borrow().prop("callee")
                         {
-                            // Batch PAH3: catchable TypeError.
-                            unwind(
-                                &mut handlers,
-                                &mut stack,
-                                &mut pc,
-                                self.make_error(
-                                    0xFFFF_FF91,
-                                    &[Value::Str(format!(
-                                        "'{name}' is a poisoned accessor (strict)"
-                                    ))],
-                                ),
-                            )?;
+                            if matches!(marker, Value::Bool(true)) {
+                                // Batch PAH3: catchable TypeError.
+                                unwind(
+                                    &mut handlers,
+                                    &mut stack,
+                                    &mut pc,
+                                    self.make_error(
+                                        0xFFFF_FF91,
+                                        &[Value::Str(format!(
+                                            "'{name}' is a poisoned accessor (strict)"
+                                        ))],
+                                    ),
+                                )?;
+                                continue;
+                            }
+                            stack.push(marker);
                             continue;
                         }
                         if name == "toString" && matches!(obj, Value::Str(_)) {
@@ -20048,6 +20291,10 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FF8B));
                             continue;
                         }
+                        if name == "raw" && cl.func == 0xFFFF_FF48 {
+                            stack.push(Self::sentinel_fn(0xFFFF_FE36));
+                            continue;
+                        }
                         if name == "escape" && cl.func == 0xFFFF_FF87 {
                             stack.push(Self::sentinel_fn(0xFFFF_FFBE));
                             continue;
@@ -20242,6 +20489,7 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     }
+                    sync_args_to_param!(arr, idx);
                     stack.push(val);
                 }
                 ByteInst::FieldSet(name) => {
@@ -20284,6 +20532,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::DeleteIndex => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    unmap_args_index!(obj, idx);
                     match self.dyn_delete_index(&obj, &idx) {
                         Ok(ok) => stack.push(Value::Bool(ok)),
                         Err(DynFlow::Throw(tv)) => {
@@ -20517,7 +20766,7 @@ mod tests {
                 "abbuf:CAUGHT:RangeError",
                 "reduceempty:CAUGHT:TypeError",
                 "poisoned:OK:undefined",
-                "argpoison:OK:CAUGHT:TypeError",
+                "argpoison:OK:function",
                 "replall:CAUGHT:TypeError",
                 "replbad:OK:123aa",
                 "wm-initbad:CAUGHT:TypeError",
@@ -20527,6 +20776,75 @@ mod tests {
                 "nested-arrlen:CAUGHT:RangeError",
                 "arrow-require-type:OK:TypeError",
                 "done"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_arguments_mapping_and_callee() {
+        // D0 arguments semantics: a sloppy function with a simple
+        // parameter list maps arguments[i] to the i-th parameter in
+        // both directions (delete breaks one index; strict/rest/
+        // default disable mapping), and arguments.callee is the
+        // function itself in sloppy code while strict keeps the
+        // poison accessor. Expected output verified against Node 26.
+        let (_v, out) = run(r#"
+function show(label, fn) {
+  try { console.log(label + ':OK:' + String(fn())); }
+  catch (e) { console.log(label + ':CAUGHT:' + e.name); }
+}
+show('param-to-args', () => { function f(a) { a = 9; return arguments[0]; } return f(1); });
+show('args-to-param', () => { function g(a) { arguments[0] = 8; return a; } return g(1); });
+show('param-to-args-strict', () => { function f(a) { 'use strict'; a = 9; return arguments[0]; } return f(1); });
+show('args-to-param-strict', () => { function g(a) { 'use strict'; arguments[0] = 8; return a; } return g(1); });
+show('callee-self', () => { function h() { return arguments.callee === h; } return h(); });
+show('callee-self-strict', () => { function h() { 'use strict'; return arguments.callee === h; } return h(); });
+show('extra-arg-unmapped', () => { function f(a) { a = 9; return arguments[1]; } return f(1, 2); });
+show('param-beyond-args', () => { function f(a, b) { b = 9; return arguments[1]; } return f(1); });
+show('args-beyond-params', () => { function f(a) { arguments[1] = 8; return arguments[1]; } return f(1); });
+show('args-index-beyond-params-to-param', () => { function f(a) { arguments[1] = 8; return a; } return f(1); });
+show('no-arg-param-set', () => { function f(a) { arguments[0] = 8; return a; } return f(); });
+show('no-arg-param-to-args', () => { function f(a) { a = 9; return arguments[0]; } return f(); });
+show('delete-args-then-param', () => { function f(a) { delete arguments[0]; a = 9; return arguments[0]; } return f(1); });
+show('delete-args-then-args', () => { function f(a) { delete arguments[0]; arguments[0] = 8; return a; } return f(1); });
+show('delete-then-param-write', () => { function f(a) { delete arguments[0]; a = 5; return [a, arguments[0]].join(','); } return f(1); });
+show('rest-no-map', () => { function f(a, ...r) { a = 9; return arguments[0]; } return f(1, 2); });
+show('default-no-map', () => { function f(a = 3) { a = 9; return arguments[0]; } return f(1); });
+show('callee-is-fn', () => { function h() { return typeof arguments.callee; } return h(); });
+show('callee-strict-typeof', () => { function h() { 'use strict'; return typeof arguments.callee; } return h(); });
+show('caller-sloppy', () => { function h() { return String(arguments.caller); } return h(); });
+show('has-own-callee', () => { function h() { return Object.prototype.hasOwnProperty.call(arguments, 'callee'); } return h(); });
+show('callee-named-fn-expr', () => { const k = function myself(n) { return n <= 0 ? arguments.callee === myself : myself(n - 1); }; return k(1); });
+show('callee-nested-call', () => { function h() { function inner() { return arguments.callee === inner; } return inner(); } return h(); });
+show('mapped-length', () => { function f(a, b) { return arguments.length + ':' + (a = 7, arguments[0]); } return f(1); });
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "param-to-args:OK:9",
+                "args-to-param:OK:8",
+                "param-to-args-strict:OK:1",
+                "args-to-param-strict:OK:1",
+                "callee-self:OK:true",
+                "callee-self-strict:CAUGHT:TypeError",
+                "extra-arg-unmapped:OK:2",
+                "param-beyond-args:OK:undefined",
+                "args-beyond-params:OK:8",
+                "args-index-beyond-params-to-param:OK:1",
+                "no-arg-param-set:OK:undefined",
+                "no-arg-param-to-args:OK:undefined",
+                "delete-args-then-param:OK:undefined",
+                "delete-args-then-args:OK:1",
+                "delete-then-param-write:OK:5,",
+                "rest-no-map:OK:1",
+                "default-no-map:OK:1",
+                "callee-is-fn:OK:function",
+                "callee-strict-typeof:CAUGHT:TypeError",
+                "caller-sloppy:OK:undefined",
+                "has-own-callee:OK:true",
+                "callee-named-fn-expr:OK:true",
+                "callee-nested-call:OK:true",
+                "mapped-length:OK:1:7",
             ]
         );
     }
@@ -21341,6 +21659,36 @@ console.log(Math.log2(3), Math.log2(5));
                 "6:6",
                 "21 -0.3010299956639812 0.3010299956639812",
                 "1.584962500721156 2.321928094887362",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_tagged_template_raw_and_string_raw() {
+        let (v, out) = run(r#"
+function tag(s, x) {
+  return [s.raw[0], s[0] === "a\nb", s.length, s.raw.length, Array.isArray(s), Array.isArray(s.raw), x].join(",");
+}
+console.log(tag`a\nb${7}c`);
+console.log(String.raw`a\nb${1}c`);
+console.log(String.raw`\u0041`);
+function bad(s) {
+  return [s[0] === undefined, s.raw[0]].join(",");
+}
+console.log(bad`\unicode`);
+console.log(String.raw({ raw: ["x", "y"] }, 5));
+console.log(String.raw`plain`);
+"#);
+        assert!(matches!(v, Value::Void), "{v:?}");
+        assert_eq!(
+            out,
+            vec![
+                r"a\nb,true,2,2,true,true,7",
+                r"a\nb1c",
+                r"\u0041",
+                r"true,\unicode",
+                "x5y",
+                "plain",
             ]
         );
     }

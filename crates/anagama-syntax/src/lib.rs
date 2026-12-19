@@ -2078,6 +2078,161 @@ fn predeclare_var_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
     }
 }
 
+/// Desugar an object binding pattern against an already-converted
+/// initializer (Batch GA shape, shared with for-of/for-in heads):
+/// `const $tmp = init;` followed by one member read per property.
+fn desugar_object_pattern(
+    ctx: &mut Ctx,
+    op: &ObjectPattern<'_>,
+    init_expr: Expr,
+) -> Option<Vec<Stmt>> {
+    let tmp = format!("__destr_{}", ctx.id());
+    let mut out_stmts: Vec<Stmt> = vec![Stmt {
+        id: ctx.id(),
+        kind: StmtKind::VarDecl {
+            is_var: false,
+            name: tmp.clone(),
+            ty: None,
+            init: init_expr,
+        },
+    }];
+    for prop in op.properties.iter() {
+        let key_name = match &prop.key {
+            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+            PropertyKey::StringLiteral(l) => l.value.as_str().unwrap_or("").to_string(),
+            _ => {
+                ctx.err("unsupported destructuring key");
+                return None;
+            }
+        };
+        let local_raw = match &prop.value {
+            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
+            pat @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
+                // Nested pattern: destructure the member value.
+                let member = Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name);
+                out_stmts.extend(desugar_binding_pattern(ctx, pat, member)?);
+                continue;
+            }
+            _ => {
+                ctx.err("unsupported destructuring binding pattern");
+                return None;
+            }
+        };
+        let local = ctx.declare(&local_raw);
+        out_stmts.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: local,
+                ty: None,
+                init: Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name),
+            },
+        });
+    }
+    Some(out_stmts)
+}
+
+/// Desugar an array binding pattern (Batch PAH13 shape, shared with
+/// for-of/for-in heads): elisions skip, identifiers bind, defaults
+/// apply only to undefined. Rest elements are unsupported.
+fn desugar_array_pattern(
+    ctx: &mut Ctx,
+    ap: &ArrayPattern<'_>,
+    init_expr: Expr,
+) -> Option<Vec<Stmt>> {
+    let tmp = format!("__destr_{}", ctx.id());
+    let mut out_stmts: Vec<Stmt> = vec![Stmt {
+        id: ctx.id(),
+        kind: StmtKind::VarDecl {
+            is_var: false,
+            name: tmp.clone(),
+            ty: None,
+            init: init_expr,
+        },
+    }];
+    for (i, el) in ap.elements.iter().enumerate() {
+        let Some(pat) = el.as_binding_pattern() else {
+            continue;
+        };
+        let idx = Expr::Index(
+            Box::new(Expr::Ident(tmp.clone())),
+            Box::new(Expr::Num(i as f64)),
+        );
+        match pat {
+            BindingPattern::BindingIdentifier(mi) => {
+                let local = ctx.declare(&mi.name);
+                out_stmts.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: local,
+                        ty: None,
+                        init: idx,
+                    },
+                });
+            }
+            BindingPattern::AssignmentPattern(asg) => {
+                let BindingPattern::BindingIdentifier(mi) = &asg.left else {
+                    ctx.err("unsupported destructuring binding pattern");
+                    return None;
+                };
+                let def = convert_expr(ctx, &asg.right)?;
+                // default applies only to undefined
+                // (strict eq; null keeps null).
+                let is_undef = Expr::BinOp(
+                    BinOpKind::Eq,
+                    Box::new(idx.clone()),
+                    Box::new(Expr::Ident("undefined".to_string())),
+                );
+                let init = Expr::Ternary(Box::new(is_undef), Box::new(def), Box::new(idx));
+                let local = ctx.declare(&mi.name);
+                out_stmts.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: local,
+                        ty: None,
+                        init,
+                    },
+                });
+            }
+            pat @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
+                // Nested pattern: destructure the element value.
+                out_stmts.extend(desugar_binding_pattern(ctx, pat, idx)?);
+            }
+        }
+    }
+    Some(out_stmts)
+}
+
+/// Desugar any supported binding pattern against a converted value.
+fn desugar_binding_pattern(
+    ctx: &mut Ctx,
+    pat: &BindingPattern<'_>,
+    init_expr: Expr,
+) -> Option<Vec<Stmt>> {
+    match pat {
+        BindingPattern::BindingIdentifier(mi) => {
+            let name = ctx.declare(&mi.name);
+            Some(vec![Stmt {
+                id: ctx.id(),
+                kind: StmtKind::VarDecl {
+                    is_var: false,
+                    name,
+                    ty: None,
+                    init: init_expr,
+                },
+            }])
+        }
+        BindingPattern::ObjectPattern(op) => desugar_object_pattern(ctx, op, init_expr),
+        BindingPattern::ArrayPattern(ap) => desugar_array_pattern(ctx, ap, init_expr),
+        _ => {
+            ctx.err("unsupported binding pattern");
+            None
+        }
+    }
+}
+
 fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
     ctx.push_scope();
     predeclare_fn_decls(ctx, &b.body);
@@ -2300,62 +2455,16 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             if v.declarations.len() == 1
                 && let BindingPattern::ObjectPattern(op) = &v.declarations[0].id
             {
-                {
-                    let d = &v.declarations[0];
-                    let init_expr = match &d.init {
-                        Some(e) => convert_expr(ctx, e)?,
-                        None => Expr::Ident("undefined".to_string()),
-                    };
-                    let tmp = format!("__destr_{}", ctx.id());
-                    let mut out_stmts: Vec<Stmt> = vec![Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::VarDecl {
-                            is_var: false,
-                            name: tmp.clone(),
-                            ty: None,
-                            init: init_expr,
-                        },
-                    }];
-                    let mut ok = true;
-                    for prop in op.properties.iter() {
-                        let key_name = match &prop.key {
-                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                            PropertyKey::StringLiteral(l) => {
-                                l.value.as_str().unwrap_or("").to_string()
-                            }
-                            _ => {
-                                ctx.err("unsupported destructuring key");
-                                ok = false;
-                                break;
-                            }
-                        };
-                        let local_raw = match &prop.value {
-                            BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                            _ => {
-                                ctx.err("unsupported destructuring binding pattern");
-                                ok = false;
-                                break;
-                            }
-                        };
-                        let local = ctx.declare(&local_raw);
-                        out_stmts.push(Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::VarDecl {
-                                is_var: false,
-                                name: local,
-                                ty: None,
-                                init: Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name),
-                            },
-                        });
-                    }
-                    if !ok {
-                        return None;
-                    }
-                    return Some(Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Block(out_stmts),
-                    });
-                }
+                let d = &v.declarations[0];
+                let init_expr = match &d.init {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                let out_stmts = desugar_object_pattern(ctx, op, init_expr)?;
+                return Some(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(out_stmts),
+                });
             }
             // Batch PAH13: array destructuring declaration
             // `const [a, b = d] = expr;` desugars via a temp +
@@ -2369,60 +2478,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Some(e) => convert_expr(ctx, e)?,
                     None => Expr::Ident("undefined".to_string()),
                 };
-                let tmp = format!("__destr_{}", ctx.id());
-                let mut out_stmts: Vec<Stmt> = vec![Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::VarDecl {
-                        is_var: false,
-                        name: tmp.clone(),
-                        ty: None,
-                        init: init_expr,
-                    },
-                }];
-                for (i, el) in ap.elements.iter().enumerate() {
-                    let Some(pat) = el.as_binding_pattern() else {
-                        continue;
-                    };
-                    let idx = Expr::Index(
-                        Box::new(Expr::Ident(tmp.clone())),
-                        Box::new(Expr::Num(i as f64)),
-                    );
-                    let (raw_name, init) = match pat {
-                        BindingPattern::BindingIdentifier(mi) => (mi.name.to_string(), idx),
-                        BindingPattern::AssignmentPattern(asg) => {
-                            let BindingPattern::BindingIdentifier(mi) = &asg.left else {
-                                ctx.err("unsupported destructuring binding pattern");
-                                return None;
-                            };
-                            let def = convert_expr(ctx, &asg.right)?;
-                            // default applies only to undefined
-                            // (strict eq; null keeps null).
-                            let is_undef = Expr::BinOp(
-                                BinOpKind::Eq,
-                                Box::new(idx.clone()),
-                                Box::new(Expr::Ident("undefined".to_string())),
-                            );
-                            (
-                                mi.name.to_string(),
-                                Expr::Ternary(Box::new(is_undef), Box::new(def), Box::new(idx)),
-                            )
-                        }
-                        _ => {
-                            ctx.err("unsupported destructuring binding pattern");
-                            return None;
-                        }
-                    };
-                    let local = ctx.declare(&raw_name);
-                    out_stmts.push(Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::VarDecl {
-                            is_var: false,
-                            name: local,
-                            ty: None,
-                            init,
-                        },
-                    });
-                }
+                let out_stmts = desugar_array_pattern(ctx, ap, init_expr)?;
                 return Some(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::Block(out_stmts),
@@ -2581,100 +2637,128 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ctx.err("for-await-of unsupported in subset");
                 return None;
             }
-            let name = match &f.left {
-                ForStatementLeft::VariableDeclaration(v) => {
-                    let d = v.declarations.first()?;
-                    match &d.id {
-                        BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                        _ => {
-                            ctx.err("unsupported for-of binding pattern");
-                            return None;
-                        }
-                    }
-                }
-                _ => {
-                    ctx.err("unsupported for-of left (only a binding declaration)");
-                    return None;
-                }
-            };
             // Desugar to an index loop over a temp collection local:
             // for (const v of coll) body
             //   => for (let $coll = coll, $idx = 0; $idx < $coll.length; $idx++)
             //        { const v = $coll[$idx]; body }
+            // A binding pattern binds the item to a temp first, then
+            // reuses the declaration destructuring desugar:
+            //   for (const [k, v] of pairs)
+            //     => ... { const $item = $coll[$idx];
+            //              const $tmp = $item; const k = $tmp[0]; ... }
             let coll_expr = convert_expr(ctx, &f.right)?;
             ctx.push_scope();
-            let name = ctx.declare(&name);
-            let uid = ctx.id();
-            let idx_name = format!("__forof_idx_{uid}");
-            let coll_name = format!("__forof_coll_{uid}");
-            let mut body: Vec<Stmt> = vec![Stmt {
-                id: ctx.id(),
-                kind: StmtKind::VarDecl {
-                    is_var: false,
-                    name,
-                    ty: None,
-                    init: Expr::Index(
-                        Box::new(Expr::Ident(coll_name.clone())),
-                        Box::new(Expr::Ident(idx_name.clone())),
-                    ),
-                },
-            }];
-            body.extend(stmt_as_block(ctx, &f.body));
-            ctx.pop_scope();
-            StmtKind::For {
-                init: Box::new(Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::Block(vec![
-                        Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::VarDecl {
-                                is_var: false,
-                                name: coll_name.clone(),
-                                ty: None,
-                                init: coll_expr,
-                            },
-                        },
-                        Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::VarDecl {
-                                is_var: false,
-                                name: idx_name.clone(),
-                                ty: None,
-                                init: Expr::Num(0.0),
-                            },
-                        },
-                    ]),
-                }),
-                cond: Expr::BinOp(
-                    BinOpKind::Lt,
+            let r: Option<StmtKind> = (|| {
+                let pattern = match &f.left {
+                    ForStatementLeft::VariableDeclaration(v) => &v.declarations.first()?.id,
+                    _ => {
+                        ctx.err("unsupported for-of left (only a binding declaration)");
+                        return None;
+                    }
+                };
+                let ident_name = match pattern {
+                    BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
+                    _ => None,
+                };
+                let uid = ctx.id();
+                let idx_name = format!("__forof_idx_{uid}");
+                let coll_name = format!("__forof_coll_{uid}");
+                let item_expr = Expr::Index(
+                    Box::new(Expr::Ident(coll_name.clone())),
                     Box::new(Expr::Ident(idx_name.clone())),
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Ident(coll_name.clone())),
-                        "length".to_string(),
-                    )),
-                ),
-                update: Box::new(Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::ExprStmt(Expr::IncDec {
-                        name: idx_name,
-                        delta: 1.0,
-                        prefix: false,
+                );
+                let mut body: Vec<Stmt> = Vec::new();
+                match ident_name {
+                    Some(name) => body.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name,
+                            ty: None,
+                            init: item_expr,
+                        },
                     }),
-                }),
-                body,
-            }
+                    None => {
+                        let item_name = format!("__forof_item_{uid}");
+                        body.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                is_var: false,
+                                name: item_name.clone(),
+                                ty: None,
+                                init: item_expr,
+                            },
+                        });
+                        body.extend(desugar_binding_pattern(
+                            ctx,
+                            pattern,
+                            Expr::Ident(item_name),
+                        )?);
+                    }
+                }
+                body.extend(stmt_as_block(ctx, &f.body));
+                Some(StmtKind::For {
+                    init: Box::new(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(vec![
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    is_var: false,
+                                    name: coll_name.clone(),
+                                    ty: None,
+                                    init: coll_expr,
+                                },
+                            },
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::VarDecl {
+                                    is_var: false,
+                                    name: idx_name.clone(),
+                                    ty: None,
+                                    init: Expr::Num(0.0),
+                                },
+                            },
+                        ]),
+                    }),
+                    cond: Expr::BinOp(
+                        BinOpKind::Lt,
+                        Box::new(Expr::Ident(idx_name.clone())),
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident(coll_name.clone())),
+                            "length".to_string(),
+                        )),
+                    ),
+                    update: Box::new(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::ExprStmt(Expr::IncDec {
+                            name: idx_name,
+                            delta: 1.0,
+                            prefix: false,
+                        }),
+                    }),
+                    body,
+                })
+            })();
+            ctx.pop_scope();
+            r?
         }
         Statement::ForInStatement(f) => {
             ctx.push_scope();
             let r: Option<StmtKind> = (|| {
+                let mut pattern: Option<&BindingPattern<'_>> = None;
                 let name = match &f.left {
                     ForStatementLeft::VariableDeclaration(v) => {
                         let d = v.declarations.first()?;
                         match &d.id {
                             BindingPattern::BindingIdentifier(mi) => ctx.declare(&mi.name),
-                            _ => {
-                                ctx.err("unsupported for-in binding pattern");
-                                return None;
+                            pat => {
+                                // Bind the key to a temp, then destructure
+                                // it at the top of the body.
+                                let uid = ctx.id();
+                                let tmp = ctx.declare(&format!("__forin_key_{uid}"));
+                                pattern = Some(pat);
+                                tmp
                             }
                         }
                     }
@@ -2685,7 +2769,15 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     }
                 };
                 let coll_e = convert_expr(ctx, &f.right)?;
-                let body_s = stmt_as_block(ctx, &f.body);
+                let mut body_s: Vec<Stmt> = Vec::new();
+                if let Some(pat) = pattern {
+                    body_s.extend(desugar_binding_pattern(
+                        ctx,
+                        pat,
+                        Expr::Ident(name.clone()),
+                    )?);
+                }
+                body_s.extend(stmt_as_block(ctx, &f.body));
                 Some(StmtKind::ForIn {
                     name,
                     coll: Box::new(coll_e),
@@ -3010,15 +3102,32 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
         Expression::TemplateLiteral(t) => convert_template(ctx, t),
         Expression::TaggedTemplateExpression(tt) => {
-            // Desugar: tag`a${x}b` => tag(["a", "b"], x). The strings
-            // array carries cooked values only (`raw` unsupported);
-            // D0 executes tag calls, D1/sealed reject array args.
+            // Desugar: tag`a${x}b` => tag(TMPL(["a", "b"], ["a", "b"]), x)
+            // where TMPL builds the template object (cooked array with a
+            // `.raw` array property). Cooked is `undefined` for invalid
+            // escapes; raw keeps the source text unprocessed. D0 executes
+            // tag calls, D1/sealed reject array args.
             let tag = convert_expr(ctx, &tt.tag)?;
-            let strs: Vec<Expr> = template_quasis(ctx, &tt.quasi)?
-                .into_iter()
-                .map(Expr::Str)
+            let cooked: Vec<Expr> = tt
+                .quasi
+                .quasis
+                .iter()
+                .map(|el| match &el.value.cooked {
+                    Some(c) => Expr::Str(c.as_str().unwrap_or("").to_string()),
+                    None => Expr::Ident("undefined".to_string()),
+                })
                 .collect();
-            let mut args = vec![Expr::ArrayLit(strs)];
+            let raw: Vec<Expr> = tt
+                .quasi
+                .quasis
+                .iter()
+                .map(|el| Expr::Str(el.value.raw.as_str().to_string()))
+                .collect();
+            let template = Expr::Call(
+                Box::new(Expr::Ident("__anagama_template_object__".to_string())),
+                vec![Expr::ArrayLit(cooked), Expr::ArrayLit(raw)],
+            );
+            let mut args = vec![template];
             for sub in tt.quasi.expressions.iter() {
                 args.push(convert_expr(ctx, sub)?);
             }
@@ -4102,5 +4211,24 @@ mod tests {
         let out = parse_source("'use strict';\nfunction f() { return 1; }\n");
         assert!(out.module.strict);
         assert!(out.module.function("f").unwrap().strict);
+    }
+
+    #[test]
+    fn tagged_template_keeps_raw_and_invalid_cooked() {
+        // Tagged templates keep raw source segments and turn invalid
+        // escapes into cooked `undefined` (never a conversion error).
+        let out = parse_source(
+            "function t(s) { return s.raw[0]; }\nconst x = t`a\\nb${1}c`;\nconst y = t`\\unicode`;\n",
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{hard:?}");
+        let dbg = format!("{:?}", out.module);
+        assert!(dbg.contains("__anagama_template_object__"), "{dbg}");
+        // `\unicode` has cooked None, emitted as the `undefined` ident.
+        assert!(dbg.contains("undefined"), "{dbg}");
     }
 }
