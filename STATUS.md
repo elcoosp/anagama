@@ -5932,6 +5932,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+858. **Sweep v3 cheap fixes** (agent33-fixpatch, applied): `var` names
+    hoisted into the capture walk before their initializer (local
+    `var` read before declaration is undefined, not TDZ), `delete
+    obj[1]` via ToPropertyKey, `Array.of` (FE31), `Math.asinh/acosh/
+    atanh` (FE32-34), `++`/`--` ToNumber on the old value (ident,
+    field, index, length) for strings/bools, native `log10`/`log2`.
+    D1 gained a ToNumber lowering. Test `d0_sweep_v3_fixes`
+    (182 lower-dyn tests). Remaining recorded: full ToNumeric (BigInt),
+    libm 1-ulp on some inputs, for-in var pre-read.
+
 857. **Corpus round 33** (scout33): 377 libs (265 run):
     longest/repeat-element/shallow-copy/stackframe/pad-left/pad-right/
     trim-off-newlines/just-compact/just-last/just-pick/just-omit run

@@ -1155,6 +1155,8 @@ impl Lower {
                     anagama_syntax::MemberKey::Field(f) if f == "length" => {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::MemberLength);
+                        // ++/-- apply ToNumeric to the old value.
+                        self.emit(ByteInst::ToNumber);
                         if *prefix {
                             self.emit(ByteInst::ConstNum(*delta));
                             self.emit(ByteInst::BinOp(BinOpKind::Add));
@@ -1169,6 +1171,8 @@ impl Lower {
                     anagama_syntax::MemberKey::Field(f) => {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::FieldGet(f.clone()));
+                        // ++/-- apply ToNumeric to the old value.
+                        self.emit(ByteInst::ToNumber);
                         if *prefix {
                             self.emit(ByteInst::ConstNum(*delta));
                             self.emit(ByteInst::BinOp(BinOpKind::Add));
@@ -1184,6 +1188,8 @@ impl Lower {
                         self.expr(idx);
                         self.emit(ByteInst::Dup2);
                         self.emit(ByteInst::ArrayGet);
+                        // ++/-- apply ToNumeric to the old value.
+                        self.emit(ByteInst::ToNumber);
                         if *prefix {
                             // [obj, idx, old] -> [obj, idx, new]; Dup-store.
                             self.emit(ByteInst::ConstNum(*delta));
@@ -1210,6 +1216,8 @@ impl Lower {
                 }
                 if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
+                    // ++/-- apply ToNumeric to the old value.
+                    self.emit(ByteInst::ToNumber);
                     if *prefix {
                         self.emit(ByteInst::ConstNum(*delta));
                         self.emit(ByteInst::BinOp(BinOpKind::Add));
@@ -1224,6 +1232,8 @@ impl Lower {
                 } else {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
+                    // ++/-- apply ToNumeric to the old value.
+                    self.emit(ByteInst::ToNumber);
                     if *prefix {
                         self.emit(ByteInst::ConstNum(*delta));
                         self.emit(ByteInst::BinOp(BinOpKind::Add));
@@ -2960,6 +2970,11 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             }
         }
     }
+    // `var` bindings are function-scoped and hoisted, so bind them
+    // before walking: a read before the declaration is the hoisted
+    // undefined local, not a capture of an enclosing binding (that
+    // bogus capture also made emit_var_inits skip its undefined seed).
+    Lower::collect_var_names(body, &mut bound);
     walk_stmts(body, &mut bound, &mut free, fn_index);
     free
 }
@@ -6009,6 +6024,12 @@ impl<'m> DynVm<'m> {
                 }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
                 Ok(())
+            }
+            // ToPropertyKey: a numeric key on a plain object names a
+            // string property (delete o[1] is delete o['1']).
+            (Value::Obj { .. }, Value::Num(n)) => {
+                let name = anagama_interp::js_num_to_string(*n);
+                self.dyn_delete_field(obj, &name)
             }
             (Value::Obj { .. }, Value::Str(name)) => self.dyn_delete_field(obj, name),
             (Value::Str(_), _) => Ok(()),
@@ -10244,6 +10265,7 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FE22
             | 0xFFFF_FE23
             | 0xFFFF_FE24..=0xFFFF_FE2F
+            | 0xFFFF_FE32..=0xFFFF_FE34
             | 0xFFFF_FF40
             | 0xFFFF_FF41 => {
                 converted = argv
@@ -12217,10 +12239,11 @@ impl<'m> DynVm<'m> {
             func: 0xFFFF_FF11,
             captures: Rc::new(RefCell::new(Vec::new())),
             proto: Rc::new(RefCell::new(None)),
-            props: Rc::new(RefCell::new(vec![(
-                "isArray".to_string(),
-                Self::sentinel_fn(0xFFFF_FF30),
-            )])),
+            props: Rc::new(RefCell::new(vec![
+                ("isArray".to_string(), Self::sentinel_fn(0xFFFF_FF30)),
+                // Array.of(...items): an array of the arguments.
+                ("of".to_string(), Self::sentinel_fn(0xFFFF_FE31)),
+            ])),
         });
         let a = Value::Fn(cl.clone());
         let proto = self.ensure_proto(&cl);
@@ -12319,6 +12342,9 @@ impl<'m> DynVm<'m> {
             ("sinh", 0xFFFF_FE2D),
             ("cosh", 0xFFFF_FE2E),
             ("tanh", 0xFFFF_FE2F),
+            ("asinh", 0xFFFF_FE32),
+            ("acosh", 0xFFFF_FE33),
+            ("atanh", 0xFFFF_FE34),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -12403,8 +12429,8 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
             0xFFFF_FF29 => Value::Num(n0.ln()),
-            0xFFFF_FE22 => Value::Num(n0.ln() / std::f64::consts::LN_10),
-            0xFFFF_FE23 => Value::Num(n0.ln() / std::f64::consts::LN_2),
+            0xFFFF_FE22 => Value::Num(n0.log10()),
+            0xFFFF_FE23 => Value::Num(n0.log2()),
             0xFFFF_FE24 => Value::Num(n0.atan2(argv.get(1).map(to_number_js).unwrap_or(0.0))),
             0xFFFF_FE25 => Value::Num(n0.atan()),
             0xFFFF_FE26 => Value::Num(n0.asin()),
@@ -12428,6 +12454,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE2D => Value::Num(n0.sinh()),
             0xFFFF_FE2E => Value::Num(n0.cosh()),
             0xFFFF_FE2F => Value::Num(n0.tanh()),
+            // Array.of(...items): argv is already the spread-expanded
+            // argument list (no receiver is prepended for FE31).
+            0xFFFF_FE31 => Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(
+                argv.to_vec(),
+            )))),
+            0xFFFF_FE32 => Value::Num(n0.asinh()),
+            0xFFFF_FE33 => Value::Num(n0.acosh()),
+            0xFFFF_FE34 => Value::Num(n0.atanh()),
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
             // Batch OJ: exp/sin/cos/tan (codes reused from
             // cache-key-only space; see builtin_math).
@@ -20417,5 +20451,58 @@ mod tests {
             "function f() { const x = 41 as any; console.log(x + 1); console.log(typeof x); }\nconsole.log(f());\n",
         );
         assert_eq!(lines, vec!["42", "number", "undefined"]);
+    }
+
+    #[test]
+    fn d0_sweep_v3_fixes() {
+        // D0 sweep v3: var hoisting, numeric delete key, Array.of,
+        // inverse-hyperbolic Math, ++/-- ToNumeric, native log10/log2.
+        let (_v, out) = run(
+            r#"console.log((function(){ var r = typeof x + ':' + x; var x = 5; return r + ':' + x; })());
+var u = {}; u[1] = 'a'; u[2] = 'b';
+console.log(delete u[1], Object.keys(u).join(','));
+console.log(JSON.stringify(Array.of(1, 'x', undefined)), Array.of().length, Array.of(3).length);
+console.log(Math.asinh(0), Math.acosh(1), Math.atanh(0));
+console.log(Object.is(Math.asinh(-0), -0));
+console.log(Math.acosh(0.5), Math.atanh(1), Math.atanh(-1));
+console.log(Math.asinh(1), Math.acosh(2), Math.atanh(0.9));
+var s = '5'; var r = s++; console.log(r, s, typeof s);
+var t = '5'; var q = ++t; console.log(q, t, typeof t);
+var z = '5'; var w = z--; console.log(w, z, typeof z);
+var bad = 'x'; bad++; console.log(bad, typeof bad);
+var o = { x: '5' }; o.x++; console.log(o.x, typeof o.x);
+var a = [1]; a[0]++; console.log(a[0], typeof a[0]);
+var b = true; b++; console.log(b, typeof b);
+var nn = null; nn++; console.log(nn, typeof nn);
+console.log((function(){ var x = '5'; var y = x++; return y + ':' + x + ':' + typeof x; })());
+console.log((function(){ var x = '5'; var y = ++x; return y + ':' + x; })());
+console.log(Math.log10(1e21), Math.log10(0.5), Math.log10(2));
+console.log(Math.log2(3), Math.log2(5));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "undefined:undefined:5",
+                "true 2",
+                "[1,\"x\",null] 0 1",
+                "0 0 0",
+                "true",
+                "NaN Infinity -Infinity",
+                "0.881373587019543 1.3169578969248166 1.4722194895832204",
+                "5 6 number",
+                "6 6 number",
+                "5 4 number",
+                "NaN number",
+                "6 number",
+                "2 number",
+                "2 number",
+                "1 number",
+                "5:6:number",
+                "6:6",
+                "21 -0.3010299956639812 0.3010299956639812",
+                "1.584962500721156 2.321928094887362",
+            ]
+        );
     }
 }

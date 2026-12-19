@@ -4167,6 +4167,45 @@ fn lower_fn_full(
                     let s = lo.fresh(op::INT_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
                     lo.push_k(s, Kind::Str);
                 }
+                ByteInst::ToNumber => {
+                    let (v, k) = lo.pop_k()?;
+                    match k {
+                        Kind::Num => lo.push_k(v, Kind::Num),
+                        Kind::Str | Kind::IdxStr => {
+                            let rd = lo.const_i(0);
+                            let md = lo.const_i(0);
+                            let n = lo.fresh(op::PARSE_NUM, LTy::F64, v, rd, md, 0, 0);
+                            lo.push_k(n, Kind::Num);
+                        }
+                        Kind::Bool => {
+                            let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                            let n = lo.fresh(op::TO_NUM_I, LTy::F64, ii, 0, 0, 0, 0);
+                            lo.push_k(n, Kind::Num);
+                        }
+                        Kind::Void => {
+                            let n = lo.const_f(f64::NAN);
+                            lo.push_k(n, Kind::Num);
+                        }
+                        Kind::Null => {
+                            let n = lo.const_f(0.0);
+                            lo.push_k(n, Kind::Num);
+                        }
+                        Kind::ArrIdx => {
+                            let n = lo.materialize_arridx(v, &f.name)?;
+                            lo.push_k(n, Kind::Num);
+                        }
+                        Kind::NumStr => {
+                            let (_is3, n) = lo.numstr_num_value(v)?;
+                            lo.push_k(n, Kind::Num);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: ToNumber of kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    }
+                }
                 ByteInst::ToString | ByteInst::ToStringHint => {
                     let (v, k) = lo.pop_k()?;
                     match k {
