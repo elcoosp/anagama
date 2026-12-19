@@ -2668,16 +2668,20 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Box::new(Expr::Ident(idx_name.clone())),
                 );
                 let mut body: Vec<Stmt> = Vec::new();
-                match ident_name {
-                    Some(name) => body.push(Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::VarDecl {
-                            is_var: false,
-                            name,
-                            ty: None,
-                            init: item_expr,
-                        },
-                    }),
+                let item_name = match ident_name {
+                    Some(name) => {
+                        let bound = name.clone();
+                        body.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                is_var: false,
+                                name,
+                                ty: None,
+                                init: item_expr,
+                            },
+                        });
+                        bound
+                    }
                     None => {
                         let item_name = format!("__forof_item_{uid}");
                         body.push(Stmt {
@@ -2689,12 +2693,60 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                                 init: item_expr,
                             },
                         });
-                        body.extend(desugar_binding_pattern(
-                            ctx,
-                            pattern,
-                            Expr::Ident(item_name),
-                        )?);
+                        item_name
                     }
+                };
+                // D9: `.length` counts UTF-16 code units while string indexing
+                // is scalar (char) based, so an astral string iterates past its
+                // last char. Out-of-range indexing yields "" on T0/RefVm/Clif
+                // and "undefined" on D1; skip those iterations. The typeof
+                // test leaves arrays (which may legitimately hold either
+                // string) untouched.
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::If {
+                        cond: Expr::Logical {
+                            and: true,
+                            left: Box::new(Expr::BinOp(
+                                BinOpKind::Eq,
+                                Box::new(Expr::Typeof(Box::new(Expr::Ident(coll_name.clone())))),
+                                Box::new(Expr::Str("string".to_string())),
+                            )),
+                            right: Box::new(Expr::Logical {
+                                and: false,
+                                left: Box::new(Expr::BinOp(
+                                    BinOpKind::Eq,
+                                    Box::new(Expr::BinOp(
+                                        BinOpKind::Add,
+                                        Box::new(Expr::Ident(item_name.clone())),
+                                        Box::new(Expr::Str(String::new())),
+                                    )),
+                                    Box::new(Expr::Str(String::new())),
+                                )),
+                                right: Box::new(Expr::BinOp(
+                                    BinOpKind::Eq,
+                                    Box::new(Expr::BinOp(
+                                        BinOpKind::Add,
+                                        Box::new(Expr::Ident(item_name.clone())),
+                                        Box::new(Expr::Str(String::new())),
+                                    )),
+                                    Box::new(Expr::Str("undefined".to_string())),
+                                )),
+                            }),
+                        },
+                        then: vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Continue,
+                        }],
+                        els: vec![],
+                    },
+                });
+                if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+                    body.extend(desugar_binding_pattern(
+                        ctx,
+                        pattern,
+                        Expr::Ident(item_name),
+                    )?);
                 }
                 body.extend(stmt_as_block(ctx, &f.body));
                 Some(StmtKind::For {

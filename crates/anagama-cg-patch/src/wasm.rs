@@ -278,6 +278,7 @@ impl<'m> Emitter<'m> {
                         op::STR_CONCAT => needed.push("anagama_str_concat".into()),
                         op::STR_EQ => needed.push("anagama_str_eq".into()),
                         op::STR_CHAR_AT => needed.push("anagama_str_char_at".into()),
+                        op::STR_LEN => needed.push("anagama_utf16_len".into()),
                         op::JSON_ESCAPE_STR => needed.push("anagama_json_escape_str".into()),
                         op::STR_UPPER => needed.push("anagama_str_upper".into()),
                         op::STR_LOWER => needed.push("anagama_str_lower".into()),
@@ -371,6 +372,7 @@ impl<'m> Emitter<'m> {
                     (vec![ValType::I32, ValType::I32], vec![ValType::I32])
                 }
                 "anagama_str_char_at" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
+                "anagama_utf16_len" => (vec![ValType::I32], vec![ValType::I64]),
                 "anagama_str_upper"
                 | "anagama_str_lower"
                 | "anagama_str_trim"
@@ -1373,6 +1375,15 @@ impl<'m> Emitter<'m> {
                 ]);
                 set_dst!();
             }
+            op::STR_LEN => {
+                // D9: UTF-16 code-unit length; the string header is bytes.
+                insts.extend([
+                    get!(inst.a),
+                    Instruction::I32WrapI64,
+                    Instruction::Call(self.import_map["anagama_utf16_len"]),
+                ]);
+                set_dst!();
+            }
             op::LOAD_SLOT => {
                 let memarg = MemArg {
                     offset: (inst.aux as u64) * 8,
@@ -2153,6 +2164,18 @@ mod wasm_e2e_tests {
                         )
                         .unwrap();
                 }
+                "anagama_utf16_len" => {
+                    linker
+                        .func_wrap(
+                            "anagama",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, ptr: i32| -> i64 {
+                                let s = read_wasm_string(&mut caller, ptr);
+                                s.chars().map(char::len_utf16).sum::<usize>() as i64
+                            },
+                        )
+                        .unwrap();
+                }
                 "anagama_str_eq" => {
                     linker
                         .func_wrap(
@@ -2343,6 +2366,18 @@ mod wasm_e2e_tests {
                                 buf.extend_from_slice(text.as_bytes());
                                 mem.write(&mut caller, out_ptr as usize, &buf).unwrap();
                                 out_ptr as i32
+                            },
+                        )
+                        .unwrap();
+                }
+                "anagama_utf16_len" => {
+                    linker
+                        .func_wrap(
+                            "anagama",
+                            name.as_str(),
+                            |mut caller: wasmtime::Caller<'_, Harness>, ptr: i32| -> i64 {
+                                let s = read_wasm_string(&mut caller, ptr);
+                                s.chars().map(char::len_utf16).sum::<usize>() as i64
                             },
                         )
                         .unwrap();

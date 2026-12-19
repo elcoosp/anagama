@@ -246,6 +246,14 @@ pub fn js_num_to_string(n: f64) -> String {
     }
 }
 
+/// Canonical JavaScript string length in UTF-16 code units (D9):
+/// `"é"` is 1, `"🙂"` is 2, `"a🙂b"` is 4. Every tier that reports
+/// `.length` for a string must agree on this count (the byte-backed
+/// representation makes the naive count either scalars or UTF-8 bytes).
+pub fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
 /// Canonical array index (Batch NF): integer-valued,
 /// 0 <= n < 2^32-1, for Num values or canonical numeric
 /// strings ("0", "12"; not "01", "-1", "1.5").
@@ -1272,7 +1280,7 @@ impl<'m> Vm<'m> {
             Op::ArrayLen(a) => {
                 let n = match &vals[*a as usize] {
                     Value::Arr(v) => v.borrow().elems.len() as f64,
-                    Value::Str(s) => s.chars().count() as f64,
+                    Value::Str(s) => utf16_len(s) as f64,
                     _ => return Err("length on non-array/string".into()),
                 };
                 set(Value::Num(n), vals);
@@ -2169,6 +2177,15 @@ mod tests {
         assert_eq!(marked, 0);
         assert!(freed >= 2, "unrooted rt objects collected: freed={freed}");
         assert_eq!(vm.rt_live_count(), 0);
+    }
+    #[test]
+    fn utf16_string_length_and_forof() {
+        // D9: JS string length is UTF-16 code units, not scalars or bytes.
+        // Node: "é" 1, "🙂" 2, "a🙂b" 4 (see docs/array-string-boundaries.md).
+        let (_, lines) = run_src(
+            "console.log(\"é\".length);\nconsole.log(\"🙂\".length);\nconsole.log(\"a🙂b\".length);\nfunction f(): void { let n: number = 0; for (const c of \"a🙂b\") { n = n + 1; } console.log(n); }\nf();\n",
+        );
+        assert_eq!(lines, vec!["1", "2", "4", "3"]);
     }
     #[test]
     fn json_guard() {

@@ -83,6 +83,16 @@ pub extern "C" fn anagama_str_concat(a: i64, b: i64) -> i64 {
     alloc_str_bytes(&x)
 }
 
+/// D9: JavaScript string length in UTF-16 code units. The representation
+/// is UTF-8 bytes behind a byte-length header, so the header cannot answer
+/// `.length` for non-ASCII text.
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_utf16_len(ptr: i64) -> i64 {
+    let bytes = unsafe { str_bytes(ptr) };
+    let s = String::from_utf8_lossy(&bytes);
+    s.chars().map(char::len_utf16).sum::<usize>() as i64
+}
+
 /// JS string indexing semantics for the print slice: in-range yields a
 /// 1-char string; out-of-range (including negative) yields "undefined",
 /// matching JS display of `undefined` under console.log.

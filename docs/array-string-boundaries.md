@@ -118,3 +118,45 @@ representation project of its own; option 2 is the fallback if a corpus
 lib needs BMP-accurate lengths. Lone surrogates and astral characters
 are already outside the subset (`docs` records the D0-consistent
 subset for relational string comparison).
+
+### D9 update (2026-12-19) — `.length` unified as UTF-16 code units
+
+Implemented the length half of option 2:
+
+- `anagama_interp::utf16_len` (`chars().map(char::len_utf16).sum()`) is
+  the canonical count. T0's `ArrayLen` Str arm and RefVm's `ARR_LEN` Str
+  arm use it.
+- New LIR `STR_LEN` (opcode 64) with the `ARR_LEN` operand shape, emitted
+  by TIR lowering only when the operand's tracked type is `Str`. It is
+  implemented in RefVm, by the Clif host `anagama_utf16_len`, by the
+  aarch64/x86 stencils (host call), and by wasm (host import). `ARR_LEN`
+  keeps array-header semantics because a raw pointer cannot be
+  classified at run time.
+- D1's `MemberLength`/`CollLen` emit `STR_LEN` for `Kind::Str`; array
+  sites keep `ARR_LEN`.
+
+Node-verified matrix (`node -e`): `"é".length === 1`, `"🙂".length === 2`,
+`"a🙂b".length === 4` (not 3: `a` + surrogate pair + `b`), `"abc" === 3`.
+Lone surrogates are not representable in the UTF-8-backed value type
+(recorded; Node reports `"\uD800".length === 1`).
+
+Iteration audit: `for-of` desugars to `idx < coll.length` plus char-based
+indexing, so a UTF-16 bound would over-iterate astral strings. The
+desugar now skips string iterations whose indexed value stringifies to
+`""` or `"undefined"` (the OOB sentinel differs by tier: T0/sealed
+`STR_CHAR` is `""`, D1 `STR_CHAR_AT` is `"undefined"`). Arrays are
+excluded by a `typeof coll === "string"` guard, so holes/empty-string
+elements still iterate. Verified on T0, RefVm, Clif and D1:
+`"a🙂b"` visits 3 code points and `for (const v of ["", "undefined", "x"])`
+still visits 3 elements.
+
+Still recorded: indexing, `indexOf`, `slice`, `charCodeAt`, `split` and
+the other string methods remain scalar/byte based; exact UTF-16
+indexing needs option 1 (UTF-16 storage) or per-access translation.
+The dynamic D0 VM still reports scalar counts for `.length` (it is the
+D0 oracle, outside the sealed-tier unification and its char-based
+consumers); D1 goes through RefVm/`STR_LEN` and matches Node.
+wasm end-to-end coverage of `STR_LEN` needs a dedicated test: the
+compiler path and the in-crate harness host registration are
+implemented, but the `wasm-e2e` feature tests are not part of the
+default gate.

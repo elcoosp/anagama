@@ -835,6 +835,27 @@ fn d1_executes_on_wasm() {
         linker
             .func_wrap(
                 "anagama",
+                "anagama_utf16_len",
+                |mut caller: wasmtime::Caller<'_, WasmHarness>, ptr: i32| -> i64 {
+                    let text = {
+                        let mem = caller
+                            .get_export("memory")
+                            .and_then(|e| e.into_memory())
+                            .expect("exported memory");
+                        let data = mem.data(&caller);
+                        let len = i64::from_le_bytes(
+                            data[ptr as usize..ptr as usize + 8].try_into().unwrap(),
+                        ) as usize;
+                        String::from_utf8_lossy(&data[ptr as usize + 8..ptr as usize + 8 + len])
+                            .into_owned()
+                    };
+                    text.chars().map(char::len_utf16).sum::<usize>() as i64
+                },
+            )
+            .unwrap();
+        linker
+            .func_wrap(
+                "anagama",
                 "anagama_alloc_arr",
                 |mut caller: wasmtime::Caller<'_, WasmHarness>, n: i32| -> i32 {
                     let need = (n as u32) * 8 + 8;

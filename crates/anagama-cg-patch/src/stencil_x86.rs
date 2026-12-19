@@ -220,6 +220,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             _ => 7 + 7 + 7,
         },
         op::ARR_LEN => 7 + 3 + 7,
+        op::STR_LEN => 7 + 10 + 3 + 2 + 7,
         op::STORE_SLOT => 7 + 7 + 8,
         other => {
             return Err(format!(
@@ -321,6 +322,7 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_str_concat",
         "anagama_str_eq",
         "anagama_str_char_at",
+        "anagama_utf16_len",
         "anagama_json_escape_str",
         "anagama_str_upper",
         "anagama_str_lower",
@@ -454,6 +456,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_CHAR_AT => {
                 needed.insert("anagama_str_char_at");
+            }
+            op::STR_LEN => {
+                needed.insert("anagama_utf16_len");
             }
             op::JSON_ESCAPE_STR => {
                 needed.insert("anagama_json_escape_str");
@@ -1201,6 +1206,12 @@ fn emit_inst(
             // 17B in inst_bytes all along.
             put!(&load_reg(0, inst.a));
             put!(&[0x48, 0x8B, 0x00]); // mov rax,[rax] (header len)
+            put!(&store_reg(0, dst));
+        }
+        op::STR_LEN => {
+            // D9: UTF-16 code-unit length via the shared host helper.
+            put!(&load_reg(7, inst.a)); // rdi = arg0 (SysV)
+            host_call!("anagama_utf16_len");
             put!(&store_reg(0, dst));
         }
         op::LOAD_ARR => {

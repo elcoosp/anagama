@@ -68,6 +68,11 @@ pub mod op {
     pub const LOAD_ARR: u8 = 61;
     pub const STORE_ARR: u8 = 62;
     pub const ARR_LEN: u8 = 63;
+    /// UTF-16 code-unit length of a string (D9). Same operand/result
+    /// shape as ARR_LEN but never reads the array length header: the
+    /// byte-backed string representation cannot answer JS `.length`.
+    /// Emitted only when the operand's TIR type is known to be Str.
+    pub const STR_LEN: u8 = 64;
     pub const STR_CONCAT: u8 = 70;
     pub const STR_EQ: u8 = 71;
     pub const STR_CHAR_AT: u8 = 72;
@@ -1162,7 +1167,15 @@ fn lower_inst(
         T::ArrayLen(x) => {
             let lx = a(idmap, *x);
             let d = dst_lid(em, idmap, tymap, LTy::I64);
-            em.emit(Inst::new(op::ARR_LEN, LTy::I64, d, lx, 0, 0, 0, 0));
+            // D9: strings count UTF-16 code units, arrays count elements.
+            // The operand type is known here, so the CG backends get a
+            // distinct op instead of having to guess at a raw pointer.
+            let opcode = if tir_ty.get(&lx) == Some(&anagama_tir::Ty::Str) {
+                op::STR_LEN
+            } else {
+                op::ARR_LEN
+            };
+            em.emit(Inst::new(opcode, LTy::I64, d, lx, 0, 0, 0, 0));
             // JS length is a number (f64): convert for consumers expecting F64.
             // Consumers in TIR treat it as Num; LIR consumers that need F64 will
             // see I64 — fix by converting here when dst used as Num. Easiest:
@@ -2326,7 +2339,17 @@ impl<'m> RefVm<'m> {
                 let o = get(vals, inst.a);
                 let n = match self.heap.get(&o) {
                     Some(HeapObj::Arr(a)) => a[0],
-                    Some(HeapObj::Str(s)) => s.chars().count() as i64,
+                    Some(HeapObj::Str(s)) => anagama_interp::utf16_len(s) as i64,
+                    _ => 0,
+                };
+                set(vals, inst, n);
+            }
+            op::STR_LEN => {
+                // D9: always UTF-16 code units; a non-string operand has
+                // no units (0), mirroring ARR_LEN's unknown-object arm.
+                let o = get(vals, inst.a);
+                let n = match self.heap.get(&o) {
+                    Some(HeapObj::Str(s)) => anagama_interp::utf16_len(s) as i64,
                     _ => 0,
                 };
                 set(vals, inst, n);
@@ -3082,6 +3105,7 @@ mod tests {
             ("LOAD_ARR", op::LOAD_ARR),
             ("STORE_ARR", op::STORE_ARR),
             ("ARR_LEN", op::ARR_LEN),
+            ("STR_LEN", op::STR_LEN),
             ("STR_CONCAT", op::STR_CONCAT),
             ("STR_EQ", op::STR_EQ),
             ("STR_CHAR_AT", op::STR_CHAR_AT),
@@ -3129,7 +3153,7 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
         ];
-        assert_eq!(all.len(), 81, "op const added/removed: update this list");
+        assert_eq!(all.len(), 82, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");
@@ -3246,6 +3270,25 @@ mod tests {
         vm.call("main", &[]).unwrap();
         let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+    }
+
+    #[test]
+    fn utf16_string_length_refvm() {
+        // D9: the ARR_LEN/STR_LEN split must make RefVm agree with T0
+        // (Node: "é" 1, "🙂" 2, "a🙂b" 4) and for-of must still visit
+        // each code point exactly once.
+        let src = "console.log(\"é\".length);\nconsole.log(\"🙂\".length);\nconsole.log(\"a🙂b\".length);\nfunction f(): void { let n: number = 0; for (const c of \"a🙂b\") { n = n + 1; } console.log(n); }\nf();\n";
+        let out = anagama_syntax::parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, lines0, "\n{}", lir.to_text());
+        assert_eq!(vm.output, vec!["1", "2", "4", "3"]);
     }
 }
 

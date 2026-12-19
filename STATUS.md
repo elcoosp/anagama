@@ -5932,7 +5932,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-868. **String.raw + template.raw** (agent36-raw patch applied): tagged
+871. **UTF-16 string length** (agent36-utf16 patch applied, D9 part):
+    `utf16_len` canonical helper; T0 and RefVm ARR_LEN on strings use
+    it; new LIR `STR_LEN` (opcode 64) emitted when the operand is
+    Str-typed, implemented in RefVm, Clif host, aarch64/x86 stencils
+    (host call) and wasm; D1 uses it for Kind::Str. for-of over strings
+    audited (code-point iteration matches Node). Recorded: indexing/
+    indexOf/slice/split remain scalar/byte-based, D0 `.length` is
+    scalar-count by design, lone surrogates unrepresentable.
+
+868. **String.raw + template.raw (agent36-raw patch applied): tagged
     templates pass cooked + raw arrays (raw property), String.raw joins
     raw segments (sentinel FE36); invalid escapes are undefined cooked
     in tagged templates. Recorded subset: template object not

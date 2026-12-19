@@ -272,6 +272,10 @@ fn real_main() -> ExitCode {
                             anagama_cg_clif::host::anagama_str_char_at as *const () as usize,
                         );
                         anagama_cg_patch::register_host(
+                            "anagama_utf16_len",
+                            anagama_cg_clif::host::anagama_utf16_len as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
                             "anagama_json_escape_str",
                             anagama_cg_clif::host::anagama_json_escape_str as *const () as usize,
                         );

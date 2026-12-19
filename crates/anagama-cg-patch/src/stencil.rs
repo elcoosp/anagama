@@ -198,6 +198,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
             }
         }
         op::LOAD_SLOT | op::STORE_SLOT | op::ARR_LEN => 3,
+        op::STR_LEN => 6,
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
         op::PRINT_PHIBOOL => 6,
         op::NOP => 0,
@@ -366,6 +367,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_str_concat",
         "anagama_str_eq",
         "anagama_str_char_at",
+        "anagama_utf16_len",
         "anagama_str_upper",
         "anagama_json_escape_str",
         "anagama_str_lower",
@@ -498,6 +500,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::STR_CHAR_AT => {
                 needed.insert("anagama_str_char_at");
+            }
+            op::STR_LEN => {
+                needed.insert("anagama_utf16_len");
             }
             op::JSON_ESCAPE_STR => {
                 needed.insert("anagama_json_escape_str");
@@ -1389,6 +1394,18 @@ fn emit_inst(
             push(words, cur, ldr_x(0, 0, 0));
             push(words, cur, str_x(0, X19, slot(dst)));
         }
+        op::STR_LEN => {
+            // D9: byte-backed strings cannot answer UTF-16 length from the
+            // header, so call the shared host helper.
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            let addr = base + host_pool_off + host_offsets["anagama_utf16_len"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            push(words, cur, str_x(0, X19, slot(dst)));
+        }
         op::LOAD_ARR => {
             // Batch OF (agent7 design): unsigned bounds guard —
             // cmp idx,len; b.hs to the sentinel block (NaN bits
@@ -1777,6 +1794,18 @@ mod tests {
         );
         let mut c = PatchBackend.compile(&m).unwrap();
         assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(42.0));
+    }
+    #[test]
+    fn utf16_len_stencil() {
+        // D9: STR_LEN calls the shared anagama_utf16_len host.
+        crate::register_host(
+            "anagama_utf16_len",
+            anagama_cg_clif::host::anagama_utf16_len as *const () as usize,
+        );
+        let m =
+            lir("export function f(): number { const s: string = \"a🙂b\"; return s.length; }\n");
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("f", &[]).unwrap(), Scalar::F64(4.0));
     }
     #[test]
     fn json_stencil() {

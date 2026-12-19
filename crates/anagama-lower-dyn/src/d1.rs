@@ -4268,7 +4268,14 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
-                    let n = lo.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
+                    // D9: a string's length is UTF-16 code units; array
+                    // length stays the element count in the header.
+                    let opcode = if matches!(k, Kind::Str) {
+                        op::STR_LEN
+                    } else {
+                        op::ARR_LEN
+                    };
+                    let n = lo.fresh(opcode, LTy::I64, v, 0, 0, 0, 0);
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
                 }
@@ -4286,7 +4293,14 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
-                    let n = lo.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
+                    // D9: strings report UTF-16 code units on every tier;
+                    // arrays report their element count from the header.
+                    let opcode = if matches!(k, Kind::Str) {
+                        op::STR_LEN
+                    } else {
+                        op::ARR_LEN
+                    };
+                    let n = lo.fresh(opcode, LTy::I64, v, 0, 0, 0, 0);
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
                 }
@@ -8038,6 +8052,10 @@ mod tests {
             (
                 "anagama_str_char_at",
                 h::anagama_str_char_at as *const () as usize,
+            ),
+            (
+                "anagama_utf16_len",
+                h::anagama_utf16_len as *const () as usize,
             ),
             (
                 "anagama_str_concat",

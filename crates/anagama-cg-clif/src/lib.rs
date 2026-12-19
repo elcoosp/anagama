@@ -38,6 +38,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("anagama_str_concat", &[LTy::Ptr, LTy::Ptr], LTy::Ptr),
     ("anagama_str_eq", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     ("anagama_str_char_at", &[LTy::Ptr, LTy::I64], LTy::Ptr),
+    ("anagama_utf16_len", &[LTy::Ptr], LTy::I64),
     ("anagama_json_escape_str", &[LTy::Ptr], LTy::Ptr),
     ("anagama_load_global", &[LTy::I64], LTy::I64),
     ("anagama_store_global", &[LTy::I64, LTy::I64], LTy::Void),
@@ -186,6 +187,7 @@ fn host_ptr(name: &str) -> usize {
         "anagama_str_concat" => host::anagama_str_concat as *const () as usize,
         "anagama_str_eq" => host::anagama_str_eq as *const () as usize,
         "anagama_str_char_at" => host::anagama_str_char_at as *const () as usize,
+        "anagama_utf16_len" => host::anagama_utf16_len as *const () as usize,
         "anagama_str_upper" => host::anagama_str_upper as *const () as usize,
         "anagama_json_escape_str" => host::anagama_json_escape_str as *const () as usize,
         "anagama_load_global" => host::anagama_load_global as *const () as usize,
@@ -746,6 +748,11 @@ fn emit_inst<M: ClifModule>(
                 va.unwrap(),
                 0,
             );
+            def!(v, i64t);
+        }
+        op::STR_LEN => {
+            let r = host_call!("anagama_utf16_len", &[va.unwrap()]);
+            let v = builder.inst_results(r)[0];
             def!(v, i64t);
         }
         op::STR_CONCAT => {
@@ -1369,6 +1376,27 @@ mod tests {
             lir.to_text()
         );
         ClifBackend.compile(&lir).expect("compile + verify");
+    }
+
+    #[test]
+    fn utf16_string_length_jit() {
+        // D9: STR_LEN goes through the anagama_utf16_len host, and for-of
+        // over an astral string visits each code point once.
+        let lir = pipeline(
+            "export function calc(): number { const a = \"é\".length; const b = \"🙂\".length; const c = \"a🙂b\".length; let n: number = 0; for (const ch of \"a🙂b\") { n = n + 1; } return a * 1000 + b * 100 + c * 10 + n; }\n",
+        );
+        assert!(
+            lir.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.op == anagama_lir::op::STR_LEN),
+            "expected STR_LEN: {}",
+            lir.to_text()
+        );
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        let r = compiled.call("calc", &[]).unwrap();
+        assert_eq!(r, Scalar::F64(1243.0));
     }
 
     #[test]
