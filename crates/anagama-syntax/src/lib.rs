@@ -161,6 +161,13 @@ pub enum Expr {
     TypeCast(Box<Expr>, TyExpr),
     /// Ternary `c ? a : b`
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `left && right` / `left || right` (`and` is true for `&&`).
+    /// Lowered with single evaluation of `left` (no ternary desugar).
+    Logical {
+        and: bool,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     /// Function expression / arrow: params (names only) + body statements.
     /// Concise arrow bodies become a synthetic single Return.
     FnExpr {
@@ -892,6 +899,11 @@ fn replace_awaits_expr(e: &Expr, temp: &str, found: &mut Vec<Expr>) -> Expr {
             Box::new(replace_awaits_expr(b, temp, found)),
             Box::new(replace_awaits_expr(c, temp, found)),
         ),
+        Expr::Logical { and, left, right } => Expr::Logical {
+            and: *and,
+            left: Box::new(replace_awaits_expr(left, temp, found)),
+            right: Box::new(replace_awaits_expr(right, temp, found)),
+        },
         other => other.clone(),
     }
 }
@@ -907,8 +919,8 @@ fn expr_contains_await(e: &Expr) -> bool {
 /// segment splitting evaluates the awaited expression
 /// unconditionally, so an await in a consequent/alternate
 /// would fire even when the branch is not taken. Logical
-/// &&/|| desugar to ternaries at conversion, so this covers
-/// them too. FnExpr bodies are opaque.
+/// &&/|| short-circuit their right operand, so an await there
+/// is covered too. FnExpr bodies are opaque.
 fn expr_await_in_branch(e: &Expr) -> bool {
     match e {
         Expr::FnExpr { .. } => false,
@@ -918,6 +930,9 @@ fn expr_await_in_branch(e: &Expr) -> bool {
                 || expr_await_in_branch(a)
                 || expr_await_in_branch(b)
                 || expr_await_in_branch(c)
+        }
+        Expr::Logical { left, right, .. } => {
+            expr_contains_await(right) || expr_await_in_branch(left) || expr_await_in_branch(right)
         }
         Expr::BinOp(_, a, b) => expr_await_in_branch(a) || expr_await_in_branch(b),
         Expr::UnaryNeg(x)
@@ -3691,20 +3706,15 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
     }
 }
 
-fn clone_boolish(e: &Expr) -> Expr {
-    e.clone()
-}
-
 /// `&&`/`||` chain conversion, folded from the RIGHT.
 ///
-/// The direct desugars `a && b == a ? b : a` and `a || b == !a ? b : a`
-/// duplicate the left operand; applied bottom-up on a left-nested
-/// chain `((x1 op x2) op x3) op ...` the converted tree doubles in
-/// size at every level (exponential: grapheme-splitter's long
-/// `cp === a || cp === b || ...` chains took 63 s to load). Both
-/// operators are associative on values, so flattening the chain and
-/// folding `x1 op (x2 op (...))` right-associatively keeps the tree
-/// linear (each xi is duplicated exactly once).
+/// Both operators are associative on values, so a flattened chain
+/// `x1 op x2 op ...` folds right-associatively into `Expr::Logical`
+/// nodes: `x1 op (x2 op (...))`. This keeps the converted tree LINEAR
+/// (the old ternary desugar duplicated the left operand at every level:
+/// grapheme-splitter's long `cp === a || cp === b || ...` chains took
+/// 63 s to load) and every operand appears exactly ONCE, so `f() || 2`
+/// calls f once.
 fn logical_chain(ctx: &mut Ctx, l: &LogicalExpression<'_>) -> Option<Expr> {
     fn flatten<'a>(e: &'a Expression<'a>, op: LogicalOperator, out: &mut Vec<&'a Expression<'a>>) {
         if let Expression::LogicalExpression(inner) = e
@@ -3726,13 +3736,10 @@ fn logical_chain(ctx: &mut Ctx, l: &LogicalExpression<'_>) -> Option<Expr> {
     }
     let mut acc = converted.pop()?;
     while let Some(x) = converted.pop() {
-        acc = match op {
-            LogicalOperator::And => Expr::Ternary(Box::new(x.clone()), Box::new(acc), Box::new(x)),
-            _ => Expr::Ternary(
-                Box::new(Expr::UnaryNot(Box::new(clone_boolish(&x)))),
-                Box::new(acc),
-                Box::new(x),
-            ),
+        acc = Expr::Logical {
+            and: op == LogicalOperator::And,
+            left: Box::new(x),
+            right: Box::new(acc),
         };
     }
     Some(acc)

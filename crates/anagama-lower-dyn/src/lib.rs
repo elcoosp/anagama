@@ -2046,6 +2046,22 @@ impl Lower {
                 let end = self.code.len() as u32;
                 self.code[j] = ByteInst::Jump(end);
             }
+            // `&&`/`||` with single evaluation of the left operand:
+            //   left; Dup; [Not for ||]; JumpIfFalse end; Pop; right; end:
+            // JumpIfFalse pops the duplicate, so exactly one value is on
+            // the stack on every path (the kept left value or right).
+            Expr::Logical { and, left, right } => {
+                self.expr(left);
+                self.emit(ByteInst::Dup);
+                if !*and {
+                    self.emit(ByteInst::Not); // only to get a JumpIfFalse-friendly bool
+                }
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.emit(ByteInst::Pop);
+                self.expr(right);
+                let end = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(end);
+            }
         }
     }
     /// Emit per-iteration re-boxing for cell locals declared
@@ -2849,6 +2865,10 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(b, bound, free, fn_index);
                 walk_expr(c, bound, free, fn_index);
             }
+            Expr::Logical { left, right, .. } => {
+                walk_expr(left, bound, free, fn_index);
+                walk_expr(right, bound, free, fn_index);
+            }
             Expr::Sequence(es) => {
                 for e in es {
                     walk_expr(e, bound, free, fn_index);
@@ -3080,6 +3100,10 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 walk_expr(a, acc, fn_index);
                 walk_expr(b, acc, fn_index);
                 walk_expr(c, acc, fn_index);
+            }
+            Expr::Logical { left, right, .. } => {
+                walk_expr(left, acc, fn_index);
+                walk_expr(right, acc, fn_index);
             }
             Expr::Sequence(es) => {
                 for e in es {

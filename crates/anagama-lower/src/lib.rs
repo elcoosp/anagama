@@ -561,6 +561,15 @@ impl<'a> FnLower<'a> {
                     Ty::Union(vec![ta, tb])
                 }
             }
+            Expr::Logical { left, right, .. } => {
+                let tl = self.infer(env, left);
+                let tr = self.infer(env, right);
+                if tl == tr {
+                    tl
+                } else {
+                    Ty::Union(vec![tl, tr])
+                }
+            }
             Expr::Spread(_) => Ty::Any,
             // Batch PU2: member inc/dec yields the element/field type.
             Expr::IncDecMember { obj, key, .. } => match key {
@@ -873,6 +882,9 @@ impl<'a> FnLower<'a> {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
             }
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
+            Expr::Logical { and, left, right } => {
+                self.lower_logical(env, *and, left, right, expected)
+            }
             Expr::Call(callee, args) => self.lower_call(env, callee, args),
             Expr::Member(obj, field) => {
                 // Batch OJ: Math/Number numeric constants.
@@ -1338,6 +1350,101 @@ impl<'a> FnLower<'a> {
             env_set(env, n, env_get(&pre, n).unwrap().0, param_ids[i]);
         }
         let _ = saved;
+        Ok(*param_ids.last().unwrap())
+    }
+
+    /// Value-based twin of `materialize_cond`: turns an already-lowered
+    /// SSA value into a Bool for CondBranch without re-evaluating it.
+    fn materialize_cond_val(&mut self, val: u32, ty: &Ty) -> Result<u32, String> {
+        match ty {
+            Ty::Bool => Ok(val),
+            Ty::Num => {
+                let falsy = self.emit(Op::Not(val), true);
+                Ok(self.emit(Op::Not(falsy), true))
+            }
+            Ty::Str => {
+                let len = self.emit(Op::ArrayLen(val), true);
+                let zero = self.emit(Op::ConstNum(0.0), true);
+                Ok(self.emit(Op::Cmp(CmpOp::Ne, len, zero), true))
+            }
+            Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstBool(true), true)),
+            Ty::Null | Ty::Void => Ok(self.emit(Op::ConstBool(false), true)),
+            t => Err(format!(
+                "logical operand of {t:?} unsupported in sealed tier"
+            )),
+        }
+    }
+
+    /// `&&`/`||` in the sealed tier: lower the left operand ONCE, branch
+    /// on its truthiness, and join the kept left value with the right
+    /// value as a block parameter. Differing operand types Err like the
+    /// ternary join (no runtime tags).
+    fn lower_logical(
+        &mut self,
+        env: &mut Env,
+        and: bool,
+        left: &Expr,
+        right: &Expr,
+        expected: Option<&Ty>,
+    ) -> Result<u32, String> {
+        let pre = env.clone();
+        let lt = self.infer(&pre, left);
+        let lv = self.lower_expr(env, left, None)?; // evaluated ONCE
+        let cond = self.materialize_cond_val(lv, &lt)?;
+        let rt = self.infer(&pre, right);
+        if lt != rt {
+            return Err(format!(
+                "logical operands have different types ({lt:?} vs {rt:?}) (no runtime tags)"
+            ));
+        }
+        let (rhs_b, _) = self.new_block(vec![]);
+        let (short_b, _) = self.new_block(vec![]);
+        let (then_b, else_b) = if and {
+            (rhs_b, short_b)
+        } else {
+            (short_b, rhs_b)
+        };
+        self.set_term(Terminator::CondBranch {
+            cond,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = rhs_b;
+        let mut env_r = pre.clone();
+        let rv = self.lower_expr(&mut env_r, right, expected)?;
+        let rhs_end = self.cur;
+        self.cur = short_b;
+        let env_s = pre.clone();
+        let short_end = self.cur;
+        let jvars = self.joined_vars(&pre, &env_r, &env_s);
+        let result_ty = expected.cloned().unwrap_or(lt);
+        let mut param_tys: Vec<Ty> = jvars.iter().map(|n| env_get(&pre, n).unwrap().0).collect();
+        param_tys.push(result_ty.clone());
+        let (join_b, param_ids) = self.new_block(param_tys);
+        self.cur = rhs_end;
+        let mut args: Vec<u32> = jvars
+            .iter()
+            .map(|n| env_get(&env_r, n).unwrap().1)
+            .collect();
+        args.push(rv);
+        self.branch_cur(join_b, args);
+        self.cur = short_end;
+        let mut args: Vec<u32> = jvars
+            .iter()
+            .map(|n| env_get(&env_s, n).unwrap().1)
+            .collect();
+        args.push(lv); // kept operand, same SSA value
+        self.branch_cur(join_b, args);
+        self.cur = join_b;
+        for (i, n) in jvars.iter().enumerate() {
+            env_set(env, n, env_get(&pre, n).unwrap().0, param_ids[i]);
+        }
         Ok(*param_ids.last().unwrap())
     }
 
@@ -2422,6 +2529,10 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
                 expr(a, out);
                 expr(b, out);
                 expr(c, out);
+            }
+            Expr::Logical { left, right, .. } => {
+                expr(left, out);
+                expr(right, out);
             }
             Expr::Sequence(es) => {
                 for e in es {

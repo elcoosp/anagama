@@ -5932,6 +5932,15 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+860. **`Expr::Logical`** (agent34-logical patch applied): `&&`/`||`
+    keep their operands exactly once (no double evaluation). D0 lowers
+    directly with Dup/JumpIfFalse/Pop backpatched (one value on every
+    path); sealed lowers the left operand once and joins via a block
+    parameter (`materialize_cond_val`), with ternary-like type Errs.
+    Every Expr match site (walkers, seal, jsemit) recurses both
+    children. Nodes: `f()||2` calls f once, nested chains, short
+    circuit, this/arguments; sealed logical-typed; D1 differential.
+
 859. **Corpus round 34** (scout34): 387 libs (274 run):
     boolbase/escape-regexp/regexp-quote/is-whitespace/string-similarity/
     diacritics/svg-tags (multi)/base-x/murmurhash-js (multi)/array-slice

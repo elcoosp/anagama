@@ -129,6 +129,12 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::Ternary(c, a, b) => {
             format!("({} ? {} : {})", emit_expr(c), emit_expr(a), emit_expr(b))
         }
+        Expr::Logical { and, left, right } => format!(
+            "({} {} {})",
+            emit_expr(left),
+            if *and { "&&" } else { "||" },
+            emit_expr(right)
+        ),
         Expr::FnExpr {
             params,
             body,
@@ -300,6 +306,7 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),
             Expr::ArrayLit(es) => es.iter().any(expr),
             Expr::Ternary(a, b, c) => expr(a) || expr(b) || expr(c),
+            Expr::Logical { left, right, .. } => expr(left) || expr(right),
             Expr::Sequence(es) => es.iter().any(expr),
             Expr::FnExpr { body, .. } => body.iter().any(stmt),
             Expr::IncDec { .. } => false,

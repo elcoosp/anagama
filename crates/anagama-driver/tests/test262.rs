@@ -143,6 +143,10 @@ const CASES: &[Case] = &[
         ts: "export function calc(): number { const x: boolean = 5 > 3 && 2 > 1; return x ? 1 : 0; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "logical-typed",
+        ts: "export function calc(): number { const a: number = 1; const b: number = 2; return (a || b) + (0 || b) + (a && b) + (0 && b); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "string-union-eq-typed",
         ts: "export type U = string | string;\nexport function calc(): number { const s: U = \"x\"; return s === \"x\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -864,6 +868,26 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-while",
         "let n = 5;\nlet s = 0;\nwhile (n > 0) { s = s + n; n = n - 1; }\nconsole.log(s);\n",
+    ),
+    (
+        "d0-logical-single-eval",
+        "let n = 0;\nfunction f() { n = n + 1; return 1; }\nconsole.log(f() || 2);\nconsole.log(n);\nlet m = 0;\nfunction g() { m = m + 1; return 0; }\nconsole.log(g() && 2);\nconsole.log(m);\n",
+    ),
+    (
+        "d0-logical-order",
+        "const o = [];\nfunction p() { o.push(\"p\"); return 0; }\nfunction q() { o.push(\"q\"); return 1; }\nconsole.log(p() || q());\nconsole.log(o.join(\",\"));\no.length = 0;\nconsole.log(q() && p());\nconsole.log(o.join(\",\"));\n",
+    ),
+    (
+        "d0-logical-nested",
+        "console.log(0 || 0 || 3);\nconsole.log(1 && 2 && 3);\nconsole.log(0 && 2 && 3);\nconsole.log(0 || 2 && 3);\n",
+    ),
+    (
+        "d0-logical-this-args",
+        "const o = { x: 5, m: function (a) { return this.x && arguments[0]; } };\nconsole.log(o.m(7));\nconsole.log(o.m(0));\n",
+    ),
+    (
+        "d0-logical-shortcircuit",
+        "function boom() { throw new Error(\"boom\"); }\nconsole.log(1 || boom());\nconsole.log(0 && boom());\n",
     ),
     (
         "d0-named-fn-expr",

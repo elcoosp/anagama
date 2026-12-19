@@ -1325,7 +1325,7 @@ fn d1_tier_matches_d0() {
     let file = dir.join("prog.js");
     std::fs::write(
         &file,
-        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(20));\nconsole.log(\"hi\");\nconsole.log(true);\n",
+        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(20));\nconsole.log(\"hi\");\nconsole.log(true);\nlet n = 0;\nfunction f() { n = n + 1; return 1; }\nconsole.log(f() || 2);\nconsole.log(n);\n",
     )
     .unwrap();
     let run_tier = |tier: &str| {
@@ -1342,7 +1342,7 @@ fn d1_tier_matches_d0() {
     };
     let d1 = run_tier("d1");
     let d0 = run_tier("d0");
-    assert_eq!(d1, "6765\nhi\ntrue\n");
+    assert_eq!(d1, "6765\nhi\ntrue\n1\n1\n");
     assert_eq!(d1, d0);
     let _ = std::fs::remove_dir_all(&dir);
 }

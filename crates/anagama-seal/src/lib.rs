@@ -140,6 +140,10 @@ fn collect_casts(e: &Expr, casts: &mut Vec<String>) {
             collect_casts(b, casts);
             collect_casts(c, casts);
         }
+        Expr::Logical { left, right, .. } => {
+            collect_casts(left, casts);
+            collect_casts(right, casts);
+        }
         _ => {}
     }
 }
