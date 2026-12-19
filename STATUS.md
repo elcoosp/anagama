@@ -5932,6 +5932,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+861. **Real Map/Set iterator objects** (agent34-iter patch applied):
+    keys/values/entries return empty-shaped Obj iterators with a
+    shared prototype (`next`, `@@iterator` returns this) backed by an
+    identity-checked side table (strong owner, ABA guard). Map/Set
+    @@iterator reuses entries/values (identity holds). iterable_elems,
+    Array.from, Object.fromEntries, new Map/Set accept them; the
+    for-of shim reads length=remaining and peeks by index (recorded).
+    Object.keys -> [], JSON.stringify -> "{}". Test
+    d0_map_set_iterator_objects.
+
 860. **`Expr::Logical`** (agent34-logical patch applied): `&&`/`||`
     keep their operands exactly once (no double evaluation). D0 lowers
     directly with Dup/JumpIfFalse/Pop backpatched (one value on every

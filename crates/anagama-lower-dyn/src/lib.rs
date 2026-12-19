@@ -3266,6 +3266,19 @@ pub const MAX_SYNC_EXECUTOR_NESTING: usize = 32;
 /// Near the hard depth cliff, defer earlier (margin in frames).
 pub const EXECUTOR_DEPTH_MARGIN: usize = 16;
 
+/// Map/Set iterator-object state (A3). The iterator itself is an
+/// empty-shaped `Value::Obj` (so `Object.keys` is `[]` and
+/// `JSON.stringify` is `"{}"`); its cursor lives here, keyed by
+/// allocation identity (`obj_key`).
+struct IterState {
+    /// Strong reference to the iterator object. It pins the fields
+    /// allocation (whose address is the `obj_key`) and is the
+    /// identity witness checked on every lookup (ABA guard).
+    owner: Value,
+    items: Vec<Value>,
+    index: usize,
+}
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn anagama_host::Host>>,
@@ -3340,6 +3353,8 @@ pub struct DynVm<'m> {
     set_states: std::collections::HashMap<usize, Vec<Value>>,
     next_map_id: usize,
     next_set_id: usize,
+    /// Map/Set iterator objects by allocation identity (A3).
+    iter_states: std::collections::HashMap<usize, IterState>,
     /// Null-prototype marker (Batch HZ): Object.create(null)
     /// instances link here so implicit Object.prototype
     /// fallbacks (constructor/hasOwnProperty) do not apply.
@@ -5626,6 +5641,7 @@ impl<'m> DynVm<'m> {
             set_states: std::collections::HashMap::new(),
             next_map_id: 1,
             next_set_id: 1,
+            iter_states: std::collections::HashMap::new(),
         };
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
@@ -6083,6 +6099,10 @@ impl<'m> DynVm<'m> {
                 self.iterable_elems(&inner)
             }
             _ => {
+                // A3: iterator objects yield their remaining items.
+                if let Some(items) = self.iter_remaining(v) {
+                    return Ok(items);
+                }
                 if let Some(id) = self.coll_key(v, "__anagama_map_id") {
                     return Ok(self
                         .map_states
@@ -8316,6 +8336,44 @@ impl<'m> DynVm<'m> {
                     "TypeError: WeakMap/WeakSet method called on incompatible receiver",
                 ));
             }
+            0xFFFF_FE43 => {
+                // Iterator.next() (A3): recv-prefixed; advances the
+                // side-table cursor and returns {value, done}.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(key) = Self::obj_key(&recv) else {
+                    return Err(
+                        self.throw_class_str("TypeError: next called on incompatible receiver")
+                    );
+                };
+                let identity_ok = self
+                    .iter_states
+                    .get(&key)
+                    .map(|st| dyn_eq(&st.owner, &recv))
+                    .unwrap_or(false);
+                if !identity_ok {
+                    return Err(
+                        self.throw_class_str("TypeError: next called on incompatible receiver")
+                    );
+                }
+                let (value, done) = {
+                    let st = self.iter_states.get_mut(&key).expect("identity checked");
+                    if st.index < st.items.len() {
+                        let v = st.items[st.index].clone();
+                        st.index += 1;
+                        (v, false)
+                    } else {
+                        (Value::Void, true)
+                    }
+                };
+                let out = self.empty_obj();
+                let _ = self.dyn_field_set(&out, "value", value);
+                let _ = self.dyn_field_set(&out, "done", Value::Bool(done));
+                return Ok(out);
+            }
+            0xFFFF_FE44 => {
+                // Iterator @@iterator: returns the receiver (this).
+                return Ok(argv.first().cloned().unwrap_or(Value::Void));
+            }
             0xFFFF_FFED => {
                 // Map.get(key); argv = [recv, key].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -8397,8 +8455,8 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Void);
             }
             0xFFFF_FFF2..=0xFFFF_FFF4 => {
-                // Map keys()/values()/entries() -> Arr (subset: no
-                // iterator protocol; entries are [k, v] arrays).
+                // Map keys()/values()/entries() -> iterator object
+                // (A3; entries are [k, v] arrays).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
                     return Err(
@@ -8414,7 +8472,7 @@ impl<'m> DynVm<'m> {
                         .map(|(k, v)| Self::arr_value(vec![k, v]))
                         .collect(),
                 };
-                return Ok(Self::arr_value(elems));
+                return Ok(self.new_iter(elems));
             }
             0xFFFF_FFF5 => {
                 // Map.forEach(cb): cb(value, key, map); thisArg ignored.
@@ -8494,7 +8552,8 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Void);
             }
             0xFFFF_FFFA..=0xFFFF_FFFB => {
-                // Set keys()/values() -> values; entries() -> [v, v].
+                // Set keys()/values() -> values; entries() -> [v, v]
+                // (iterator objects, A3).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
                     return Err(
@@ -8509,7 +8568,7 @@ impl<'m> DynVm<'m> {
                         .map(|v| Self::arr_value(vec![v.clone(), v]))
                         .collect()
                 };
-                return Ok(Self::arr_value(elems));
+                return Ok(self.new_iter(elems));
             }
             0xFFFF_FFFC => {
                 // Set.forEach(cb): cb(value, value, set); thisArg ignored.
@@ -9293,6 +9352,9 @@ impl<'m> DynVm<'m> {
                         .collect()
                 } else if let Value::Arr(a) = &src {
                     a.borrow().elems.clone()
+                } else if let Some(items) = self.iter_remaining(&src) {
+                    // A3: iterator objects (e.g. m.entries()).
+                    items
                 } else {
                     return Err(self.throw_class_str(
                         "TypeError: Object.fromEntries expects an iterable of pairs",
@@ -9562,6 +9624,9 @@ impl<'m> DynVm<'m> {
                         .collect();
                 } else if let Some(id) = self.coll_key(&src, "__anagama_set_id") {
                     elems = self.set_states.get(&id).cloned().unwrap_or_default();
+                } else if let Some(items) = self.iter_remaining(&src) {
+                    // A3: iterator objects (Map/Set keys/values/entries).
+                    elems = items;
                 } else {
                     match &src {
                         // Batch PAF: Array.from materializes holes.
@@ -13429,7 +13494,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD);
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
@@ -13506,6 +13571,63 @@ impl<'m> DynVm<'m> {
             Err(DynFlow::Throw(v)) => Err(DynFlow::Throw(v)),
             Err(e) => Err(e),
         }
+    }
+
+    /// Cursor position of a Map/Set iterator object (A3):
+    /// `(index, remaining)`. The identity check against the pinned
+    /// owner rejects a recycled allocation (ABA).
+    fn iter_state_pos(&self, v: &Value) -> Option<(usize, usize)> {
+        let key = Self::obj_key(v)?;
+        let st = self.iter_states.get(&key)?;
+        if !dyn_eq(&st.owner, v) {
+            return None;
+        }
+        Some((st.index, st.items.len().saturating_sub(st.index)))
+    }
+
+    /// Remaining items of an iterator object without advancing it
+    /// (read-only helper used by spread/from/constructor paths;
+    /// consuming them twice is a recorded divergence).
+    fn iter_remaining(&self, v: &Value) -> Option<Vec<Value>> {
+        let (start, _) = self.iter_state_pos(v)?;
+        let key = Self::obj_key(v)?;
+        let st = self.iter_states.get(&key)?;
+        Some(st.items[start..].to_vec())
+    }
+
+    /// Shared prototype for Map/Set iterator objects: `next` and
+    /// `@@iterator` (returns this).
+    fn iter_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE45) {
+            return v.clone();
+        }
+        let p = self.empty_obj();
+        let _ = self.dyn_field_set(&p, "next", Self::sentinel_fn(0xFFFF_FE43));
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
+        }
+        self.closure_cache0.insert(0xFFFF_FE45, p.clone());
+        p
+    }
+
+    /// Allocate an iterator object over a snapshot of `items`.
+    fn new_iter(&mut self, items: Vec<Value>) -> Value {
+        let obj = self.empty_obj();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.iter_states.insert(
+                key,
+                IterState {
+                    owner: obj.clone(),
+                    items,
+                    index: 0,
+                },
+            );
+        }
+        let proto = self.iter_proto();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.proto_links.insert(key, proto);
+        }
+        obj
     }
 
     /// Hidden-id field reader for Map/Set side tables (Batch HE).
@@ -14336,8 +14458,11 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
         // Batch PAH24: @@iterator is entries (same value in JS).
+        // A3: reuse the very value stored under "entries" so
+        // `m[Symbol.iterator] === m.entries` holds.
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
-            let _ = self.dyn_field_set(&m, &sk, Self::sentinel_fn(0xFFFF_FFF4));
+            let entries_fn = self.field_get_value(&m, "entries");
+            let _ = self.dyn_field_set(&m, &sk, entries_fn);
         }
         self.closure_cache0
             .insert(0xFFFF_FFEB ^ 0x1111_1111, m.clone());
@@ -14368,8 +14493,11 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
         // Batch PAH24: @@iterator is values (same value in JS).
+        // A3: reuse the very value stored under "values" so
+        // `s[Symbol.iterator] === s.values` holds.
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
-            let _ = self.dyn_field_set(&m, &sk, Self::sentinel_fn(0xFFFF_FFFA));
+            let values_fn = self.field_get_value(&m, "values");
+            let _ = self.dyn_field_set(&m, &sk, values_fn);
         }
         self.closure_cache0
             .insert(0xFFFF_FFEC ^ 0x1111_1111, m.clone());
@@ -14406,12 +14534,29 @@ impl<'m> DynVm<'m> {
                 out
             }
             Some(other) => {
-                let Some(src_id) = self.coll_key(other, "__anagama_map_id") else {
-                    return Err(self.throw_class_str(
-                        "TypeError: Map constructor expects an iterable of pairs (subset)",
-                    ));
-                };
-                self.map_states.get(&src_id).cloned().unwrap_or_default()
+                if let Some(items) = self.iter_remaining(other) {
+                    // A3: Map(iterator) drains the iterator snapshot.
+                    let mut out = Vec::new();
+                    for e in &items {
+                        let Value::Arr(pa) = e else {
+                            return Err(self.throw_class_str(
+                                "TypeError: Map init entry is not a pair (subset)",
+                            ));
+                        };
+                        let pb = pa.borrow();
+                        let k = pb.elems.first().cloned().unwrap_or(Value::Void);
+                        let v = pb.elems.get(1).cloned().unwrap_or(Value::Void);
+                        out.push((k, v));
+                    }
+                    out
+                } else {
+                    let Some(src_id) = self.coll_key(other, "__anagama_map_id") else {
+                        return Err(self.throw_class_str(
+                            "TypeError: Map constructor expects an iterable of pairs (subset)",
+                        ));
+                    };
+                    self.map_states.get(&src_id).cloned().unwrap_or_default()
+                }
             }
         };
         if let Some(entries) = self.map_states.get_mut(&id) {
@@ -14443,7 +14588,10 @@ impl<'m> DynVm<'m> {
             Some(Value::Arr(a)) => a.borrow().elems.clone(),
             Some(Value::Str(s)) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
             Some(other) => {
-                if let Some(src_id) = self.coll_key(other, "__anagama_set_id") {
+                if let Some(items) = self.iter_remaining(other) {
+                    // A3: Set(iterator) drains the iterator snapshot.
+                    items
+                } else if let Some(src_id) = self.coll_key(other, "__anagama_set_id") {
                     self.set_states.get(&src_id).cloned().unwrap_or_default()
                 } else if let Some(src_id) = self.coll_key(other, "__anagama_map_id") {
                     self.map_states
@@ -17204,6 +17352,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FE42
+                            || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -17333,6 +17482,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FE42
+                            || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -17612,6 +17762,26 @@ impl<'m> DynVm<'m> {
                             _ => Value::Void,
                         };
                         stack.push(ch);
+                        continue;
+                    }
+                    // A3: numeric index on an iterator object peeks
+                    // the remaining items (for-of index-loop shim;
+                    // recorded divergence: it[i] is undefined in JS).
+                    if let Some((start, remaining)) = self.iter_state_pos(&arr) {
+                        let v = match &idx {
+                            Value::Str(s) if s == "length" => Value::Num(remaining as f64),
+                            Value::Num(n)
+                                if *n >= 0.0 && *n == n.trunc() && (*n as usize) < remaining =>
+                            {
+                                Self::obj_key(&arr)
+                                    .and_then(|k| self.iter_states.get(&k))
+                                    .and_then(|st| st.items.get(start + *n as usize))
+                                    .cloned()
+                                    .unwrap_or(Value::Void)
+                            }
+                            _ => Value::Void,
+                        };
+                        stack.push(v);
                         continue;
                     }
                     // Batch HE: numeric index on Map/Set reads the
@@ -17951,6 +18121,13 @@ impl<'m> DynVm<'m> {
                         Value::Arr(a) => stack.push(Value::Num(a.borrow().elems.len() as f64)),
                         Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
                         Value::Obj { shape, fields } => {
+                            // A3: iterator .length reads the remaining
+                            // count (for-of index-loop shim; JS reads
+                            // undefined — recorded divergence).
+                            if let Some((_, remaining)) = self.iter_state_pos(&v) {
+                                stack.push(Value::Num(remaining as f64));
+                                continue;
+                            }
                             // Batch HE: Map/Set .length reads size
                             // (for-of desugar support; JS reads
                             // undefined — recorded divergence).
@@ -19768,6 +19945,39 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_map_set_iterator_objects() {
+        // A3: Map/Set keys()/values()/entries() return real
+        // iterator objects (empty-shaped Obj + shared proto with
+        // next/@@iterator); spread, for-of, Array.from,
+        // Object.fromEntries and Map/Set init drain them.
+        // Expected output verified against Node.
+        let (_v, out) = run(
+            "const m = new Map([['a', 1], ['b', 2]]);\nconsole.log(typeof m.entries().next);\nconsole.log(typeof m[Symbol.iterator]);\nconsole.log(m[Symbol.iterator] === m.entries);\nconsole.log(JSON.stringify(m.entries()));\nconsole.log(JSON.stringify(Object.keys(m.entries())));\nconst it = m.entries();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify([...m.keys()]));\nconsole.log(JSON.stringify([...new Set([1, 2]).values()]));\nfor (const e of m.entries()) { console.log(JSON.stringify(e)); }\nconsole.log(JSON.stringify(Array.from(m.values())));\nconsole.log(JSON.stringify(Object.fromEntries(m.entries())));\nconsole.log(JSON.stringify([...new Map(m.entries())]));\nconsole.log(JSON.stringify([...new Set(m.values())]));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "function",
+                "function",
+                "true",
+                "{}",
+                "[]",
+                "{\"value\":[\"a\",1],\"done\":false}",
+                "{\"value\":[\"b\",2],\"done\":false}",
+                "{\"done\":true}",
+                "[\"a\",\"b\"]",
+                "[1,2]",
+                "[\"a\",1]",
+                "[\"b\",2]",
+                "[1,2]",
+                "{\"a\":1,\"b\":2}",
+                "[[\"a\",1],[\"b\",2]]",
+                "[1,2]",
+            ]
         );
     }
 
