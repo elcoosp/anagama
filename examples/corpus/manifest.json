@@ -7317,6 +7317,155 @@
         "{\"c\":9}"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "boolbase",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-DkVaaQHymRhpYEYo9x1oo7Q7B0Y6KJUsjm3c9eTyFDby4MHLBTwZ6ZDWBel5zrYxj1WsZgC5oLpiz+93MluXeA==",
+      "entry": "vendor/boolbase/dist/index.js",
+      "entry_bytes": 98,
+      "entry_sha256": "4b851267d26c47951beb6a015e95cd439622060e626a5bc2c34fa96382af57c0",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(trueFunc());\nconsole.log(falseFunc());\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "escape-regexp",
+      "version": "0.0.1",
+      "integrity_sha512": "sha512-jVgdsYRa7RKxTT6MKNC3gdT+BF0Gfhpel19+HMRZJC2L0PufB0XOBuXBoXj29NKHwuktnAXd1Z1lyiH/8vOTpw==",
+      "entry": "vendor/escape-regexp/index.js",
+      "entry_bytes": 219,
+      "entry_sha256": "f3007a84f835fde7e81772b565cb06d8983f534a82857dd224c355fa25eaf66c",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"a.b*c\"));\n",
+      "expected_node_output": [
+        "a\\.b\\*c"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "regexp-quote",
+      "version": "0.0.0",
+      "integrity_sha512": "sha512-R9elSUXyJeACXh7raO50vvfZyTdQ1bxYm0KlN2XD8eEzPAnedJTHMk4F7lCaggu9DrfUWP3CDUjAgyW1f2DpgA==",
+      "entry": "vendor/regexp-quote/regexp-quote.js",
+      "entry_bytes": 95,
+      "entry_sha256": "6f783384ffddebe8d5d6928eda2a578a32c589e397cb51fa63ff1d47942fc161",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\"a.b*c\"));\n",
+      "expected_node_output": [
+        "a\\.b\\*c"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "is-whitespace",
+      "version": "0.3.0",
+      "integrity_sha512": "sha512-RydPhl4S6JwAyj0JJjshWJEFG6hNye3pZFBRZaTUfZFwGHxzppNaNOVgQuS/E/SlhrApuMXrpnK1EEIXfdo3Dg==",
+      "entry": "vendor/is-whitespace/index.js",
+      "entry_bytes": 562,
+      "entry_sha256": "67f46a1cf4859cf349a55ed95a3f5b8d5dd1f9d79d12da3c96c7b8b255f1ec7e",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports(\" \\t\\n\"));\nconsole.log(module.exports(\"x\"));\nconsole.log(module.exports(5));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "string-similarity",
+      "version": "4.0.4",
+      "integrity_sha512": "sha512-/q/8Q4Bl4ZKAPjj8WerIBJWALKkaPRfrvhfF8k/B23i4nzrlRj2/go1m90In7nG/3XDSbOo0+pu6RvCTM9RGMQ==",
+      "entry": "vendor/string-similarity/src/index.js",
+      "entry_bytes": 1985,
+      "entry_sha256": "b3b6505f784755ed0cf5c25e2705d11c2696468e3c58c70b22b795eca16eb67f",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports.compareTwoStrings(\"night\",\"nacht\"));\n",
+      "expected_node_output": [
+        "0.25"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "diacritics",
+      "version": "1.3.0",
+      "integrity_sha512": "sha512-wlwEkqcsaxvPJML+rDh/2iS824jbREk6DUMUKkEaSlxdYHeS43cClJtsWglvw2RfeXGm6ohKDqsXteJ5sP5enA==",
+      "entry": "vendor/diacritics/index.js",
+      "entry_bytes": 9191,
+      "entry_sha256": "307d6f0a2edfcf258689d68af4eb8d4c270a28441cda20e5a35da28899d3cd65",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports.remove(\"H\u00e9llo W\u00f6rld\"));\n",
+      "expected_node_output": [
+        "Hello World"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "base-x",
+      "version": "5.0.1",
+      "integrity_sha512": "sha512-M7uio8Zt++eg3jPj+rHMfCC+IuygQHHCOU+IYsVtik6FWjuYpVt/+MRKcgsAMHh8mMFAwnB+Bs+mTrFiXjMzKg==",
+      "entry": "vendor/base-x/src/cjs/index.cjs",
+      "entry_bytes": 4343,
+      "entry_sha256": "726a8919ad36298313a42c90a98dfe33f261c51263d4854b0ac76c036a5af911",
+      "node_ext": "js",
+      "probe_suffix": "\nconst makeB58 = module.exports.default;\nconst b58 = makeB58(\"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz\");\nconst enc = b58.encode(Uint8Array.from([1,2,3]));\nconsole.log(enc);\nconsole.log(b58.decode(enc).join(\",\"));\n",
+      "expected_node_output": [
+        "Ldp",
+        "1,2,3"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "murmurhash-js",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-TvmkNhkv8yct0SVBSy+o8wYzXjE4Zz3PCesbfs8HiCXXdcTuocApFv11UWlNFWKYsP2okqrhb7JNlSm9InBhIw==",
+      "entry": "vendor/murmurhash-js/index.js",
+      "entry_bytes": 182,
+      "entry_sha256": "157f7851eedd1d752d0ceb62635b40aec2837d9243d01076d3510c74c8ee0f9d",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib(\"hello\", 0));\nconsole.log(__lib.murmur2(\"hello\", 0));\n",
+      "expected_node_output": [
+        "613153351",
+        "3848350155"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "array-slice",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-B1qMD3RBP7O8o0H2KbrXDyB0IccejMF15+87Lvlor12ONPRHP6gTjXMNkt/d3ZuOGbAe66hFmaCfECI24Ufp6w==",
+      "entry": "vendor/array-slice/index.js",
+      "entry_bytes": 587,
+      "entry_sha256": "997b404151a13ba8251bf5a0a1f097629844f12e0e854b1c4a781a20b56d7db4",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports([1,2,3,4,5],1,3).join(\",\"));\nconsole.log(module.exports([1,2,3,4,5],-2).join(\",\"));\n",
+      "expected_node_output": [
+        "2,3",
+        "4,5"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "svg-tags",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-ovssysQTa+luh7A5Weu3Rta6FJlFBBbInjOh722LIt6klpU2/HtdUbszju/G4devcvk8PGt7FCLv5wftu3THUA==",
+      "entry": "vendor/svg-tags/./lib/index.js",
+      "entry_bytes": 46,
+      "entry_sha256": "3836c3ba063d28833f21f383892fbc4669ead57fbe137aa09aea256bfcfdee0e",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib.length);\nconsole.log(__lib.slice(0,4).join(\",\"));\n",
+      "expected_node_output": [
+        "80",
+        "a,altGlyph,altGlyphDef,altGlyphItem"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

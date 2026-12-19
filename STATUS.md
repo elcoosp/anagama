@@ -5932,6 +5932,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
+859. **Corpus round 34** (scout34): 387 libs (274 run):
+    boolbase/escape-regexp/regexp-quote/is-whitespace/string-similarity/
+    diacritics/svg-tags (multi)/base-x/murmurhash-js (multi)/array-slice
+    run with exact Node parity, integrity re-verified. js-sha256
+    skipped (probe/entry mismatch). Divergences in the scout report
+    (trim, deepmerge, rfdc, flatted, slugify, long, dedent, ...).
+
 858. **Sweep v3 cheap fixes** (agent33-fixpatch, applied): `var` names
     hoisted into the capture walk before their initializer (local
     `var` read before declaration is undefined, not TDZ), `delete
