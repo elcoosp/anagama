@@ -5963,6 +5963,11 @@ impl<'m> DynVm<'m> {
             } else {
                 match this_arg {
                     Value::Void | Value::Tdz | Value::Null => self.global_object(),
+                    // OrdinaryCallBindThis: sloppy callees box primitive
+                    // this values; strict callees keep them as-is.
+                    v @ (Value::Num(_) | Value::Str(_) | Value::Bool(_)) => {
+                        self.object_call(std::slice::from_ref(v))
+                    }
                     v => v.clone(),
                 }
             };
@@ -9049,7 +9054,11 @@ impl<'m> DynVm<'m> {
                 return Ok(self.new_iter(elems));
             }
             0xFFFF_FFF5 => {
-                // Map.forEach(cb): cb(value, key, map); thisArg ignored.
+                // Map.forEach(cb[, thisArg]): cb(value, key, map) over the
+                // LIVE entry list. A cursor walks the backing Vec: entries
+                // deleted before being visited are skipped, entries added
+                // during iteration are appended and visited. thisArg is
+                // forwarded; sloppy callees box primitive this values.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
                     return Err(self.throw_class_str(
@@ -9057,13 +9066,31 @@ impl<'m> DynVm<'m> {
                     ));
                 };
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
-                let entries = self.map_states.get(&id).cloned().unwrap_or_default();
-                for (k, v) in entries {
-                    self.call_fn_value_this(
-                        &cb,
-                        argv.get(2).unwrap_or(&Value::Void),
-                        &[v, k, recv.clone()],
-                    )?;
+                let this_arg = argv.get(2).cloned().unwrap_or(Value::Void);
+                let mut cursor = 0usize;
+                #[allow(clippy::while_let_loop)] // live cursor over the backing vec
+                loop {
+                    let Some((k, v)) = self
+                        .map_states
+                        .get(&id)
+                        .and_then(|entries| entries.get(cursor))
+                        .cloned()
+                    else {
+                        break;
+                    };
+                    self.call_fn_value_this(&cb, &this_arg, &[v, k.clone(), recv.clone()])?;
+                    // The entry survives iff the slot still holds the same
+                    // key; when it was deleted the next unvisited entry
+                    // shifted into `cursor`, so do not advance.
+                    let survived = self
+                        .map_states
+                        .get(&id)
+                        .and_then(|entries| entries.get(cursor))
+                        .map(|(k2, _)| same_value_zero(k2, &k))
+                        .unwrap_or(false);
+                    if survived {
+                        cursor += 1;
+                    }
                 }
                 return Ok(Value::Void);
             }
@@ -9145,7 +9172,9 @@ impl<'m> DynVm<'m> {
                 return Ok(self.new_iter(elems));
             }
             0xFFFF_FFFC => {
-                // Set.forEach(cb): cb(value, value, set); thisArg ignored.
+                // Set.forEach(cb[, thisArg]): cb(value, value, set) over the
+                // LIVE value list, with the same cursor discipline as
+                // Map.forEach (deleted entries skipped, added ones visited).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(id) = self.coll_key(&recv, "__anagama_set_id") else {
                     return Err(self.throw_class_str(
@@ -9153,13 +9182,28 @@ impl<'m> DynVm<'m> {
                     ));
                 };
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
-                let vals = self.set_states.get(&id).cloned().unwrap_or_default();
-                for v in vals {
-                    self.call_fn_value_this(
-                        &cb,
-                        argv.get(2).unwrap_or(&Value::Void),
-                        &[v.clone(), v, recv.clone()],
-                    )?;
+                let this_arg = argv.get(2).cloned().unwrap_or(Value::Void);
+                let mut cursor = 0usize;
+                #[allow(clippy::while_let_loop)] // live cursor over the backing vec
+                loop {
+                    let Some(v) = self
+                        .set_states
+                        .get(&id)
+                        .and_then(|vals| vals.get(cursor))
+                        .cloned()
+                    else {
+                        break;
+                    };
+                    self.call_fn_value_this(&cb, &this_arg, &[v.clone(), v.clone(), recv.clone()])?;
+                    let survived = self
+                        .set_states
+                        .get(&id)
+                        .and_then(|vals| vals.get(cursor))
+                        .map(|e| same_value_zero(e, &v))
+                        .unwrap_or(false);
+                    if survived {
+                        cursor += 1;
+                    }
                 }
                 return Ok(Value::Void);
             }
@@ -10333,13 +10377,16 @@ impl<'m> DynVm<'m> {
                 return self.object_keys_values_entries((code - 0xFFFF_FF80) as u8, &target);
             }
             0xFFFF_FF83 => {
-                // Object.assign(target, ...srcs)
-                let target = argv.first().cloned().unwrap_or(Value::Void);
-                if matches!(target, Value::Null | Value::Void) {
+                // Object.assign(target, ...srcs): ToObject(target) first (a
+                // primitive target is boxed and the box is returned), then
+                // copy each source's own enumerable string keys.
+                let target_arg = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(target_arg, Value::Null | Value::Void) {
                     return Err(
                         self.throw_class_str("TypeError: Object.assign target is null/undefined")
                     );
                 }
+                let target = self.object_call(&[target_arg]);
                 for src in argv.iter().skip(1) {
                     match src {
                         Value::Obj { shape, fields } => {
@@ -10375,6 +10422,18 @@ impl<'m> DynVm<'m> {
                                     continue;
                                 }
                                 self.dyn_field_set(&target, &i.to_string(), v.clone())?;
+                            }
+                        }
+                        Value::Str(s) => {
+                            // String sources expose their index properties
+                            // (chars, matching the string-wrapper model);
+                            // length is not enumerable.
+                            for (i, ch) in s.chars().enumerate() {
+                                self.dyn_field_set(
+                                    &target,
+                                    &i.to_string(),
+                                    Value::Str(ch.to_string()),
+                                )?;
                             }
                         }
                         _ => {}
@@ -12411,6 +12470,7 @@ impl<'m> DynVm<'m> {
         }
         let mut budget: usize = 1_000_000;
         let mut aborted = false;
+        #[allow(clippy::while_let_loop)] // live cursor over the backing vec
         loop {
             while let Some(v) = work.pop() {
                 if budget == 0 {
@@ -15533,6 +15593,7 @@ impl<'m> DynVm<'m> {
     /// Drain nextTick + microtask queues (Batch GQ scheduler).
     fn drain_jobs(&mut self) -> Result<(), DynFlow> {
         let mut fuel: u64 = 1_000_000;
+        #[allow(clippy::while_let_loop)] // live cursor over the backing vec
         loop {
             while let Some(job) = self.next_ticks.pop_front() {
                 fuel -= 1;
@@ -22059,6 +22120,83 @@ console.log(String.raw`plain`);
                 r"true,\unicode",
                 "x5y",
                 "plain",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_map_set_foreach_live_and_object_assign_matrix() {
+        // D0 collection/object semantics. Map/Set forEach iterate the
+        // live internal list (delete current/future, add, clear); thisArg
+        // is forwarded and sloppy callees box primitive this values.
+        // Object.assign ToObjects primitive targets and copies string
+        // index properties. Expected output verified against Node 26.
+        let (_v, out) = run(
+            r#"function show(label, fn) { try { console.log(label + ':OK:' + String(fn())); } catch (e) { console.log(label + ':CAUGHT:' + e.name); } }
+const m1 = new Map([['a',1],['b',2],['c',3]]);
+const seen1 = [];
+m1.forEach(function(v,k){ seen1.push(k); if (k === 'a') m1.delete('b'); });
+console.log('map-del-future:' + seen1.join(','));
+const m2 = new Map([['a',1],['b',2],['c',3]]);
+const seen2 = [];
+m2.forEach(function(v,k){ seen2.push(k); if (k === 'a') m2.delete('a'); });
+console.log('map-del-current:' + seen2.join(','));
+const m3 = new Map([['a',1]]);
+const seen3 = [];
+m3.forEach(function(v,k){ seen3.push(k); if (k === 'a') m3.set('b',2); });
+console.log('map-add:' + seen3.join(','));
+const m4 = new Map([['a',1],['b',2],['c',3]]);
+const seen4 = [];
+m4.forEach(function(v,k){ seen4.push(k); if (k === 'a') m4.clear(); });
+console.log('map-clear:' + seen4.join(','));
+const s1 = new Set([1,2,3]);
+const sseen = []; s1.forEach(function(v){ sseen.push(v); if (v === 1) s1.delete(2); });
+console.log('set-del-future:' + sseen.join(','));
+const s2 = new Set([1]);
+const sseen2 = []; s2.forEach(function(v){ sseen2.push(v); if (v === 1) s2.add(2); });
+console.log('set-add:' + sseen2.join(','));
+new Map([['a',1]]).forEach(function(){ console.log('map-this-obj:' + this.tag); }, {tag:'T'});
+new Set([1]).forEach(function(){ console.log('set-this-obj:' + this.tag); }, {tag:'S'});
+new Map([['a',1]]).forEach(function(){ console.log('map-this-num-sloppy:' + typeof this); }, 5);
+new Map([['a',1]]).forEach(function(){ 'use strict'; console.log('map-this-num-strict:' + typeof this + ':' + this); }, 5);
+const n = Object.assign(5, {a:1});
+console.log('assign-num:' + typeof n + ':' + n.a + ':' + (n == 5) + ':' + String(n));
+const st = Object.assign('x', {a:1});
+console.log('assign-str:' + typeof st + ':' + st[0] + ':' + st.length + ':' + st.a);
+const b = Object.assign(true, {a:1});
+console.log('assign-bool:' + typeof b + ':' + b.a + ':' + (b == true) + ':' + String(b));
+console.log('assign-str-src:' + JSON.stringify(Object.assign({}, 'ab')));
+console.log('assign-arr-src:' + JSON.stringify(Object.assign({}, [7,8])));
+console.log('assign-num-src:' + JSON.stringify(Object.assign({}, 42)));
+console.log('assign-order:' + JSON.stringify(Object.assign({}, 'ab', [1])));
+show('assign-null', () => Object.assign(null, {a:1}));
+show('assign-undef', () => Object.assign(undefined, {a:1}));
+console.log('assign-target-only:' + typeof Object.assign(7) + ':' + String(Object.assign(7)));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "map-del-future:a,c",
+                "map-del-current:a,b,c",
+                "map-add:a,b",
+                "map-clear:a",
+                "set-del-future:1,3",
+                "set-add:1,2",
+                "map-this-obj:T",
+                "set-this-obj:S",
+                "map-this-num-sloppy:object",
+                "map-this-num-strict:number:5",
+                "assign-num:object:1:true:5",
+                "assign-str:object:x:1:1",
+                "assign-bool:object:1:true:true",
+                "assign-str-src:{\"0\":\"a\",\"1\":\"b\"}",
+                "assign-arr-src:{\"0\":7,\"1\":8}",
+                "assign-num-src:{}",
+                "assign-order:{\"0\":1,\"1\":\"b\"}",
+                "assign-null:CAUGHT:TypeError",
+                "assign-undef:CAUGHT:TypeError",
+                "assign-target-only:object:7",
             ]
         );
     }

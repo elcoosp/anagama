@@ -7825,6 +7825,133 @@
         "{\"a\":{\"id\":\"a\"}}"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "deepmerge",
+      "version": "2.2.1",
+      "integrity_sha512": "sha512-R9hc1Xa/NOBi9WRVUWg19rl1UB7Tt4kuPd+thNJgFZoxXsTz7ncaPaeIm+40oSGuP33DfMb4sZt1QIGiJzC4EA==",
+      "entry": "vendor/deepmerge/dist/umd.js",
+      "entry_bytes": 2890,
+      "entry_sha256": "8e24da638510139e78bacd9c1aa35da9e2ebfafe67fc28d3c49007e211e7a130",
+      "node_ext": "js",
+      "probe_suffix": "\nconst merge = module.exports;\nconsole.log(JSON.stringify(merge({a: 1, b: {x: 1, y: [1, 2]}}, {b: {x: 2, z: 3}, c: 4})));\nconsole.log(JSON.stringify(merge.all([{a: 1}, {b: 2}, {a: 3, c: 4}])));\nconsole.log(JSON.stringify(merge({arr: [1, 2]}, {arr: [3]})));\n",
+      "expected_node_output": [
+        "{\"a\":1,\"b\":{\"x\":2,\"y\":[1,2],\"z\":3},\"c\":4}",
+        "{\"a\":3,\"b\":2,\"c\":4}",
+        "{\"arr\":[1,2,3]}"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "cookie",
+      "version": "0.4.2",
+      "integrity_sha512": "sha512-aSWTXFzaKWkvHO1Ny/s+ePFpvKsPnjc551iI41v3ny/ow6tBG5Vd+FuqGNhh1LxOmVzOlGUriIlOaokOvhaStA==",
+      "entry": "vendor/cookie/index.js",
+      "entry_bytes": 4047,
+      "entry_sha256": "4776494df4702b47ce2f562e25d7e9c948733ac3245dc46199fe492ea9385e04",
+      "node_ext": "js",
+      "probe_suffix": "\nconst cookie = module.exports;\nconsole.log(cookie.serialize('name', 'value', {httpOnly: true, path: '/', maxAge: 60}));\nconsole.log(JSON.stringify(cookie.parse('a=1; b=hello%20world; c')));\nconsole.log(cookie.serialize('x', 'a b;c', {encode: encodeURIComponent}));\n",
+      "expected_node_output": [
+        "name=value; Max-Age=60; Path=/; HttpOnly",
+        "{\"a\":\"1\",\"b\":\"hello world\"}",
+        "x=a%20b%3Bc"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "fuzzysearch",
+      "version": "1.0.3",
+      "integrity_sha512": "sha512-s+kNWQuI3mo9OALw0HJ6YGmMbLqEufCh2nX/zzV5CrICQ/y4AwPxM+6TIiF9ItFCHXFCyM/BfCCmN57NTIJuPg==",
+      "entry": "vendor/fuzzysearch/index.js",
+      "entry_bytes": 479,
+      "entry_sha256": "e8b7ac8f19715d9b2cacfe4c3fba678dac01effed7a0465d1927f80e56ee37f5",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports('abc', 'aabbcc'));\nconsole.log(module.exports('abc', 'ab'));\nconsole.log(module.exports('', 'xyz'));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "decamelize",
+      "version": "1.2.0",
+      "integrity_sha512": "sha512-z2S+W9X73hAUUki+N+9Za2lBlun89zigOyGrsax+KUQ6wKW4ZoWpEYBkGhQjwAjjDCkWxhY0VKEhk8wzY7F5cA==",
+      "entry": "vendor/decamelize/index.js",
+      "entry_bytes": 323,
+      "entry_sha256": "d51dde17c67ddf486a827fec29a9ecb3036ad36bb39089729184ea285b3ded4e",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports('fooBar'));\nconsole.log(module.exports('fooBarBaz', '-'));\nconsole.log(module.exports('PascalCase'));\n",
+      "expected_node_output": [
+        "foo_bar",
+        "foo-bar-baz",
+        "pascal_case"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "camelcase",
+      "version": "5.3.1",
+      "integrity_sha512": "sha512-L28STB170nwWS63UjtlEOE3dldQApaJXZkOI1uMFfzf3rRuPegHaHesyee+YxQ+W6SvRDQV6UrdOdRiR153wJg==",
+      "entry": "vendor/camelcase/index.js",
+      "entry_bytes": 2098,
+      "entry_sha256": "c335ea757e3898080795f25093827d97b8fb00d0f3ac04dd56c80eecdac8eef3",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(module.exports('foo-bar'));\nconsole.log(module.exports('Foo Bar_baz', {pascalCase: true}));\nconsole.log(module.exports('__foo_bar__'));\n",
+      "expected_node_output": [
+        "fooBar",
+        "FooBarBaz",
+        "fooBar"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "domelementtype",
+      "version": "1.3.1",
+      "integrity_sha512": "sha512-BSKB+TSpMpFI/HOxCNr1O8aMOTZ8hT3pM3GQ0w/mWRmkhEDSFJkkyzz4XQsBV44BChwGkrDfMyjVD0eA2aFV3w==",
+      "entry": "vendor/domelementtype/index.js",
+      "entry_bytes": 411,
+      "entry_sha256": "08ddf0c1c913c7fc2562bd176487c84e29b518eb78daf90459263bd0f3177d6c",
+      "node_ext": "js",
+      "probe_suffix": "\nconst d = module.exports;\nconsole.log(d.isTag('tag'), d.isTag('text'));\nconsole.log(d.Text, d.Tag, d.Comment, d.Directive, d.CDATA);\n",
+      "expected_node_output": [
+        "false false",
+        "text tag comment directive cdata"
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "trim-newlines",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-MTBWv3jhVjTU7XR3IQHllbiJs8sc75a80OEhB6or/q7pLTWgQ0bMGQXXYQSrSuXe6WiKWDZ5txXY5P59a/coVA==",
+      "entry": "vendor/trim-newlines/index.js",
+      "entry_bytes": 195,
+      "entry_sha256": "1df83af455d225e5a7e52c7cb84c1e57af3e83056a97e115c16e66ed65310538",
+      "node_ext": "js",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('\\n\\n  foo  \\n\\n')));\nconsole.log(JSON.stringify(module.exports('a\\r\\nb\\r\\n')));\n",
+      "expected_node_output": [
+        "\"  foo  \"",
+        "\"a\\r\\nb\""
+      ],
+      "expected_anagama": "run"
+    },
+    {
+      "name": "jsonify",
+      "version": "0.0.1",
+      "integrity_sha512": "sha512-2/Ki0GcmuqSrgFyelQq9M05y7PS0mEwuIzrf3f1fPqkVDVRvZrPZtVSMHxdgo8Aq0sxAOb/cr2aqqA3LeWHVPg==",
+      "entry": "vendor/jsonify/index.js",
+      "entry_bytes": 103,
+      "entry_sha256": "f06bd70d4a269d1e16acce24e80a14e7f7f3e50e8174e1ce0149c16976c2b532",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "const j = __lib;\nconsole.log(j.stringify({b: 1, a: [1, 2], c: null}));\nconsole.log(JSON.stringify(j.parse('{\"b\":1,\"a\":[1,2]}')));\nconsole.log(j.stringify([3, 1, 2]));\n",
+      "expected_node_output": [
+        "{\"b\":1,\"a\":[1,2],\"c\":null}",
+        "{\"b\":1,\"a\":[1,2]}",
+        "[3,1,2]"
+      ],
+      "expected_anagama": "run"
     }
   ]
 }

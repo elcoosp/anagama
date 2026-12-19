@@ -5932,7 +5932,19 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-872. **Date local-time** (agent36-date patch applied): multi-arg ctor
+875. **Map/Set forEach live + Object.assign ToObject** (agent37-coll
+    patch applied): forEach walks a live cursor (deleted entries skipped,
+    added visited, clear stops); sloppy primitive `this` boxes (strict
+    keeps it); Object.assign ToObjects the target and copies string
+    source indices. Inline matrix test.
+876. **Corpus round 37** (scout37): 418 libs (305 run): ansi-regex/
+    decamelize/camelcase/domelementtype/trim-newlines/deepmerge/
+    jsonify/cookie/fast-diff/fuzzysearch/imurmurhash(partial) run with
+    exact Node parity, integrity re-verified. json-stable-stringify-
+    without-jsonify removed after integration (multiline output
+    granularity: VM entries vs Node lines, recorded).
+
+872. **Date local-time (agent36-date patch applied): multi-arg ctor
     builds local wall clock then TZif-resolves to UTC (ECMA disambiguation
     for gaps/overlaps), zone-less ISO date-times parse local (date-only
     stays UTC), Date.UTC defaults the month, toString shows GMT±HHMM.
