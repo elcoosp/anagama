@@ -214,7 +214,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             LTy::F64 => 7 + 7 + 3 + 2 + 4 + 3 + 4 + 4 + 2 + 10 + 5 + 8,
             _ => 7 + 7 + 3 + 2 + 4 + 3 + 4 + 3 + 2 + 2 + 7,
         },
-        op::STORE_ARR => 7 + 7 + 7 + 3 + 2 + 4 + 3 + 4 + 3,
+        op::STORE_ARR => 7 + 7 + 7 + 3 + 2 + 4 + 3 + 4 + 3 + 2 + 3 + 3 + 10 + 3 + 2 + 5,
         op::LOAD_SLOT => match inst.ty() {
             LTy::F64 => 7 + 8 + 8,
             _ => 7 + 7 + 7,
@@ -301,6 +301,7 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_print_num",
         "anagama_print_phibool",
         "anagama_guard_check",
+        "anagama_array_oob",
         "anagama_json_parse_shape",
         "anagama_json_stringify_shape",
         "anagama_load_global",
@@ -391,6 +392,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
                 if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
                     needed.insert("anagama_guard_check");
                 }
+            }
+            op::STORE_ARR => {
+                needed.insert("anagama_array_oob");
             }
             op::JSON_PARSE => {
                 needed.insert("anagama_json_parse_shape");
@@ -1231,17 +1235,24 @@ fn emit_inst(
             }
         }
         op::STORE_ARR => {
-            // Batch OK: unsigned bounds guard — jae skips the
-            // store entirely on OOB.
+            // D6: the bounds branch now diverts to a cold abort tail
+            // calling anagama_array_oob(idx, len); the in-bounds path
+            // keeps the original store.
             put!(&load_reg(0, inst.a));
             put!(&load_reg(1, inst.b));
             put!(&load_reg(2, inst.c));
             put!(&[0x48, 0x3B, 0x08]); // cmp rcx,[rax]
-            put!(&[0x73, 0x0E]); // jae +14 -> end (skip store)
+            put!(&[0x73, 0x10]); // jae +16 -> abort tail
             put!(&[0x48, 0xC1, 0xE1, 0x03]);
             put!(&[0x48, 0x01, 0xC8]);
             put!(&[0x48, 0x83, 0xC0, 0x08]);
             put!(&[0x48, 0x89, 0x10]); // mov [rax],rdx
+            put!(&[0xEB, 0x1A]); // jmp +26 -> end
+            // Cold abort tail: SysV args rdi = idx, rsi = len.
+            put!(&[0x48, 0x89, 0xCF]); // mov rdi,rcx
+            put!(&[0x48, 0x8B, 0x30]); // mov rsi,[rax]
+            host_call!("anagama_array_oob");
+            put!(&[0xE9, 0, 0, 0, 0]); // defensive jmp rel32 0 -> end
         }
         op::LOAD_SLOT => {
             put!(&load_reg(0, inst.a));
@@ -1616,6 +1627,10 @@ mod tests {
         crate::register_host(
             "anagama_alloc_arr",
             anagama_cg_clif::host::anagama_alloc_arr as *const () as usize,
+        );
+        crate::register_host(
+            "anagama_array_oob",
+            anagama_cg_clif::host::anagama_array_oob as *const () as usize,
         );
         crate::register_host(
             "anagama_rem_f",

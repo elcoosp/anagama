@@ -172,6 +172,37 @@ fn hello_binary_both_tiers() {
 }
 
 #[test]
+fn array_store_oob_tiers() {
+    // D6: one message everywhere. Interpreted tiers (t0/lir) surface
+    // it as an Err (exit 1); CG tiers abort through the shared host
+    // (exit 3).
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-oob-store-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const a: number[] = [1, 2, 3];\na[9] = 5;\nconsole.log(a[0]);\n",
+    )
+    .unwrap();
+    let msg = "array index 9 out of bounds (len 3)";
+    for (tier, code) in [("t0", 1), ("lir", 1), ("clif", 3), ("patch", 3)] {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "tier {tier} exit: stderr={stderr}"
+        );
+        assert!(stderr.contains(msg), "tier {tier} stderr: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn native_link_hello() {
     let bin = env!("CARGO_BIN_EXE_anagama");
     let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));

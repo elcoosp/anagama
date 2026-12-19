@@ -5932,7 +5932,17 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-861. **Real Map/Set iterator objects** (agent34-iter patch applied):
+862. **D6 OOB array store** (agent34-d6 patch applied): consistent
+    loud out-of-bounds STORE_ARR on every tier - shared host
+    `anagama_array_oob(idx,len)` (prints T0's exact message, exit 3),
+    Clif cold trap block via brif (blocks vec untouched, two fresh
+    blocks sealed, builder left in the continuation block), RefVm Err,
+    aarch64/x86 stencil abort tails with updated size tables and host
+    registrations, wasm Else Unreachable. Tests per tier (RefVm Err,
+    Clif compile-only, CLI subprocess exit codes, wasm trap). x86
+    stencil compiles but executes only on x86 CI (recorded).
+
+861. **Real Map/Set iterator objects (agent34-iter patch applied):
     keys/values/entries return empty-shaped Obj iterators with a
     shared prototype (`next`, `@@iterator` returns this) backed by an
     identity-checked side table (strong owner, ABA guard). Map/Set

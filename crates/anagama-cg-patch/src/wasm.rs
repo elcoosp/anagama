@@ -1513,6 +1513,9 @@ impl<'m> Emitter<'m> {
                     Some(ValType::F64) => insts.extend([Instruction::F64Store(memarg)]),
                     _ => insts.extend([Instruction::I64Store(memarg)]),
                 }
+                // D6: out-of-bounds store traps (no new import) instead
+                // of silently skipping.
+                insts.extend([Instruction::Else, Instruction::Unreachable]);
                 insts.extend([Instruction::End]);
             }
             op::LOAD_GLOBAL => {
@@ -1889,6 +1892,37 @@ mod wasm_e2e_tests {
             }
         }
         linker
+    }
+
+    #[test]
+    fn store_arr_oob_traps_under_wasmtime() {
+        // D6: the OOB store's If(Empty) now has an `Else Unreachable`
+        // arm, so executing it traps instead of silently skipping.
+        let src = "function f(): number { const a = [1, 2, 3]; a[9] = 5; return 0; }\n";
+        let out = anagama_syntax::parse_source(src);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        let lir = anagama_lir::lower_module(&tir).unwrap();
+        let bytes = super::compile_wasm(&lir).unwrap();
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let linker = harness_linker(&engine, &module);
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Harness {
+                bump: 8192,
+                out: Arc::new(Mutex::new(String::new())),
+                files: HashMap::new(),
+            },
+        );
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+        let err = f.call(&mut store, ()).unwrap_err();
+        assert_eq!(
+            *err.downcast_ref::<wasmtime::Trap>().expect("wasm trap"),
+            wasmtime::Trap::UnreachableCodeReached,
+            "expected wasm unreachable trap, got: {err}"
+        );
     }
 
     #[test]

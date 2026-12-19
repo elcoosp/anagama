@@ -2309,18 +2309,17 @@ impl<'m> RefVm<'m> {
                 set(vals, inst, r);
             }
             op::STORE_ARR => {
-                // Batch OD: out-of-range stores are skipped
-                // (never panic / wrap).
+                // D6: out-of-range stores are a loud Err with T0's
+                // exact message (negative indices included).
                 let o = get(vals, inst.a);
                 let i = get(vals, inst.b);
                 let v = get(vals, inst.c);
-                if i >= 0
-                    && let Some(HeapObj::Arr(a)) = self.heap.get_mut(&o)
-                {
+                if let Some(HeapObj::Arr(a)) = self.heap.get_mut(&o) {
                     let len = (a[0] as usize).min(a.len().saturating_sub(1));
-                    if (i as usize) < len {
-                        a[(i as usize) + 1] = v;
+                    if i < 0 || (i as usize) >= len {
+                        return Err(format!("array index {i} out of bounds (len {len})"));
                     }
+                    a[(i as usize) + 1] = v;
                 }
             }
             op::ARR_LEN => {
@@ -3529,6 +3528,40 @@ pub mod witness_demo {
 #[cfg(test)]
 mod witness_tests {
     use super::*;
+
+    fn oob_store_module(idx: i64) -> LirModule {
+        use witness_demo::FB;
+        let mut fb = FB::new();
+        let b0 = fb.block(&[]);
+        let arr = fb.fresh(b0, op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 3);
+        let i = fb.const_i(b0, idx);
+        let v = fb.const_i(b0, 5);
+        fb.emit(
+            b0,
+            Inst::new(op::STORE_ARR, LTy::Void, NO_DST, arr, i, v, 0, 0),
+        );
+        fb.term(b0, LTerm::Return(None));
+        LirModule {
+            shapes: vec![],
+            functions: vec![fb.finish("main", vec![], LTy::Void)],
+        }
+    }
+
+    #[test]
+    fn store_arr_oob_errs_refvm() {
+        // D6: RefVm reports T0's exact message instead of skipping.
+        for (idx, msg) in [
+            (9, "array index 9 out of bounds (len 3)"),
+            (-1, "array index -1 out of bounds (len 3)"),
+        ] {
+            let m = oob_store_module(idx);
+            validate(&m).unwrap_or_else(|e| panic!("{e:?}\n{}", m.to_text()));
+            let mut vm = RefVm::new(&m);
+            let err = vm.call("main", &[]).unwrap_err();
+            assert_eq!(err, msg);
+        }
+    }
+
     #[test]
     fn witness_demo_refvm() {
         let m = witness_demo::witness_module();

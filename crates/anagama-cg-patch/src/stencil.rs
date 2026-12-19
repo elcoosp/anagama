@@ -187,7 +187,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
-        op::STORE_ARR => 10,
+        op::STORE_ARR => 18,
         // Batch OF: LOAD_ARR guard is 13 words for F64
         // (NaN sentinel movz+fmov) and 12 otherwise.
         op::LOAD_ARR => {
@@ -346,6 +346,7 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_print_num",
         "anagama_print_phibool",
         "anagama_guard_check",
+        "anagama_array_oob",
         "anagama_json_parse_shape",
         "anagama_json_stringify_shape",
         "anagama_load_global",
@@ -435,6 +436,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
                 if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
                     needed.insert("anagama_guard_check");
                 }
+            }
+            op::STORE_ARR => {
+                needed.insert("anagama_array_oob");
             }
             op::JSON_PARSE => {
                 needed.insert("anagama_json_parse_shape");
@@ -1351,18 +1355,33 @@ fn emit_inst(
             push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::STORE_ARR => {
-            // Batch OF (agent7 design): unsigned bounds guard —
-            // cmp idx,len; b.hs skips the store entirely.
+            // D6: the Batch OF unsigned bounds branch now diverts to
+            // a cold abort tail instead of skipping the store. The
+            // in-bounds path keeps the original 4-word store tail.
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);
             load_val(words, cur, LTy::I64, 2, inst.c);
             push(words, cur, ldr_x(3, 0, 0));
             push(words, cur, subs_xzr(1, 3));
-            push(words, cur, bcond_word(2, 20));
+            // b.hs +24 -> trap tail (word 11)
+            push(words, cur, bcond_word(2, 24));
             push(words, cur, lsl_x_imm(1, 1, 3));
             push(words, cur, add_x(0, 0, 1));
             push(words, cur, add_imm(0, 0, 8));
             push(words, cur, str_x(2, 0, 0));
+            // b +32 -> continuation (word 18), over the abort tail
+            push(words, cur, b_word(32));
+            // Cold abort tail: anagama_array_oob(idx, len).
+            push(words, cur, add_imm(0, 1, 0)); // x0 = idx
+            push(words, cur, add_imm(1, 3, 0)); // x1 = len
+            let addr = base + host_pool_off + host_offsets["anagama_array_oob"];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            // Defensive: the host exits; never fall into the next stencil.
+            push(words, cur, b_word(4));
         }
         op::ARR_LEN => {
             // Array header slot 0 holds the length (host alloc layout).
@@ -1991,6 +2010,10 @@ mod tests {
             "anagama_alloc_arr",
             anagama_cg_clif::host::anagama_alloc_arr as *const () as usize,
         );
+        crate::register_host(
+            "anagama_array_oob",
+            anagama_cg_clif::host::anagama_array_oob as *const () as usize,
+        );
         let m = lir(
             "const a: number[] = [10, 20, 30];\nconsole.log(a);\nconst s: string[] = [\"hi\", \"yo\"];\nconsole.log(s);\nconst n: number[][] = [[1, 2], [3, 4]];\nconsole.log(n);\n",
         );
@@ -2047,6 +2070,10 @@ mod tests {
         crate::register_host(
             "anagama_alloc_arr",
             anagama_cg_clif::host::anagama_alloc_arr as *const () as usize,
+        );
+        crate::register_host(
+            "anagama_array_oob",
+            anagama_cg_clif::host::anagama_array_oob as *const () as usize,
         );
         crate::register_host(
             "anagama_alloc_obj",

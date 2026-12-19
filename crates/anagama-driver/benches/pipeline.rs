@@ -347,6 +347,10 @@ fn witness_table_patch() -> f64 {
             anagama_cg_clif::host::anagama_alloc_arr as *const () as usize,
         );
         anagama_cg_patch::register_host(
+            "anagama_array_oob",
+            anagama_cg_clif::host::anagama_array_oob as *const () as usize,
+        );
+        anagama_cg_patch::register_host(
             "anagama_alloc_obj",
             anagama_cg_clif::host::anagama_alloc_obj as *const () as usize,
         );

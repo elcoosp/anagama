@@ -128,6 +128,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("anagama_print_obj", &[LTy::Ptr], LTy::Void),
     ("anagama_print_arr", &[LTy::Ptr, LTy::I64], LTy::Void),
     ("anagama_guard_check", &[LTy::Ptr, LTy::I64], LTy::Ptr),
+    ("anagama_array_oob", &[LTy::I64, LTy::I64], LTy::Void),
     (
         "anagama_json_parse",
         &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::I64],
@@ -223,6 +224,7 @@ fn host_ptr(name: &str) -> usize {
         "anagama_print_obj" => host::anagama_print_obj as *const () as usize,
         "anagama_print_arr" => host::anagama_print_arr as *const () as usize,
         "anagama_guard_check" => host::anagama_guard_check as *const () as usize,
+        "anagama_array_oob" => host::anagama_array_oob as *const () as usize,
         "anagama_json_parse" => host::anagama_json_parse as *const () as usize,
         "anagama_json_parse_shape" => anagama_json_parse_shape as *const () as usize,
         "anagama_json_stringify_shape" => anagama_json_stringify_shape as *const () as usize,
@@ -697,10 +699,13 @@ fn emit_inst<M: ClifModule>(
             def!(v, cty(inst.ty()));
         }
         op::STORE_ARR => {
-            // Batch OD (agent6 S1): branchless bounds guard —
-            // out-of-range stores rewrite the length header
-            // with its own bits (scalar types) or land in a
-            // scratch slot (Ptr type), never corrupting memory.
+            // D6: consistent loud out-of-bounds store. The bounds
+            // test branches to a cold trap block that calls the
+            // shared abort host; only the in-bounds path stores.
+            // The outer `blocks` vec is untouched: the two fresh
+            // blocks are single-predecessor and sealed here, and
+            // the builder is left in the continuation block so the
+            // LIR terminator is emitted there.
             let len = builder.ins().load(
                 i64t,
                 cranelift_codegen::ir::MemFlagsData::trusted(),
@@ -713,40 +718,24 @@ fn emit_inst<M: ClifModule>(
                 idx,
                 len,
             );
+            let cont = builder.create_block();
+            let trap = builder.create_block();
+            builder.ins().brif(inb, cont, &[], trap, &[]);
+            builder.switch_to_block(trap);
+            builder.seal_block(trap);
+            host_call!("anagama_array_oob", &[idx, len]);
+            builder
+                .ins()
+                .trap(cranelift_codegen::ir::TrapCode::user(1).unwrap());
+            builder.switch_to_block(cont);
+            builder.seal_block(cont);
             let off = builder.ins().imul_imm_s(idx, 8);
             let off = builder.ins().iadd_imm_s(off, 8);
             let real_ptr = builder.ins().iadd(va.unwrap(), off);
-            // Batch OD: key the guard off the value operand's
-            // own Cranelift type (inst.ty() and the SSA type
-            // can disagree for tagged stores).
-            let vty = builder.func.dfg.value_type(vc.unwrap());
-            let (ptr, stored) = if vty == i64t {
-                (
-                    builder.ins().select(inb, real_ptr, va.unwrap()),
-                    builder.ins().select(inb, vc.unwrap(), len),
-                )
-            } else if vty == cranelift_codegen::ir::types::F64 {
-                let len_bits = builder.ins().bitcast(
-                    cranelift_codegen::ir::types::F64,
-                    cranelift_codegen::ir::MemFlagsData::new()
-                        .with_endianness(cranelift_codegen::ir::Endianness::Little),
-                    len,
-                );
-                (
-                    builder.ins().select(inb, real_ptr, va.unwrap()),
-                    builder.ins().select(inb, vc.unwrap(), len_bits),
-                )
-            } else {
-                let one = builder.ins().iconst(i64t, 1);
-                let scratch = host_call!("anagama_alloc_arr", &[one]);
-                let scratch = builder.inst_results(scratch)[0];
-                let sptr = builder.ins().iadd_imm_s(scratch, 8);
-                (builder.ins().select(inb, real_ptr, sptr), vc.unwrap())
-            };
             builder.ins().store(
                 cranelift_codegen::ir::MemFlagsData::trusted(),
-                stored,
-                ptr,
+                vc.unwrap(),
+                real_ptr,
                 0,
             );
         }
@@ -1362,6 +1351,26 @@ mod tests {
         let r = compiled.call("f", &[Scalar::F64(41.0)]).unwrap();
         assert_eq!(r, Scalar::F64(42.0));
     }
+    #[test]
+    fn store_arr_oob_compiles_and_verifies() {
+        // D6: the OOB store brif/trap CFG must pass Cranelift's
+        // verifier (define_function runs it). Compile only: executing
+        // the abort host would exit the test process.
+        let lir = pipeline(
+            "export function f(): number { const a: number[] = [1, 2, 3]; const i = 9; a[i] = 5; return a[0]; }\n",
+        );
+        assert!(
+            lir.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.op == anagama_lir::op::STORE_ARR),
+            "expected STORE_ARR: {}",
+            lir.to_text()
+        );
+        ClifBackend.compile(&lir).expect("compile + verify");
+    }
+
     #[test]
     fn hello_and_objects_jit() {
         let lir = pipeline(

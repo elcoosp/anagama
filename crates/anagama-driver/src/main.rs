@@ -232,6 +232,10 @@ fn real_main() -> ExitCode {
                             anagama_cg_clif::host::anagama_guard_check as *const () as usize,
                         );
                         anagama_cg_patch::register_host(
+                            "anagama_array_oob",
+                            anagama_cg_clif::host::anagama_array_oob as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
                             "anagama_load_global",
                             anagama_cg_clif::host::anagama_load_global as *const () as usize,
                         );

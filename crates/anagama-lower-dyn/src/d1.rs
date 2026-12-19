@@ -8098,6 +8098,10 @@ mod tests {
                 h::anagama_guard_check as *const () as usize,
             ),
             (
+                "anagama_array_oob",
+                h::anagama_array_oob as *const () as usize,
+            ),
+            (
                 "anagama_json_parse_shape",
                 anagama_cg_clif::anagama_json_parse_shape as *const () as usize,
             ),

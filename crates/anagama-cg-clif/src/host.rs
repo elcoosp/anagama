@@ -554,6 +554,14 @@ pub extern "C" fn anagama_print_obj(_ptr: i64) {
     emit_print("[object Object]");
 }
 
+/// D6: one shared out-of-bounds array abort for every CG tier. Prints
+/// T0's exact message and exits 3 (the guard-check convention).
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_array_oob(idx: i64, len: i64) {
+    eprintln!("array index {idx} out of bounds (len {len})");
+    std::process::exit(3);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_guard_check(ptr: i64, kind: i64) -> i64 {
     // kind: 1=string (len slot), 3=object/array (nonzero ptr). Num/bool guards are identities in CG.
