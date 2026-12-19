@@ -5932,7 +5932,17 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-863. **Corpus round 35** (scout35): 398 libs (285 run):
+864. **Strictness threading** (agent35-strict patch applied): `strict`
+    flag on syntax function nodes/module and `DynFn`, from 'use strict'
+    directive prologues with inheritance to nested functions/arrows/
+    methods. D0 strict callees keep `this` as undefined (no global
+    coercion) in plain calls, call/apply and template hooks; sentinel
+    paths unchanged. Tests d0_strict_this_not_coerced,
+    strict_flag_tracks_directives_and_inheritance, D0 cases
+    d0-strict-this/d0-strict-inherit-module. Subset recorded: ESM is
+    not auto-strict (source type not inferred), class bodies unsupported.
+
+863. **Corpus round 35 (scout35): 398 libs (285 run):
     tinycolor2/spark-md5/eastasianwidth/collapse-white-space/
     is-hexadecimal/is-decimal/is-word-character/ends-with/is-arrayish/
     remove-trailing-separator/is-alphabetical run with exact Node

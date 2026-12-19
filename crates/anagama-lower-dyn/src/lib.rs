@@ -282,6 +282,10 @@ pub struct DynFn {
     pub this_offset: usize,
     /// Arrow templates cannot be used with `new`.
     pub non_constructible: bool,
+    /// Strict-mode function code: plain calls keep `this` as
+    /// undefined (null/undefined from call/apply are not coerced to
+    /// the global object).
+    pub strict: bool,
     /// Home module exports cell (Batch GE): set for templates
     /// of required modules so `exports`/`module.exports`
     /// resolve against the defining module, not the caller.
@@ -504,6 +508,7 @@ impl Lower {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn closure_expr(
         &mut self,
         params: &[String],
@@ -511,6 +516,7 @@ impl Lower {
         rest: Option<usize>,
         defaults: &[Option<Expr>],
         arrow: bool,
+        strict: bool,
         self_name: Option<&str>,
     ) -> Vec<String> {
         let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
@@ -610,6 +616,7 @@ impl Lower {
             rest_index: rest.map(|r| r + this_offset),
             this_offset,
             non_constructible: arrow,
+            strict,
             home_exports: None,
             code: sub.code,
         };
@@ -1968,8 +1975,9 @@ impl Lower {
                 rest,
                 defaults,
                 arrow,
+                strict,
             } => {
-                self.closure_expr(params, body, *rest, defaults, *arrow, None);
+                self.closure_expr(params, body, *rest, defaults, *arrow, *strict, None);
             }
             Expr::TypeCast(inner, ty) => {
                 // Schema'd JSON.parse (Batch FD): `JSON.parse(s) as
@@ -2116,9 +2124,11 @@ impl Lower {
                 body,
                 rest,
                 defaults,
+                strict,
             } = &s.kind
             {
-                let captures = self.closure_expr(params, body, *rest, defaults, false, Some(name));
+                let captures =
+                    self.closure_expr(params, body, *rest, defaults, false, *strict, Some(name));
                 let i = self.local(name);
                 // Batch PO fix: a block-scoped FnDecl at toplevel is
                 // global-backed (collect_globals recurses into blocks);
@@ -2188,10 +2198,18 @@ impl Lower {
                     body,
                     rest,
                     defaults,
+                    strict,
                 } = &s.kind
                 {
-                    let captures =
-                        self.closure_expr(params, body, *rest, defaults, false, Some(name));
+                    let captures = self.closure_expr(
+                        params,
+                        body,
+                        *rest,
+                        defaults,
+                        false,
+                        *strict,
+                        Some(name),
+                    );
                     let i = self.local(name);
                     if let Some(gi) = self.global_slot(name) {
                         self.emit(ByteInst::Dup);
@@ -2668,6 +2686,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                          rest_index: Option<usize>,
                          defaults: Vec<Option<Expr>>,
                          body: &[Stmt],
+                         strict: bool,
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
         let has_this = fn_free_vars(body, &params, &defaults, fn_index)
@@ -2729,6 +2748,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             rest_index: rest_index.map(|r| r + this_offset),
             this_offset,
             non_constructible: false,
+            strict,
             home_exports: None,
             locals: lo.locals.clone(),
             cell_locals: lo
@@ -2747,6 +2767,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             f.rest,
             f.defaults.clone(),
             &f.body,
+            f.strict,
             &fn_index,
         ));
     }
@@ -2757,6 +2778,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             None,
             vec![],
             &module.toplevel,
+            module.strict,
             &fn_index,
         ));
     }
@@ -5767,10 +5789,18 @@ impl<'m> DynVm<'m> {
         let tmpl = tmpl.clone();
         let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
         if tmpl.this_offset == 1 && !locals2.is_empty() {
-            // Batch PAH21: sloppy coercion for template callees.
-            locals2[0] = match this_arg {
-                Value::Void | Value::Tdz | Value::Null => self.global_object(),
-                v => v.clone(),
+            // Strict callees keep the passed this (undefined/null
+            // included); sloppy callees coerce it (Batch PAH21).
+            locals2[0] = if tmpl.strict {
+                match this_arg {
+                    Value::Tdz => Value::Void,
+                    v => v.clone(),
+                }
+            } else {
+                match this_arg {
+                    Value::Void | Value::Tdz | Value::Null => self.global_object(),
+                    v => v.clone(),
+                }
             };
         }
         let ncopy = argv
@@ -13507,7 +13537,18 @@ impl<'m> DynVm<'m> {
             }
             return self.call_fn_value(&target, &args);
         }
-        let this_v = self.this_arg_or_global(&this_v);
+        let strict = match &target {
+            Value::Fn(cl) => self.tmpl_by_idx(cl.func).map(|t| t.strict).unwrap_or(false),
+            _ => false,
+        };
+        let this_v = if strict {
+            match this_v {
+                Value::Tdz => Value::Void,
+                v => v,
+            }
+        } else {
+            self.this_arg_or_global(&this_v)
+        };
         self.call_json_hook(&target, &this_v, args)
     }
 
@@ -15594,9 +15635,14 @@ impl<'m> DynVm<'m> {
         // Batch PAH21: the implicit `this` slot is never Tdz/Void on
         // entry - plain calls seed the sloppy global object here
         // (callers that bind a receiver already wrote a real value).
+        // Strict templates keep undefined instead (strict-mode this).
         if f.this_offset == 1 && !locals.is_empty() && matches!(locals[0], Value::Tdz | Value::Void)
         {
-            locals[0] = self.global_object();
+            locals[0] = if f.strict {
+                Value::Void
+            } else {
+                self.global_object()
+            };
         }
         // `arguments` binding (unless a parameter occupies the
         // name): the full argv slice, extras included.
@@ -20142,6 +20188,40 @@ mod tests {
     }
 
     #[test]
+    fn d0_strict_this_not_coerced() {
+        // Strict-mode functions keep this as undefined (plain call) and
+        // null (call/apply(null)); sloppy functions still get globalThis.
+        // Strictness is inherited by nested functions and lexical arrows.
+        // Expected output verified against Node (CJS).
+        let (_v, out) = run(
+            "function s() { 'use strict'; return this === undefined ? 'undef' : this === null ? 'null' : this === globalThis ? 'global' : 'other'; }\nconsole.log(s());\nconsole.log(s.call(null));\nconsole.log(s.call(undefined));\nconsole.log(s.apply(null));\nfunction sl() { return this === undefined ? 'undef' : this === null ? 'null' : this === globalThis ? 'global' : 'other'; }\nconsole.log(sl());\nconsole.log(sl.call(null));\nfunction outer() { 'use strict'; function inner() { return this === undefined ? 'undef' : this === globalThis ? 'global' : 'other'; } return inner(); }\nconsole.log(outer());\nfunction outer2() { 'use strict'; const a = () => this === undefined ? 'undef' : this === globalThis ? 'global' : 'other'; return a.call(null); }\nconsole.log(outer2());\nfunction after() { return this === globalThis ? 'global' : 'other'; }\nconsole.log(after());\nfunction st() { 'use strict'; return typeof this; }\nconsole.log(st());\nconsole.log(st.call(null));\nconsole.log(st.call(undefined));\nfunction stl() { return typeof this; }\nconsole.log(stl());\nconsole.log(stl.call(null));\nconst fe = function() { 'use strict'; return this === undefined ? 'undef' : 'other'; };\nconsole.log(fe());\nconst om = { m: function() { 'use strict'; return this; } };\nconst dm = om.m;\nconsole.log(dm() === undefined);\nconsole.log(om.m() === om);\nconst o2 = { m() { 'use strict'; return this === undefined ? 'undef' : 'other'; } };\nconst d2 = o2.m;\nconsole.log(d2());\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "undef",
+                "null",
+                "undef",
+                "null",
+                "global",
+                "global",
+                "undef",
+                "undef",
+                "global",
+                "undefined",
+                "object",
+                "undefined",
+                "object",
+                "object",
+                "undef",
+                "true",
+                "true",
+                "undef",
+            ]
+        );
+    }
+
+    #[test]
     fn d0_path_relative_equal_is_empty() {
         // Batch PAH3: equal paths give "" (was "."), which made
         // is-path-inside report a path as inside itself.
@@ -20490,6 +20570,7 @@ mod tests {
                 rest_index: None,
                 this_offset: 0,
                 non_constructible: false,
+                strict: false,
                 home_exports: None,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
@@ -20511,6 +20592,7 @@ mod tests {
                 rest_index: None,
                 this_offset: 0,
                 non_constructible: false,
+                strict: false,
                 home_exports: None,
                 code: vec![
                     ByteInst::ConstNum(1.0),
@@ -20537,6 +20619,7 @@ mod tests {
                 rest_index: None,
                 this_offset: 0,
                 non_constructible: false,
+                strict: false,
                 home_exports: None,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],

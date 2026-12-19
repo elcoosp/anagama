@@ -252,6 +252,7 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 body,
                 rest,
                 defaults,
+                ..
             } => {
                 out.push_str(&format!(
                     "{pad}function {name}({}) {{\n",

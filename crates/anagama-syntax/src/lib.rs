@@ -177,6 +177,10 @@ pub enum Expr {
         defaults: Vec<Option<Expr>>,
         /// True for arrow functions (lexical `this`, not constructible).
         arrow: bool,
+        /// Strict-mode code (own `'use strict'` prologue or inherited
+        /// from an enclosing strict function/module): `this` is not
+        /// coerced to the global object.
+        strict: bool,
     },
 }
 
@@ -238,6 +242,8 @@ pub enum StmtKind {
         body: Vec<Stmt>,
         rest: Option<usize>,
         defaults: Vec<Option<Expr>>,
+        /// Strict-mode code (see [`Expr::FnExpr`]).
+        strict: bool,
     },
     LabeledContinue(String),
     Throw(Expr),
@@ -266,6 +272,9 @@ pub struct FunctionDecl {
     pub ret: Option<TyExpr>,
     pub body: Vec<Stmt>,
     pub exported: bool,
+    /// Strict-mode function code (`'use strict'` prologue or an
+    /// enclosing strict context).
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +291,9 @@ pub struct SyntaxModule {
     pub aliases: Vec<TypeAlias>,
     /// Top-level statements (lowered into synthetic `main`).
     pub toplevel: Vec<Stmt>,
+    /// Module toplevel is strict (`'use strict'` directive; ESM
+    /// source-type inference is not available at conversion time).
+    pub strict: bool,
 }
 
 impl SyntaxModule {
@@ -350,6 +362,9 @@ struct Ctx {
     /// binding are renamed (`x__s<N>`), everything else is identity.
     scopes: Vec<Vec<(String, String)>>,
     scope_seq: u32,
+    /// Current code is strict (module directive, enclosing function
+    /// directive, or an enclosing strict function).
+    strict: bool,
 }
 
 impl Ctx {
@@ -520,6 +535,15 @@ fn module_export_name(n: &ModuleExportName<'_>) -> String {
     }
 }
 
+/// The directive prologue contains `'use strict'` (string identity,
+/// not just any expression statement). oxc hoists directives out of
+/// `statements` into their own list.
+fn has_use_strict(directives: &[Directive<'_>]) -> bool {
+    directives
+        .iter()
+        .any(|d| d.directive.as_str() == "use strict")
+}
+
 pub fn parse_source(source: &str) -> ParseOutcome {
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
@@ -530,6 +554,7 @@ pub fn parse_source(source: &str) -> ParseOutcome {
         scopes: vec![Vec::new()],
         scope_seq: 0,
         depth: 0,
+        strict: has_use_strict(&ret.program.directives),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -776,6 +801,7 @@ pub fn parse_source(source: &str) -> ParseOutcome {
             }
         }
     }
+    module.strict = ctx.strict;
     ParseOutcome {
         module,
         semantic_diagnostics,
@@ -1257,6 +1283,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
         rest: None,
         defaults: Vec::new(),
         arrow: true,
+        strict: ctx.strict,
     };
     let executor = Expr::FnExpr {
         params: vec![res_name.clone(), rej_name.clone()],
@@ -1283,6 +1310,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
         rest: None,
         defaults: vec![None, None],
         arrow: true,
+        strict: ctx.strict,
     };
     let mut acc = Expr::New(Box::new(Expr::Ident("Promise".to_string())), vec![executor]);
     for (i, seg) in iter.enumerate() {
@@ -1292,6 +1320,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
             rest: None,
             defaults: vec![None],
             arrow: true,
+            strict: ctx.strict,
         };
         acc = Expr::Call(
             Box::new(Expr::Member(Box::new(acc), "then".to_string())),
@@ -1426,6 +1455,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    strict: ctx.strict,
                 };
                 let mut arrow_body = vec![
                     flag_init_stmt(ctx, &brk_name),
@@ -1455,6 +1485,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    strict: ctx.strict,
                 };
                 segments.last_mut().unwrap().push(Stmt {
                     id: ctx.id(),
@@ -1542,6 +1573,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    strict: ctx.strict,
                 };
                 let mut arrow_body = vec![
                     flag_init_stmt(ctx, &brk_name),
@@ -1571,6 +1603,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    strict: ctx.strict,
                 };
                 segments.last_mut().unwrap().push((**init).clone());
                 segments.last_mut().unwrap().push(Stmt {
@@ -1699,6 +1732,7 @@ fn build_segments(
                     rest: None,
                     defaults: vec![None],
                     arrow: true,
+                    strict: ctx.strict,
                 };
                 Some((
                     Expr::Call(
@@ -1859,6 +1893,13 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     // unless redeclared) so nested same-name declarations shadow
     // it instead of resolving to this function.
     ctx.declare(&name);
+    let outer_strict = ctx.strict;
+    let strict = outer_strict
+        || f.body
+            .as_ref()
+            .map(|b| has_use_strict(&b.directives))
+            .unwrap_or(false);
+    ctx.strict = strict;
     ctx.push_scope();
     let mut params = Vec::new();
     let mut defaults: Vec<Option<Expr>> = Vec::new();
@@ -1921,6 +1962,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         ));
     }
     ctx.pop_scope();
+    ctx.strict = outer_strict;
     Some(FunctionDecl {
         node_id,
         name,
@@ -1930,6 +1972,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         ret,
         body,
         exported: false,
+        strict,
     })
 }
 
@@ -2837,6 +2880,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 return None;
             }
             let name = ctx.declare(&name);
+            let outer_strict = ctx.strict;
+            let strict = outer_strict
+                || f.body
+                    .as_ref()
+                    .map(|b| has_use_strict(&b.directives))
+                    .unwrap_or(false);
+            ctx.strict = strict;
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
             let body = match &f.body {
@@ -2848,12 +2898,14 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 None => Vec::new(),
             };
             ctx.pop_scope();
+            ctx.strict = outer_strict;
             StmtKind::FnDecl {
                 name,
                 params,
                 body,
                 rest,
                 defaults,
+                strict,
             }
         }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
@@ -3346,6 +3398,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         rest: None,
                         defaults: Vec::new(),
                         arrow: true,
+                        strict: ctx.strict,
                     }),
                     vec![Expr::ObjectLit(Vec::new())],
                 ));
@@ -3400,6 +3453,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             ctx.err("generator method in object literal unsupported");
                             return None;
                         }
+                        let outer_strict = ctx.strict;
+                        let strict = outer_strict
+                            || f.body
+                                .as_ref()
+                                .map(|b| has_use_strict(&b.directives))
+                                .unwrap_or(false);
+                        ctx.strict = strict;
                         ctx.push_scope();
                         let (params, rest, defaults) = fn_param_names(ctx, &f.params);
                         let mut body = match &f.body {
@@ -3416,12 +3476,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             body = async_desugar(ctx, "<method>", body)?;
                         }
                         ctx.pop_scope();
+                        ctx.strict = outer_strict;
                         let fn_expr = Expr::FnExpr {
                             params,
                             body,
                             rest,
                             defaults,
                             arrow: false,
+                            strict,
                         };
                         match acc_kind {
                             oxc_ast::ast::ObjectMethodKind::Method => {
@@ -3522,6 +3584,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 ctx.err("generator function expressions unsupported in subset");
                 return None;
             }
+            let outer_strict = ctx.strict;
+            let strict = outer_strict
+                || f.body
+                    .as_ref()
+                    .map(|b| has_use_strict(&b.directives))
+                    .unwrap_or(false);
+            ctx.strict = strict;
             ctx.push_scope();
             // Named function expression: the name is a binding
             // visible only inside the body (immutable, initialized
@@ -3544,12 +3613,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 body = async_desugar(ctx, "<fn-expr>", body)?;
             }
             ctx.pop_scope();
+            ctx.strict = outer_strict;
             let fn_expr = Expr::FnExpr {
                 params,
                 body,
                 rest,
                 defaults,
                 arrow: false,
+                strict,
             };
             // Bind the self name: (() => { let n = <fn>; return n; })()
             // The arrow's local is cell-captured by the function, so
@@ -3576,6 +3647,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         rest: None,
                         defaults: Vec::new(),
                         arrow: true,
+                        strict: ctx.strict,
                     }),
                     Vec::new(),
                 ),
@@ -3583,6 +3655,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             })
         }
         Expression::ArrowFunctionExpression(a) => {
+            let outer_strict = ctx.strict;
+            let strict = outer_strict
+                || match &a.body {
+                    ArrowFunctionBody::FunctionBody(b) => has_use_strict(&b.directives),
+                    _ => false,
+                };
+            ctx.strict = strict;
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &a.params);
             let mut body = match &a.body {
@@ -3605,12 +3684,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 body = async_desugar(ctx, "<arrow>", body)?;
             }
             ctx.pop_scope();
+            ctx.strict = outer_strict;
             Some(Expr::FnExpr {
                 params,
                 body,
                 rest,
                 defaults,
                 arrow: true,
+                strict,
             })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
@@ -4007,5 +4088,19 @@ mod tests {
         assert_eq!(h1, h2, "body edit must not change ADR-30 hash");
         let src3 = "export function fib(n: string): number { return 42; }\n";
         assert_ne!(h2, parse_source(src3).module.interface_hash());
+    }
+
+    #[test]
+    fn strict_flag_tracks_directives_and_inheritance() {
+        let out =
+            parse_source("function f() { return 1; }\nfunction g() { 'use strict'; return 1; }\n");
+        assert!(!out.module.strict);
+        assert!(!out.module.function("f").unwrap().strict);
+        assert!(out.module.function("g").unwrap().strict);
+
+        // Module-level directive makes every function strict.
+        let out = parse_source("'use strict';\nfunction f() { return 1; }\n");
+        assert!(out.module.strict);
+        assert!(out.module.function("f").unwrap().strict);
     }
 }

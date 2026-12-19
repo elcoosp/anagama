@@ -1471,6 +1471,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-promise-executor-sync",
         "new Promise((r) => { console.log(\"exec\"); r(1); }).then((v) => console.log(\"then\" + v));\nconsole.log(\"after\");\nasync function bad() { await 1; throw new Error(\"boom\"); }\nbad().finally(() => console.log(\"fin\")).then(() => console.log(\"then2\"), (e) => console.log(\"caught:\" + e.message));\n",
     ),
+    (
+        "d0-strict-this",
+        "function s() { 'use strict'; return this === undefined ? 'undef' : this === null ? 'null' : 'other'; }\nconsole.log(s());\nconsole.log(s.call(null));\nconsole.log(s.call(undefined));\nconsole.log(s.apply(null));\nfunction outer() { 'use strict'; function inner() { return typeof this; } return inner(); }\nconsole.log(outer());\nfunction outer2() { 'use strict'; const a = () => typeof this; return a.call(null); }\nconsole.log(outer2());\n",
+    ),
+    (
+        "d0-strict-inherit-module",
+        "'use strict';\nfunction f() { return typeof this; }\nconsole.log(f());\nfunction g() { function h() { return typeof this; } return h(); }\nconsole.log(g());\n",
+    ),
 ];
 
 #[test]

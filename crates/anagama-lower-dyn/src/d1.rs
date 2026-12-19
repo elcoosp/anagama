@@ -11334,6 +11334,7 @@ mod tests {
             rest_index: None,
             this_offset: 0,
             non_constructible: false,
+            strict: false,
             home_exports: None,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
