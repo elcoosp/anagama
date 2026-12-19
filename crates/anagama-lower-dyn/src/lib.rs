@@ -3301,6 +3301,28 @@ struct IterState {
     index: usize,
 }
 
+/// D0 sweep-v3: property attributes recorded by Object.defineProperty
+/// (and Reflect.defineProperty) for the documented subset: plain object
+/// fields, function props and array element/named descriptors. Entries
+/// exist only when at least one attribute is non-default, so ordinary
+/// properties cost nothing. Accessor properties reuse the tagged-pair
+/// value representation and keep `writable` true internally so the
+/// setter path still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PropAttrs {
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+}
+
+impl PropAttrs {
+    const DATA: PropAttrs = PropAttrs {
+        writable: true,
+        enumerable: true,
+        configurable: true,
+    };
+}
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn anagama_host::Host>>,
@@ -3407,6 +3429,9 @@ pub struct DynVm<'m> {
     /// Shared Object.prototype anchor (Batch FP): every
     /// constructor prototype created via ensure_proto chains here.
     object_proto: Option<Value>,
+    /// D0 sweep-v3: explicit property attributes ((allocation key,
+    /// property name) -> attrs); absent means the all-true default.
+    prop_attrs: std::collections::HashMap<(usize, String), PropAttrs>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -5628,6 +5653,7 @@ impl<'m> DynVm<'m> {
             closure_cache0: std::collections::HashMap::new(),
             sentinel_singletons: std::collections::HashMap::new(),
             object_proto: None,
+            prop_attrs: std::collections::HashMap::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -5943,6 +5969,7 @@ impl<'m> DynVm<'m> {
                     order
                         .iter()
                         .filter(|&&i| !names[i].starts_with("__sym_"))
+                        .filter(|&&i| self.prop_attrs_of(v, &names[i]).enumerable)
                         .map(|&i| (names[i].clone(), b.get(i).cloned().unwrap_or(Value::Void)))
                         .collect()
                 };
@@ -6040,8 +6067,13 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    fn dyn_delete_field(&mut self, obj: &Value, name: &str) -> Result<(), DynFlow> {
-        match obj {
+    fn dyn_delete_field(&mut self, obj: &Value, name: &str) -> Result<bool, DynFlow> {
+        // D0 sweep-v3: non-configurable properties are not deletable
+        // (sloppy delete returns false; strictness is not tracked).
+        if !self.prop_attrs_of(obj, name).configurable {
+            return Ok(false);
+        }
+        let result = match obj {
             Value::Obj { shape, fields } => {
                 let names = self.shape_names(shape.get());
                 if let Some(idx) = names.iter().position(|n| n == name) {
@@ -6060,7 +6092,7 @@ impl<'m> DynVm<'m> {
                     shape.set(id);
                     fields.borrow_mut().remove(idx);
                 }
-                Ok(())
+                true
             }
             Value::Arr(a) => {
                 if name == "length" {
@@ -6069,22 +6101,29 @@ impl<'m> DynVm<'m> {
                     );
                 }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
-                Ok(())
+                true
             }
-            Value::Str(_) => Ok(()),
-            _ => Err("D0 delete on unsupported value".into()),
-        }
+            Value::Str(_) => true,
+            _ => return Err("D0 delete on unsupported value".into()),
+        };
+        self.remove_prop_attrs(obj, name);
+        Ok(result)
     }
-    fn dyn_delete_index(&mut self, obj: &Value, idx: &Value) -> Result<(), DynFlow> {
+    fn dyn_delete_index(&mut self, obj: &Value, idx: &Value) -> Result<bool, DynFlow> {
         match (obj, idx) {
             (Value::Arr(a), Value::Num(n)) => {
                 let i = *n as usize;
+                if !self.prop_attrs_of(obj, &i.to_string()).configurable {
+                    return Ok(false);
+                }
                 let mut b = a.borrow_mut();
                 if i < b.elems.len() && *n >= 0.0 && *n == n.trunc() {
                     // Batch PAF: delete writes a hole, not undefined.
                     b.elems[i] = Value::Hole;
                 }
-                Ok(())
+                drop(b);
+                self.remove_prop_attrs(obj, &i.to_string());
+                Ok(true)
             }
             (Value::Arr(a), Value::Str(name)) => {
                 if name == "length" {
@@ -6092,8 +6131,12 @@ impl<'m> DynVm<'m> {
                         self.throw_class_str("TypeError: Cannot delete property 'length' of array")
                     );
                 }
+                if !self.prop_attrs_of(obj, name).configurable {
+                    return Ok(false);
+                }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
-                Ok(())
+                self.remove_prop_attrs(obj, name);
+                Ok(true)
             }
             // ToPropertyKey: a numeric key on a plain object names a
             // string property (delete o[1] is delete o['1']).
@@ -6102,7 +6145,7 @@ impl<'m> DynVm<'m> {
                 self.dyn_delete_field(obj, &name)
             }
             (Value::Obj { .. }, Value::Str(name)) => self.dyn_delete_field(obj, name),
-            (Value::Str(_), _) => Ok(()),
+            (Value::Str(_), _) => Ok(true),
             _ => Err("D0 delete index on unsupported value".into()),
         }
     }
@@ -6386,11 +6429,17 @@ impl<'m> DynVm<'m> {
             Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
                 let names = self.shape_names(shape.get());
                 for i in ordered_field_indices(&names) {
+                    if !self.prop_attrs_of(v, &names[i]).enumerable {
+                        continue;
+                    }
                     push(&names[i].clone(), &mut out);
                 }
             }
             Value::Fn(cl) => {
                 for (n, _) in cl.props.borrow().iter() {
+                    if !self.prop_attrs_of(v, n).enumerable {
+                        continue;
+                    }
                     push(n, &mut out);
                 }
             }
@@ -6427,6 +6476,9 @@ impl<'m> DynVm<'m> {
                     || name.starts_with("__anagama_")
                     || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FE00)
                 {
+                    continue;
+                }
+                if !self.prop_attrs_of(&p, name).enumerable {
                     continue;
                 }
                 push(name, &mut out);
@@ -6547,6 +6599,10 @@ impl<'m> DynVm<'m> {
                 }
             }
         };
+        // D0 sweep-v3: array element descriptors honor writable.
+        if !self.prop_attrs_of(arr, &i.to_string()).writable {
+            return Ok(());
+        }
         let mut b = a.borrow_mut();
         // Batch GL: JS arrays auto-extend on index assignment
         // (lookup-table building idiom); huge indices Err.
@@ -6588,9 +6644,257 @@ impl<'m> DynVm<'m> {
         None
     }
 
+    /// D0 sweep-v3: recorded attributes for (obj, name); absent means
+    /// the ordinary all-true data property default.
+    fn prop_attrs_of(&self, obj: &Value, name: &str) -> PropAttrs {
+        Self::obj_key(obj)
+            .and_then(|k| self.prop_attrs.get(&(k, name.to_string())).copied())
+            .unwrap_or(PropAttrs::DATA)
+    }
+
+    fn set_prop_attrs(&mut self, obj: &Value, name: &str, attrs: PropAttrs) {
+        let Some(k) = Self::obj_key(obj) else { return };
+        let key = (k, name.to_string());
+        if attrs == PropAttrs::DATA {
+            self.prop_attrs.remove(&key);
+        } else {
+            self.prop_attrs.insert(key, attrs);
+        }
+    }
+
+    fn remove_prop_attrs(&mut self, obj: &Value, name: &str) {
+        if let Some(k) = Self::obj_key(obj) {
+            self.prop_attrs.remove(&(k, name.to_string()));
+        }
+    }
+
+    /// Own property value (no proto walk) for descriptor/define logic.
+    fn own_prop_value(&mut self, target: &Value, k: &str) -> Option<Value> {
+        match target {
+            Value::Fn(cl) => {
+                if k == "prototype" {
+                    let clc = cl.clone();
+                    Some(self.ensure_proto(&clc))
+                } else if k == "length" {
+                    let n = self
+                        .tmpl_by_idx(cl.func)
+                        .map(|t| t.params.len().saturating_sub(t.this_offset))
+                        .unwrap_or(0);
+                    Some(Value::Num(n as f64))
+                } else if k == "name" {
+                    let n = self
+                        .tmpl_by_idx(cl.func)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    Some(Value::Str(n))
+                } else {
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == k)
+                        .map(|(_, v)| v.clone())
+                }
+            }
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                names
+                    .iter()
+                    .position(|n| n == k)
+                    .and_then(|i| fields.borrow().get(i).cloned())
+            }
+            Value::Arr(a) => {
+                if let Some(i) = anagama_interp::array_index_of(&Value::Str(k.to_string())) {
+                    match a.borrow().elems.get(i) {
+                        Some(Value::Hole) | None => None,
+                        Some(v) => Some(v.clone()),
+                    }
+                } else {
+                    a.borrow().prop(k)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Fill a descriptor object with either a data or accessor
+    /// descriptor (D0 sweep-v3).
+    fn fill_own_desc(&mut self, desc: &Value, value: Value, attrs: PropAttrs, accessor: bool) {
+        if accessor {
+            let (g, s) = accessor_parts(&value).unwrap_or((Value::Void, Value::Void));
+            let _ = self.dyn_field_set(desc, "get", g);
+            let _ = self.dyn_field_set(desc, "set", s);
+        } else {
+            let _ = self.dyn_field_set(desc, "value", value);
+            let _ = self.dyn_field_set(desc, "writable", Value::Bool(attrs.writable));
+        }
+        let _ = self.dyn_field_set(desc, "enumerable", Value::Bool(attrs.enumerable));
+        let _ = self.dyn_field_set(desc, "configurable", Value::Bool(attrs.configurable));
+    }
+
+    /// [[DefineOwnProperty]] subset (D0 sweep-v3): data and accessor
+    /// descriptors on plain objects, function props and array
+    /// elements/named props, honoring writable/enumerable/
+    /// configurable and the non-configurable redefinition rules.
+    /// `throw` selects Object.defineProperty (TypeError) versus
+    /// Reflect.defineProperty (false).
+    fn define_own_property(
+        &mut self,
+        target: &Value,
+        k: &str,
+        desc: &Value,
+        throw: bool,
+    ) -> Result<bool, DynFlow> {
+        if !matches!(target, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+            if throw {
+                return Err(
+                    self.throw_class_str("TypeError: Object.defineProperty called on non-object")
+                );
+            }
+            return Ok(false);
+        }
+        let names = match desc {
+            Value::Obj { shape, .. } => self.shape_names(shape.get()),
+            _ => Vec::new(),
+        };
+        let has = |n: &str| names.iter().any(|x| x == n);
+        let has_get = has("get");
+        let has_set = has("set");
+        let is_accessor = has_get || has_set;
+        let has_value = has("value");
+        let has_writable = has("writable");
+        let has_enumerable = has("enumerable");
+        let has_configurable = has("configurable");
+        let flag = |vm: &mut Self, n: &str| truthy(&vm.field_get_value(desc, n));
+
+        let old = self.own_prop_value(target, k);
+        let exists = old.is_some();
+        let old = old.unwrap_or(Value::Void);
+        let old_is_accessor = accessor_parts(&old).is_some();
+        let cur = if exists {
+            self.prop_attrs_of(target, k)
+        } else {
+            PropAttrs {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            }
+        };
+        let reject = |vm: &mut Self| -> Result<bool, DynFlow> {
+            if throw {
+                Err(vm.throw_class_str("TypeError: Cannot redefine property"))
+            } else {
+                Ok(false)
+            }
+        };
+        if exists && !cur.configurable {
+            if (has_configurable && flag(self, "configurable"))
+                || (has_enumerable && flag(self, "enumerable") != cur.enumerable)
+                || (is_accessor != old_is_accessor)
+            {
+                return reject(self);
+            }
+            if is_accessor && old_is_accessor {
+                let (og, os) = accessor_parts(&old).unwrap_or((Value::Void, Value::Void));
+                if has_get && !dyn_eq(&self.field_get_value(desc, "get"), &og) {
+                    return reject(self);
+                }
+                if has_set && !dyn_eq(&self.field_get_value(desc, "set"), &os) {
+                    return reject(self);
+                }
+            }
+            if !is_accessor && !old_is_accessor && !cur.writable {
+                if has_writable && flag(self, "writable") {
+                    return reject(self);
+                }
+                if has_value && !dyn_eq(&self.field_get_value(desc, "value"), &old) {
+                    return reject(self);
+                }
+            }
+        }
+        let mut attrs = cur;
+        if is_accessor {
+            // Accessor descriptors carry no writable flag; keep the
+            // internal marker true so the setter path still runs.
+            attrs.writable = true;
+        } else if exists && old_is_accessor {
+            // Accessor -> data conversion: [[Writable]] defaults to
+            // false when the descriptor omits it (spec 10.1.6.2).
+            attrs.writable = has_writable && flag(self, "writable");
+        } else if has_writable {
+            attrs.writable = flag(self, "writable");
+        }
+        if has_enumerable {
+            attrs.enumerable = flag(self, "enumerable");
+        }
+        if has_configurable {
+            attrs.configurable = flag(self, "configurable");
+        }
+        let new_val = if is_accessor {
+            let (og, os) = if old_is_accessor {
+                accessor_parts(&old).unwrap_or((Value::Void, Value::Void))
+            } else {
+                (Value::Void, Value::Void)
+            };
+            let g = if has_get {
+                self.field_get_value(desc, "get")
+            } else {
+                og
+            };
+            let s = if has_set {
+                self.field_get_value(desc, "set")
+            } else {
+                os
+            };
+            let mut av = anagama_interp::ArrVal::new(vec![g, s]);
+            av.set_prop("__anagama_accessor", Value::Bool(true));
+            Some(Value::Arr(Rc::new(RefCell::new(av))))
+        } else if has_value {
+            Some(self.field_get_value(desc, "value"))
+        } else if !exists {
+            Some(Value::Void)
+        } else {
+            None
+        };
+        if let Some(val) = new_val {
+            // Bypass the writable check while performing the allowed
+            // redefinition, then install the resulting attributes.
+            self.remove_prop_attrs(target, k);
+            if exists && old_is_accessor {
+                // An accessor slot must be removed first: the normal
+                // setter path would otherwise re-enter the old get/set
+                // pair instead of replacing it.
+                if let (Value::Arr(a), Some(i)) = (
+                    target,
+                    anagama_interp::array_index_of(&Value::Str(k.to_string())),
+                ) {
+                    if i < a.borrow().elems.len() {
+                        a.borrow_mut().elems[i] = Value::Hole;
+                    }
+                } else {
+                    let _ = self.dyn_delete_field(target, k);
+                }
+            }
+            if matches!(target, Value::Arr(_))
+                && anagama_interp::array_index_of(&Value::Str(k.to_string())).is_some()
+            {
+                self.dyn_array_set(target, &Value::Str(k.to_string()), val)?;
+            } else {
+                self.dyn_field_set(target, k, val)?;
+            }
+        }
+        self.set_prop_attrs(target, k, attrs);
+        Ok(true)
+    }
+
     fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
         // Batch PAE (G7): writes to a symbol receiver are ignored.
         if symbol_desc(obj).is_some() {
+            return Ok(());
+        }
+        // D0 sweep-v3: a non-writable own descriptor ignores writes
+        // (sloppy mode; strictness is not tracked, recorded).
+        if !self.prop_attrs_of(obj, name).writable {
             return Ok(());
         }
         if let Value::Arr(a) = obj {
@@ -7178,6 +7482,9 @@ impl<'m> DynVm<'m> {
         match target {
             Value::Fn(cl) => {
                 for (n, v) in cl.props.borrow().iter() {
+                    if !self.prop_attrs_of(target, n).enumerable {
+                        continue;
+                    }
                     keys.push(Value::Str(n.clone()));
                     vals.push(v.clone());
                 }
@@ -7207,6 +7514,11 @@ impl<'m> DynVm<'m> {
                     if is_str_wrapper && *n == "length" {
                         continue;
                     }
+                    // D0 sweep-v3: enumerable:false is hidden from
+                    // Object.keys/values/entries.
+                    if !self.prop_attrs_of(target, n).enumerable {
+                        continue;
+                    }
                     keys.push(Value::Str(n.clone()));
                     vals.push(fields.borrow().get(i).cloned().unwrap_or(Value::Void));
                 }
@@ -7218,11 +7530,17 @@ impl<'m> DynVm<'m> {
                     if matches!(v, Value::Hole) {
                         continue;
                     }
+                    if !self.prop_attrs_of(target, &i.to_string()).enumerable {
+                        continue;
+                    }
                     keys.push(Value::Str(i.to_string()));
                     vals.push(v.clone());
                 }
                 for (n, v) in &b.props {
                     if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    if !self.prop_attrs_of(target, n).enumerable {
                         continue;
                     }
                     keys.push(Value::Str(n.clone()));
@@ -7755,104 +8073,56 @@ impl<'m> DynVm<'m> {
                 return Ok(Self::arr_value(elems));
             }
             0xFFFF_FF05 => {
-                // Reflect.getOwnPropertyDescriptor(t, k):
-                // data descriptor (enumerable for stored fields;
-                // length/name on fns are non-enumerable).
+                // Reflect.getOwnPropertyDescriptor(t, k) (D0
+                // sweep-v3): accessors report {get, set, enumerable,
+                // configurable}; data properties report recorded
+                // attributes; arrays report element/named props.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let Value::Str(k) = &key else {
                     return Err(self.throw_class_str("TypeError: property key must be a string"));
                 };
                 let desc = self.empty_obj();
-                let found = match &target {
-                    Value::Fn(cl) => {
-                        if k == "prototype" {
-                            let clc = cl.clone();
-                            let v = self.ensure_proto(&clc);
-                            let _ = self.dyn_field_set(&desc, "value", v);
-                            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
-                            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(false));
-                            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(false));
-                            true
-                        } else if k == "length" || k == "name" {
-                            let v = if k == "name" {
-                                let n = self
-                                    .tmpl_by_idx(cl.func)
-                                    .map(|t| t.name.clone())
-                                    .unwrap_or_default();
-                                Value::Str(n)
-                            } else {
-                                let n = self
-                                    .tmpl_by_idx(cl.func)
-                                    .map(|t| t.params.len().saturating_sub(t.this_offset))
-                                    .unwrap_or(0);
-                                Value::Num(n as f64)
-                            };
-                            let _ = self.dyn_field_set(&desc, "value", v);
-                            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(false));
-                            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(false));
-                            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
-                            true
-                        } else if let Some((_, v)) =
-                            cl.props.borrow().iter().rev().find(|(n, _)| n == k)
-                        {
-                            let v = v.clone();
-                            let _ = self.dyn_field_set(&desc, "value", v);
-                            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
-                            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
-                            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    Value::Obj { shape, fields } => {
-                        let names = self.shape_names(shape.get());
-                        match names.iter().position(|n| n == k) {
-                            Some(i) => {
-                                let v = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
-                                let _ = self.dyn_field_set(&desc, "value", v);
-                                let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
-                                let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
-                                let _ =
-                                    self.dyn_field_set(&desc, "configurable", Value::Bool(true));
-                                true
+                let mut found = false;
+                if let Some(v) = self.own_prop_value(&target, k) {
+                    let mut attrs = self.prop_attrs_of(&target, k);
+                    match &target {
+                        // length/name on fns are non-enumerable;
+                        // prototype is non-enumerable/non-configurable.
+                        Value::Fn(_) if k == "prototype" => {
+                            attrs = PropAttrs {
+                                writable: true,
+                                enumerable: false,
+                                configurable: false,
                             }
-                            None => false,
                         }
+                        Value::Fn(_) if k == "length" || k == "name" => {
+                            attrs = PropAttrs {
+                                writable: false,
+                                enumerable: false,
+                                configurable: true,
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => false,
-                };
+                    let accessor = accessor_parts(&v).is_some();
+                    self.fill_own_desc(&desc, v, attrs, accessor);
+                    found = true;
+                }
                 return Ok(if found { desc } else { Value::Void });
             }
             0xFFFF_FF06 => {
-                // Reflect.defineProperty(t, k, desc) subset:
-                // data descriptors (desc.value) only; returns Bool.
+                // Reflect.defineProperty(t, k, desc) (D0 sweep-v3):
+                // shared [[DefineOwnProperty]] subset; returns Bool
+                // instead of throwing on failure.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let Value::Str(k) = &key else {
                     return Err(self.throw_class_str("TypeError: property key must be a string"));
                 };
                 let desc = argv.get(2).cloned().unwrap_or(Value::Void);
-                // Batch HY: accessor descriptors register too.
-                let has_acc = match &desc {
-                    Value::Obj { shape, .. } => {
-                        let ns = self.shape_names(shape.get());
-                        ns.iter().any(|n| n == "get") || ns.iter().any(|n| n == "set")
-                    }
-                    _ => false,
-                };
-                if has_acc {
-                    let getv = self.field_get_value(&desc, "get");
-                    let setv = self.field_get_value(&desc, "set");
-                    let mut av = anagama_interp::ArrVal::new(vec![getv, setv]);
-                    av.set_prop("__anagama_accessor", Value::Bool(true));
-                    self.dyn_field_set(&target, k, Value::Arr(Rc::new(RefCell::new(av))))?;
-                    return Ok(Value::Bool(true));
-                }
-                let val = self.field_get_value(&desc, "value");
-                self.dyn_field_set(&target, k, val)?;
-                return Ok(Value::Bool(true));
+                let ok = self.define_own_property(&target, k, &desc, false)?;
+                return Ok(Value::Bool(ok));
             }
             0xFFFF_FF4F => {
                 // Date() plain call: current-date string (UTC
@@ -9760,8 +10030,10 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Bool(has));
             }
             0xFFFF_FF85 => {
-                // Object.defineProperty(obj, name, desc) subset:
-                // sets desc.value when present; returns obj.
+                // Object.defineProperty(obj, name, desc) (D0
+                // sweep-v3): shared [[DefineOwnProperty]] subset;
+                // throws a catchable TypeError on invalid
+                // redefinition; returns obj.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
@@ -9771,38 +10043,8 @@ impl<'m> DynVm<'m> {
                         );
                     }
                 };
-                if let Some(desc) = argv.get(2) {
-                    let has_acc = match desc {
-                        Value::Obj { shape, .. } => {
-                            let ns = self.shape_names(shape.get());
-                            ns.iter().any(|n| n == "get") || ns.iter().any(|n| n == "set")
-                        }
-                        _ => false,
-                    };
-                    if has_acc {
-                        // Batch HY: accessor descriptor -> tagged pair.
-                        let getv = self.field_get_value(desc, "get");
-                        let setv = self.field_get_value(desc, "set");
-                        let mut av = anagama_interp::ArrVal::new(vec![getv, setv]);
-                        av.set_prop("__anagama_accessor", Value::Bool(true));
-                        let _ = self.dyn_field_set(
-                            &target,
-                            &name,
-                            Value::Arr(Rc::new(RefCell::new(av))),
-                        );
-                    } else {
-                        let v = self.field_get_value(desc, "value");
-                        let has_value = match desc {
-                            Value::Obj { shape, .. } => {
-                                self.shape_names(shape.get()).iter().any(|n| n == "value")
-                            }
-                            _ => false,
-                        };
-                        if has_value {
-                            let _ = self.dyn_field_set(&target, &name, v);
-                        }
-                    }
-                }
+                let desc = argv.get(2).cloned().unwrap_or(Value::Void);
+                self.define_own_property(&target, &name, &desc, true)?;
                 return Ok(target);
             }
             0xFFFF_FF80..=0xFFFF_FF82 => {
@@ -12464,6 +12706,8 @@ impl<'m> DynVm<'m> {
             ("asinh", 0xFFFF_FE32),
             ("acosh", 0xFFFF_FE33),
             ("atanh", 0xFFFF_FE34),
+            // D0 sweep-v3: Math.imul (32-bit wrapping integer product).
+            ("imul", 0xFFFF_FE35),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -12581,6 +12825,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE32 => Value::Num(n0.asinh()),
             0xFFFF_FE33 => Value::Num(n0.acosh()),
             0xFFFF_FE34 => Value::Num(n0.atanh()),
+            // D0 sweep-v3: Math.imul uses JS ToInt32 (mod 2^32,
+            // wrapping) on both operands, not a saturating cast.
+            0xFFFF_FE35 => {
+                let n1 = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                let a = anagama_interp::to_int32_js(&Value::Num(n0));
+                let b = anagama_interp::to_int32_js(&Value::Num(n1));
+                Value::Num(a.wrapping_mul(b) as f64)
+            }
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
             // Batch OJ: exp/sin/cos/tan (codes reused from
             // cache-key-only space; see builtin_math).
@@ -13444,8 +13696,12 @@ impl<'m> DynVm<'m> {
             let Some(key) = Self::obj_key(&cur) else {
                 return Ok(false);
             };
-            let Some(next) = self.proto_links.get(&key).cloned() else {
-                return Ok(false);
+            let next = match self.proto_links.get(&key).cloned() {
+                Some(p) => p,
+                None => match self.implicit_proto(&cur) {
+                    Some(p) => p,
+                    None => return Ok(false),
+                },
             };
             if dyn_eq(&next, &target) {
                 return Ok(true);
@@ -13453,6 +13709,24 @@ impl<'m> DynVm<'m> {
             cur = next;
         }
         Ok(false)
+    }
+
+    /// Intrinsic [[Prototype]] for exotic holders that carry no own
+    /// proto_links entry: Array instances inherit Array.prototype and
+    /// functions inherit Function.prototype. Objects keep the
+    /// explicit-link-only walk (plain literals are covered by the
+    /// Object fast path above; Object.create(Array.prototype) has an
+    /// explicit link).
+    fn implicit_proto(&mut self, v: &Value) -> Option<Value> {
+        let ctor = match v {
+            Value::Arr(_) => self.builtin_array(),
+            Value::Fn(_) => self.function_ctor(),
+            _ => return None,
+        };
+        match &ctor {
+            Value::Fn(cl) => Some(self.ensure_proto(cl)),
+            _ => None,
+        }
     }
 
     /// Call a function value (sentinel or closure) — shared by
@@ -18337,12 +18611,24 @@ impl<'m> DynVm<'m> {
                         Value::Arr(_) if symbol_desc(&v).is_some() => 0.0,
                         // Batch PAF: for-in bound = present count
                         // (ForInKey maps nth-present -> index below).
-                        Value::Arr(a) => a
-                            .borrow()
-                            .elems
-                            .iter()
-                            .filter(|v| !matches!(v, Value::Hole))
-                            .count() as f64,
+                        // D0 sweep-v3: enumerable:false elements are
+                        // skipped.
+                        Value::Arr(a) => {
+                            let id = a.borrow().id as usize;
+                            a.borrow()
+                                .elems
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, v)| {
+                                    !matches!(v, Value::Hole)
+                                        && self
+                                            .prop_attrs
+                                            .get(&(id, i.to_string()))
+                                            .map(|x| x.enumerable)
+                                            .unwrap_or(true)
+                                })
+                                .count() as f64
+                        }
                         Value::Str(s) => s.chars().count() as f64,
                         // Batch NS: own + inherited enumerable keys.
                         Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
@@ -18363,12 +18649,20 @@ impl<'m> DynVm<'m> {
                     let key = match &coll {
                         // Batch PAF: nth PRESENT index for arrays.
                         Value::Arr(a) => {
+                            let id = a.borrow().id as usize;
                             let present: Vec<usize> = a
                                 .borrow()
                                 .elems
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, v)| !matches!(v, Value::Hole))
+                                .filter(|(i, v)| {
+                                    !matches!(v, Value::Hole)
+                                        && self
+                                            .prop_attrs
+                                            .get(&(id, i.to_string()))
+                                            .map(|x| x.enumerable)
+                                            .unwrap_or(true)
+                                })
                                 .map(|(i, _)| i)
                                 .collect();
                             match present.get(idx as usize) {
@@ -19908,27 +20202,25 @@ impl<'m> DynVm<'m> {
                 ByteInst::DeleteField(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
                     match self.dyn_delete_field(&obj, &name) {
-                        Ok(()) => {}
+                        Ok(ok) => stack.push(Value::Bool(ok)),
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
                             continue;
                         }
                         Err(e) => return Err(e),
                     }
-                    stack.push(Value::Bool(true));
                 }
                 ByteInst::DeleteIndex => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
                     match self.dyn_delete_index(&obj, &idx) {
-                        Ok(()) => {}
+                        Ok(ok) => stack.push(Value::Bool(ok)),
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
                             continue;
                         }
                         Err(e) => return Err(e),
                     }
-                    stack.push(Value::Bool(true));
                 }
                 ByteInst::FieldSetKeep(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
@@ -20383,6 +20675,135 @@ mod tests {
                 "1e+21",
                 "Infinity",
                 "-0"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_sweep_v3_instanceof_imul_descriptors() {
+        // D0 sweep-v3 findings: Array/Function instanceof via their
+        // intrinsic prototypes, Math.imul with JS ToInt32 (wrapping),
+        // and the property-descriptor subset (attributes honored on
+        // reads/writes/deletes/redefinition, enumerable filtering,
+        // accessor descriptors). Expected output verified against Node.
+        let (_v, out) = run(r#"console.log([] instanceof Array);
+console.log(new Array(1) instanceof Array);
+console.log((function(){}) instanceof Function);
+console.log((()=>1) instanceof Function);
+console.log({} instanceof Object);
+console.log(Object.create(Array.prototype) instanceof Array);
+console.log(5 instanceof Number);
+console.log([] instanceof Object);
+console.log((function(){}) instanceof Object);
+function A(){}
+function B(){}
+B.prototype = Object.create(A.prototype);
+B.prototype.constructor = B;
+const b = new B();
+console.log(b instanceof A);
+console.log(b instanceof B);
+console.log(b instanceof Object);
+console.log(Math.imul(0xffffffff, 5));
+console.log(Math.imul(3, 4));
+console.log(Math.imul(-5, 12));
+console.log(Math.imul(2**31, 2));
+console.log(Math.imul(0.5, 2.5));
+console.log(typeof Math.imul);
+const im = Math.imul;
+console.log(im(0xffffffff, 5));
+const o = {};
+Object.defineProperty(o, "x", { value: 1, writable: false, enumerable: false, configurable: false });
+o.x = 2;
+console.log(o.x);
+console.log(delete o.x);
+try { Object.defineProperty(o, "x", { value: 3 }); } catch (e) { console.log("redef:" + e.name); }
+console.log(Object.keys(o).length);
+console.log(JSON.stringify(o));
+console.log(JSON.stringify(Object.getOwnPropertyDescriptor(o, "x")));
+const a = [];
+Object.defineProperty(a, "0", { value: 5, writable: false, enumerable: false, configurable: false });
+a[0] = 9;
+console.log(a[0], a.length);
+console.log(delete a[0]);
+console.log(JSON.stringify(a));
+console.log(JSON.stringify(Object.keys(a)));
+console.log(JSON.stringify(Object.getOwnPropertyDescriptor([1], "0")));
+const fa = [1, 2];
+Object.defineProperty(fa, "0", { enumerable: false });
+let fs = "";
+for (const k in fa) fs += k;
+console.log(fs);
+const ad = {};
+Object.defineProperty(ad, "x", { get(){ return 1; }, configurable: true });
+Object.defineProperty(ad, "x", { value: 2 });
+ad.x = 3;
+console.log(ad.x);
+const p = {};
+Object.defineProperty(p, "y", { get: function(){ return 42; }, enumerable: false, configurable: true });
+const d = Object.getOwnPropertyDescriptor(p, "y");
+console.log(typeof d.get, d.set, d.enumerable, d.configurable, "value" in d, "writable" in d);
+console.log(p.y);
+const q = {};
+Object.defineProperty(q, "z", { value: 7, writable: true, enumerable: true, configurable: true });
+q.z = 8;
+console.log(q.z);
+console.log(delete q.z);
+let seen = "";
+const e = {};
+Object.defineProperty(e, "hidden", { value: 1, enumerable: false });
+Object.defineProperty(e, "shown", { value: 2, enumerable: true });
+for (const k in e) seen += k;
+console.log(seen);
+console.log(JSON.stringify(e));
+console.log(Object.keys(e).join(","));
+const r = {};
+Object.defineProperty(r, "w", { value: 1, writable: false, configurable: false });
+Object.defineProperty(r, "w", { value: 1 });
+console.log(r.w);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "true",
+                "true",
+                "true",
+                "true",
+                "true",
+                "true",
+                "false",
+                "true",
+                "true",
+                "true",
+                "true",
+                "true",
+                "-5",
+                "12",
+                "-60",
+                "0",
+                "0",
+                "function",
+                "-5",
+                "1",
+                "false",
+                "redef:TypeError",
+                "0",
+                "{}",
+                "{\"value\":1,\"writable\":false,\"enumerable\":false,\"configurable\":false}",
+                "5 1",
+                "false",
+                "[5]",
+                "[]",
+                "{\"value\":1,\"writable\":true,\"enumerable\":true,\"configurable\":true}",
+                "1",
+                "2",
+                "function undefined false true false false",
+                "42",
+                "8",
+                "true",
+                "shown",
+                "{\"shown\":2}",
+                "shown",
+                "1"
             ]
         );
     }

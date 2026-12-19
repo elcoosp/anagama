@@ -5932,7 +5932,18 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
 
-864. **Strictness threading** (agent35-strict patch applied): `strict`
+865. **Sweep v3 B-fixes** (agent35-fixb patch applied): `[] instanceof
+    Array` / `(function(){}) instanceof Function` true via intrinsic
+    prototype fallback (explicit links and user chains still win);
+    `Math.imul` uses JS ToInt32 wrapping and is installed (typeof
+    function); a `prop_attrs` side table honors writable/enumerable/
+    configurable for object fields, function props and array props
+    (writes ignored, delete false, invalid non-configurable
+    redefinition catchable TypeError, non-enumerable hidden from
+    Object.keys/values/entries, for-in, JSON); gOPD returns
+    {get,set,enumerable,configurable} for accessors. Inline D0 test.
+
+864. **Strictness threading (agent35-strict patch applied): `strict`
     flag on syntax function nodes/module and `DynFn`, from 'use strict'
     directive prologues with inheritance to nested functions/arrows/
     methods. D0 strict callees keep `this` as undefined (no global

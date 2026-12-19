@@ -137,6 +137,17 @@ pub fn js_pow(a: f64, b: f64) -> f64 {
     }
 }
 
+/// JS ToInt32: ToNumber then modulo 2^32 into the signed range;
+/// non-finite -> 0. Unlike Rust's `as i32` (saturating), this wraps.
+fn to_int32_js(n: f64) -> i32 {
+    if !n.is_finite() {
+        return 0;
+    }
+    let m = n.trunc() % 4_294_967_296.0;
+    let m = if m < 0.0 { m + 4_294_967_296.0 } else { m };
+    (m as u32) as i32
+}
+
 /// JS Math semantics for the subset (NaN propagates; imul is ToInt32 mul).
 pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
     match kind {
@@ -159,8 +170,8 @@ pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
             }
         }
         IntrinsicKind::Imul => {
-            let a = args[0].trunc() as i32;
-            let b = args[1].trunc() as i32;
+            let a = to_int32_js(args[0]);
+            let b = to_int32_js(args[1]);
             a.wrapping_mul(b) as f64
         }
         // Batch OH: JS-exact semantics (Round is half toward
