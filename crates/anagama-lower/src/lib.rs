@@ -1278,6 +1278,23 @@ impl<'a> FnLower<'a> {
                     self.emit(Op::Not(eq), true)
                 });
             }
+            // PAH54: codePointAt OOB is undefined in JS but the F64 op
+            // yields NaN on compiled tiers (Void in T0). Compare against
+            // the runtime tag instead of the raw operand.
+            if op == BinOpKind::Eq || op == BinOpKind::Ne {
+                let a_cp = self.maybe_undef_num(env, a) && is_undefined_ident(b);
+                let b_cp = self.maybe_undef_num(env, b) && is_undefined_ident(a);
+                if a_cp || b_cp {
+                    let e = if a_cp { a } else { b };
+                    let v = self.lower_expr(env, e, Some(&Ty::Num))?;
+                    let flag = self.is_undef_num_flag(v);
+                    return Ok(if op == BinOpKind::Eq {
+                        flag
+                    } else {
+                        self.emit(Op::Not(flag), true)
+                    });
+                }
+            }
             if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
                 return Err(
                     "equality on union operands unsupported in sealed tier (no runtime tags)"
@@ -1438,14 +1455,48 @@ impl<'a> FnLower<'a> {
         )
     }
 
-    /// PAH53: `typeof` on a Num that may be the codePointAt undefined
-    /// sentinel. Render to text and match "undefined": T0's Void renders
-    /// as "undefined", while every F64 (including the LIR NaN) renders as
-    /// a number, so the compiled tiers keep their static "number".
-    fn lower_typeof_maybe_undef_num(&mut self, v: u32) -> Result<u32, String> {
+    /// PAH54: runtime flag for the codePointAt undefined result. T0's OOB
+    /// value is Void (its NumToStr is "undefined"), while the compiled
+    /// tiers keep the F64 op and yield NaN (a code point is never NaN).
+    /// Both tags are checked so the flag is tier-honest; in-range numbers
+    /// are neither NaN nor "undefined" and keep the fast path.
+    fn is_undef_num_flag(&mut self, v: u32) -> u32 {
+        let eq = self.emit(Op::Cmp(CmpOp::Eq, v, v), true);
+        let nan = self.emit(Op::Not(eq), true);
+        let (nan_b, _) = self.new_block(vec![]);
+        let (other_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond: nan,
+            then: BranchTarget {
+                block: nan_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: other_b,
+                args: vec![],
+            },
+        });
+        self.cur = nan_b;
+        let yes = self.emit(Op::ConstBool(true), true);
+        let nan_end = self.cur;
+        self.cur = other_b;
         let s = self.emit(Op::NumToStr(v), true);
         let und = self.emit(Op::ConstStr("undefined".into()), true);
-        let cond = self.emit(Op::StrEq(s, und), true);
+        let no = self.emit(Op::StrEq(s, und), true);
+        let other_end = self.cur;
+        let (join_b, ids) = self.new_block(vec![Ty::Bool]);
+        self.cur = nan_end;
+        self.branch_cur(join_b, vec![yes]);
+        self.cur = other_end;
+        self.branch_cur(join_b, vec![no]);
+        self.cur = join_b;
+        ids[0]
+    }
+
+    /// PAH54: `typeof` on a Num that may be the codePointAt undefined
+    /// sentinel. Branch on the runtime tag instead of the static Num.
+    fn lower_typeof_maybe_undef_num(&mut self, v: u32) -> Result<u32, String> {
+        let cond = self.is_undef_num_flag(v);
         let (then_b, _) = self.new_block(vec![]);
         let (else_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {
@@ -1464,6 +1515,40 @@ impl<'a> FnLower<'a> {
         let then_end = self.cur;
         self.cur = else_b;
         let num_s = self.emit(Op::ConstStr("number".into()), true);
+        let else_end = self.cur;
+        let (join_b, ids) = self.new_block(vec![Ty::Str]);
+        self.cur = then_end;
+        self.branch_cur(join_b, vec![und_s]);
+        self.cur = else_end;
+        self.branch_cur(join_b, vec![num_s]);
+        self.cur = join_b;
+        Ok(ids[0])
+    }
+
+    /// PAH54: display text for a codePointAt result. The OOB tag prints
+    /// "undefined"; in-range values go through NumToStr, which is
+    /// byte-identical to the PRINT_NUM path (both use JS Number::toString).
+    fn lower_code_point_at_display(&mut self, env: &mut Env, e: &Expr) -> Result<u32, String> {
+        let v = self.lower_expr(env, e, Some(&Ty::Num))?;
+        let cond = self.is_undef_num_flag(v);
+        let (then_b, _) = self.new_block(vec![]);
+        let (else_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = then_b;
+        let und_s = self.emit(Op::ConstStr("undefined".into()), true);
+        let then_end = self.cur;
+        self.cur = else_b;
+        let num_s = self.emit(Op::NumToStr(v), true);
         let else_end = self.cur;
         let (join_b, ids) = self.new_block(vec![Ty::Str]);
         self.cur = then_end;
@@ -1679,8 +1764,14 @@ impl<'a> FnLower<'a> {
             if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
                 let n = args.len();
                 for (i, a) in args.iter().enumerate() {
-                    let ty = self.infer(env, a);
-                    let v = self.lower_expr(env, a, None)?;
+                    // PAH54: codePointAt OOB prints undefined on every
+                    // tier; select the text before the print so in-range
+                    // numbers keep PRINT_NUM's exact formatting.
+                    let v = if self.maybe_undef_num(env, a) {
+                        self.lower_code_point_at_display(env, a)?
+                    } else {
+                        self.lower_expr(env, a, None)?
+                    };
                     self.emit(
                         Op::Print {
                             value: v,
@@ -1688,7 +1779,6 @@ impl<'a> FnLower<'a> {
                         },
                         false,
                     );
-                    let _ = ty;
                 }
                 return Ok(self.emit(Op::ConstNum(0.0), true));
             }
@@ -1797,6 +1887,15 @@ impl<'a> FnLower<'a> {
                     let x = self.lower_expr(env, &args[0], Some(&Ty::Bool))?;
                     let y = self.lower_expr(env, &args[1], Some(&Ty::Bool))?;
                     return Ok(self.emit(Op::Cmp(CmpOp::Eq, x, y), true));
+                }
+                // PAH54: Object.is(codePointAt, undefined) uses the runtime
+                // OOB tag, like === above.
+                let a_cp = self.maybe_undef_num(env, &args[0]) && is_undefined_ident(&args[1]);
+                let b_cp = self.maybe_undef_num(env, &args[1]) && is_undefined_ident(&args[0]);
+                if a_cp || b_cp {
+                    let e = if a_cp { &args[0] } else { &args[1] };
+                    let v = self.lower_expr(env, e, Some(&Ty::Num))?;
+                    return Ok(self.is_undef_num_flag(v));
                 }
                 if concrete(&ta) && concrete(&tb) {
                     // Distinct concrete categories (incl. Null/Void

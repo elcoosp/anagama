@@ -1492,6 +1492,29 @@ mod tests {
     }
 
     #[test]
+    fn code_point_at_oob_is_undefined_jit() {
+        // PAH54: codePointAt OOB is NaN in the F64 op, so the sealed
+        // lowering tags it for typeof/===/!==; in-range code points stay
+        // numeric. Bit-coded result (Node: 111011).
+        let lir = pipeline(
+            r#"export function calc(): number {
+  let r: number = 0;
+  if ("a".codePointAt(9) === undefined) { r = r + 1; }
+  if (typeof "a".codePointAt(9) === "undefined") { r = r + 10; }
+  if ("a".codePointAt(9) !== undefined) { r = r + 100; }
+  if ("a".codePointAt(0) === 97) { r = r + 1000; }
+  if (typeof "a".codePointAt(0) === "number") { r = r + 10000; }
+  if ("a".codePointAt(0) !== undefined) { r = r + 100000; }
+  return r;
+}
+"#,
+        );
+        anagama_lir::validate(&lir).unwrap();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        assert_eq!(compiled.call("calc", &[]).unwrap(), Scalar::F64(111011.0));
+    }
+
+    #[test]
     fn lone_surrogate_unit_reads_jit() {
         // Representation limit: UTF-8-backed scalars cannot store a
         // lone surrogate half. Indexing/slicing a pair's leading unit

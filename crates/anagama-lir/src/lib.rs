@@ -3608,6 +3608,45 @@ mod tests {
     }
 
     #[test]
+    fn code_point_at_oob_is_undefined_refvm() {
+        // PAH54: codePointAt OOB is NaN in the F64 op; the sealed
+        // lowering tags it so print/typeof/===/Object.is agree with T0
+        // and Node, while in-range code points stay numeric and
+        // charCodeAt OOB stays NaN.
+        let src = "console.log(\"a\".codePointAt(9));\nconsole.log(\"a\".codePointAt(0));\nconsole.log(typeof \"a\".codePointAt(9));\nconsole.log(typeof \"a\".codePointAt(0));\nconsole.log(\"a\".codePointAt(9) === undefined);\nconsole.log(\"a\".codePointAt(0) === 97);\nconsole.log(\"a\".codePointAt(9) === null);\nconsole.log(\"a\".codePointAt(9) !== undefined);\nconsole.log(Object.is(\"a\".codePointAt(9), undefined));\nconsole.log(Object.is(\"a\".codePointAt(0), 97));\nconsole.log(Object.is(\"a\".codePointAt(9), null));\nconsole.log(\"a\".charCodeAt(9));\nconsole.log(\"a\".charCodeAt(0));\n";
+        let out = anagama_syntax::parse_source(src);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+        // Node-verified.
+        assert_eq!(
+            lines1,
+            vec![
+                "undefined",
+                "97",
+                "undefined",
+                "number",
+                "true",
+                "true",
+                "false",
+                "false",
+                "true",
+                "true",
+                "false",
+                "NaN",
+                "97"
+            ]
+        );
+    }
+
+    #[test]
     fn utf16_string_length_refvm() {
         // D9: the ARR_LEN/STR_LEN split must make RefVm agree with T0
         // (Node: "é" 1, "🙂" 2, "a🙂b" 4) and for-of must still visit
