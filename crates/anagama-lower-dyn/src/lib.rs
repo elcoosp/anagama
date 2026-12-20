@@ -6781,6 +6781,15 @@ impl<'m> DynVm<'m> {
                 }
             }
         };
+        // D0 PAH46: an accessor descriptor on the index intercepts
+        // writes: invoke its setter (if any) and leave the slot intact.
+        let existing = a.borrow().elems.get(i).cloned().unwrap_or(Value::Hole);
+        if let Some((_, setter)) = accessor_parts(&existing) {
+            if matches!(setter, Value::Fn(_)) {
+                self.call_accessor(&setter, arr, std::slice::from_ref(&val))?;
+            }
+            return Ok(());
+        }
         // D0 sweep-v3: array element descriptors honor writable.
         if !self.prop_attrs_of(arr, &i.to_string()).writable {
             return Ok(());
@@ -6824,6 +6833,30 @@ impl<'m> DynVm<'m> {
             }
         }
         None
+    }
+
+    /// D0 PAH46: array element read honoring an accessor descriptor
+    /// installed via defineProperty. The accessor pair lives in the
+    /// element slot (tagged `__anagama_accessor`); invoke its getter
+    /// with the array as receiver instead of leaking the raw pair.
+    /// Holes normalize to undefined; plain data elements pass through.
+    fn arr_elem_read(&mut self, arr: &Value, i: usize) -> Result<Value, DynFlow> {
+        let raw = match arr {
+            Value::Arr(a) => a.borrow().elems.get(i).cloned().unwrap_or(Value::Hole),
+            _ => Value::Hole,
+        };
+        match accessor_parts(&raw) {
+            Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                let recv = arr.clone();
+                self.call_accessor(&getter, &recv, &[])
+            }
+            // Setter-only accessor reads undefined (mirrors the Obj path).
+            Some(_) => Ok(Value::Void),
+            None => Ok(match raw {
+                Value::Hole => Value::Void,
+                v => v,
+            }),
+        }
     }
 
     /// D0 sweep-v3: recorded attributes for (obj, name); absent means
@@ -19577,20 +19610,15 @@ impl<'m> DynVm<'m> {
                         // non-Str arm below; was props-only, so
                         // `a["0"]` read undefined while `a[0]` worked).
                         if let Some(i) = anagama_interp::array_index_of(&idx) {
-                            let v = a
-                                .borrow()
-                                .elems
-                                .get(i)
-                                .cloned()
-                                .map(|v| {
-                                    if matches!(v, Value::Hole) {
-                                        Value::Void
-                                    } else {
-                                        v
-                                    }
-                                })
-                                .unwrap_or(Value::Void);
-                            stack.push(v);
+                            // D0 PAH46: accessor descriptors on an
+                            // index are invoked, not read raw.
+                            match self.arr_elem_read(&arr, i) {
+                                Ok(v) => stack.push(v),
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                }
+                                Err(e) => return Err(e),
+                            }
                             continue;
                         }
                         // Batch NT: canonical string indices read
@@ -19656,19 +19684,17 @@ impl<'m> DynVm<'m> {
                     // named property, not a saturated usize cast.
                     let v = match &idx {
                         // Batch PAF: hole reads normalize to undefined.
-                        Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => a
-                            .borrow()
-                            .elems
-                            .get(*n as usize)
-                            .cloned()
-                            .map(|v| {
-                                if matches!(v, Value::Hole) {
-                                    Value::Void
-                                } else {
-                                    v
+                        // D0 PAH46: accessor descriptors are invoked.
+                        Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => {
+                            match self.arr_elem_read(&arr, *n as usize) {
+                                Ok(v) => v,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
                                 }
-                            })
-                            .unwrap_or(Value::Void),
+                                Err(e) => return Err(e),
+                            }
+                        }
                         Value::Num(n) => a
                             .borrow()
                             .prop(&num_to_string_radix(*n, 10))
@@ -19685,19 +19711,14 @@ impl<'m> DynVm<'m> {
                             // Batch PAG: canonical index keys read
                             // elements (not props).
                             match anagama_interp::array_index_of(&Value::Str(key.clone())) {
-                                Some(i) => a
-                                    .borrow()
-                                    .elems
-                                    .get(i)
-                                    .cloned()
-                                    .map(|v| {
-                                        if matches!(v, Value::Hole) {
-                                            Value::Void
-                                        } else {
-                                            v
-                                        }
-                                    })
-                                    .unwrap_or(Value::Void),
+                                Some(i) => match self.arr_elem_read(&arr, i) {
+                                    Ok(v) => v,
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                },
                                 None => a.borrow().prop(&key).unwrap_or(Value::Void),
                             }
                         }
@@ -23037,6 +23058,75 @@ console.log(caught);
                 "true",
                 "b 1 2",
                 "TypeError",
+            ]
+        );
+    }
+
+    fn d0_array_index_accessor_descriptors() {
+        // Batch PAH46: defineProperty accessors on array indices are
+        // honored by element reads (getter invoked with the array as
+        // `this`) and writes (setter invoked, slot left intact);
+        // data descriptors, writable:false, Object.keys and gOPD keep
+        // their PAH36 behavior. Expected output verified with Node.
+        let (_v, out) = run(r#"
+function show(label, fn) { try { console.log(label + ':' + String(fn())); } catch (e) { console.log(label + ':CAUGHT:' + e.name); } }
+var a = [];
+Object.defineProperty(a, '0', { get: () => 42, enumerable: true });
+show('get-num', () => a[0]);
+show('get-str', () => a['0']);
+var t = [];
+Object.defineProperty(t, '0', { get: function () { return this === t; } });
+show('get-this', () => t[0]);
+var b = [];
+var seen = [];
+Object.defineProperty(b, '1', { set: function (v) { seen.push(v); }, enumerable: true });
+b[1] = 7;
+b['1'] = 8;
+show('setter', () => seen.join(','));
+show('setter-read', () => b[1]);
+var c = [];
+var backing = 5;
+Object.defineProperty(c, '0', { get: function () { return backing; }, set: function (v) { backing = v * 2; }, enumerable: true, configurable: true });
+show('pair-get', () => c[0]);
+c[0] = 10;
+show('pair-set', () => c[0]);
+var d = [];
+Object.defineProperty(d, '0', { value: 9, writable: true, enumerable: true, configurable: true });
+show('data-read', () => d[0]);
+d[0] = 11;
+show('data-write', () => d[0]);
+var e = [];
+Object.defineProperty(e, '0', { value: 3, writable: false, enumerable: true });
+e[0] = 4;
+show('data-ro', () => e[0]);
+var f = [];
+Object.defineProperty(f, '0', { get: () => 1, enumerable: false });
+Object.defineProperty(f, '1', { get: () => 2, enumerable: true });
+show('keys', () => Object.keys(f).join(','));
+var g = Object.getOwnPropertyDescriptor(a, '0');
+show('gopd-get', () => typeof g.get + ':' + g.enumerable + ':' + g.configurable + ':' + ('value' in g));
+show('gopd-set', () => { const h = Object.getOwnPropertyDescriptor(b, '1'); return typeof h.set + ':' + h.enumerable + ':' + h.configurable + ':' + ('get' in h && h.get === undefined); });
+var k = [];
+Object.defineProperty(k, '0', { get: () => function () { return 'called'; } });
+show('get-call', () => k[0]());
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "get-num:42",
+                "get-str:42",
+                "get-this:true",
+                "setter:7,8",
+                "setter-read:undefined",
+                "pair-get:5",
+                "pair-set:20",
+                "data-read:9",
+                "data-write:11",
+                "data-ro:3",
+                "keys:1",
+                "gopd-get:function:true:false:false",
+                "gopd-set:function:true:false:true",
+                "get-call:called",
             ]
         );
     }
