@@ -1748,6 +1748,81 @@ fn t0_clif_code_point_at_oob_parity() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn t0_clif_code_point_at_oob_through_locals_returns() {
+    // PAH55: the codePointAt OOB tag survives locals, if/while phi joins,
+    // returns and String()/template display. In-range code points stay
+    // byte-identical numbers and relational compare is untouched.
+    // Node-verified when node is available; single-arg prints only (T0
+    // does not insert separators between multiple print args).
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-cp-locals-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const x = \"a\".codePointAt(9);\n\
+         console.log(x);\n\
+         console.log(typeof x);\n\
+         console.log(x === undefined);\n\
+         console.log(x !== undefined);\n\
+         console.log(Object.is(x, undefined));\n\
+         const y = \"a\".codePointAt(0);\n\
+         console.log(y);\n\
+         console.log(typeof y);\n\
+         console.log(y === undefined);\n\
+         console.log(y < 98);\n\
+         console.log(y + 1);\n\
+         function f(): number { return \"a\".codePointAt(9); }\n\
+         function g(): number { return \"a\".codePointAt(0); }\n\
+         console.log(f());\n\
+         console.log(typeof f());\n\
+         console.log(f() === undefined);\n\
+         console.log(g());\n\
+         console.log(typeof g());\n\
+         console.log(String(\"a\".codePointAt(9)));\n\
+         console.log(String(\"a\".codePointAt(0)));\n\
+         console.log(`${ \"a\".codePointAt(9) }`);\n\
+         let z = \"a\".codePointAt(9);\n\
+         if (x === undefined) { z = \"a\".codePointAt(0); }\n\
+         console.log(z);\n\
+         let w = \"a\".codePointAt(0);\n\
+         if (x === undefined) { w = \"a\".codePointAt(9); }\n\
+         console.log(w);\n\
+         console.log(typeof w);\n\
+         let k = \"a\".codePointAt(9);\n\
+         while (k === undefined && y > 0) { k = \"a\".codePointAt(0); }\n\
+         console.log(k);\n\
+         console.log(typeof k);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_build_concat_executes_under_wasmtime() {

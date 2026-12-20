@@ -6,7 +6,7 @@ use anagama_tir::{
     BinOp, Block, BranchTarget, CmpOp, Function, Inst, Module as TirModule, Op, Shape, Terminator,
     Ty,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct ShapeBuilder {
     pub shapes: Vec<Shape>,
@@ -255,6 +255,14 @@ struct FnLower<'a> {
     next_id: u32,
     ret_ty: Ty,
     loops: Vec<LoopCtx>,
+    /// PAH55: value ids that may hold the codePointAt undefined sentinel
+    /// (`undefined` in JS, NaN in the sealed F64 op, Void in T0).
+    undef_vals: BTreeSet<u32>,
+    /// Materialized runtime flag per tainted value id (lazy, cached).
+    undef_flags: BTreeMap<u32, u32>,
+    /// Functions whose Num return may carry the sentinel (syntactic
+    /// summary over the call graph).
+    undef_fns: &'a BTreeSet<String>,
 }
 
 enum Flow {
@@ -715,7 +723,11 @@ impl<'a> FnLower<'a> {
                 match self.infer(env, inner) {
                     Ty::Num => {
                         let v = self.lower_expr(env, inner, Some(&Ty::Num))?;
-                        Ok(self.emit(Op::NumToStr(v), true))
+                        // PAH55: template substitution of codePointAt OOB.
+                        Ok(match self.undef_flag(v) {
+                            Some(flag) => self.undef_num_to_str(v, flag),
+                            None => self.emit(Op::NumToStr(v), true),
+                        })
                     }
                     Ty::Bool => {
                         let v = self.lower_expr(env, inner, Some(&Ty::Bool))?;
@@ -942,18 +954,21 @@ impl<'a> FnLower<'a> {
                     let v = self.lower_expr(env, inner, None)?;
                     return self.lower_typeof_str(v);
                 }
-                // PAH53: codePointAt is Num-typed but its OOB result is the
-                // undefined sentinel at T0, so its typeof needs a runtime
-                // check too.
-                if ity == Ty::Num && self.maybe_undef_num(env, inner) {
+                // PAH53/55: codePointAt is Num-typed but its OOB result is
+                // the undefined sentinel (NaN on compiled tiers, Void at
+                // T0). Lower once, then branch on the carried tag before
+                // folding to the static "number".
+                if ity == Ty::Num {
                     let v = self.lower_expr(env, inner, None)?;
-                    return self.lower_typeof_maybe_undef_num(v);
+                    if let Some(flag) = self.undef_flag(v) {
+                        return self.lower_typeof_maybe_undef_num(flag);
+                    }
+                    return Ok(self.emit(Op::ConstStr("number".into()), true));
                 }
                 // Other types are folded statically; keep the operand's
                 // effects.
                 let _ = self.lower_expr(env, inner, None)?;
                 match ity {
-                    Ty::Num => Ok(self.emit(Op::ConstStr("number".into()), true)),
                     Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
                     Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
                     Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
@@ -1278,21 +1293,32 @@ impl<'a> FnLower<'a> {
                     self.emit(Op::Not(eq), true)
                 });
             }
-            // PAH54: codePointAt OOB is undefined in JS but the F64 op
-            // yields NaN on compiled tiers (Void in T0). Compare against
-            // the runtime tag instead of the raw operand.
+            // PAH54/55: `num === undefined` is false in JS even for NaN,
+            // except when the value carries the codePointAt sentinel tag
+            // (NaN on compiled tiers, Void at T0). The tag may arrive via a
+            // local, phi or return (PAH55), so lower the operand once and
+            // consult the carried flag. This also keeps the untainted case
+            // off the invalid f64-vs-ptr Cmp the Clif verifier rejects.
             if op == BinOpKind::Eq || op == BinOpKind::Ne {
-                let a_cp = self.maybe_undef_num(env, a) && is_undefined_ident(b);
-                let b_cp = self.maybe_undef_num(env, b) && is_undefined_ident(a);
-                if a_cp || b_cp {
-                    let e = if a_cp { a } else { b };
+                let cand = if is_undefined_ident(b) && !is_undefined_ident(a) {
+                    Some(a)
+                } else if is_undefined_ident(a) && !is_undefined_ident(b) {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(e) = cand
+                    && self.infer(env, e) == Ty::Num
+                {
                     let v = self.lower_expr(env, e, Some(&Ty::Num))?;
-                    let flag = self.is_undef_num_flag(v);
-                    return Ok(if op == BinOpKind::Eq {
-                        flag
-                    } else {
-                        self.emit(Op::Not(flag), true)
-                    });
+                    if let Some(flag) = self.undef_flag(v) {
+                        return Ok(if op == BinOpKind::Eq {
+                            flag
+                        } else {
+                            self.emit(Op::Not(flag), true)
+                        });
+                    }
+                    return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
                 }
             }
             if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
@@ -1447,12 +1473,90 @@ impl<'a> FnLower<'a> {
     /// undefined sentinel. Today that is codePointAt on a Str receiver
     /// (its T0 OOB result is Void; the compiled tiers keep NaN).
     fn maybe_undef_num(&mut self, env: &Env, e: &Expr) -> bool {
-        matches!(
-            e,
-            Expr::Call(callee, _)
-                if matches!(&**callee, Expr::Member(obj, m)
-                    if m == "codePointAt" && self.infer(env, obj) == Ty::Str)
-        )
+        match e {
+            Expr::Call(callee, _) => match &**callee {
+                Expr::Member(obj, m) => m == "codePointAt" && self.infer(env, obj) == Ty::Str,
+                // PAH55: a call to a function whose Num return may be the
+                // codePointAt sentinel (syntactic call-graph summary).
+                Expr::Ident(name) => {
+                    self.undef_fns.contains(name)
+                        && self
+                            .sigs
+                            .get(name)
+                            .map(|(_, r)| *r == Ty::Num)
+                            .unwrap_or(false)
+                }
+                _ => false,
+            },
+            // PAH55: a local that may hold a tainted value.
+            Expr::Ident(n) => env_get(env, n)
+                .map(|(_, id)| self.undef_vals.contains(&id))
+                .unwrap_or(false),
+            Expr::TypeCast(inner, _) => self.maybe_undef_num(env, inner),
+            Expr::Ternary(_, a, b) => self.maybe_undef_num(env, a) || self.maybe_undef_num(env, b),
+            Expr::Logical { left, right, .. } => {
+                self.maybe_undef_num(env, left) || self.maybe_undef_num(env, right)
+            }
+            _ => false,
+        }
+    }
+
+    /// PAH55: remember that `id` may be the undefined-num sentinel.
+    fn mark_undef(&mut self, id: u32) {
+        self.undef_vals.insert(id);
+    }
+
+    /// PAH55: a join result is tainted when any incoming value is.
+    fn note_join_undef(&mut self, dst: u32, srcs: &[u32]) {
+        if srcs.iter().any(|s| self.undef_vals.contains(s)) {
+            self.undef_vals.insert(dst);
+        }
+    }
+
+    /// PAH55: materialize (and cache) the runtime sentinel flag for a
+    /// tainted value. Returns None for values that cannot be the sentinel,
+    /// so in-range numbers keep their fast path.
+    fn undef_flag(&mut self, id: u32) -> Option<u32> {
+        if !self.undef_vals.contains(&id) {
+            return None;
+        }
+        if let Some(f) = self.undef_flags.get(&id) {
+            return Some(*f);
+        }
+        let f = self.is_undef_num_flag(id);
+        self.undef_flags.insert(id, f);
+        Some(f)
+    }
+
+    /// PAH55: JS display text for a possibly-undefined number (shared by
+    /// console.log, String() and template substitution).
+    fn undef_num_to_str(&mut self, v: u32, flag: u32) -> u32 {
+        let (then_b, _) = self.new_block(vec![]);
+        let (else_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond: flag,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = then_b;
+        let und_s = self.emit(Op::ConstStr("undefined".into()), true);
+        let then_end = self.cur;
+        self.cur = else_b;
+        let num_s = self.emit(Op::NumToStr(v), true);
+        let else_end = self.cur;
+        let (join_b, ids) = self.new_block(vec![Ty::Str]);
+        self.cur = then_end;
+        self.branch_cur(join_b, vec![und_s]);
+        self.cur = else_end;
+        self.branch_cur(join_b, vec![num_s]);
+        self.cur = join_b;
+        ids[0]
     }
 
     /// PAH54: runtime flag for the codePointAt undefined result. T0's OOB
@@ -1493,10 +1597,10 @@ impl<'a> FnLower<'a> {
         ids[0]
     }
 
-    /// PAH54: `typeof` on a Num that may be the codePointAt undefined
-    /// sentinel. Branch on the runtime tag instead of the static Num.
-    fn lower_typeof_maybe_undef_num(&mut self, v: u32) -> Result<u32, String> {
-        let cond = self.is_undef_num_flag(v);
+    /// PAH54/55: `typeof` on a Num that may be the codePointAt undefined
+    /// sentinel. Branch on the already-materialized runtime flag instead of
+    /// the static Num.
+    fn lower_typeof_maybe_undef_num(&mut self, cond: u32) -> Result<u32, String> {
         let (then_b, _) = self.new_block(vec![]);
         let (else_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {
@@ -1515,40 +1619,6 @@ impl<'a> FnLower<'a> {
         let then_end = self.cur;
         self.cur = else_b;
         let num_s = self.emit(Op::ConstStr("number".into()), true);
-        let else_end = self.cur;
-        let (join_b, ids) = self.new_block(vec![Ty::Str]);
-        self.cur = then_end;
-        self.branch_cur(join_b, vec![und_s]);
-        self.cur = else_end;
-        self.branch_cur(join_b, vec![num_s]);
-        self.cur = join_b;
-        Ok(ids[0])
-    }
-
-    /// PAH54: display text for a codePointAt result. The OOB tag prints
-    /// "undefined"; in-range values go through NumToStr, which is
-    /// byte-identical to the PRINT_NUM path (both use JS Number::toString).
-    fn lower_code_point_at_display(&mut self, env: &mut Env, e: &Expr) -> Result<u32, String> {
-        let v = self.lower_expr(env, e, Some(&Ty::Num))?;
-        let cond = self.is_undef_num_flag(v);
-        let (then_b, _) = self.new_block(vec![]);
-        let (else_b, _) = self.new_block(vec![]);
-        self.set_term(Terminator::CondBranch {
-            cond,
-            then: BranchTarget {
-                block: then_b,
-                args: vec![],
-            },
-            els: BranchTarget {
-                block: else_b,
-                args: vec![],
-            },
-        });
-        self.cur = then_b;
-        let und_s = self.emit(Op::ConstStr("undefined".into()), true);
-        let then_end = self.cur;
-        self.cur = else_b;
-        let num_s = self.emit(Op::NumToStr(v), true);
         let else_end = self.cur;
         let (join_b, ids) = self.new_block(vec![Ty::Str]);
         self.cur = then_end;
@@ -1631,10 +1701,15 @@ impl<'a> FnLower<'a> {
         self.branch_cur(join_b, args);
         self.cur = join_b;
         for (i, n) in jvars.iter().enumerate() {
+            let tv = env_get(&env_t, n).unwrap().1;
+            let fv = env_get(&env_f, n).unwrap().1;
+            self.note_join_undef(param_ids[i], &[tv, fv]);
             env_set(env, n, env_get(&pre, n).unwrap().0, param_ids[i]);
         }
         let _ = saved;
-        Ok(*param_ids.last().unwrap())
+        let result = *param_ids.last().unwrap();
+        self.note_join_undef(result, &[vt, vf]);
+        Ok(result)
     }
 
     /// Value-based twin of `materialize_cond`: turns an already-lowered
@@ -1727,9 +1802,14 @@ impl<'a> FnLower<'a> {
         self.branch_cur(join_b, args);
         self.cur = join_b;
         for (i, n) in jvars.iter().enumerate() {
+            let rv2 = env_get(&env_r, n).unwrap().1;
+            let sv = env_get(&env_s, n).unwrap().1;
+            self.note_join_undef(param_ids[i], &[rv2, sv]);
             env_set(env, n, env_get(&pre, n).unwrap().0, param_ids[i]);
         }
-        Ok(*param_ids.last().unwrap())
+        let result = *param_ids.last().unwrap();
+        self.note_join_undef(result, &[rv, lv]);
+        Ok(result)
     }
 
     fn lower_call(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) -> Result<u32, String> {
@@ -1764,13 +1844,14 @@ impl<'a> FnLower<'a> {
             if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
                 let n = args.len();
                 for (i, a) in args.iter().enumerate() {
-                    // PAH54: codePointAt OOB prints undefined on every
+                    // PAH54/55: codePointAt OOB prints undefined on every
                     // tier; select the text before the print so in-range
-                    // numbers keep PRINT_NUM's exact formatting.
-                    let v = if self.maybe_undef_num(env, a) {
-                        self.lower_code_point_at_display(env, a)?
-                    } else {
-                        self.lower_expr(env, a, None)?
+                    // numbers keep PRINT_NUM's exact formatting. The tag is
+                    // carried through locals/phi/returns (PAH55).
+                    let v = self.lower_expr(env, a, None)?;
+                    let v = match self.undef_flag(v) {
+                        Some(flag) => self.undef_num_to_str(v, flag),
+                        None => v,
                     };
                     self.emit(
                         Op::Print {
@@ -1895,7 +1976,10 @@ impl<'a> FnLower<'a> {
                 if a_cp || b_cp {
                     let e = if a_cp { &args[0] } else { &args[1] };
                     let v = self.lower_expr(env, e, Some(&Ty::Num))?;
-                    return Ok(self.is_undef_num_flag(v));
+                    return Ok(match self.undef_flag(v) {
+                        Some(flag) => flag,
+                        None => self.emit(Op::ConstBool(false), true),
+                    });
                 }
                 if concrete(&ta) && concrete(&tb) {
                     // Distinct concrete categories (incl. Null/Void
@@ -2256,7 +2340,7 @@ impl<'a> FnLower<'a> {
                 }
                 let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
                 let nv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
-                return Ok(self.emit(
+                let id = self.emit(
                     if m == "at" {
                         Op::StrAt { src: rv, idx: nv }
                     } else {
@@ -2267,7 +2351,13 @@ impl<'a> FnLower<'a> {
                         }
                     },
                     true,
-                ));
+                );
+                // PAH55: codePointAt OOB may be the undefined sentinel;
+                // tag the value so it survives locals, phi and returns.
+                if m == "codePointAt" {
+                    self.mark_undef(id);
+                }
+                return Ok(id);
             }
             // Batch OW/PF: charCodeAt / repeat / charAt (Str receiver, 1 Num arg).
             if matches!(m.as_str(), "charCodeAt" | "repeat" | "charAt")
@@ -2507,7 +2597,11 @@ impl<'a> FnLower<'a> {
                 return match at {
                     Ty::Num => {
                         let v = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
-                        Ok(self.emit(Op::NumToStr(v), true))
+                        // PAH55: String(codePointAt OOB) is "undefined".
+                        Ok(match self.undef_flag(v) {
+                            Some(flag) => self.undef_num_to_str(v, flag),
+                            None => self.emit(Op::NumToStr(v), true),
+                        })
                     }
                     Ty::Bool => {
                         let v = self.lower_expr(env, &args[0], Some(&Ty::Bool))?;
@@ -2597,7 +2691,7 @@ impl<'a> FnLower<'a> {
                 };
                 return Ok(self.emit(Op::NumPred(v, pred), true));
             }
-            let Some((ptys, _)) = self.sigs.get(name).cloned() else {
+            let Some((ptys, ret)) = self.sigs.get(name).cloned() else {
                 return Err(format!("call to unknown function {name}"));
             };
             let mut vals = Vec::new();
@@ -2605,13 +2699,20 @@ impl<'a> FnLower<'a> {
                 let exp = ptys.get(i);
                 vals.push(self.lower_expr(env, a, exp)?);
             }
-            return Ok(self.emit(
+            let id = self.emit(
                 Op::Call {
                     func: name.clone(),
                     args: vals,
                 },
                 true,
-            ));
+            );
+            // PAH55: a Num return from a function that may produce the
+            // codePointAt sentinel is tagged at the call boundary; the
+            // runtime flag is re-derived from the returned value.
+            if ret == Ty::Num && self.undef_fns.contains(name) {
+                self.mark_undef(id);
+            }
+            return Ok(id);
         }
         Err("unsupported callee".into())
     }
@@ -2827,6 +2928,14 @@ impl<'a> FnLower<'a> {
         }
         self.cur = join_b;
         for (i, n) in jvars.iter().enumerate() {
+            let mut srcs = Vec::new();
+            if then_falls {
+                srcs.push(env_get(&env_t, n).unwrap().1);
+            }
+            if else_falls {
+                srcs.push(env_get(&env_f, n).unwrap().1);
+            }
+            self.note_join_undef(param_ids[i], &srcs);
             env_set(env, n, env_get(&pre, n).unwrap().0, param_ids[i]);
         }
         Ok(Flow::Falls)
@@ -2857,6 +2966,12 @@ impl<'a> FnLower<'a> {
         let (exit_b, exit_ids) = self.new_block(htys.clone());
         let entry_args: Vec<u32> = hvars.iter().map(|n| env_get(&pre, n).unwrap().1).collect();
         self.branch_cur(header_b, entry_args);
+        // PAH55: the header phi inherits the entry value's tag.
+        for (i, n) in hvars.iter().enumerate() {
+            if self.undef_vals.contains(&env_get(&pre, n).unwrap().1) {
+                self.mark_undef(header_ids[i]);
+            }
+        }
         // header
         self.cur = header_b;
         let mut env_h = pre.clone();
@@ -2898,9 +3013,20 @@ impl<'a> FnLower<'a> {
                 .map(|n| env_get(&env_b, n).map(|(_, i)| i).unwrap_or(0))
                 .collect();
             self.branch_cur(header_b, args);
+            // PAH55: the back edge feeds the header phi; propagate its tag.
+            for (i, n) in hvars.iter().enumerate() {
+                if let Some((_, id)) = env_get(&env_b, n)
+                    && self.undef_vals.contains(&id)
+                {
+                    self.mark_undef(header_ids[i]);
+                }
+            }
         }
         self.cur = exit_b;
         for (i, n) in hvars.iter().enumerate() {
+            if self.undef_vals.contains(&header_ids[i]) {
+                self.mark_undef(exit_ids[i]);
+            }
             env_set(env, n, htys[i].clone(), exit_ids[i]);
         }
         Ok(Flow::Falls)
@@ -3010,6 +3136,188 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
     out
 }
 
+/// PAH55: syntactic summary walk for the codePointAt sentinel. Records
+/// whether an expression tree mentions codePointAt and which functions it
+/// calls (so the return summary closes over the call graph).
+fn scan_undef_expr(e: &Expr, has_cp: &mut bool, calls: &mut BTreeSet<String>) {
+    match e {
+        Expr::Call(callee, args) => {
+            if matches!(&**callee, Expr::Member(_, m) if m == "codePointAt") {
+                *has_cp = true;
+            }
+            if let Expr::Ident(n) = &**callee {
+                calls.insert(n.clone());
+            }
+            scan_undef_expr(callee, has_cp, calls);
+            for a in args {
+                scan_undef_expr(a, has_cp, calls);
+            }
+        }
+        Expr::BinOp(_, a, b) => {
+            scan_undef_expr(a, has_cp, calls);
+            scan_undef_expr(b, has_cp, calls);
+        }
+        Expr::UnaryNeg(a)
+        | Expr::UnaryPlus(a)
+        | Expr::UnaryNot(a)
+        | Expr::UnaryBitNot(a)
+        | Expr::Spread(a)
+        | Expr::Delete(a)
+        | Expr::Await(a)
+        | Expr::TemplateString(a)
+        | Expr::Typeof(a)
+        | Expr::Member(a, _)
+        | Expr::TypeCast(a, _) => scan_undef_expr(a, has_cp, calls),
+        Expr::IncDecMember { obj, key, .. } => {
+            scan_undef_expr(obj, has_cp, calls);
+            if let MemberKey::Index(i) = key {
+                scan_undef_expr(i, has_cp, calls);
+            }
+        }
+        Expr::New(callee, args) => {
+            scan_undef_expr(callee, has_cp, calls);
+            for a in args {
+                scan_undef_expr(a, has_cp, calls);
+            }
+        }
+        Expr::AssignVal(t, v)
+        | Expr::LogicalAssign {
+            target: t,
+            value: v,
+            ..
+        } => {
+            scan_undef_expr(t, has_cp, calls);
+            scan_undef_expr(v, has_cp, calls);
+        }
+        Expr::Sequence(es) | Expr::ArrayLit(es) => {
+            for x in es {
+                scan_undef_expr(x, has_cp, calls);
+            }
+        }
+        Expr::Index(o, i) => {
+            scan_undef_expr(o, has_cp, calls);
+            scan_undef_expr(i, has_cp, calls);
+        }
+        Expr::ObjectLit(fs) => {
+            for (_, x) in fs {
+                scan_undef_expr(x, has_cp, calls);
+            }
+        }
+        Expr::Ternary(c, a, b) => {
+            scan_undef_expr(c, has_cp, calls);
+            scan_undef_expr(a, has_cp, calls);
+            scan_undef_expr(b, has_cp, calls);
+        }
+        Expr::Logical { left, right, .. } => {
+            scan_undef_expr(left, has_cp, calls);
+            scan_undef_expr(right, has_cp, calls);
+        }
+        Expr::FnExpr { body, defaults, .. } => {
+            for d in defaults.iter().flatten() {
+                scan_undef_expr(d, has_cp, calls);
+            }
+            scan_undef_stmts(body, has_cp, calls);
+        }
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Ident(_)
+        | Expr::IncDec { .. }
+        | Expr::Hole
+        | Expr::RegExp { .. } => {}
+    }
+}
+
+fn scan_undef_stmts(stmts: &[Stmt], has_cp: &mut bool, calls: &mut BTreeSet<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { init, .. } => scan_undef_expr(init, has_cp, calls),
+            StmtKind::Assign { target, value } => {
+                scan_undef_expr(target, has_cp, calls);
+                scan_undef_expr(value, has_cp, calls);
+            }
+            StmtKind::ExprStmt(e) | StmtKind::Throw(e) => scan_undef_expr(e, has_cp, calls),
+            StmtKind::Return(Some(e)) => scan_undef_expr(e, has_cp, calls),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::If { cond, then, els } => {
+                scan_undef_expr(cond, has_cp, calls);
+                scan_undef_stmts(then, has_cp, calls);
+                scan_undef_stmts(els, has_cp, calls);
+            }
+            StmtKind::While { cond, body } => {
+                scan_undef_expr(cond, has_cp, calls);
+                scan_undef_stmts(body, has_cp, calls);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                scan_undef_stmts(std::slice::from_ref(init), has_cp, calls);
+                scan_undef_expr(cond, has_cp, calls);
+                scan_undef_stmts(std::slice::from_ref(update), has_cp, calls);
+                scan_undef_stmts(body, has_cp, calls);
+            }
+            StmtKind::ForIn { coll, body, .. } => {
+                scan_undef_expr(coll, has_cp, calls);
+                scan_undef_stmts(body, has_cp, calls);
+            }
+            StmtKind::Block(ss) => scan_undef_stmts(ss, has_cp, calls),
+            StmtKind::Labeled { body, .. } => {
+                scan_undef_stmts(std::slice::from_ref(body), has_cp, calls)
+            }
+            StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {}
+            StmtKind::FnDecl { body, defaults, .. } => {
+                for d in defaults.iter().flatten() {
+                    scan_undef_expr(d, has_cp, calls);
+                }
+                scan_undef_stmts(body, has_cp, calls);
+            }
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                scan_undef_stmts(body, has_cp, calls);
+                scan_undef_stmts(catch_body, has_cp, calls);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                scan_undef_stmts(body, has_cp, calls);
+                scan_undef_stmts(finalizer, has_cp, calls);
+            }
+        }
+    }
+}
+
+/// PAH55: functions whose Num return may carry the codePointAt sentinel,
+/// closed transitively over calls.
+fn undef_return_fns(syntax: &SyntaxModule) -> BTreeSet<String> {
+    let mut direct = BTreeSet::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for f in &syntax.functions {
+        let mut has = false;
+        let mut calls = BTreeSet::new();
+        scan_undef_stmts(&f.body, &mut has, &mut calls);
+        if has {
+            direct.insert(f.name.clone());
+        }
+        edges.insert(f.name.clone(), calls);
+    }
+    let mut set = direct;
+    loop {
+        let mut changed = false;
+        for (f, calls) in &edges {
+            if !set.contains(f) && calls.iter().any(|c| set.contains(c)) {
+                set.insert(f.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return set;
+        }
+    }
+}
+
 pub fn lower_module(
     syntax: &SyntaxModule,
     resolved: &anagama_types::ResolvedTypes,
@@ -3062,6 +3370,7 @@ pub fn lower_module(
 
     let mut errors: Vec<String> = Vec::new();
     let mut functions: Vec<Function> = Vec::new();
+    let undef_fns = undef_return_fns(syntax);
     for f in &syntax.functions {
         let (params, ret) = sigs[&f.name].clone();
         match lower_function(
@@ -3069,6 +3378,7 @@ pub fn lower_module(
             resolved,
             &mut sb,
             &sigs,
+            &undef_fns,
             &f.name,
             &f.body,
             &params,
@@ -3084,6 +3394,7 @@ pub fn lower_module(
             resolved,
             &mut sb,
             &sigs,
+            &undef_fns,
             "main",
             &syntax.toplevel,
             &[],
@@ -3123,6 +3434,7 @@ fn lower_function(
     resolved: &anagama_types::ResolvedTypes,
     sb: &mut ShapeBuilder,
     sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
+    undef_fns: &BTreeSet<String>,
     name: &str,
     body: &[Stmt],
     param_tys: &[Ty],
@@ -3158,6 +3470,9 @@ fn lower_function(
         next_id: param_tys.len() as u32,
         ret_ty: ret_ty.clone(),
         loops: Vec::new(),
+        undef_vals: BTreeSet::new(),
+        undef_flags: BTreeMap::new(),
+        undef_fns,
     };
     let mut env: Env = Vec::new();
     for (i, (n, ty)) in param_names.iter().zip(param_tys.iter()).enumerate() {

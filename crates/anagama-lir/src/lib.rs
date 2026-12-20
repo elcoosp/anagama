@@ -3647,6 +3647,44 @@ mod tests {
     }
 
     #[test]
+    fn code_point_at_oob_through_locals_returns_refvm() {
+        // PAH55: the codePointAt OOB tag survives locals, if phi joins,
+        // returns, String() and template display on the RefVm tier, and
+        // in-range values keep the numeric path (relational compare
+        // untouched). Node-verified.
+        let src = "const x = \"a\".codePointAt(9);\nconsole.log(x);\nconsole.log(typeof x);\nconsole.log(x === undefined);\nconst y = \"a\".codePointAt(0);\nconsole.log(y);\nconsole.log(y === undefined);\nconsole.log(y < 98);\nfunction f(): number { return \"a\".codePointAt(9); }\nconsole.log(f());\nconsole.log(typeof f());\nconsole.log(String(x));\nconsole.log(`t${x}`);\nlet z = \"a\".codePointAt(9);\nif (y === 97) { z = \"a\".codePointAt(0); }\nconsole.log(z);\nconsole.log(typeof z);\n";
+        let out = anagama_syntax::parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+        assert_eq!(
+            lines1,
+            vec![
+                "undefined",
+                "undefined",
+                "true",
+                "97",
+                "false",
+                "true",
+                "undefined",
+                "undefined",
+                "undefined",
+                "tundefined",
+                "97",
+                "number",
+            ]
+        );
+    }
+
+    #[test]
     fn utf16_string_length_refvm() {
         // D9: the ARR_LEN/STR_LEN split must make RefVm agree with T0
         // (Node: "é" 1, "🙂" 2, "a🙂b" 4) and for-of must still visit

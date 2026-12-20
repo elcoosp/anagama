@@ -1515,6 +1515,34 @@ mod tests {
     }
 
     #[test]
+    fn code_point_at_oob_through_locals_returns_jit() {
+        // PAH55: the codePointAt OOB tag survives locals, returns and
+        // String() on the Clif tier; in-range values keep the numeric
+        // path and relational compare. Bit-coded result (Node: 11111111).
+        let lir = pipeline(
+            r#"function f(): number { return "a".codePointAt(9); }
+export function calc(): number {
+  let r: number = 0;
+  const x = "a".codePointAt(9);
+  if (x === undefined) { r = r + 1; }
+  if (typeof x === "undefined") { r = r + 10; }
+  const y = "a".codePointAt(0);
+  if (y === 97) { r = r + 100; }
+  if (typeof y === "number") { r = r + 1000; }
+  if (y < 98) { r = r + 10000; }
+  if (f() === undefined) { r = r + 100000; }
+  if (typeof f() === "undefined") { r = r + 1000000; }
+  if (String(x) === "undefined") { r = r + 10000000; }
+  return r;
+}
+"#,
+        );
+        anagama_lir::validate(&lir).unwrap();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        assert_eq!(compiled.call("calc", &[]).unwrap(), Scalar::F64(11111111.0));
+    }
+
+    #[test]
     fn lone_surrogate_unit_reads_jit() {
         // Representation limit: UTF-8-backed scalars cannot store a
         // lone surrogate half. Indexing/slicing a pair's leading unit

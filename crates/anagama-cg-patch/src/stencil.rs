@@ -1877,6 +1877,47 @@ mod tests {
         assert_eq!(c.call("calc", &[]).unwrap(), Scalar::F64(111011.0));
     }
     #[test]
+    fn code_point_at_oob_through_locals_returns_stencil() {
+        // PAH55: the codePointAt OOB tag survives locals, returns and
+        // String() on the Patch tier; in-range values keep the numeric
+        // path and relational compare. Bit-coded result (Node: 11111111).
+        for (name, addr) in [
+            (
+                "anagama_str_char_code",
+                anagama_cg_clif::host::anagama_str_char_code as *const () as usize,
+            ),
+            (
+                "anagama_num_to_str",
+                anagama_cg_clif::host::anagama_num_to_str as *const () as usize,
+            ),
+            (
+                "anagama_str_eq",
+                anagama_cg_clif::host::anagama_str_eq as *const () as usize,
+            ),
+        ] {
+            crate::register_host(name, addr);
+        }
+        let m = lir(r#"function f(): number { return "a".codePointAt(9); }
+export function calc(): number {
+  let r: number = 0;
+  const x = "a".codePointAt(9);
+  if (x === undefined) { r = r + 1; }
+  if (typeof x === "undefined") { r = r + 10; }
+  const y = "a".codePointAt(0);
+  if (y === 97) { r = r + 100; }
+  if (typeof y === "number") { r = r + 1000; }
+  if (y < 98) { r = r + 10000; }
+  if (f() === undefined) { r = r + 100000; }
+  if (typeof f() === "undefined") { r = r + 1000000; }
+  if (String(x) === "undefined") { r = r + 10000000; }
+  return r;
+}
+"#);
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("calc", &[]).unwrap(), Scalar::F64(11111111.0));
+    }
+
+    #[test]
     fn json_stencil() {
         let _guard = SHAPE_LOCK.lock().unwrap();
         // JSON_PARSE / JSON_DECODE_INTO on stencils via shape hosts.
