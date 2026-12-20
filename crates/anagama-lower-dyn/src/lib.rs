@@ -3680,7 +3680,9 @@ pub struct DynVm<'m> {
     /// Promise.any accumulators: derived key ->
     /// (remaining rejections, rejection reasons by index).
     promise_any: std::collections::HashMap<usize, (usize, Vec<Value>)>,
-    /// Stream states by instance key (Batch GR).
+    /// Stream states by instance key (Batch GR). Batch PAH50: pruned
+    /// at the quiescent checkpoint when the stream object is no
+    /// longer reachable from the VM roots.
     stream_states: std::collections::HashMap<usize, StreamState>,
     /// crypto Hash states (Batch GJ): instance key -> (algo, buffered
     /// bytes). Batch PAH48: token-validated like proto_links.
@@ -3701,6 +3703,8 @@ pub struct DynVm<'m> {
     next_map_id: usize,
     next_set_id: usize,
     /// Map/Set iterator objects by allocation identity (A3).
+    /// Batch PAH50: pruned at the quiescent checkpoint when the
+    /// iterator object is no longer reachable from the VM roots.
     iter_states: std::collections::HashMap<usize, IterState>,
     /// Null-prototype marker (Batch HZ): Object.create(null)
     /// instances link here so implicit Object.prototype
@@ -3716,9 +3720,11 @@ pub struct DynVm<'m> {
     weakset_states: std::collections::HashMap<usize, Vec<WeakKey>>,
     next_weakmap_id: usize,
     next_weakset_id: usize,
-    /// Batch OR: weak ops since the last quiescent mark-prune
-    /// (amortization counter for the drain checkpoint).
-    weak_ops_since_prune: usize,
+    /// Batch OR: side-table ops since the last quiescent mark-prune
+    /// (amortization counter for the drain checkpoint). Batch PAH50:
+    /// iterator/stream allocation counts too, since their tables are
+    /// pruned at the same checkpoint.
+    side_ops_since_prune: usize,
     /// Batch OS: WeakRef / FinalizationRegistry states.
     weakrefs: std::collections::HashMap<usize, WeakRefState>,
     fr_states: std::collections::HashMap<usize, FrState>,
@@ -6261,7 +6267,7 @@ impl<'m> DynVm<'m> {
             weakset_states: std::collections::HashMap::new(),
             next_weakmap_id: 1,
             next_weakset_id: 1,
-            weak_ops_since_prune: 0,
+            side_ops_since_prune: 0,
             weakrefs: std::collections::HashMap::new(),
             fr_states: std::collections::HashMap::new(),
             next_weakref_id: 1,
@@ -10615,7 +10621,7 @@ impl<'m> DynVm<'m> {
                 );
             }
             0xFFFF_FF2A..=0xFFFF_FF2F => {
-                self.weak_ops_since_prune += 1;
+                self.side_ops_since_prune += 1;
                 // WeakMap/WeakSet methods (Batch LK): recv-prefixed.
                 // get/set are WeakMap-only codes; add is WeakSet-only;
                 // has/delete dispatch by holder kind via hidden id.
@@ -14268,6 +14274,7 @@ impl<'m> DynVm<'m> {
                     dest: None,
                 },
             );
+            self.side_ops_since_prune += 1;
         }
         inst
     }
@@ -14801,6 +14808,16 @@ impl<'m> DynVm<'m> {
                 work.push(d.clone());
             }
         }
+        // Batch PAH50: a marked iterator owns its cursor state, so the
+        // snapshot items (and a live array source) are reachable too.
+        if let Some(key) = Self::obj_key(v)
+            && let Some(st) = self.iter_states.get(&key)
+        {
+            work.extend(st.items.iter().cloned());
+            if let Some(src) = &st.array {
+                work.push(src.target.clone());
+            }
+        }
         if let Some(id) = self.coll_key(v, "__anagama_weakmap_id") {
             if let Some(mid) = Self::mark_id_of(v) {
                 wm_holders.insert(id, mid);
@@ -14823,7 +14840,14 @@ impl<'m> DynVm<'m> {
                 fr_holders.insert(id, mid);
             }
             if let Some(st) = self.fr_states.get(&id) {
+                // The registry strongly holds its callback and each
+                // cell's held value (the target stays weak via the
+                // ephemeron list below), so they are reachable now -
+                // a held iterator must not lose its cursor state
+                // before the finalizer job receives it.
+                work.push(st.cb.clone());
                 for reg in &st.regs {
+                    work.push(reg.held.clone());
                     if let Some(kid) = Self::weak_key_mark_id(&reg.target) {
                         pending_fr.push((kid, reg.held.clone(), reg.token.clone()));
                     }
@@ -14870,7 +14894,14 @@ impl<'m> DynVm<'m> {
     /// dropping tables whose holder is unmarked and entries
     /// whose key is unmarked. Abort-retain-all past the visit
     /// budget (safe: retaining is never incorrect).
-    fn weak_mark_prune(&mut self) {
+    /// Batch PAH50: also drops iterator/stream side-table entries
+    /// whose strong owner is unmarked. `external_roots` are values
+    /// the surrounding Rust frame still holds (a call's arguments
+    /// and its return value) - they are roots even though no exec
+    /// frame is live. Recorded subset: a value parked in a Rust
+    /// local *between* calls is not a root (same as WeakMap holders),
+    /// and `Value::ObjRt` heap edges stay opaque to the mark.
+    fn weak_mark_prune(&mut self, external_roots: &[Value]) {
         use std::collections::{HashMap, HashSet};
         let mut marked: HashSet<MarkId> = HashSet::new();
         let mut wm_holders: HashMap<usize, MarkId> = HashMap::new();
@@ -14879,6 +14910,7 @@ impl<'m> DynVm<'m> {
         let mut pending_fr: Vec<(MarkId, Value, Value)> = Vec::new();
         let mut fr_holders: HashMap<usize, MarkId> = HashMap::new();
         let mut work: Vec<Value> = Vec::new();
+        work.extend(external_roots.iter().cloned());
         for v in &self.globals {
             work.push(v.clone());
         }
@@ -14914,7 +14946,19 @@ impl<'m> DynVm<'m> {
                 | Job::RaceStep { value, .. }
                 | Job::AllSettledStep { value, .. }
                 | Job::AnyStep { value, .. } => work.push(value.clone()),
-                Job::StreamPump { .. } => {}
+                Job::StreamPump { key } => {
+                    // Batch PAH50: the job holds only the table key,
+                    // so the stream object it will pump (and its
+                    // pending chunks / destination) is a root while
+                    // the job is queued.
+                    if let Some(st) = self.stream_states.get(key) {
+                        work.push(st.obj.clone());
+                        work.extend(st.chunks.iter().cloned());
+                        if let Some(d) = &st.dest {
+                            work.push(d.clone());
+                        }
+                    }
+                }
                 Job::Thenable { thenable, then, .. } => {
                     work.push(thenable.clone());
                     work.push(then.clone());
@@ -14997,7 +15041,7 @@ impl<'m> DynVm<'m> {
                 }
             }
         }
-        self.weak_ops_since_prune = 0;
+        self.side_ops_since_prune = 0;
         if aborted {
             return;
         }
@@ -15032,6 +15076,18 @@ impl<'m> DynVm<'m> {
             ks.retain(|k| matches!(Self::weak_key_mark_id(k), Some(kid) if marked.contains(&kid)));
             true
         });
+        // Batch PAH50: iterator/stream side tables are keyed by raw
+        // allocation identity and hold a strong owner. At this
+        // quiescent checkpoint an unmarked owner is unreachable (the
+        // entry is its last strong ref), so the entry is dropped; the
+        // entry's traversal above already marked everything a kept
+        // owner reaches. Retaining on an aborted mark is unchanged.
+        self.stream_states.retain(
+            |_, st| matches!(Self::mark_id_of(&st.obj), Some(mid) if marked.contains(&mid)),
+        );
+        self.iter_states.retain(
+            |_, st| matches!(Self::mark_id_of(&st.owner), Some(mid) if marked.contains(&mid)),
+        );
         // Batch OS: FinalizationRegistry — regs whose target is
         // unmarked enqueue Finalize jobs on the microtask tail
         // (drained before the next timer at this checkpoint).
@@ -16948,6 +17004,7 @@ impl<'m> DynVm<'m> {
                     array: None,
                 },
             );
+            self.side_ops_since_prune += 1;
         }
         let proto = self.iter_proto(kind);
         self.set_proto_link(&obj, proto);
@@ -16998,6 +17055,7 @@ impl<'m> DynVm<'m> {
                     array: Some(ArrayIterSource { target, kind }),
                 },
             );
+            self.side_ops_since_prune += 1;
         }
         let proto = self.iter_proto(IterProtoKind::Array);
         self.set_proto_link(&obj, proto);
@@ -18417,7 +18475,9 @@ impl<'m> DynVm<'m> {
     }
 
     /// Drain nextTick + microtask queues (Batch GQ scheduler).
-    fn drain_jobs(&mut self) -> Result<(), DynFlow> {
+    /// `external_roots` are values the Rust caller still holds
+    /// across the checkpoint (see `weak_mark_prune`).
+    fn drain_jobs(&mut self, external_roots: &[Value]) -> Result<(), DynFlow> {
         let mut fuel: u64 = 1_000_000;
         #[allow(clippy::while_let_loop)] // live cursor over the backing vec
         loop {
@@ -18440,17 +18500,21 @@ impl<'m> DynVm<'m> {
                 // mark-prune ONLY here (no exec frame is live at
                 // the drain checkpoint; mid-execution marking
                 // would miss caller-frame locals).
+                // Batch PAH50: iterator/stream side tables prune at
+                // the same checkpoint, so they arm it too.
                 if self.depth == 0
-                    && (self.weak_ops_since_prune >= 64
+                    && (self.side_ops_since_prune >= 64
                         || self.timers.is_empty()
                         || !self.weakrefs.is_empty()
                         || !self.fr_states.is_empty())
                     && (!self.weakmap_states.is_empty()
                         || !self.weakset_states.is_empty()
                         || !self.weakrefs.is_empty()
-                        || !self.fr_states.is_empty())
+                        || !self.fr_states.is_empty()
+                        || !self.iter_states.is_empty()
+                        || !self.stream_states.is_empty())
                 {
-                    self.weak_mark_prune();
+                    self.weak_mark_prune(external_roots);
                 }
                 if !self.microtasks.is_empty() || !self.next_ticks.is_empty() {
                     // Batch OS: prune enqueued Finalize jobs —
@@ -19152,7 +19216,13 @@ impl<'m> DynVm<'m> {
         let v = self.call_dyn(name, args).map_err(|f| self.fmt_flow(f))?;
         // Batch GQ scheduler: drain tick/microtask queues
         // before returning to the caller (CLI prints after).
-        self.drain_jobs().map_err(|f| self.fmt_flow(f))?;
+        // Batch PAH50: the return value and the arguments are still
+        // held by this Rust frame, so the checkpoint prune treats
+        // them as roots.
+        let mut keep: Vec<Value> = Vec::with_capacity(args.len() + 1);
+        keep.extend(args.iter().cloned());
+        keep.push(v.clone());
+        self.drain_jobs(&keep).map_err(|f| self.fmt_flow(f))?;
         Ok(v)
     }
 
@@ -25233,6 +25303,123 @@ console.log(r.w);
         vm.call("main", &[]).unwrap();
         let total: usize = vm.weakmap_states.values().map(|es| es.len()).sum();
         assert_eq!(total, 1, "only the live-key entry survives mark-prune");
+    }
+
+    #[test]
+    fn d0_iter_stream_side_tables_pruned_at_checkpoint() {
+        // Batch PAH50: iter_states/stream_states hold strong owners
+        // keyed by allocation identity, so dead owners used to leak.
+        // At the quiescent checkpoint an unmarked owner is dropped;
+        // global-held ones survive and still work. Before the fix the
+        // two tables end at 5000+ entries here.
+        let out = anagama_syntax::parse_source(
+            "const stream = require(\"stream\");\n\
+             globalThis.keptIter = [1, 2, 3].values();\n\
+             globalThis.keptStream = stream.Readable.from([4, 5]);\n\
+             globalThis.keptViaClosure = (function () {\n\
+               const it = [7, 8].values();\n\
+               return function () { return it.next().value; };\n\
+             })();\n\
+             function churn() {\n\
+               for (let i = 0; i < 5000; i++) {\n\
+                 const it = [i, i + 1].values();\n\
+                 it.next();\n\
+                 const s = new stream.Readable();\n\
+                 s.read();\n\
+               }\n\
+             }\n\
+             churn();\n\
+             console.log(globalThis.keptIter.next().value);\n\
+             console.log(globalThis.keptStream.read());\n\
+             console.log(globalThis.keptViaClosure());\n",
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["1", "4", "7"]);
+        assert_eq!(
+            vm.iter_states.len(),
+            2,
+            "global-held and closure-held iterators survive the checkpoint prune"
+        );
+        assert_eq!(
+            vm.stream_states.len(),
+            1,
+            "only the global-held stream survives the checkpoint prune"
+        );
+    }
+
+    #[test]
+    fn d0_iter_stream_prune_keeps_reachable_owners() {
+        // Direct checkpoint evidence: 5000 dead iterators/streams are
+        // dropped, while owners reachable from a VM root (globals) and
+        // a stream with a queued pump job are retained with their state.
+        let out = anagama_syntax::parse_source("1;\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        for i in 0..5000 {
+            let it = vm.new_iter(vec![Value::Num(i as f64)], IterProtoKind::Array);
+            drop(it);
+            let st = vm.new_stream(0xFFFF_FFE0);
+            drop(st);
+        }
+        assert_eq!(vm.iter_states.len(), 5000, "growth recorded under churn");
+        assert_eq!(vm.stream_states.len(), 5000, "growth recorded under churn");
+        let live_iter = vm.new_iter(vec![Value::Str("keep".into())], IterProtoKind::Array);
+        let live_iter_key = DynVm::obj_key(&live_iter).unwrap();
+        let live_stream = vm.new_stream(0xFFFF_FFE0);
+        let live_stream_key = DynVm::obj_key(&live_stream).unwrap();
+        vm.globals.push(live_iter);
+        vm.globals.push(live_stream);
+        // A stream referenced only by a queued pump job is a root too.
+        let pumped = vm.new_stream(0xFFFF_FFE0);
+        let pumped_key = DynVm::obj_key(&pumped).unwrap();
+        vm.stream_states
+            .get_mut(&pumped_key)
+            .unwrap()
+            .chunks
+            .push_back(Value::Num(7.0));
+        vm.microtasks.push_back(Job::StreamPump { key: pumped_key });
+        drop(pumped);
+        vm.weak_mark_prune(&[]);
+        assert_eq!(vm.iter_states.len(), 1, "dead iterators dropped");
+        assert_eq!(vm.stream_states.len(), 2, "rooted + pumped streams kept");
+        assert!(vm.iter_states.contains_key(&live_iter_key));
+        assert!(vm.stream_states.contains_key(&live_stream_key));
+        assert_eq!(
+            vm.stream_states[&pumped_key]
+                .chunks
+                .front()
+                .map(|v| v.to_display()),
+            Some("7".to_string()),
+            "pumped stream keeps its pending chunks"
+        );
+        // Dropping the roots lets the next checkpoint collect them.
+        vm.globals.clear();
+        vm.microtasks.clear();
+        vm.weak_mark_prune(&[]);
+        assert!(vm.iter_states.is_empty());
+        assert!(vm.stream_states.is_empty());
+    }
+
+    #[test]
+    fn d0_finalizer_held_iterator_survives_checkpoint() {
+        // Batch PAH50: a FinalizationRegistry strongly holds each cell's
+        // held value while the registry is reachable. The mark pass must
+        // therefore reach it, or the finalizer job would receive an
+        // iterator whose cursor state the same checkpoint pruned.
+        let (_v, out) = run(
+            "const fr = new FinalizationRegistry((held) => { console.log(held.next().value); });\n\
+             globalThis.fr = fr;\n\
+             (function () { const target = {}; fr.register(target, [42].values()); })();\n",
+        );
+        assert_eq!(out, vec!["42"]);
     }
 
     #[test]
