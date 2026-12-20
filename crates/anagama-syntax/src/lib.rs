@@ -3448,14 +3448,6 @@ fn private_method_inits(ctx: &mut Ctx, methods: &[&MethodDefinition<'_>]) -> Opt
                 return None;
             }
         }
-        let key = private_key_or_err(ctx, id.name.as_str())?;
-        let value = convert_class_method(ctx, &m.value, m.span)?;
-        out.push(define_hidden(
-            ctx,
-            Expr::Ident("this".to_string()),
-            &key,
-            value,
-        ));
     }
     Some(out)
 }
