@@ -441,6 +441,7 @@ impl Ctx {
             || name == "String"
             || name == "Object"
             || name == "Error"
+            || name == "AggregateError"
             || name == "TypeError"
             || name == "RangeError"
             || name == "SyntaxError"
@@ -3333,6 +3334,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "String",
                         "Object",
                         "Error",
+                        "AggregateError",
                         "TypeError",
                         "RangeError",
                         "SyntaxError",

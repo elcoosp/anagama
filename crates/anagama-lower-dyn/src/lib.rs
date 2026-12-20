@@ -806,6 +806,7 @@ impl Lower {
                     || n == "String"
                     || n == "Object"
                     || n == "Error"
+                    || n == "AggregateError"
                     || n == "TypeError"
                     || n == "RangeError"
                     || n == "SyntaxError"
@@ -858,6 +859,7 @@ impl Lower {
                             "String" => 11,
                             "Object" => 12,
                             "Error" => 13,
+                            "AggregateError" => 48,
                             "TypeError" => 14,
                             "RangeError" => 15,
                             "SyntaxError" => 16,
@@ -1827,6 +1829,7 @@ impl Lower {
                             | "String"
                             | "Object"
                             | "Error"
+                            | "AggregateError"
                             | "TypeError"
                             | "RangeError"
                             | "SyntaxError"
@@ -2745,6 +2748,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "String",
             "Object",
             "Error",
+            "AggregateError",
             "TypeError",
             "RangeError",
             "SyntaxError",
@@ -7757,7 +7761,7 @@ impl<'m> DynVm<'m> {
             let q = self.empty_obj();
             self.object_proto = Some(q);
         }
-        let anchor = if (0xFFFF_FF91..=0xFFFF_FF95).contains(&cl.func) {
+        let anchor = if (0xFFFF_FF91..=0xFFFF_FF95).contains(&cl.func) || cl.func == 0xFFFF_FE54 {
             let ecl = match self.error_ctor(0) {
                 Value::Fn(ecl) => ecl,
                 _ => unreachable!("error_ctor returns sentinel Fn"),
@@ -7767,6 +7771,11 @@ impl<'m> DynVm<'m> {
             self.object_proto.clone().unwrap()
         };
         self.set_proto_link(&v, anchor);
+        // Error.prototype.toString (inherited by every error class).
+        if cl.func == 0xFFFF_FF90 {
+            let ts = self.sentinel_cached(0xFFFF_FE55);
+            let _ = self.dyn_field_set(&v, "toString", ts);
+        }
         v
     }
 
@@ -11410,7 +11419,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -11458,7 +11467,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
@@ -11486,6 +11495,29 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF90..=0xFFFF_FF95 => {
                 return Ok(self.make_error(code, argv));
+            }
+            0xFFFF_FE54 => {
+                return self.make_aggregate_error_value(argv);
+            }
+            0xFFFF_FE55 => {
+                // Error.prototype.toString: name/message from the
+                // receiver, "Name: message" with JS defaults.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let name = match self.field_get_value(&recv, "name") {
+                    Value::Void => "Error".to_string(),
+                    v => self.to_string_vm(&v)?,
+                };
+                let msg = match self.field_get_value(&recv, "message") {
+                    Value::Void => String::new(),
+                    v => self.to_string_vm(&v)?,
+                };
+                return Ok(Value::Str(if name.is_empty() {
+                    msg
+                } else if msg.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {msg}")
+                }));
             }
             0xFFFF_FFAF => {
                 return self.buffer_alloc_dispatch(argv, false);
@@ -12878,17 +12910,59 @@ impl<'m> DynVm<'m> {
             .collect())
     }
 
-    /// Promise.any rejection value (Batch D0-missing): an
-    /// AggregateError-like Error carrying Node's exact message and
-    /// the per-input rejection reasons under `errors`.
+    /// AggregateError constructor singleton (memoized sentinel).
+    fn aggregate_error_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE54) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FE54);
+        self.closure_cache0.insert(0xFFFF_FE54, v.clone());
+        v
+    }
+
+    /// `new AggregateError(errors, message)`: the first argument is
+    /// drained as an iterable, the second is ToString (default "").
+    fn make_aggregate_error_value(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let first = argv.first().cloned().unwrap_or(Value::Void);
+        let errors = match self.iterable_elems(&first) {
+            Ok(elems) => elems,
+            Err(DynFlow::Error(_)) => {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: {} is not iterable",
+                    first.to_display()
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        let msg = match argv.get(1) {
+            Some(v) => self.to_string_vm(v)?,
+            None => String::new(),
+        };
+        Ok(self.aggregate_error_from_parts(errors, msg))
+    }
+
+    /// AggregateError instance over already-drained parts: own
+    /// name/message/errors and AggregateError.prototype link.
+    fn aggregate_error_from_parts(&mut self, errors: Vec<Value>, msg: String) -> Value {
+        let ctor = match self.aggregate_error_ctor() {
+            Value::Fn(cl) => cl,
+            _ => unreachable!("aggregate_error_ctor returns sentinel Fn"),
+        };
+        let proto = self.ensure_proto(&ctor);
+        let _ = self.dyn_field_set(&proto, "name", Value::Str("AggregateError".to_string()));
+        let _ = self.dyn_field_set(&proto, "message", Value::Str(String::new()));
+        let obj = self.empty_obj();
+        self.set_proto_link(&obj, proto);
+        let _ = self.dyn_field_set(&obj, "message", Value::Str(msg));
+        let _ = self.dyn_field_set(&obj, "name", Value::Str("AggregateError".to_string()));
+        let _ = self.dyn_field_set(&obj, "errors", Self::arr_value(errors));
+        obj
+    }
+
+    /// Promise.any rejection value: a real AggregateError carrying
+    /// Node's exact message and the per-input rejection reasons.
     fn make_aggregate_error(&mut self, reasons: Vec<Value>) -> Value {
-        let err = self.make_error(
-            0xFFFF_FF90,
-            &[Value::Str("All promises were rejected".to_string())],
-        );
-        let _ = self.dyn_field_set(&err, "name", Value::Str("AggregateError".to_string()));
-        let _ = self.dyn_field_set(&err, "errors", Self::arr_value(reasons));
-        err
+        self.aggregate_error_from_parts(reasons, "All promises were rejected".to_string())
     }
 
     /// Field read helper (own + proto chain) for stream wiring.
@@ -14078,6 +14152,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF93 => "SyntaxError",
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
+            0xFFFF_FE54 => "AggregateError",
             0xFFFF_FFAF => "Buffer",
             0xFFFF_FFC8 => "Promise",
             0xFFFF_FFEB => "Map",
@@ -15441,7 +15516,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51);
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
@@ -19016,6 +19091,7 @@ impl<'m> DynVm<'m> {
                         11 => self.string_ctor(),
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
+                        48 => self.aggregate_error_ctor(),
                         19 => self.builtin_process(),
                         21 => self.boolean_ctor(),
                         22 => self.promise_ctor(),
@@ -19311,6 +19387,16 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
+                    if cl.func == 0xFFFF_FE54 {
+                        match self.make_aggregate_error_value(&argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     // Batch FY: `new Url()` sentinel constructor.
                     if (0xFFFF_FF90..=0xFFFF_FF95).contains(&cl.func) {
                         let e = self.make_error(cl.func, &argv);
@@ -19814,6 +19900,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
+                            || cl.func == 0xFFFF_FE55
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -19949,6 +20036,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
+                            || cl.func == 0xFFFF_FE55
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -23103,6 +23191,27 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "any-rej!AggregateError:All promises were rejected(13,14)",
                 "all-thenable:[15]",
                 "race-empty-pending",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_aggregate_error_real_ctor() {
+        // AggregateError is a real constructor: iterable errors,
+        // ToString message, Error/AggregateError instanceof,
+        // Error.prototype.toString, and Promise.any's rejection.
+        // Expected output verified against Node.
+        let (_v, out) = run(
+            "const a = new AggregateError([1, 2], \"msg\");\nconsole.log([a.name, a.message, a.errors.join(\",\"), a instanceof Error, a instanceof AggregateError].join(\"|\"));\nconst b = new AggregateError(\"abc\");\nconsole.log([b.name, JSON.stringify(b.message), b.errors.join(\"\")].join(\"|\"));\nconsole.log(AggregateError([1], \"m\").toString());\nPromise.any([Promise.reject(1), Promise.reject(2)]).catch((e) => console.log([e.name, e.message, e.errors.join(\",\")].join(\"|\")));\nsetTimeout(() => console.log(\"done\"), 0);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "AggregateError|msg|1,2|true|true",
+                "AggregateError|\"\"|abc",
+                "AggregateError: m",
+                "AggregateError|All promises were rejected|1,2",
+                "done",
             ]
         );
     }
