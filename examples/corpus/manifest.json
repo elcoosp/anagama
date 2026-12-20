@@ -8518,6 +8518,115 @@
         "look-around, including look-ahead and look-behind, is not supported"
       ],
       "losses": "Regex look-ahead /^[ \\t]*(?=\\S)/gm is unsupported by the D0 regex engine."
+    },
+    {
+      "name": "core-util-is",
+      "version": "1.0.3",
+      "integrity_sha512": "sha512-ZQBvi1DcpJ4GDqanjucZ2Hj3wEO5pZDS89BWbkcrvdxksJorwUDDZamX9ldFkp9aw2lmBDLgkObEA4DWNJ9FYQ==",
+      "entry": "vendor/core-util-is/lib/util.js",
+      "entry_bytes": 3039,
+      "entry_sha256": "7427f16d9bd9185e409baff3e4b1ed6e3d8dfca84d367f4b8b351eb921618652",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(isArray([1, 2]), isArray(\"x\"));\nconsole.log(isString(\"hi\"), isNumber(3), isNull(null), isNullOrUndefined(undefined));\nconsole.log(isObject({}), isObject(null), isFunction(isArray), isPrimitive(1), isPrimitive({}));\nconsole.log(module.exports.isBuffer(require(\"buffer\").Buffer.from(\"ab\")));\nconsole.log(isError(new Error(\"e\")), isRegExp(/x/), isDate(new Date(0)));\n",
+      "expected_node_output": [
+        "true false",
+        "true true true true",
+        "true false true true false",
+        "true",
+        "true true true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs clean. Remaining limits: type predicates lean on host builtins (Object.prototype.toString, buffer.Buffer.isBuffer)."
+    },
+    {
+      "name": "for-in",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-7EwmXrOjyL+ChxMhmG5lnW9MPt1aIeZEwKhQzoBUdTV0N3zuwWDZYVJatDvZ2OyzPUvdIAZDsCetk3coyMfcnQ==",
+      "entry": "vendor/for-in/index.js",
+      "entry_bytes": 319,
+      "entry_sha256": "7e914db79e31e89435bcb9c8ee57cb1cb4287f377e792b622ffd3e3a7708fe0e",
+      "node_ext": "cjs",
+      "probe_suffix": "\nvar out = [];\nmodule.exports({a: 1, b: 2, c: 3}, function (v, k) { out.push(k + \"=\" + v); });\nconsole.log(out.join(\",\"));\nvar seen = [];\nmodule.exports({x: 1, y: 2}, function (v, k) { seen.push(k); if (k === \"y\") return false; });\nconsole.log(seen.join(\",\"));\n",
+      "expected_node_output": [
+        "a=1,b=2,c=3",
+        "x,y"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs clean. Remaining limits: for-in enumeration over plain objects; callback early-break on false."
+    },
+    {
+      "name": "path-key",
+      "version": "3.1.1",
+      "integrity_sha512": "sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==",
+      "entry": "vendor/path-key/index.js",
+      "entry_bytes": 415,
+      "entry_sha256": "fdbafdc163f668fe325333d62387365c9b074e01253e32824a4dbf5cc552705d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(pathKey());\nconsole.log(pathKey({ platform: \"win32\", env: { Path: \"only\" } }));\nconsole.log(pathKey({ platform: \"linux\" }));\n",
+      "expected_node_output": [
+        "PATH",
+        "Path",
+        "PATH"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs clean. Remaining limits: process.env/process.platform host table; arrow default params; Array.prototype.find."
+    },
+    {
+      "name": "setprototypeof",
+      "version": "1.2.0",
+      "integrity_sha512": "sha512-E5LDX7Wrp85Kil5bhZv46j8jOeboKq5JMmYM3gVGdGH8xFpPWXUMsNrlODCrkoxMEeNi/XZIwuRvY4XNwYMJpw==",
+      "entry": "vendor/setprototypeof/index.js",
+      "entry_bytes": 407,
+      "entry_sha256": "3e3495ca7ae72a7f0ca459f47dd3d97ae3a48fa4b1a669a31672be778cc97a5f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nvar proto = { greet: function () { return \"hi\"; } };\nvar obj = module.exports({}, proto);\nconsole.log(obj.greet(), Object.getPrototypeOf(obj) === proto);\n",
+      "expected_node_output": [
+        "hi true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs clean. Remaining limits: Object.setPrototypeOf host builtin (modern branch); __proto__/mixin fallbacks not exercised."
+    },
+    {
+      "name": "strip-eof",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-7FCwGGmx8mD5xQd3RPUvnSpUXHM3BWuzjtpD4TXsfcZ9EL4azvVVUscFYwD9nx8Kh+uCBC00XBtAykoMHwTh8Q==",
+      "entry": "vendor/strip-eof/index.js",
+      "entry_bytes": 315,
+      "entry_sha256": "6ae454052dc16a4d71be33d5ac27e9e1bcc881adbd1598bc7e0f20f83fbbc4ea",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports(\"abc\\n\")));\nconsole.log(JSON.stringify(module.exports(\"abc\\r\\n\")));\nconsole.log(JSON.stringify(module.exports(\"abc\")));\n",
+      "expected_node_output": [
+        "\"abc\"",
+        "\"abc\"",
+        "\"abc\""
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs clean. Remaining limits: string indexing/slice only."
+    },
+    {
+      "name": "ipaddr.js",
+      "version": "2.5.0",
+      "integrity_sha512": "sha512-aq+t5NAc+cS6rZQQVWC2x98CPqGtKKTMDd4Gaodv0wShnItdKg/51djkGJ1hqH+Oy0ivDftCbSLCQob8zso01w==",
+      "entry": "vendor/ipaddr.js/lib/ipaddr.js",
+      "entry_bytes": 38007,
+      "entry_sha256": "52bcb70a2b313469c52a511ab405a4bd73599e36581d6075bbefdb2cfc4b80d8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nvar ipaddr = module.exports;\nvar addr = ipaddr.parse(\"192.168.1.10\");\nconsole.log(addr.toString());\nconsole.log(addr.match(ipaddr.parseCIDR(\"192.168.1.0/24\")));\nconsole.log(ipaddr.IPv6.isValid(\"2001:db8::1\"));\n",
+      "expected_node_output": [
+        "192.168.1.10",
+        "true",
+        "true"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0 object has no method match"
+      ],
+      "losses": "Entry parses and the first line matches, then addr.match(ipaddr.parseCIDR(...)) Errs: D0 object has no method match. Loss: method dispatch on parsed address/CIDR objects."
     }
   ]
 }
