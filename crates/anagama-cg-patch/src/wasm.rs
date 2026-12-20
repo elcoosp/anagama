@@ -395,7 +395,10 @@ impl<'m> Emitter<'m> {
                     vec![ValType::I32, ValType::I64, ValType::I64],
                     vec![ValType::F64],
                 ),
-                "anagama_str_char_code" => (vec![ValType::I32, ValType::I64], vec![ValType::F64]),
+                "anagama_str_char_code" => (
+                    vec![ValType::I32, ValType::I64, ValType::I64],
+                    vec![ValType::F64],
+                ),
                 "anagama_str_repeat" => (vec![ValType::I32, ValType::I64], vec![ValType::I32]),
                 "anagama_str_pad" => (
                     vec![ValType::I32, ValType::I64, ValType::I32, ValType::I64],
@@ -1127,6 +1130,7 @@ impl<'m> Emitter<'m> {
                     get!(inst.a),
                     Instruction::I32WrapI64,
                     get!(inst.b),
+                    Instruction::I64Const(inst.aux as i64),
                     Instruction::Call(self.import_map["anagama_str_char_code"]),
                 ]);
                 set_dst!();

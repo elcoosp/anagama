@@ -438,13 +438,14 @@ pub extern "C" fn anagama_str_pad(ptr: i64, target: i64, pad: i64, mode: i64) ->
     alloc_str_bytes(anagama_lir::pad_str(&s, target, &p, mode == 0).as_bytes())
 }
 
-/// Batch OW: charCodeAt (BMP subset) and repeat on the shared
-/// interp helpers.
+/// Batch OW/PV4: charCodeAt and repeat on the shared interp
+/// helpers. `mode` selects STR_CHAR_CODE semantics (0 legacy
+/// compare code point, 1 code unit, 2 code point at unit).
 #[unsafe(no_mangle)]
-pub extern "C" fn anagama_str_char_code(ptr: i64, idx: i64) -> f64 {
+pub extern "C" fn anagama_str_char_code(ptr: i64, idx: i64, mode: i64) -> f64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
-    anagama_lir::str_char_code_at(&s, idx)
+    anagama_lir::str_char_code_at_mode(&s, idx, mode as u32)
 }
 
 #[unsafe(no_mangle)]

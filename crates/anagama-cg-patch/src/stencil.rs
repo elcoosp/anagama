@@ -218,7 +218,8 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STR_SLICE => 8,
         op::STR_INDEX_OF | op::STR_LAST_INDEX_OF | op::STR_STARTS_WITH | op::STR_ENDS_WITH => 8,
         op::PARSE_NUM => 8,
-        op::STR_CHAR_CODE | op::STR_REPEAT => 7,
+        op::STR_CHAR_CODE => 8,
+        op::STR_REPEAT => 7,
         op::STR_PAD => 9,
         op::STR_REPLACE => 9,
         op::STR_SUBSTRING => 9,
@@ -1178,6 +1179,8 @@ fn emit_inst(
             load_val(words, cur, LTy::I64, 0, inst.a);
             load_val(words, cur, LTy::I64, 1, inst.b);
             let host = if inst.op == op::STR_CHAR_CODE {
+                // Batch PV4: aux selects code-unit/code-point mode.
+                push(words, cur, movz_x(2, inst.aux, 0));
                 "anagama_str_char_code"
             } else {
                 "anagama_str_repeat"

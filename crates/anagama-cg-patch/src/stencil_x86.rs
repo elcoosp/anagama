@@ -195,7 +195,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             7 + 7 + 7 + 10 + 3 + 2 + 7
         }
         op::PARSE_NUM => 7 + 7 + 7 + 10 + 3 + 2 + 8,
-        op::STR_CHAR_CODE => 7 + 7 + 10 + 3 + 2 + 8,
+        op::STR_CHAR_CODE => 7 + 7 + 5 + 10 + 3 + 2 + 8,
         op::STR_REPEAT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_PAD => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
         op::STR_CHAR => 7 + 7 + 10 + 3 + 2 + 7,
@@ -848,6 +848,10 @@ fn emit_inst(
         op::STR_CHAR_CODE => {
             put!(&load_reg(7, inst.a));
             put!(&load_reg(6, inst.b));
+            // Batch PV4: aux selects code-unit/code-point mode (rdx).
+            put!(&[0xBA]); // mov edx, imm32
+            out[*cur..*cur + 4].copy_from_slice(&(inst.aux as i32).to_le_bytes());
+            *cur += 4;
             host_call!("anagama_str_char_code");
             put!(&store_xmm(0, dst));
         }

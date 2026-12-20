@@ -80,7 +80,11 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::I64, LTy::I64],
         LTy::F64,
     ),
-    ("anagama_str_char_code", &[LTy::Ptr, LTy::I64], LTy::F64),
+    (
+        "anagama_str_char_code",
+        &[LTy::Ptr, LTy::I64, LTy::I64],
+        LTy::F64,
+    ),
     (
         "anagama_str_pad",
         &[LTy::Ptr, LTy::I64, LTy::Ptr, LTy::I64],
@@ -829,7 +833,8 @@ fn emit_inst<M: ClifModule>(
             def!(v, f64t);
         }
         op::STR_CHAR_CODE => {
-            let r = host_call!("anagama_str_char_code", &[va.unwrap(), vb.unwrap()]);
+            let mode = builder.ins().iconst(i64t, inst.aux as i64);
+            let r = host_call!("anagama_str_char_code", &[va.unwrap(), vb.unwrap(), mode]);
             let v = builder.inst_results(r)[0];
             def!(v, f64t);
         }

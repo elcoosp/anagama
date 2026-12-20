@@ -424,6 +424,40 @@ pub fn str_char_code_at(s: &str, idx: i64) -> f64 {
     }
 }
 
+/// Batch PV4: JS `charCodeAt` in UTF-16 code-unit space (OOB NaN).
+/// Unlike `str_char_code_at`, a non-BMP scalar yields its surrogate
+/// half, matching D0/Node.
+pub fn utf16_char_code_at(s: &str, idx: i64) -> f64 {
+    if idx < 0 {
+        return f64::NAN;
+    }
+    s.encode_utf16()
+        .nth(idx as usize)
+        .map(|u| u as f64)
+        .unwrap_or(f64::NAN)
+}
+
+/// Batch PV4: JS `codePointAt` in UTF-16 code-unit space, combining
+/// a surrogate pair when `idx` lands on its high half. OOB is NaN on
+/// this F64 op (D0 returns undefined).
+pub fn utf16_code_point_at(s: &str, idx: i64) -> f64 {
+    if idx < 0 {
+        return f64::NAN;
+    }
+    let mut units = s.encode_utf16();
+    let Some(u) = units.nth(idx as usize) else {
+        return f64::NAN;
+    };
+    if (0xD800..=0xDBFF).contains(&u) {
+        if let Some(lo) = units.next() {
+            if (0xDC00..=0xDFFF).contains(&lo) {
+                return (0x10000 + (((u as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00)) as f64;
+            }
+        }
+    }
+    u as f64
+}
+
 /// Batch OW: JS String.prototype.repeat count semantics (negative
 /// or NaN -> 0; the RangeError for non-finite/huge is a D0-only
 /// surface, compiled tiers clamp to the empty string).

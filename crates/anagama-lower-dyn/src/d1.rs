@@ -4015,13 +4015,15 @@ fn lower_fn_full(
                             let v = lo.fresh(op::STR_AT, LTy::Ptr, recv, ii, 0, 0, 0);
                             lo.push_k(v, Kind::Str);
                         }
-                        // Batch OW/PF: charCodeAt (Num), repeat and
-                        // charAt (Str). codePointAt shares the char-code op.
+                        // Batch OW/PF/PV4: charCodeAt (Num), repeat and
+                        // charAt (Str). codePointAt shares the char-code
+                        // op with aux 2 (code-unit index, pair combined);
+                        // charCodeAt uses aux 1 (code unit).
                         "codePointAt" if *argc == 1 => {
                             let (iarg, ik) = argvk[0];
                             lo.no_str("codePointAt index", ik)?;
                             let ii = lo.fresh(op::TO_INT_F, LTy::I64, iarg, 0, 0, 0, 0);
-                            let v = lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 0);
+                            let v = lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 2);
                             lo.push_k(v, Kind::Num);
                         }
                         "charCodeAt" | "repeat" | "charAt" if *argc == 1 => {
@@ -4031,7 +4033,7 @@ fn lower_fn_full(
                             match method.as_str() {
                                 "charCodeAt" => {
                                     let v =
-                                        lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 0);
+                                        lo.fresh(op::STR_CHAR_CODE, LTy::F64, recv, ii, 0, 0, 1);
                                     lo.push_k(v, Kind::Num);
                                 }
                                 "repeat" => {
@@ -7174,12 +7176,13 @@ fn emit_array_join(
 
 /// Batch PV3 (slice 3): lexicographic string compare loop
 /// returning I64 -1/0/+1. Chars compare by code point
-/// (STR_CHAR_CODE is char-indexed; BMP-exact vs JS UTF-16
-/// code-unit order, astral-vs-BMP>=U+D800 subset recorded —
-/// same Batch-OW subset as charCodeAt). Differ detection is
-/// ordered-only (Lt||Ge): on CG tiers ARR_LEN is BYTE length,
-/// so idx overshoots char-end into a NaN zone where both
-/// compares are false and the loop safely continues to the
+/// (STR_CHAR_CODE aux 0: char-indexed; BMP-exact vs JS UTF-16
+/// code-unit order, astral-vs-BMP>=U+D800 subset recorded).
+/// The compare loop deliberately stays on aux 0 while
+/// charCodeAt/codePointAt use aux 1/2 (Batch PV4). Differ
+/// detection is ordered-only (Lt||Ge): on CG tiers ARR_LEN is
+/// BYTE length, so idx overshoots char-end into a NaN zone where
+/// both compares are false and the loop safely continues to the
 /// tail (byte-len sign == char-len sign for prefix-equal
 /// strings). Never Ne: NaN!=x is true and would exit early
 /// with a wrong sign (invisible on RefVm — CG-tested).
@@ -7890,6 +7893,58 @@ mod tests {
         // (Node false) and `s.slice(1).length` is 1 (Node 2), documented.
         let src = "function f() { const s = \"\\u{1F600}a\"; console.log(s.length); console.log(s[0]); console.log(s[1] === \"\"); console.log(s[2]); console.log(s.indexOf(\"a\")); console.log(s.indexOf(\"a\", 2)); console.log(s.slice(1).length); console.log(s.slice(2)); console.log(s.slice(0, 2)); console.log(s.charAt(2)); console.log(s.at(2)); console.log(s.at(-1)); console.log(s.at(9)); }\nf();\n";
         let expect = "3\n😀\ntrue\na\n2\n2\n1\na\n😀\na\na\na\nundefined\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+    }
+
+    #[test]
+    fn d1_utf16_char_code_and_code_point() {
+        use anagama_cg::Backend as _;
+        // Batch PV4: charCodeAt/codePointAt address UTF-16 code
+        // units, so an astral scalar yields its surrogate halves.
+        // The relational-compare loop keeps STR_CHAR_CODE aux 0
+        // (char-indexed code point) and is covered separately by
+        // d1_numstr_str_relational. Recorded subset: codePointAt OOB
+        // is NaN here (F64 op + Kind::Num) where Node/D0 return
+        // undefined; charCodeAt OOB is NaN in both.
+        let src = r#"function f() {
+  const s = "\u{1F600}a";
+  console.log(s.charCodeAt(0));
+  console.log(s.charCodeAt(1));
+  console.log(s.charCodeAt(2));
+  console.log(s.charCodeAt(3));
+  console.log(s.charCodeAt(-1));
+  console.log(s.codePointAt(0));
+  console.log(s.codePointAt(1));
+  console.log(s.codePointAt(2));
+  console.log(s.codePointAt(3));
+  console.log(s.codePointAt(-1));
+  console.log("A".charCodeAt(0));
+  console.log("A".codePointAt(0));
+}
+f();
+"#;
+        let expect = "55357\n56832\n97\nNaN\nNaN\n128512\n56832\n97\nNaN\nNaN\n65\n65\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let lir = lower_dyn_to_lir(&dynm).unwrap();

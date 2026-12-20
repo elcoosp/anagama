@@ -131,7 +131,9 @@ pub mod op {
     /// Batch OU: Str -> F64 parse. a=string, b=radix i64,
     /// c=mode i64 (0 ToNumber, 1 parseFloat, 2 parseInt).
     pub const PARSE_NUM: u8 = 115;
-    /// Batch OW: char code at index (char-indexed; OOB NaN).
+    /// Batch OW/PV4: char code at index. aux 0 = legacy char-indexed
+    /// code point (relational compare); 1 = charCodeAt UTF-16 code
+    /// unit; 2 = codePointAt (code-unit index, pair combined). OOB NaN.
     pub const STR_CHAR_CODE: u8 = 116;
     /// Batch OW: string repeat (negative/NaN -> 0 reps,
     /// non-finite or >1e6 clamps to empty on compiled tiers;
@@ -2561,15 +2563,7 @@ impl<'m> RefVm<'m> {
             op::STR_CHAR_CODE => {
                 let s = self.str_of(get(vals, inst.a));
                 let i = get(vals, inst.b);
-                let len = s.chars().count() as i64;
-                let n = if i < 0 || i >= len {
-                    f64::NAN
-                } else {
-                    s.chars()
-                        .nth(i as usize)
-                        .map(|c| c as u32 as f64)
-                        .unwrap_or(f64::NAN)
-                };
+                let n = str_char_code_at_mode(&s, i, inst.aux);
                 set(vals, inst, n.to_bits() as i64);
             }
             op::STR_REPEAT => {
@@ -3070,6 +3064,18 @@ pub fn parse_str_to_num(s: &str, mode: u32, radix: i64) -> f64 {
 /// Batch OW: charCodeAt / repeat delegations (canonical in interp).
 pub fn str_char_code_at(s: &str, idx: i64) -> f64 {
     anagama_interp::str_char_code_at(s, idx)
+}
+
+/// Batch PV4: STR_CHAR_CODE semantics by aux. 0 keeps the legacy
+/// char-indexed code point used by the relational-compare loop;
+/// 1 is charCodeAt (UTF-16 code unit); 2 is codePointAt (code-unit
+/// index with surrogate-pair combination).
+pub fn str_char_code_at_mode(s: &str, idx: i64, mode: u32) -> f64 {
+    match mode {
+        1 => anagama_interp::utf16_char_code_at(s, idx),
+        2 => anagama_interp::utf16_code_point_at(s, idx),
+        _ => anagama_interp::str_char_code_at(s, idx),
+    }
 }
 
 pub fn str_repeat(s: &str, count: i64) -> String {
