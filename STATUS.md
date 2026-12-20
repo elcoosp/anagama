@@ -1,5 +1,5 @@
 ---
-milestone: PAH47 swarm wrap-up (7-agent D0 wave, corpus 418)
+milestone: PAH48 swarm-2 wrap-up (12-agent wave, corpus 418)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -5931,6 +5931,109 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     sentinel (repinned); is-zero removed from the pin set (runs but
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
+
+886. **Strict-mode frozen/sealed mutation throws** (D0, swarm strict):
+    `strict_code` tracked per executing template; `reject_mutation`
+    throws a catchable TypeError in strict code (sloppy stays silent)
+    for non-writable writes, additions to non-extensible targets,
+    frozen array `length`, and non-configurable deletes, across
+    object fields, array indices, function props. Recorded subsets:
+    array builtin mutators bypass attribute checks; primitive
+    receivers silently ignored; inherited non-writable props not
+    covered. Test `d0_strict_frozen_mutation_throws`.
+
+887. **Top-level `let`/`const` loop bindings** (D0, swarm toplevel):
+    a loop-scope shadow of global-backed loop cell names makes the
+    existing per-iteration rebox apply at top level too (was
+    3,3,3 -> now 0,1,2 for for-head, for-body and while-body).
+    Test `d0_toplevel_let_loop_per_iteration`.
+
+888. **for-in body `let` rebox** (D0, swarm forinlet): the ForIn arm
+    calls `rebox_body_declared` like While/For, so body `let`/`const`
+    gets a fresh cell per iteration (`a,b`) while `var` stays shared.
+    Test `d0_for_in_body_let_per_iteration`.
+
+889. **UTF-16 remaining string surfaces** (D0, swarm utf16m):
+    `substring`/`substr`/`lastIndexOf`/`includes`/`startsWith`/
+    `endsWith`/`padStart`/`padEnd`, string own-key enumeration,
+    `hasOwnProperty`/`Object.hasOwn`/`propertyIsEnumerable` bounds,
+    and String-wrapper index props address code units (new interp
+    helpers `utf16_last_index_of`/`starts_with`/`ends_with`/
+    `includes`). Recorded: lone halves unrepresentable; odd astral
+    pad fill under-fills; `Reflect.ownKeys` on primitive strings
+    enumerates where Node throws. Test
+    `d0_utf16_remaining_string_surfaces`.
+
+890. **D1 UTF-16 string ops** (swarm d1str, D9 slice):
+    STR_CHAR_AT/SLICE/INDEX_OF/CHAR/AT now use the UTF-16 helpers in
+    the Clif host and RefVm (LIR wrappers keep interp dev-only);
+    stencil hosts register them. Verified on RefVm/Clif/Patch.
+    Recorded: `charCodeAt` still code-point (STR_CHAR_CODE shared
+    with relational compare), `lastIndexOf`/`startsWith`/`endsWith`/
+    `substring`/`substr`/`split`/`padStart` remain scalar.
+
+891. **Live array iterator objects** (D0, swarm arriter):
+    `keys`/`values`/`entries` return real iterator objects (shared
+    prototype, `next`, `@@iterator` returns this) reading the
+    array's current length per step; holes yield undefined. Recorded:
+    spread/Array.from materialize without advancing the cursor;
+    for-of keeps the index-loop shim; receiver must be a real array.
+
+892. **Promise combinators over any iterable** (D0, swarm promiseit):
+    all/race/allSettled/any drain through `iterable_elems`
+    (arrays, strings, Map/Set, iterator objects), assimilate
+    thenables via resolve, keep empty-iterable behavior and the
+    AggregateError-like shape. Recorded: iterator objects drained
+    from their snapshot without advancing; user
+    `[Symbol.iterator]` and generators unsupported.
+
+893. **`String.prototype.split(RegExp)`** (D0, swarm regexsplit):
+    spec algorithm with capture splicing (undefined for
+    non-participating), ToUint32 limit, empty-match advance, flags.
+    Recorded: lookaround/backrefs unavailable (regex engine), `u`/`v`
+    mode not emulated. Test `d0_split_regexp`.
+
+894. **Tagged template cache + freeze** (D0, swarm tmplcache): new
+    `ByteInst::TemplateObject { site }`; module-wide site counter
+    reserves ranges for required modules and eval; DynVm caches one
+    template object per site, raw non-enumerable/non-writable, cooked
+    and raw frozen. Recorded: cache is per realm (DynVm);
+    getOwnPropertyNames ordering differs from Node; frozen array
+    `length` writes still accepted.
+
+895. **Buffer alloc types + live view snapshots** (D0, swarm buffer2):
+    strict `Buffer.alloc`/`allocUnsafe` throw catchable TypeError for
+    non-numeric sizes (legacy `Buffer()` stays lenient); `join`,
+    `Object.keys`/`values`, JSON.stringify on views read the live
+    backing window instead of a stale snapshot and hide internal
+    `__anagama_*` props. Note: Node 26 throws for
+    `alloc(undefined)` (the queue note said it allocates 0); pinned to
+    Node. Test `d0_buffer_alloc_type_errors_and_live_view_snapshots`.
+
+896. **ABA-safe proto/emitter/hash tables + pruning** (D0, swarm
+    protoaba): inventory of allocation-keyed state; `proto_links`,
+    `emitter_listeners`, `hash_states` migrated to validated
+    `WeakKey`; `weak_mark_prune` prunes the integrity tables.
+    `iter_states`/`stream_states` proven pinned by strong owners
+    (safe, growth recorded); cyclic-retained keys and monotone-id
+    tables recorded as unbounded. Test `d0_proto_link_identity_reuse`
+    (pre-fix stale-proto:8000).
+
+897. **T0 Object integrity statics** (swarm t0statics, oracle parity):
+    TIR `ObjectIntegrity`/`ObjectDefineProperties` ops, lower arms,
+    T0 `PropAttributes`/`ObjToken` side tables, explicit LIR rejection,
+    `run --tier t0` executes TIR directly, differential case
+    `t0_d0_object_integrity_parity`. Recorded subsets: no new props on
+    static-shape objects, accessor descriptors rejected, delete
+    unsupported, strict throw unmodeled, primitive targets error.
+
+898. **Swarm-2 integration**: twelve agents in isolated worktrees
+    (private target dirs; the first swarm's cross-worktree artifact
+    reuse lesson applied). Merged sequentially, keeping every test
+    from both sides at shared test-module conflicts; one post-merge
+    fix (a `proto_links` insert site added by a later branch routed
+    through `set_proto_link`). D0 now matches Node on every integration
+    probe case except the recorded representation/libm subsets.
 
 878. **Object integrity statics** (D0, swarm objstatics):
     `Object.defineProperties`, `freeze`/`isFrozen`, `seal`/`isSealed`,
