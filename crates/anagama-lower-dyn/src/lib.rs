@@ -6709,6 +6709,28 @@ impl<'m> DynVm<'m> {
                 return Ok(());
             }
         }
+        // Batch PAH46: byte views (subarray/slice) write through to
+        // the backing store; length writes and non-canonical numeric
+        // keys are ignored like other byte-tagged arrays.
+        if let Some((_root, _off, len)) = Self::byte_view_root(arr) {
+            if let Some(i) = anagama_interp::array_index_of(idx) {
+                if i < len {
+                    Self::byte_window_write(arr, i, &[to_uint8(&val)]);
+                }
+                return Ok(());
+            }
+            if matches!(idx, Value::Str(s) if s == "length") {
+                return Ok(());
+            }
+            let numeric_noncanonical = match idx {
+                Value::Num(_) => true,
+                Value::Str(s) => s.trim().parse::<f64>().is_ok(),
+                _ => false,
+            };
+            if numeric_noncanonical {
+                return Ok(());
+            }
+        }
         // Batch NT: typed-array stores coerce via ToUint8 and
         // ignore out-of-range writes (never auto-extend);
         // "length" writes are ignored; other keys fall through.
@@ -9519,6 +9541,18 @@ impl<'m> DynVm<'m> {
                         let val = argv.get(1).cloned().unwrap_or(Value::Void);
                         let start = rel(argv.get(2), 0);
                         let end = rel(argv.get(3), len as i64);
+                        // Batch PAH46: byte views fill through to the
+                        // backing store.
+                        if Self::byte_view_root(&recv).is_some() {
+                            if start < end {
+                                Self::byte_window_write(
+                                    &recv,
+                                    start,
+                                    &vec![to_uint8(&val); end - start],
+                                );
+                            }
+                            return Ok(recv);
+                        }
                         let mut b = a.borrow_mut();
                         #[allow(clippy::needless_range_loop)] // index also drives the callback
                         for i in start..end {
@@ -10525,17 +10559,30 @@ impl<'m> DynVm<'m> {
                 if off < 0 || off + src_bytes.len() as i64 > len {
                     return Err(self.throw_class_str("RangeError: offset is out of bounds"));
                 }
-                {
-                    let mut b = a.borrow_mut();
-                    for (i, byte) in src_bytes.iter().enumerate() {
-                        b.elems[(off as usize) + i] = Value::Num(*byte as f64);
-                    }
-                }
+                Self::byte_window_write(&recv, off as usize, &src_bytes);
                 return Ok(Value::Void);
             }
-            0xFFFF_FFAB | 0xFFFF_FFAC => {
-                // subarray/slice copies (Batch NT; sharing is a
-                // recorded subset), recv-prefixed.
+            0xFFFF_FFAB => {
+                // subarray is a shared view (Batch PAH46),
+                // recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::byte_bytes(&recv) else {
+                    return Err(
+                        self.throw_class_str("TypeError: subarray on incompatible receiver")
+                    );
+                };
+                let len = bytes.len() as i64;
+                let norm = |v: Option<f64>, dflt: i64| -> usize {
+                    let n = v.map(|x| x as i64).unwrap_or(dflt);
+                    let n = if n < 0 { (len + n).max(0) } else { n.min(len) };
+                    n as usize
+                };
+                let s = norm(argv.get(1).map(to_number_js), 0);
+                let e = norm(argv.get(2).map(to_number_js), len);
+                return Ok(self.make_byte_view(&recv, s as i64, e as i64));
+            }
+            0xFFFF_FFAC => {
+                // Uint8Array.prototype.slice copies (Batch NT).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(bytes) = Self::byte_bytes(&recv) else {
                     return Err(self.throw_class_str("TypeError: slice on incompatible receiver"));
@@ -10578,10 +10625,7 @@ impl<'m> DynVm<'m> {
                 let s = norm(argv.get(2).map(to_number_js), 0);
                 let e = norm(argv.get(3).map(to_number_js), len);
                 if s < e {
-                    let mut b = a.borrow_mut();
-                    for slot in &mut b.elems[s..e] {
-                        *slot = Value::Num(fill_v as f64);
-                    }
+                    Self::byte_window_write(&recv, s, &vec![fill_v; e - s]);
                 }
                 return Ok(recv);
             }
@@ -11123,10 +11167,10 @@ impl<'m> DynVm<'m> {
                 return Ok(self.make_error(code, argv));
             }
             0xFFFF_FFAF => {
-                return Ok(self.buffer_alloc_dispatch(argv));
+                return self.buffer_alloc_dispatch(argv);
             }
             0xFFFF_FF98 => {
-                return Ok(self.buffer_alloc_dispatch(argv));
+                return self.buffer_alloc_dispatch(argv);
             }
             0xFFFF_FF99 => {
                 let bytes = match argv.first() {
@@ -11229,12 +11273,8 @@ impl<'m> DynVm<'m> {
                 };
                 let s = norm(argv.get(1).map(to_number_js), 0);
                 let e = norm(argv.get(2).map(to_number_js), len);
-                let part = if s <= e {
-                    bytes[s..e].to_vec()
-                } else {
-                    Vec::new()
-                };
-                return Ok(self.make_buffer(&part));
+                // Buffer.prototype.slice is a view like subarray.
+                return Ok(self.make_byte_view(&recv, s as i64, e as i64));
             }
             0xFFFF_FFA2 => {
                 let a = argv
@@ -11294,12 +11334,7 @@ impl<'m> DynVm<'m> {
                         n -= 1;
                     }
                 }
-                {
-                    let mut b = a.borrow_mut();
-                    for (i, byte) in bytes[..n].iter().enumerate() {
-                        b.elems[off + i] = Value::Num(*byte as f64);
-                    }
-                }
+                Self::byte_window_write(&recv, off, &bytes[..n]);
                 return Ok(Value::Num(n as f64));
             }
             0xFFFF_FE4C => {
@@ -11894,14 +11929,184 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    /// Make a shared view over `src[start..end]` (Buffer.subarray/
+    /// slice, Uint8Array.subarray). The view keeps `src`'s byte tag;
+    /// element reads/writes and byte methods resolve to the root
+    /// backing array, so mutations are visible in both directions.
+    fn make_byte_view(&mut self, src: &Value, start: i64, end: i64) -> Value {
+        let (root, base, src_len) = match Self::byte_view_root(src) {
+            Some((r, o, l)) => (r, o, l),
+            None => {
+                let l = match src {
+                    Value::Arr(a) => a.borrow().elems.len(),
+                    _ => 0,
+                };
+                (src.clone(), 0, l)
+            }
+        };
+        let norm = |n: i64| -> usize {
+            if n < 0 {
+                (src_len as i64 + n).max(0) as usize
+            } else {
+                n.min(src_len as i64) as usize
+            }
+        };
+        let s = norm(start);
+        let e = norm(end).max(s);
+        let abs = base + s;
+        let len = e - s;
+        let bytes: Vec<u8> = match &root {
+            Value::Arr(ra) => ra
+                .borrow()
+                .elems
+                .iter()
+                .skip(abs)
+                .take(len)
+                .map(to_uint8)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let is_u8 = Self::is_uint8(src);
+        let view = if is_u8 {
+            self.make_uint8(&bytes)
+        } else {
+            self.make_buffer(&bytes)
+        };
+        if let Value::Arr(va) = &view {
+            let mut vb = va.borrow_mut();
+            vb.set_prop("__anagama_view_of", root);
+            vb.set_prop("__anagama_view_offset", Value::Num(abs as f64));
+            vb.set_prop("__anagama_view_length", Value::Num(len as f64));
+            if is_u8 {
+                vb.set_prop("__anagama_u8_byteOffset", Value::Num(abs as f64));
+            }
+        }
+        view
+    }
+
+    /// Buffer.prototype.indexOf/lastIndexOf/includes (Batch PAH46):
+    /// byte-aware search with byteOffset and encoding arguments.
+    fn buffer_search(
+        &mut self,
+        recv: &Value,
+        method: &str,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let Some(hay) = Self::byte_bytes(recv) else {
+            return Err(self.throw_class_str("TypeError: this is not a Buffer"));
+        };
+        let val = argv.first().cloned().unwrap_or(Value::Void);
+        // Second argument is byteOffset (number) or encoding (string);
+        // a third argument overrides the encoding.
+        let mut encoding = "utf8".to_string();
+        let mut offset = if method == "lastIndexOf" {
+            hay.len() as i64
+        } else {
+            0
+        };
+        match argv.get(1) {
+            Some(Value::Str(s)) => encoding = s.clone(),
+            Some(Value::Void) | None => {}
+            Some(v) => {
+                let n = to_number_js(v);
+                offset = if n.is_nan() { 0 } else { n.trunc() as i64 };
+            }
+        }
+        if let Some(Value::Str(s)) = argv.get(2) {
+            encoding = s.clone();
+        }
+        let needle: Vec<u8> = match &val {
+            Value::Str(s) => encode_bytes(s, &encoding).map_err(|e| self.throw_class_str(&e))?,
+            Value::Num(n) => vec![to_uint8(&Value::Num(*n))],
+            other => match Self::byte_bytes(other) {
+                Some(b) => b,
+                None => {
+                    return Err(self.throw_class_str(
+                        "TypeError: argument must be string, number, Buffer or Uint8Array",
+                    ));
+                }
+            },
+        };
+        let hlen = hay.len() as i64;
+        let start = if offset < 0 {
+            (hlen + offset).max(0)
+        } else {
+            offset.min(hlen)
+        } as usize;
+        let found = if method == "lastIndexOf" {
+            if needle.is_empty() {
+                Some(start)
+            } else {
+                (0..=start).rev().find(|&i| hay[i..].starts_with(&needle))
+            }
+        } else if needle.is_empty() {
+            Some(start)
+        } else {
+            (start..=hay.len()).find(|&i| hay[i..].starts_with(&needle))
+        };
+        Ok(match method {
+            "includes" => Value::Bool(found.is_some()),
+            _ => Value::Num(found.map(|i| i as f64).unwrap_or(-1.0)),
+        })
+    }
+
     /// Extract bytes from a Buffer value (tagged Arr).
     fn buffer_bytes(v: &Value) -> Option<Vec<u8>> {
         let Value::Arr(a) = v else { return None };
-        let b = a.borrow();
-        if !matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true))) {
+        if !matches!(a.borrow().prop("__anagama_buffer"), Some(Value::Bool(true))) {
             return None;
         }
-        Some(b.elems.iter().map(to_uint8).collect())
+        if let Some((root, off, len)) = Self::byte_view_root(v) {
+            let Value::Arr(ra) = &root else {
+                return Some(Vec::new());
+            };
+            let rb = ra.borrow();
+            return Some(rb.elems.iter().skip(off).take(len).map(to_uint8).collect());
+        }
+        Some(a.borrow().elems.iter().map(to_uint8).collect())
+    }
+
+    /// Byte-view window (Buffer.subarray/slice, Uint8Array.subarray):
+    /// the root byte array plus the absolute offset/length of this
+    /// view. Views store the root directly (nested views are
+    /// flattened at creation), so one level is enough.
+    fn byte_view_root(v: &Value) -> Option<(Value, usize, usize)> {
+        let Value::Arr(a) = v else { return None };
+        let b = a.borrow();
+        let root = b.prop("__anagama_view_of")?;
+        let off = match b.prop("__anagama_view_offset") {
+            Some(Value::Num(n)) => n.max(0.0) as usize,
+            _ => 0,
+        };
+        let len = match b.prop("__anagama_view_length") {
+            Some(Value::Num(n)) => n.max(0.0) as usize,
+            _ => 0,
+        };
+        Some((root, off, len))
+    }
+
+    /// Write `bytes` at `off` inside a byte value's window, following
+    /// views to the root and keeping the view's local snapshot in
+    /// sync so snapshot-based methods see view writes.
+    fn byte_window_write(v: &Value, off: usize, bytes: &[u8]) {
+        if let Some((root, base, len)) = Self::byte_view_root(v)
+            && let Value::Arr(ra) = &root
+        {
+            let mut rb = ra.borrow_mut();
+            for (i, byte) in bytes.iter().enumerate() {
+                if off + i < len && base + off + i < rb.elems.len() {
+                    rb.elems[base + off + i] = Value::Num(*byte as f64);
+                }
+            }
+        }
+        if let Value::Arr(a) = v {
+            let mut b = a.borrow_mut();
+            for (i, byte) in bytes.iter().enumerate() {
+                if off + i < b.elems.len() {
+                    b.elems[off + i] = Value::Num(*byte as f64);
+                }
+            }
+        }
     }
 
     /// Batch NT: Uint8Array tag predicate (distinct from
@@ -11919,6 +12124,13 @@ impl<'m> DynVm<'m> {
     fn uint8_bytes(v: &Value) -> Option<Vec<u8>> {
         if !Self::is_uint8(v) {
             return None;
+        }
+        if let Some((root, off, len)) = Self::byte_view_root(v) {
+            let Value::Arr(ra) = &root else {
+                return Some(Vec::new());
+            };
+            let rb = ra.borrow();
+            return Some(rb.elems.iter().skip(off).take(len).map(to_uint8).collect());
         }
         let Value::Arr(a) = v else {
             return None;
@@ -11957,8 +12169,26 @@ impl<'m> DynVm<'m> {
     }
 
     /// Buffer alloc-from-size (shared by Buffer()/new Buffer()).
-    fn buffer_alloc_dispatch(&mut self, argv: &[Value]) -> Value {
-        let n = argv.first().map(to_number_js).unwrap_or(0.0).max(0.0) as usize;
+    /// Numeric sizes validate like Node (RangeError for NaN,
+    /// negative, Infinity or > MAX_SAFE_INTEGER); fractional sizes
+    /// truncate. Non-numeric sizes keep the lenient ToNumber subset.
+    fn buffer_alloc_dispatch(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let n = match argv.first() {
+            Some(Value::Num(n)) => {
+                if n.is_nan() || *n < 0.0 || *n > 9_007_199_254_740_991.0 {
+                    let shown = if n.is_nan() {
+                        "NaN".to_string()
+                    } else {
+                        anagama_interp::js_num_to_string(*n)
+                    };
+                    return Err(self.throw_class_str(&format!(
+                        "RangeError: The value of \"size\" is out of range. It must be >= 0 && <= 9007199254740991. Received {shown}"
+                    )));
+                }
+                n.trunc() as usize
+            }
+            other => other.map(to_number_js).unwrap_or(0.0).max(0.0) as usize,
+        };
         let fill = argv
             .get(1)
             .map(|v| match v {
@@ -11973,7 +12203,7 @@ impl<'m> DynVm<'m> {
         if let Some(k) = Self::obj_key(&v) {
             self.proto_links.insert(k, p);
         }
-        v
+        Ok(v)
     }
 
     /// `process` global subset (Batch GI): argv/env/version/
@@ -18666,8 +18896,14 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FFAF {
-                        let b = self.buffer_alloc_dispatch(&argv);
-                        stack.push(b);
+                        match self.buffer_alloc_dispatch(&argv) {
+                            Ok(b) => stack.push(b),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                         continue;
                     }
                     if cl.func == 0xFFFF_FFC0 {
@@ -19624,6 +19860,35 @@ impl<'m> DynVm<'m> {
                         }
                         return Err("D0 index on non-array".into());
                     };
+                    // Batch PAH46: byte views (subarray/slice) read
+                    // through to the backing store.
+                    if let Some((root, off, len)) = Self::byte_view_root(&arr) {
+                        if matches!(&idx, Value::Str(s) if s == "length") {
+                            stack.push(Value::Num(len as f64));
+                            continue;
+                        }
+                        if let Some(i) = anagama_interp::array_index_of(&idx) {
+                            let v = if i < len {
+                                match &root {
+                                    Value::Arr(ra) => ra
+                                        .borrow()
+                                        .elems
+                                        .get(off + i)
+                                        .cloned()
+                                        .unwrap_or(Value::Void),
+                                    _ => Value::Void,
+                                }
+                            } else {
+                                Value::Void
+                            };
+                            stack.push(if matches!(v, Value::Hole) {
+                                Value::Void
+                            } else {
+                                v
+                            });
+                            continue;
+                        }
+                    }
                     // Batch PAE (G4): computed reads on a symbol
                     // receiver (description/toString/valueOf only).
                     if symbol_desc(&arr).is_some() {
@@ -20240,6 +20505,21 @@ impl<'m> DynVm<'m> {
                         stack.push(r);
                         continue;
                     }
+                    // Batch PAH46: Buffer.indexOf/lastIndexOf/
+                    // includes are byte-aware (offset + encoding).
+                    if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
+                        && Self::buffer_bytes(&recv).is_some()
+                    {
+                        match self.buffer_search(&recv, &method, &argv) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     match &recv {
                         Value::Str(s) => {
                             stack.push(str_method_value(s, &method, &argv)?);
@@ -20447,6 +20727,21 @@ impl<'m> DynVm<'m> {
                             Err(e) => return Err(e),
                         };
                         stack.push(r);
+                        continue;
+                    }
+                    // Batch PAH46: Buffer.indexOf/lastIndexOf/
+                    // includes are byte-aware (offset + encoding).
+                    if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
+                        && Self::buffer_bytes(&recv).is_some()
+                    {
+                        match self.buffer_search(&recv, &method, &argv) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                         continue;
                     }
                     match &recv {
@@ -20984,6 +21279,21 @@ impl<'m> DynVm<'m> {
                         stack.push(r);
                         continue;
                     }
+                    // Batch PAH46: Buffer.indexOf/lastIndexOf/
+                    // includes are byte-aware (offset + encoding).
+                    if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
+                        && Self::buffer_bytes(&recv).is_some()
+                    {
+                        match self.buffer_search(&recv, &method, &argv) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     match &recv {
                         Value::Arr(a) => {
                             stack.push(arr_method_value(a, &method, &argv)?);
@@ -21029,6 +21339,21 @@ impl<'m> DynVm<'m> {
                 ByteInst::ArrCallSpread { method, counts } => {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    // Batch PAH46: Buffer.indexOf/lastIndexOf/
+                    // includes are byte-aware (offset + encoding).
+                    if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
+                        && Self::buffer_bytes(&recv).is_some()
+                    {
+                        match self.buffer_search(&recv, &method, &argv) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     match &recv {
                         Value::Arr(a) => {
                             stack.push(arr_method_value(a, &method, &argv)?);
@@ -23249,6 +23574,100 @@ console.log(Math.abs(Math.atanh(-0.9) + 1.4722194895832204) <= Number.EPSILON * 
                 "true",
                 "true",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_buffer_views_indexof_and_alloc_validation() {
+        // Buffer/Uint8Array subarray and Buffer.slice share the
+        // backing store (both directions, nested views, fill/write);
+        // Buffer.indexOf is byte-aware with offset/encoding;
+        // alloc/allocUnsafe validate numeric sizes. Expected output
+        // verified against Node 26.
+        let (_v, out) = run(
+            r#"function t(f){ try { return "OK:" + f(); } catch(e){ return e.name; } }
+var b = Buffer.from("abcdef");
+var v = b.subarray(1, 4);
+console.log("view-len:" + v.length + ":" + b.length);
+b[1] = 90;
+console.log("parent-to-view:" + v[0]);
+v[1] = 88;
+console.log("view-to-parent:" + b[2]);
+console.log("view-str:" + v.toString());
+v.fill(65);
+console.log("view-fill:" + b.toString());
+var b2 = Buffer.from("abcdef");
+b2.subarray(0, 4).write("XY", 1);
+console.log("view-write:" + b2.toString());
+var b3 = Buffer.from("abcdef");
+var v3 = b3.subarray(2, 5).subarray(1);
+v3[0] = 33;
+console.log("nested:" + b3.toString() + ":" + v3.length);
+var b4 = Buffer.from("abcdef");
+var v4 = b4.slice(1, 3);
+v4[0] = 90;
+console.log("buffer-slice:" + b4[1] + ":" + v4.toString());
+var u = new Uint8Array([1,2,3,4]);
+var us = u.subarray(1,3);
+us[0] = 9;
+console.log("u8-view:" + u[1] + ":" + us.byteOffset);
+var uc = u.slice(1,3);
+uc[0] = 7;
+console.log("u8-slice-copy:" + u[1] + ":" + uc[0]);
+console.log("indexOf:" + Buffer.from("abc").indexOf("b"));
+console.log("indexOf-off:" + Buffer.from("abcabc").indexOf("bc", 2));
+console.log("indexOf-num:" + Buffer.from("abc").indexOf(98));
+console.log("indexOf-hex:" + Buffer.from("abc").indexOf("62", 0, "hex"));
+console.log("indexOf-enc-arg:" + Buffer.from("abcabc").indexOf("61", "hex"));
+console.log("indexOf-neg:" + Buffer.from("abcabc").indexOf("a", -2));
+console.log("indexOf-empty:" + Buffer.from("abc").indexOf("", 10));
+console.log("indexOf-buf:" + Buffer.from("abcabc").indexOf(Buffer.from("ca")));
+console.log("includes:" + Buffer.from("abc").includes("bc"));
+console.log("lastIndexOf:" + Buffer.from("abcabc").lastIndexOf("b"));
+console.log("lastIndexOf-off:" + Buffer.from("abcabc").lastIndexOf("b", 2));
+console.log("lastIndexOf-neg:" + Buffer.from("abcabc").lastIndexOf("b", -2));
+console.log("alloc-neg:" + t(function(){ Buffer.alloc(-1); }));
+console.log("allocUnsafe-neg:" + t(function(){ Buffer.allocUnsafe(-1); }));
+console.log("alloc-nan:" + t(function(){ Buffer.alloc(NaN); }));
+console.log("alloc-frac:" + t(function(){ return Buffer.alloc(1.5).length; }));
+console.log("allocUnsafe-2:" + t(function(){ return Buffer.allocUnsafe(2).length; }));
+console.log("alloc-fill:" + Buffer.alloc(4, 65).toString());
+console.log("from-len:" + Buffer.from("abc").length + ":" + Buffer.from([1,2,300,-1]).join(","));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "view-len:3:6",
+                "parent-to-view:90",
+                "view-to-parent:88",
+                "view-str:ZXd",
+                "view-fill:aAAAef",
+                "view-write:aXYdef",
+                "nested:abc!ef:2",
+                "buffer-slice:90:Zc",
+                "u8-view:9:1",
+                "u8-slice-copy:9:7",
+                "indexOf:1",
+                "indexOf-off:4",
+                "indexOf-num:1",
+                "indexOf-hex:1",
+                "indexOf-enc-arg:0",
+                "indexOf-neg:-1",
+                "indexOf-empty:3",
+                "indexOf-buf:2",
+                "includes:true",
+                "lastIndexOf:4",
+                "lastIndexOf-off:1",
+                "lastIndexOf-neg:4",
+                "alloc-neg:RangeError",
+                "allocUnsafe-neg:RangeError",
+                "alloc-nan:RangeError",
+                "alloc-frac:OK:1",
+                "allocUnsafe-2:OK:2",
+                "alloc-fill:AAAA",
+                "from-len:3:1,2,44,255",
             ]
         );
     }
