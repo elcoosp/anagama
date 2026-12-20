@@ -4529,6 +4529,48 @@ fn as_num(v: &Value) -> Result<f64, String> {
     }
 }
 
+/// Byte-view window (Buffer.subarray/slice, Uint8Array.subarray):
+/// the root byte array plus the absolute offset/length of this
+/// view. Views store the root directly (nested views are
+/// flattened at creation), so one level is enough.
+fn byte_view_window(v: &Value) -> Option<(Value, usize, usize)> {
+    let Value::Arr(a) = v else { return None };
+    let b = a.borrow();
+    let root = b.prop("__anagama_view_of")?;
+    let off = match b.prop("__anagama_view_offset") {
+        Some(Value::Num(n)) => n.max(0.0) as usize,
+        _ => 0,
+    };
+    let len = match b.prop("__anagama_view_length") {
+        Some(Value::Num(n)) => n.max(0.0) as usize,
+        _ => 0,
+    };
+    Some((root, off, len))
+}
+
+/// Live elements of an array-like value: byte views read their backing
+/// window from the root, so snapshot-based methods (join, Object.keys,
+/// JSON.stringify) never go stale after writes through the parent.
+fn live_elems(v: &Value) -> Vec<Value> {
+    if let Some((root, off, len)) = byte_view_window(v) {
+        return match &root {
+            Value::Arr(ra) => ra
+                .borrow()
+                .elems
+                .iter()
+                .skip(off)
+                .take(len)
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+    match v {
+        Value::Arr(a) => a.borrow().elems.clone(),
+        _ => Vec::new(),
+    }
+}
+
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
 fn arr_method_value(
@@ -4567,9 +4609,9 @@ fn arr_method_value(
             };
             // Batch PAC: JS element rendering via the shared
             // helper (Null -> "", nested recursion with ",").
-            let parts: Vec<String> = a
-                .borrow()
-                .elems
+            // Byte views read the live backing window so a write
+            // through the parent is visible here.
+            let parts: Vec<String> = live_elems(&Value::Arr(a.clone()))
                 .iter()
                 .map(|v| arr_join_elem(v, &sep))
                 .collect();
@@ -6155,10 +6197,11 @@ impl<'m> DynVm<'m> {
             Value::Arr(_) if symbol_desc(v).is_some() => None,
             // JS: RegExp has no enumerable own properties -> "{}".
             Value::Arr(_) if Self::regex_of(v).is_some() => Some("{}".to_string()),
-            Value::Arr(a) if Self::is_uint8(v) || Self::buffer_bytes(v).is_some() => {
+            Value::Arr(_) if Self::is_uint8(v) || Self::buffer_bytes(v).is_some() => {
                 // Batch NT: Uint8Array serializes as an object
                 // with numeric keys; Buffer as {type,data}.
-                let elems: Vec<Value> = a.borrow().elems.clone();
+                // PAH48: views read the live backing window.
+                let elems: Vec<Value> = live_elems(v);
                 let mut parts: Vec<String> = Vec::new();
                 if Self::buffer_bytes(v).is_some() {
                     let data: Vec<String> = elems.iter().map(|e| e.to_display()).collect();
@@ -6182,7 +6225,7 @@ impl<'m> DynVm<'m> {
                     ))
                 }
             }
-            Value::Arr(a) => {
+            Value::Arr(_) => {
                 let id = json_value_identity(v);
                 if let Some(id) = id {
                     if ancestors.contains(&id) {
@@ -6190,7 +6233,7 @@ impl<'m> DynVm<'m> {
                     }
                     ancestors.push(id);
                 }
-                let elems: Vec<Value> = a.borrow().elems.clone();
+                let elems: Vec<Value> = live_elems(v);
                 let mut parts = Vec::new();
                 let mut ser_err: Option<DynFlow> = None;
                 for (i, e) in elems.iter().enumerate() {
@@ -8239,9 +8282,10 @@ impl<'m> DynVm<'m> {
                 }
             }
             Value::Arr(a) => {
-                let b = a.borrow();
-                // Batch PAF: holes are not own keys.
-                for (i, v) in b.elems.iter().enumerate() {
+                // PAH48: byte views enumerate the live backing window,
+                // and internal tag/view props are not own keys.
+                for (i, v) in live_elems(target).iter().enumerate() {
+                    // Batch PAF: holes are not own keys.
                     if matches!(v, Value::Hole) {
                         continue;
                     }
@@ -8251,8 +8295,9 @@ impl<'m> DynVm<'m> {
                     keys.push(Value::Str(i.to_string()));
                     vals.push(v.clone());
                 }
+                let b = a.borrow();
                 for (n, v) in &b.props {
-                    if n.starts_with("__sym_") {
+                    if n.starts_with("__sym_") || n.starts_with("__anagama_") {
                         continue;
                     }
                     if !self.prop_attrs_of(target, n).enumerable {
@@ -11330,10 +11375,10 @@ impl<'m> DynVm<'m> {
                 return Ok(self.make_error(code, argv));
             }
             0xFFFF_FFAF => {
-                return self.buffer_alloc_dispatch(argv);
+                return self.buffer_alloc_dispatch(argv, false);
             }
             0xFFFF_FF98 => {
-                return self.buffer_alloc_dispatch(argv);
+                return self.buffer_alloc_dispatch(argv, true);
             }
             0xFFFF_FF99 => {
                 let bytes = match argv.first() {
@@ -12234,18 +12279,7 @@ impl<'m> DynVm<'m> {
     /// view. Views store the root directly (nested views are
     /// flattened at creation), so one level is enough.
     fn byte_view_root(v: &Value) -> Option<(Value, usize, usize)> {
-        let Value::Arr(a) = v else { return None };
-        let b = a.borrow();
-        let root = b.prop("__anagama_view_of")?;
-        let off = match b.prop("__anagama_view_offset") {
-            Some(Value::Num(n)) => n.max(0.0) as usize,
-            _ => 0,
-        };
-        let len = match b.prop("__anagama_view_length") {
-            Some(Value::Num(n)) => n.max(0.0) as usize,
-            _ => 0,
-        };
-        Some((root, off, len))
+        byte_view_window(v)
     }
 
     /// Write `bytes` at `off` inside a byte value's window, following
@@ -12334,8 +12368,10 @@ impl<'m> DynVm<'m> {
     /// Buffer alloc-from-size (shared by Buffer()/new Buffer()).
     /// Numeric sizes validate like Node (RangeError for NaN,
     /// negative, Infinity or > MAX_SAFE_INTEGER); fractional sizes
-    /// truncate. Non-numeric sizes keep the lenient ToNumber subset.
-    fn buffer_alloc_dispatch(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+    /// truncate. In strict mode (Buffer.alloc/allocUnsafe) any
+    /// non-numeric size throws the catchable TypeError Node raises;
+    /// the legacy Buffer() form keeps the lenient ToNumber subset.
+    fn buffer_alloc_dispatch(&mut self, argv: &[Value], strict: bool) -> Result<Value, DynFlow> {
         let n = match argv.first() {
             Some(Value::Num(n)) => {
                 if n.is_nan() || *n < 0.0 || *n > 9_007_199_254_740_991.0 {
@@ -12349,6 +12385,22 @@ impl<'m> DynVm<'m> {
                     )));
                 }
                 n.trunc() as usize
+            }
+            other if strict => {
+                let desc = match other {
+                    Some(Value::Str(s)) => format!("type string ('{s}')"),
+                    Some(Value::Bool(b)) => format!("type boolean ({b})"),
+                    Some(Value::Null) => "null".to_string(),
+                    Some(Value::Obj { .. }) | Some(Value::ObjRt { .. }) => {
+                        "an instance of Object".to_string()
+                    }
+                    Some(Value::Arr(_)) => "an instance of Array".to_string(),
+                    Some(Value::Fn(_)) => "function".to_string(),
+                    _ => "undefined".to_string(),
+                };
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: The \"size\" argument must be of type number. Received {desc}"
+                )));
             }
             other => other.map(to_number_js).unwrap_or(0.0).max(0.0) as usize,
         };
@@ -19132,7 +19184,7 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FFAF {
-                        match self.buffer_alloc_dispatch(&argv) {
+                        match self.buffer_alloc_dispatch(&argv, false) {
                             Ok(b) => stack.push(b),
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -24148,6 +24200,61 @@ console.log("from-len:" + Buffer.from("abc").length + ":" + Buffer.from([1,2,300
                 "allocUnsafe-2:OK:2",
                 "alloc-fill:AAAA",
                 "from-len:3:1,2,44,255",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_buffer_alloc_type_errors_and_live_view_snapshots() {
+        // PAH48: Buffer.alloc/allocUnsafe throw the catchable
+        // TypeError for non-numeric sizes (numeric sizes keep the
+        // RangeError validation); snapshot-based methods on a byte
+        // view (join, Object.keys/values, JSON.stringify) read the
+        // live backing window, and internal tag props stay hidden.
+        // Expected output verified against Node 26.
+        let (_v, out) = run(
+            r#"function t(f){ try { return "OK:" + f(); } catch(e){ return e.name; } }
+console.log("alloc-str:" + t(function(){ Buffer.alloc("3"); }));
+console.log("alloc-obj:" + t(function(){ Buffer.alloc({}); }));
+console.log("alloc-undef:" + t(function(){ Buffer.alloc(undefined); }));
+console.log("alloc-noarg:" + t(function(){ Buffer.alloc(); }));
+console.log("alloc-null:" + t(function(){ Buffer.alloc(null); }));
+console.log("alloc-bool:" + t(function(){ Buffer.alloc(true); }));
+console.log("alloc-neg:" + t(function(){ Buffer.alloc(-1); }));
+console.log("alloc-nan:" + t(function(){ Buffer.alloc(NaN); }));
+console.log("alloc-frac:" + t(function(){ return Buffer.alloc(3.7).length; }));
+console.log("allocUnsafe-str:" + t(function(){ Buffer.allocUnsafe("3"); }));
+console.log("allocUnsafe-obj:" + t(function(){ Buffer.allocUnsafe({}); }));
+console.log("allocUnsafe-undef:" + t(function(){ Buffer.allocUnsafe(undefined); }));
+var b = Buffer.from("abc"); var v = b.subarray(0,2); v[0]=120;
+console.log("view-self:" + v.join(",") + ":" + JSON.stringify(v) + ":" + Object.keys(v).join(","));
+var b2 = Buffer.from("abc"); var v2 = b2.subarray(0,2); b2[1]=121;
+console.log("view-parent:" + v2.join(",") + ":" + JSON.stringify(v2) + ":" + Object.keys(v2).join(",") + ":" + Object.values(v2).join(","));
+var u = new Uint8Array([1,2,3]); var uv = u.subarray(0,2); u[1]=9;
+console.log("u8-parent:" + uv.join(",") + ":" + JSON.stringify(uv) + ":" + Object.keys(uv).join(","));
+var b3 = Buffer.from("abc"); var v3 = b3.slice(0,2); b3[0]=66;
+console.log("slice-parent:" + v3.join(",") + ":" + JSON.stringify(v3));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "alloc-str:TypeError",
+                "alloc-obj:TypeError",
+                "alloc-undef:TypeError",
+                "alloc-noarg:TypeError",
+                "alloc-null:TypeError",
+                "alloc-bool:TypeError",
+                "alloc-neg:RangeError",
+                "alloc-nan:RangeError",
+                "alloc-frac:OK:3",
+                "allocUnsafe-str:TypeError",
+                "allocUnsafe-obj:TypeError",
+                "allocUnsafe-undef:TypeError",
+                "view-self:120,98:{\"type\":\"Buffer\",\"data\":[120,98]}:0,1",
+                "view-parent:97,121:{\"type\":\"Buffer\",\"data\":[97,121]}:0,1:97,121",
+                "u8-parent:1,9:{\"0\":1,\"1\":9}:0,1",
+                "slice-parent:66,98:{\"type\":\"Buffer\",\"data\":[66,98]}",
             ]
         );
     }
