@@ -8244,9 +8244,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "class accessors unsupported in subset"
+        "generator class methods unsupported in subset"
       ],
-      "losses": "Class accessors (get size) are outside the supported subset; the converter rejects the entry."
+      "losses": "Class accessors now convert (PAH52), so the pin moved to the next unsupported feature: a generator class method. Recorded Err, not run."
     },
     {
       "name": "quick-lru",
@@ -8264,9 +8264,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "class accessors unsupported in subset"
+        "generator class methods unsupported in subset"
       ],
-      "losses": "Class accessors (get size) are outside the supported subset; the converter rejects the entry."
+      "losses": "Class accessors now convert (PAH52), so the pin moved to the next unsupported feature: a generator class method. Recorded Err, not run."
     },
     {
       "name": "sprintf-js",

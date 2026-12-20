@@ -15743,8 +15743,7 @@ impl<'m> DynVm<'m> {
                 // reactions will settle (derived ids), so chained
                 // thens run even when no holder object is reachable.
                 let mut promise_progress = false;
-                while !promise_queue.is_empty() {
-                    let pid = promise_queue.pop().unwrap();
+                while let Some(pid) = promise_queue.pop() {
                     promise_progress = true;
                     if let Some(st) = self.promises.get(&pid) {
                         work.push(st.value.clone());
@@ -18162,11 +18161,8 @@ impl<'m> DynVm<'m> {
                 d.get(o..o + 8)
                     .map(|b| i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
             }
-            fn parse_block(
-                d: &[u8],
-                hdr: usize,
-                wide: bool,
-            ) -> Option<(Vec<(i64, i32, String)>, usize)> {
+            type TzBlock = (Vec<(i64, i32, String)>, usize);
+            fn parse_block(d: &[u8], hdr: usize, wide: bool) -> Option<TzBlock> {
                 if d.len() < hdr + 44 {
                     return None;
                 }

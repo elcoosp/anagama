@@ -2640,7 +2640,7 @@ fn private_read(ctx: &mut Ctx, obj: Expr, key: &str, label: &str) -> Expr {
     let seq = ctx.id();
     ctx.push_scope();
     let recv = ctx.declare(&format!("__anagama_recv_{seq}"));
-    let missing = Expr::UnaryNot(Box::new(has_own(Expr::Ident(recv.clone()), &key)));
+    let missing = Expr::UnaryNot(Box::new(has_own(Expr::Ident(recv.clone()), key)));
     let throw = throw_type_error(
         ctx,
         format!("Cannot read private member {label} from an object whose class did not declare it"),
