@@ -14359,7 +14359,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE27 => Value::Num(n0.acos()),
             0xFFFF_FE28 => Value::Num(n0.cbrt()),
             0xFFFF_FE29 => Value::Num(n0.ln_1p()),
-            0xFFFF_FE2A => Value::Num(n0.exp_m1()),
+            0xFFFF_FE2A => Value::Num(anagama_std::js_expm1(n0)),
             // JS fround = round to the nearest f32, returned as f64.
             0xFFFF_FE2B => Value::Num((n0 as f32) as f64),
             // JS clz32: ToUint32 then leading zeros (32 for 0).
@@ -14383,7 +14383,7 @@ impl<'m> DynVm<'m> {
             )))),
             0xFFFF_FE32 => Value::Num(n0.asinh()),
             0xFFFF_FE33 => Value::Num(n0.acosh()),
-            0xFFFF_FE34 => Value::Num(n0.atanh()),
+            0xFFFF_FE34 => Value::Num(anagama_std::js_atanh(n0)),
             // D0 sweep-v3: Math.imul uses JS ToInt32 (mod 2^32,
             // wrapping) on both operands, not a saturating cast.
             0xFFFF_FE35 => {
@@ -24442,21 +24442,20 @@ show('get-call', () => k[0]());
         // made every Math method undefined. The Symbol ctor now memoizes
         // in sentinel_singletons instead. Expected output from Node.
         //
-        // Recorded libm last-ulp divergences from Node (asserted with a
-        // tolerance, not exact): expm1(1) -> 1.7182818284590453 (Node
-        // 1.718281828459045), atanh(0.5) -> 0.5493061443340549 (Node
-        // 0.5493061443340548), atanh(-0.9) -> -1.4722194895832208 (Node
-        // -1.4722194895832204). log10/log2 matched Node on the sampled
-        // table (0.001..1e21, 0.1..1e300).
+        // expm1/atanh were last-ulp off the platform libm (expm1(1) ->
+        // 1.7182818284590453, atanh(0.5) -> 0.5493061443340549,
+        // atanh(-0.9) -> -1.4722194895832208); they now go through the
+        // fdlibm ports in anagama-std and match Node exactly. log10/log2
+        // matched Node on the sampled table (0.001..1e21, 0.1..1e300).
         let (_v, out) = run(r#"console.log(typeof Symbol.iterator);
 console.log(typeof Math.log10, typeof Math.log2, typeof Math.log, typeof Math.log1p, typeof Math.exp, typeof Math.expm1, typeof Math.hypot, typeof Math.cbrt, typeof Math.atanh);
 console.log(Math.log10(1000), Math.log10(0.001), Math.log2(8));
 console.log(Math.log10(0), Math.log10(-1), Math.log2(0), Math.log2(-1));
 console.log(Object.is(Math.log10(1), 0), Object.is(Math.log2(1), 0));
 console.log(Math.log(10), Math.log1p(1), Math.exp(1), Math.hypot(3, 4), Math.cbrt(27), Math.atanh(0.1));
-console.log(Math.abs(Math.expm1(1) - 1.718281828459045) <= Number.EPSILON * 2);
-console.log(Math.abs(Math.atanh(0.5) - 0.5493061443340548) <= Number.EPSILON * 2);
-console.log(Math.abs(Math.atanh(-0.9) + 1.4722194895832204) <= Number.EPSILON * 4);
+console.log(Math.expm1(1) === 1.718281828459045);
+console.log(Math.atanh(0.5) === 0.5493061443340548);
+console.log(Math.atanh(-0.9) === -1.4722194895832204);
 "#);
         assert_eq!(
             out,
