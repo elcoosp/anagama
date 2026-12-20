@@ -27849,4 +27849,49 @@ show('9007199254740993n > 9007199254740992', () => 9007199254740993n > 900719925
             ]
         );
     }
+
+    #[test]
+    fn d0_class_desugar_slice() {
+        // Batch PAH51: class declarations/expressions desugar to
+        // constructor functions (prototype methods, static members,
+        // instance fields, extends/super). Expected output verified
+        // against Node on the same source:
+        //   2 2 3 function A
+        //   4 3 true true 1 10
+        //   106 true true
+        //   4 Named
+        //   50 6
+        let (_v, out) = run("class A {\n\
+               constructor(x) { this.x = x }\n\
+               m() { return this.x + 1 }\n\
+               static s() { return 2 }\n\
+               field = 3;\n\
+             }\n\
+             class B extends A {\n\
+               constructor(x) { super(x); this.y = 10 }\n\
+               m() { return super.m() * 2 }\n\
+               static s() { return super.s() + 1 }\n\
+             }\n\
+             class C extends B { m() { return super.m() + 100 } }\n\
+             const a = new A(1);\n\
+             console.log(a.m(), A.s(), a.field, typeof A, A.name);\n\
+             const b = new B(1);\n\
+             console.log(b.m(), B.s(), b instanceof A, b instanceof B, b.x, b.y);\n\
+             const c = new C(2);\n\
+             console.log(c.m(), c instanceof A, c instanceof C);\n\
+             const CE = class Named { double() { return 4 } };\n\
+             console.log(new CE().double(), CE.name);\n\
+             class F extends A { extra = this.x * 10 }\n\
+             console.log(new F(5).extra, new F(5).m());\n");
+        assert_eq!(
+            out,
+            vec![
+                "2 2 3 function A",
+                "4 3 true true 1 10",
+                "106 true true",
+                "4 Named",
+                "50 6",
+            ]
+        );
+    }
 }

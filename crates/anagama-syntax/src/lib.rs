@@ -382,6 +382,23 @@ struct Ctx {
     /// Current code is strict (module directive, enclosing function
     /// directive, or an enclosing strict function).
     strict: bool,
+    /// Innermost class element context (Batch PAH51): while converting
+    /// a method body or field initializer, `super` desugars through the
+    /// top entry into ordinary member/call expressions (D0 lowers
+    /// classes to constructor functions, so there is no class op).
+    class_stack: Vec<ClassCtx>,
+    /// Number of `super(...)` constructor calls emitted so far (Batch
+    /// PAH51): lets class lowering place field initializers right after
+    /// the super call in a derived constructor.
+    super_calls: usize,
+}
+
+/// Class element context for `super` desugar (Batch PAH51): the local
+/// bound to the superclass value (None for a class without `extends`)
+/// and whether the current element is static.
+struct ClassCtx {
+    super_name: Option<String>,
+    is_static: bool,
 }
 
 impl Ctx {
@@ -574,6 +591,8 @@ pub fn parse_source(source: &str) -> ParseOutcome {
         scope_seq: 0,
         depth: 0,
         strict: has_use_strict(&ret.program.directives),
+        class_stack: Vec::new(),
+        super_calls: 0,
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -699,6 +718,21 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                         }
                     }
                 }
+                Declaration::ClassDeclaration(c) => {
+                    // Batch PAH51: `export class A {}` converts like a
+                    // plain class declaration plus an exports write.
+                    let nm =
+                        c.id.as_ref()
+                            .map(|i| i.name.to_string())
+                            .unwrap_or_default();
+                    if let Some(st) = convert_class_decl(&mut ctx, c) {
+                        module.toplevel.push(st);
+                        let local = Expr::Ident(ctx.resolve(&nm));
+                        module
+                            .toplevel
+                            .push(exports_assign_stmt(&mut ctx, &nm, local));
+                    }
+                }
                 _ => ctx.err("unsupported export declaration in M1 subset"),
             },
             Statement::ImportDeclaration(d) => {
@@ -791,6 +825,43 @@ pub fn parse_source(source: &str) -> ParseOutcome {
                                     Box::new(Expr::Ident(nm)),
                                 )),
                             });
+                        }
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        // Batch PAH51: a named default class binds in
+                        // module scope; the anonymous one is a class
+                        // expression named "default" (Node's name).
+                        match &c.id {
+                            Some(id) => {
+                                let nm = id.name.to_string();
+                                if let Some(st) = convert_class_decl(&mut ctx, c) {
+                                    module.toplevel.push(st);
+                                    module.toplevel.push(Stmt {
+                                        id: ctx.id(),
+                                        kind: StmtKind::ExprStmt(Expr::AssignVal(
+                                            Box::new(Expr::Member(
+                                                Box::new(Expr::Ident("module".to_string())),
+                                                "exports".to_string(),
+                                            )),
+                                            Box::new(Expr::Ident(ctx.resolve(&nm))),
+                                        )),
+                                    });
+                                }
+                            }
+                            None => {
+                                if let Some(e) = convert_class(&mut ctx, c, "default", true) {
+                                    module.toplevel.push(Stmt {
+                                        id: ctx.id(),
+                                        kind: StmtKind::ExprStmt(Expr::AssignVal(
+                                            Box::new(Expr::Member(
+                                                Box::new(Expr::Ident("module".to_string())),
+                                                "exports".to_string(),
+                                            )),
+                                            Box::new(e),
+                                        )),
+                                    });
+                                }
+                            }
                         }
                     }
                     other => {
@@ -2115,11 +2186,23 @@ fn predeclare_var_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
     for s in stmts {
         match s {
             Statement::VariableDeclaration(v) => declare_decl(ctx, v),
-            Statement::ExportDeclaration(e) => {
-                if let Declaration::VariableDeclaration(v) = &e.declaration {
-                    declare_decl(ctx, v);
+            // Class declarations bind like `let` (TDZ): predeclare so
+            // `typeof` before the declaration keeps TDZ instead of
+            // reading as an undeclared global (Batch PAH51).
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    ctx.declare(&id.name);
                 }
             }
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::VariableDeclaration(v) => declare_decl(ctx, v),
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        ctx.declare(&id.name);
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -2300,6 +2383,507 @@ fn stmt_as_block(ctx: &mut Ctx, s: &Statement<'_>) -> Vec<Stmt> {
             None => Vec::new(),
         },
     }
+}
+
+fn synth_stmt(ctx: &mut Ctx, kind: StmtKind) -> Stmt {
+    Stmt { id: ctx.id(), kind }
+}
+
+/// `base.name` / `base[expr]` for a class element key (Batch PAH51).
+fn class_key_expr(ctx: &mut Ctx, base: Expr, key: &PropertyKey<'_>) -> Option<Expr> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => {
+            Some(Expr::Member(Box::new(base), id.name.to_string()))
+        }
+        PropertyKey::StaticStringLiteral(s) => Some(Expr::Member(
+            Box::new(base),
+            s.value.as_str().unwrap_or("").to_string(),
+        )),
+        PropertyKey::StaticNumericLiteral(n) => {
+            Some(Expr::Member(Box::new(base), format!("{}", n.value)))
+        }
+        PropertyKey::PrivateIdentifier(_) => {
+            ctx.err("private class members unsupported in subset");
+            None
+        }
+        PropertyKey::StaticBigIntLiteral(_) => {
+            ctx.err("bigint class member key unsupported in subset");
+            None
+        }
+        other => {
+            let e = other.as_expression()?;
+            let e = convert_expr(ctx, e)?;
+            Some(Expr::Index(Box::new(base), Box::new(e)))
+        }
+    }
+}
+
+/// The (unbound) method value `S.prototype.m` / `S.m` for `super.m`
+/// (Batch PAH51). Instance methods read through the superclass
+/// prototype, static methods through the constructor itself.
+fn super_member(ctx: &mut Ctx, name: Option<String>, index: Option<Expr>) -> Option<Expr> {
+    let Some(cc) = ctx.class_stack.last() else {
+        ctx.err("'super' outside a class body");
+        return None;
+    };
+    let Some(sup) = cc.super_name.clone() else {
+        ctx.err("'super' in a class without extends");
+        return None;
+    };
+    let base = if cc.is_static {
+        Expr::Ident(sup)
+    } else {
+        Expr::Member(Box::new(Expr::Ident(sup)), "prototype".to_string())
+    };
+    Some(match (name, index) {
+        (Some(n), _) => Expr::Member(Box::new(base), n),
+        (None, Some(i)) => Expr::Index(Box::new(base), Box::new(i)),
+        (None, None) => base,
+    })
+}
+
+/// `super.m(args)` / `super[k](args)` -> `meth.call(this, args...)`.
+/// A lone spread argument lowers to `.apply(this, arg)` (D0 supports
+/// apply but not spread in arbitrary member calls).
+fn super_method_call(method: Expr, args: Vec<Expr>) -> Expr {
+    let (callee_name, all) = match spread_only(&args) {
+        Some(arr) => ("apply", vec![Expr::Ident("this".to_string()), arr]),
+        None => {
+            let mut all = vec![Expr::Ident("this".to_string())];
+            all.extend(args);
+            ("call", all)
+        }
+    };
+    Expr::Call(
+        Box::new(Expr::Member(Box::new(method), callee_name.to_string())),
+        all,
+    )
+}
+
+/// A lone `...expr` argument (the array for `.apply`).
+fn spread_only(args: &[Expr]) -> Option<Expr> {
+    match args {
+        [Expr::Spread(e)] => Some((**e).clone()),
+        _ => None,
+    }
+}
+
+/// `super(args)` in a derived constructor -> `S.call(this, args...)`
+/// (or `S.apply(this, arg)` for a lone spread).
+fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
+    let Some(cc) = ctx.class_stack.last() else {
+        ctx.err("'super' outside a class body");
+        return None;
+    };
+    let Some(sup) = cc.super_name.clone() else {
+        ctx.err("'super' in a class without extends");
+        return None;
+    };
+    ctx.super_calls += 1;
+    let (callee_name, all) = match spread_only(&args) {
+        Some(arr) => ("apply", vec![Expr::Ident("this".to_string()), arr]),
+        None => {
+            let mut all = vec![Expr::Ident("this".to_string())];
+            all.extend(args);
+            ("call", all)
+        }
+    };
+    let callee = Expr::Member(Box::new(Expr::Ident(sup)), callee_name.to_string());
+    Some(Expr::Call(Box::new(callee), all))
+}
+
+/// Convert one class method body into a function expression (Batch
+/// PAH51). Class bodies are always strict code.
+fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
+    if f.generator {
+        ctx.err("generator class methods unsupported in subset");
+        return None;
+    }
+    if f.r#async {
+        ctx.err("async class methods unsupported in subset");
+        return None;
+    }
+    let outer_strict = ctx.strict;
+    ctx.strict = true;
+    ctx.push_scope();
+    let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+    let body = match &f.body {
+        Some(b) => {
+            predeclare_fn_decls(ctx, &b.statements);
+            b.statements
+                .iter()
+                .filter_map(|s| convert_stmt(ctx, s))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    ctx.pop_scope();
+    ctx.strict = outer_strict;
+    Some(Expr::FnExpr {
+        params,
+        body,
+        rest,
+        defaults,
+        arrow: false,
+        strict: true,
+    })
+}
+
+/// Field initializers as `this.<key> = value;` statements in declaration
+/// order (Batch PAH51). Runs with the instance class context active so
+/// `super.m()` in an initializer desugars.
+fn convert_field_inits(ctx: &mut Ctx, fields: &[&PropertyDefinition<'_>]) -> Option<Vec<Stmt>> {
+    let mut out = Vec::new();
+    for p in fields {
+        if !p.decorators.is_empty() {
+            ctx.err("field decorators unsupported in subset");
+            return None;
+        }
+        let target = class_key_expr(ctx, Expr::Ident("this".to_string()), &p.key)?;
+        let value = match &p.value {
+            Some(e) => convert_expr(ctx, e)?,
+            None => Expr::Ident("undefined".to_string()),
+        };
+        out.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+    }
+    Some(out)
+}
+
+/// Constructor function for a lowered class (Batch PAH51): the explicit
+/// `constructor` when present, else the default (forwarding to `super`
+/// when derived). Field initializers run at construction start for a
+/// base class and right after the `super(...)` call for a derived one.
+fn build_class_constructor(
+    ctx: &mut Ctx,
+    ctor: Option<&MethodDefinition<'_>>,
+    fields: &[&PropertyDefinition<'_>],
+    derived: bool,
+    class_name: &str,
+) -> Option<Stmt> {
+    let field_inits = convert_field_inits(ctx, fields)?;
+    let (params, rest, defaults, mut stmts) = match ctor {
+        Some(m) => {
+            if !m.decorators.is_empty() {
+                ctx.err("constructor decorators unsupported in subset");
+                return None;
+            }
+            let f = &m.value;
+            if f.generator || f.r#async {
+                ctx.err("generator/async constructor unsupported in subset");
+                return None;
+            }
+            ctx.push_scope();
+            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+            let mut stmts = Vec::new();
+            let mut inserted = false;
+            if let Some(b) = &f.body {
+                predeclare_fn_decls(ctx, &b.statements);
+                for s in &b.statements {
+                    let before = ctx.super_calls;
+                    if let Some(st) = convert_stmt(ctx, s) {
+                        stmts.push(st);
+                    }
+                    if derived && !inserted && ctx.super_calls > before {
+                        stmts.extend(field_inits.iter().cloned());
+                        inserted = true;
+                    }
+                }
+            }
+            if derived && !inserted {
+                // No statement-level super() found: keep the fields at
+                // the end rather than before the (required) call.
+                stmts.extend(field_inits.iter().cloned());
+            }
+            ctx.pop_scope();
+            (params, rest, defaults, stmts)
+        }
+        None if derived => (
+            vec!["args".to_string()],
+            Some(0usize),
+            vec![None],
+            Vec::new(),
+        ),
+        None => (Vec::new(), None, Vec::new(), Vec::new()),
+    };
+    if derived && ctor.is_none() {
+        let Some(cc) = ctx.class_stack.last() else {
+            ctx.err("class context lost");
+            return None;
+        };
+        let Some(sup) = cc.super_name.clone() else {
+            ctx.err("'super' in a class without extends");
+            return None;
+        };
+        let callee = Expr::Member(Box::new(Expr::Ident(sup)), "apply".to_string());
+        let call = Expr::Call(
+            Box::new(callee),
+            vec![
+                Expr::Ident("this".to_string()),
+                Expr::Ident("args".to_string()),
+            ],
+        );
+        stmts.push(synth_stmt(ctx, StmtKind::ExprStmt(call)));
+        stmts.extend(field_inits);
+    } else if !derived {
+        stmts.splice(0..0, field_inits);
+    }
+    Some(synth_stmt(
+        ctx,
+        StmtKind::FnDecl {
+            name: class_name.to_string(),
+            params,
+            body: stmts,
+            rest,
+            defaults,
+            strict: true,
+        },
+    ))
+}
+
+/// Desugar a class into an immediately-invoked arrow that defines the
+/// constructor function, its prototype methods, static members and
+/// field initialization, then returns the constructor (Batch PAH51).
+/// `name` is the class binding used inside the class body. For a
+/// declaration the name is already bound in the enclosing scope
+/// (`declare_inner` false keeps the inner function's own name intact so
+/// `A.name` stays "A"); a class expression binds its name only inside
+/// the class body.
+fn convert_class(
+    ctx: &mut Ctx,
+    class: &Class<'_>,
+    name: &str,
+    declare_inner: bool,
+) -> Option<Expr> {
+    // Scope and class context must unwind on every error path: a
+    // leaked scope renames later bindings (see
+    // failed_for_does_not_leak_scope).
+    ctx.push_scope();
+    let class_depth = ctx.class_stack.len();
+    let out = convert_class_inner(ctx, class, name, declare_inner);
+    ctx.class_stack.truncate(class_depth);
+    ctx.pop_scope();
+    out
+}
+
+fn convert_class_inner(
+    ctx: &mut Ctx,
+    class: &Class<'_>,
+    name: &str,
+    declare_inner: bool,
+) -> Option<Expr> {
+    if !class.decorators.is_empty() {
+        ctx.err("class decorators unsupported in subset");
+        return None;
+    }
+    let inner = if declare_inner {
+        ctx.declare(name)
+    } else {
+        name.to_string()
+    };
+    let mut body: Vec<Stmt> = Vec::new();
+    // Heritage is evaluated once, before the class body runs.
+    let super_name = match &class.heritage {
+        Some(h) => {
+            let e = convert_expr(ctx, &h.expression)?;
+            let seq = ctx.id();
+            let local = ctx.declare(&format!("__anagama_super_{seq}"));
+            body.push(synth_stmt(
+                ctx,
+                StmtKind::VarDecl {
+                    name: local.clone(),
+                    ty: None,
+                    init: e,
+                    is_var: false,
+                },
+            ));
+            Some(local)
+        }
+        None => None,
+    };
+    let mut ctor: Option<&MethodDefinition<'_>> = None;
+    let mut methods: Vec<&MethodDefinition<'_>> = Vec::new();
+    let mut fields: Vec<&PropertyDefinition<'_>> = Vec::new();
+    let mut static_fields: Vec<&PropertyDefinition<'_>> = Vec::new();
+    for el in &class.body.body {
+        match el {
+            ClassElement::MethodDefinition(m) => match m.kind {
+                MethodDefinitionKind::Constructor => ctor = Some(m),
+                MethodDefinitionKind::Method => methods.push(m),
+                MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                    ctx.err("class accessors unsupported in subset");
+                    return None;
+                }
+            },
+            ClassElement::PropertyDefinition(p) => {
+                if p.r#static {
+                    static_fields.push(p);
+                } else {
+                    fields.push(p);
+                }
+            }
+            ClassElement::StaticBlock(_) => {
+                ctx.err("class static blocks unsupported in subset");
+                return None;
+            }
+            ClassElement::AccessorProperty(_) => {
+                ctx.err("class accessor properties unsupported in subset");
+                return None;
+            }
+            ClassElement::TSIndexSignature(_) => {
+                ctx.err("class index signature unsupported in subset");
+                return None;
+            }
+        }
+    }
+    ctx.class_stack.push(ClassCtx {
+        super_name: super_name.clone(),
+        is_static: false,
+    });
+    let ctor_stmt = build_class_constructor(ctx, ctor, &fields, super_name.is_some(), &inner)?;
+    ctx.class_stack.pop();
+    body.push(ctor_stmt);
+    if let Some(sup) = &super_name {
+        // A.prototype = Object.create(S.prototype);
+        // A.prototype.constructor = A;
+        body.push(synth_stmt(
+            ctx,
+            StmtKind::Assign {
+                target: Expr::Member(
+                    Box::new(Expr::Ident(inner.clone())),
+                    "prototype".to_string(),
+                ),
+                value: Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("Object".to_string())),
+                        "create".to_string(),
+                    )),
+                    vec![Expr::Member(
+                        Box::new(Expr::Ident(sup.clone())),
+                        "prototype".to_string(),
+                    )],
+                ),
+            },
+        ));
+        body.push(synth_stmt(
+            ctx,
+            StmtKind::Assign {
+                target: Expr::Member(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident(inner.clone())),
+                        "prototype".to_string(),
+                    )),
+                    "constructor".to_string(),
+                ),
+                value: Expr::Ident(inner.clone()),
+            },
+        ));
+        // Inherit static members: for (const k in S) A[k] = S[k];
+        // (D0 does not walk a function's own prototype chain for
+        // static lookup, so copy at definition time instead.)
+        let k = ctx.declare("__anagama_static_key");
+        let copy = synth_stmt(
+            ctx,
+            StmtKind::Assign {
+                target: Expr::Index(
+                    Box::new(Expr::Ident(inner.clone())),
+                    Box::new(Expr::Ident(k.clone())),
+                ),
+                value: Expr::Index(
+                    Box::new(Expr::Ident(sup.clone())),
+                    Box::new(Expr::Ident(k.clone())),
+                ),
+            },
+        );
+        body.push(synth_stmt(
+            ctx,
+            StmtKind::ForIn {
+                name: k,
+                is_var: false,
+                coll: Box::new(Expr::Ident(sup.clone())),
+                body: vec![copy],
+            },
+        ));
+    }
+    for m in methods {
+        let base = if m.r#static {
+            Expr::Ident(inner.clone())
+        } else {
+            Expr::Member(
+                Box::new(Expr::Ident(inner.clone())),
+                "prototype".to_string(),
+            )
+        };
+        let target = class_key_expr(ctx, base, &m.key)?;
+        ctx.class_stack.push(ClassCtx {
+            super_name: super_name.clone(),
+            is_static: m.r#static,
+        });
+        let value = convert_class_method(ctx, &m.value)?;
+        ctx.class_stack.pop();
+        body.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+    }
+    for p in static_fields {
+        if !p.decorators.is_empty() {
+            ctx.err("field decorators unsupported in subset");
+            return None;
+        }
+        let target = class_key_expr(ctx, Expr::Ident(inner.clone()), &p.key)?;
+        ctx.class_stack.push(ClassCtx {
+            super_name: super_name.clone(),
+            is_static: true,
+        });
+        let value = match &p.value {
+            Some(e) => convert_expr(ctx, e)?,
+            None => Expr::Ident("undefined".to_string()),
+        };
+        ctx.class_stack.pop();
+        body.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+    }
+    body.push(synth_stmt(
+        ctx,
+        StmtKind::Return(Some(Expr::Ident(inner.clone()))),
+    ));
+    let out = Expr::Call(
+        Box::new(Expr::FnExpr {
+            params: Vec::new(),
+            body,
+            rest: None,
+            defaults: Vec::new(),
+            arrow: true,
+            strict: ctx.strict,
+        }),
+        Vec::new(),
+    );
+    Some(out)
+}
+
+fn convert_class_decl(ctx: &mut Ctx, class: &Class<'_>) -> Option<Stmt> {
+    let name = match &class.id {
+        Some(id) => id.name.to_string(),
+        None => {
+            ctx.err("class declaration without a name");
+            return None;
+        }
+    };
+    let init = convert_class(ctx, class, &name, false)?;
+    let binding = ctx.declare(&name);
+    Some(synth_stmt(
+        ctx,
+        StmtKind::VarDecl {
+            name: binding,
+            ty: None,
+            init,
+            is_var: false,
+        },
+    ))
+}
+
+fn convert_class_expr(ctx: &mut Ctx, class: &Class<'_>) -> Option<Expr> {
+    let name = match &class.id {
+        Some(id) => id.name.to_string(),
+        None => format!("__class_{}", ctx.id()),
+    };
+    convert_class(ctx, class, &name, true)
 }
 
 /// Max converter nesting depth (expressions and statements).
@@ -3155,6 +3739,11 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             label: l.label.name.to_string(),
             body: Box::new(convert_stmt(ctx, &l.body)?),
         },
+        Statement::ClassDeclaration(c) => {
+            // Class desugar runs in the enclosing scope (the lowered
+            // `let` binding is block-scoped like the class binding).
+            return convert_class_decl(ctx, c);
+        }
         Statement::BreakStatement(b) => match &b.label {
             Some(l) => StmtKind::LabeledBreak(l.name.to_string()),
             None => StmtKind::Break,
@@ -3596,15 +4185,46 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         }
         Expression::CallExpression(c) => {
+            // `super(...)` / `super.m(...)` desugar through the class
+            // context into ordinary calls (Batch PAH51).
+            match &c.callee {
+                Expression::Super(_) => {
+                    let args = convert_call_args(ctx, &c.arguments)?;
+                    return super_ctor_call(ctx, args);
+                }
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.object, Expression::Super(_)) =>
+                {
+                    let method = super_member(ctx, Some(m.property.name.to_string()), None)?;
+                    let args = convert_call_args(ctx, &c.arguments)?;
+                    return Some(super_method_call(method, args));
+                }
+                Expression::ComputedMemberExpression(m)
+                    if matches!(m.object, Expression::Super(_)) =>
+                {
+                    let key = convert_expr(ctx, &m.expression)?;
+                    let method = super_member(ctx, None, Some(key))?;
+                    let args = convert_call_args(ctx, &c.arguments)?;
+                    return Some(super_method_call(method, args));
+                }
+                _ => {}
+            }
             let callee = convert_expr(ctx, &c.callee)?;
             let args = convert_call_args(ctx, &c.arguments)?;
             Some(Expr::Call(Box::new(callee), args))
         }
         Expression::StaticMemberExpression(m) => {
+            if matches!(m.object, Expression::Super(_)) {
+                return super_member(ctx, Some(m.property.name.to_string()), None);
+            }
             let obj = convert_expr(ctx, &m.object)?;
             Some(Expr::Member(Box::new(obj), m.property.name.to_string()))
         }
         Expression::ComputedMemberExpression(m) => {
+            if matches!(m.object, Expression::Super(_)) {
+                let idx = convert_expr(ctx, &m.expression)?;
+                return super_member(ctx, None, Some(idx));
+            }
             let obj = convert_expr(ctx, &m.object)?;
             let idx = convert_expr(ctx, &m.expression)?;
             Some(Expr::Index(Box::new(obj), Box::new(idx)))
@@ -3975,6 +4595,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),
+        Expression::ClassExpression(c) => convert_class_expr(ctx, c),
+        Expression::Super(_) => {
+            // Only `super(...)`, `super.m` and `super[k]` are valid;
+            // those are handled by the call/member arms above.
+            ctx.err("unexpected 'super' in subset");
+            None
+        }
         other => {
             ctx.err(format!("unsupported expression at span {:?}", other.span()));
             None
@@ -4249,9 +4876,11 @@ mod tests {
     fn failed_for_does_not_leak_scope() {
         // A For whose init fails to convert must not leak its scope:
         // a later use of the loop variable name resolves to the
-        // outer binding, not the loop's (renamed) one.
+        // outer binding, not the loop's (renamed) one. Class
+        // expressions convert since Batch PAH51, so the failing init
+        // here is a class element the subset still rejects.
         let out = parse_source(
-            "export function f(): number { let y: number = 1; for (let y = class {}; false;) {} return y; }\n",
+            "export function f(): number { let y: number = 1; for (let y = class { get g() { return 1 } }; false;) {} return y; }\n",
         );
         assert!(!out.errors.is_empty(), "expected conversion errors");
         let f = out.module.function("f").unwrap();
