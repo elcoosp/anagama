@@ -391,11 +391,6 @@ pub enum ForOfLowering {
 struct Ctx {
     next_id: u32,
     for_of: ForOfLowering,
-    /// Inside an async function body (PAH51): the iterator-protocol
-    /// for-of desugar wraps the loop in try/finally, which the async
-    /// transform cannot rewrite when it contains `await`; async bodies
-    /// keep the legacy index-loop desugar.
-    async_body: bool,
     /// Converter recursion depth (Batch DY): deeply nested
     /// expressions/statements (e.g. 3000-term binop chains)
     /// overflowed the native stack before this guard existed.
@@ -728,7 +723,6 @@ fn parse_source_with_type(
     let mut ctx = Ctx {
         next_id: 0,
         for_of,
-        async_body: false,
         errors: Vec::new(),
         scopes: vec![Vec::new()],
         scope_seq: 0,
@@ -1657,14 +1651,6 @@ fn build_segments(
                 kind: other,
             },
         };
-        // try/finally with an await is not desugared: keep it an
-        // explicit Err rather than dropping the finalizer semantics.
-        if matches!(&stmt.kind, StmtKind::TryFinally { .. }) && stmt_contains_await(&stmt) {
-            ctx.err(format!(
-                "try/finally with await unsupported in subset in {name}"
-            ));
-            return None;
-        }
         // Batch NX (agent5 S2): awaits in ternary/logical
         // branches would evaluate eagerly at segment split.
         if stmt_await_in_branch(&stmt) {
@@ -2016,6 +2002,105 @@ fn build_segments(
                     decls,
                 ))
             }
+            // PAH54: try/finally with await. The finalizer runs on both
+            // normal and abrupt completion, so the body and the finalizer
+            // each become a chain: the body chain settles, `$fin` runs,
+            // then a rejection rethrows. `$fin` is a local arrow in this
+            // segment, so both handlers (and the finalizer's own await
+            // segments) stay nested inside the same frame and share the
+            // enclosing bindings - e.g. a for-of iterator and its done
+            // flag, which is what keeps IteratorClose on `break`.
+            StmtKind::TryFinally {
+                body: tbody,
+                finalizer,
+            } if stmt_contains_await(&stmt) => {
+                if tbody.iter().any(stmt_contains_return)
+                    || finalizer.iter().any(stmt_contains_return)
+                {
+                    ctx.err(format!(
+                        "return in awaited branch unsupported in subset in {name}"
+                    ));
+                    return None;
+                }
+                let try_decls = stmts_toplevel_decls(tbody);
+                let try_chain = chain_from_stmts(ctx, name, tbody.clone(), Some(&try_decls))?;
+                let fin_decls = stmts_toplevel_decls(finalizer);
+                let fin_chain = chain_from_stmts(ctx, name, finalizer.clone(), Some(&fin_decls))?;
+                let fin_name = format!("__await_fin_{}", ctx.id());
+                segments.last_mut().unwrap().push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        name: fin_name.clone(),
+                        ty: None,
+                        init: Expr::FnExpr {
+                            params: Vec::new(),
+                            body: vec![Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Return(Some(fin_chain)),
+                            }],
+                            rest: None,
+                            defaults: Vec::new(),
+                            arrow: true,
+                            strict: ctx.strict,
+                            source: None,
+                        },
+                        is_var: false,
+                    },
+                });
+                let on_fulfilled = Expr::FnExpr {
+                    params: Vec::new(),
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Call(
+                            Box::new(Expr::Ident(fin_name.clone())),
+                            vec![],
+                        ))),
+                    }],
+                    rest: None,
+                    defaults: Vec::new(),
+                    arrow: true,
+                    strict: ctx.strict,
+                    source: None,
+                };
+                let err_name = format!("__await_e_{}", ctx.id());
+                let rethrow = Expr::FnExpr {
+                    params: Vec::new(),
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Throw(Expr::Ident(err_name.clone())),
+                    }],
+                    rest: None,
+                    defaults: Vec::new(),
+                    arrow: true,
+                    strict: ctx.strict,
+                    source: None,
+                };
+                let on_rejected = Expr::FnExpr {
+                    params: vec![err_name],
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Call(
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Call(Box::new(Expr::Ident(fin_name)), vec![])),
+                                "then".to_string(),
+                            )),
+                            vec![rethrow],
+                        ))),
+                    }],
+                    rest: None,
+                    defaults: vec![None],
+                    arrow: true,
+                    strict: ctx.strict,
+                    source: None,
+                };
+                Some((
+                    Expr::Call(
+                        Box::new(Expr::Member(Box::new(try_chain), "then".to_string())),
+                        vec![on_fulfilled, on_rejected],
+                    ),
+                    Vec::new(),
+                ))
+            }
             _ => None,
         };
         if let Some((awaited, decls)) = nested_chain {
@@ -2217,8 +2302,6 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         .return_type
         .as_ref()
         .map(|a| convert_ty(ctx, &a.type_annotation));
-    let prev_async = ctx.async_body;
-    ctx.async_body = f.r#async;
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
@@ -2229,7 +2312,6 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         }
         None => Vec::new(),
     };
-    ctx.async_body = prev_async;
     if f.r#async {
         body = async_desugar(ctx, &name, body)?;
     }
@@ -4463,7 +4545,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ctx.err("for-await-of unsupported in subset");
                 return None;
             }
-            if ctx.for_of == ForOfLowering::IndexLoop || ctx.async_body {
+            if ctx.for_of == ForOfLowering::IndexLoop {
                 return convert_for_of_index(ctx, f).map(|kind| Stmt { id, kind });
             }
             if ctx.for_of == ForOfLowering::NativeProtocol {
@@ -5401,8 +5483,6 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
     ctx.strict = strict;
     ctx.push_scope();
     let (params, rest, defaults) = fn_param_names(ctx, &f.params);
-    let prev_async = ctx.async_body;
-    ctx.async_body = f.r#async;
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
@@ -5413,7 +5493,6 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
         }
         None => Vec::new(),
     };
-    ctx.async_body = prev_async;
     if f.r#async {
         body = async_desugar(ctx, "<method>", body)?;
     }
@@ -6184,8 +6263,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // leaking to an undeclared global (TDZ at recursion).
             let self_name = f.id.as_ref().map(|id| ctx.declare(&id.name));
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
-            let prev_async = ctx.async_body;
-            ctx.async_body = f.r#async;
             let mut body = match &f.body {
                 Some(b) => {
                     predeclare_fn_decls(ctx, &b.statements);
@@ -6196,7 +6273,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 }
                 None => Vec::new(),
             };
-            ctx.async_body = prev_async;
             if f.r#async {
                 body = async_desugar(ctx, "<fn-expr>", body)?;
             }
@@ -6255,8 +6331,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             ctx.strict = strict;
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &a.params);
-            let prev_async = ctx.async_body;
-            ctx.async_body = a.r#async;
             let mut body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => {
                     predeclare_fn_decls(ctx, &b.statements);
@@ -6273,7 +6347,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     None => Vec::new(),
                 },
             };
-            ctx.async_body = prev_async;
             if a.r#async {
                 body = async_desugar(ctx, "<arrow>", body)?;
             }
@@ -6531,6 +6604,39 @@ mod tests {
                 .all(|e| e.contains("ADR-30") || e.is_empty()),
             "{:?}",
             out.errors
+        );
+    }
+
+    #[test]
+    fn async_try_finally_with_await_converts() {
+        // PAH54: await inside try/finally is segmented (the finalizer
+        // runs on normal and abrupt completion); it is no longer an
+        // explicit "unsupported" error, and an async for-of keeps the
+        // iterator-protocol desugar (IteratorClose) instead of the
+        // index loop.
+        let out = parse_source(
+            "async function f(): Promise<void> { try { await 0; } finally { await 1; } }\n",
+        );
+        assert!(
+            !out.errors
+                .iter()
+                .any(|e| e.contains("try/finally") || e.contains("control flow")),
+            "{:?}",
+            out.errors
+        );
+        let out = parse_source(
+            "async function f(): Promise<void> { for (const x of [1]) { await x; } }\n",
+        );
+        assert!(
+            !out.errors.iter().any(|e| e.contains("unsupported")),
+            "{:?}",
+            out.errors
+        );
+        let f = out.module.function("f").unwrap();
+        assert!(
+            format!("{:?}", f.body).contains("iterator"),
+            "async for-of must keep the iterator protocol: {:?}",
+            f.body
         );
     }
 

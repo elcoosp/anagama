@@ -1545,6 +1545,26 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() { let s = 0; for (const v of [10, 20, 30]) { s = s + v; await Promise.resolve(v); console.log(v); } console.log(s); console.log(\"done\"); }\nmain2();\nconsole.log(\"sync\");\n",
     ),
     (
+        // PAH54: async bodies keep the iterator-protocol for-of desugar
+        // (try/finally is now segmentable), so `break` runs
+        // IteratorClose. Node: after the break on the first item, the
+        // array iterator's return() leaves index 1, so the spread is
+        // "2" (not "1,2"); the full loop is "1,2".
+        "d0-async-forof-iterator-close",
+        "async function f(){ const out=[]; for (const x of [1,2]) { await 0; out.push(x); } return out; }\nf().then(v=>console.log(v.join(\",\")));\nasync function g(){ var it=[1,2].values(); for (var x of it) { await 0; break; } return [...it].join(\",\"); }\ng().then(v=>console.log(v));\n",
+    ),
+    (
+        // PAH54: await inside try/finally. Serialized so the assertions
+        // do not depend on cross-promise interleaving. Node:
+        // abfg|t2:x|af|afg|t5:fin|closed:boom - the finalizer runs on
+        // normal completion (t), throw (t2), a sync finalizer (t3), an
+        // awaited finalizer after a sync body (t4), a throwing finalizer
+        // overrides the try result (t5), and for-of closes the iterator
+        // when the awaited body throws (g4).
+        "d0-async-try-finally",
+        "async function t(){ let log=\"\"; try { log+=\"a\"; await 0; log+=\"b\"; } finally { log+=\"f\"; await 0; log+=\"g\"; } return log; }\nasync function t2(){ let log=\"\"; try { log+=\"a\"; await 0; throw new Error(\"x\"); } finally { log+=\"f\"; await 0; log+=\"g\"; } }\nasync function t3(){ let log=\"\"; try { log+=\"a\"; await 0; } finally { log+=\"f\"; } return log; }\nasync function t4(){ let log=\"\"; try { log+=\"a\"; } finally { log+=\"f\"; await 0; log+=\"g\"; } return log; }\nasync function t5(){ let log=\"\"; try { log+=\"a\"; await 0; } finally { log+=\"f\"; await 0; throw new Error(\"fin\"); } }\nasync function g4(){ var log=\"\"; var it={ i:0, next(){this.i++; return {value:this.i,done:false};}, return(){log+=\"closed\"; return {done:true};}, [Symbol.iterator](){return this;} }; try { for (var x of it) { await 0; throw new Error(\"boom\"); } } catch(e) { log += \":\"+e.message; } return log; }\nasync function seq(){ const results = []; results.push(await t()); try { await t2(); } catch(e) { results.push(\"t2:\"+e.message); } results.push(await t3()); results.push(await t4()); try { await t5(); } catch(e) { results.push(\"t5:\"+e.message); } results.push(await g4()); console.log(results.join(\"|\")); }\nseq();\n",
+    ),
+    (
         "d0-map-set",
         "const m = new Map([[\"a\", 1], [\"b\", 2]]);\nconsole.log(m.get(\"b\"));\nconsole.log(m.size);\nm.set(\"a\", 9);\nconsole.log(m.get(\"a\"));\nconsole.log(m.delete(\"b\"));\nconsole.log(m.has(\"b\"));\nconst s = new Set([1, 1, 2, 3]);\nconsole.log(s.size);\nconsole.log(s.has(2));\ns.add(4);\nconsole.log(s.size);\nfor (const v of s) { console.log(v); }\nm.forEach((v, k) => { console.log(k + \"=\" + v); });\nconsole.log(m instanceof Map);\nconsole.log(s instanceof Set);\n",
     ),
