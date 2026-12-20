@@ -1575,6 +1575,64 @@ fn t0_for_of_user_iterator_node_parity() {
 }
 
 #[test]
+fn t0_d0_for_of_method_iterator_parity() {
+    // PAH54: method-shorthand iterators with `this`-carried state, close on
+    // break and close on a body `return`. T0 hoists the methods to top-level
+    // functions (sealed tier has no function-value expression) and passes the
+    // iterator as `this`; D0 runs the ordinary protocol desugar. Both must
+    // agree with Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-method-iter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const iterable = {\n\
+           [Symbol.iterator]() {\n\
+             return {\n\
+               i: 0,\n\
+               next() { this.i = this.i + 1; return { value: this.i, done: this.i > 3 }; },\n\
+               return() { console.log(\"close\"); console.log(this.i); return { value: 0, done: true }; }\n\
+             };\n\
+           }\n\
+         };\n\
+         for (const v of iterable) { console.log(v); if (v === 2) { break; } }\n\
+         function run(): void {\n\
+           const it2 = { [Symbol.iterator]() { return { k: 0, next() { this.k = this.k + 1; return { value: this.k, done: false }; }, return() { console.log(\"ret\"); return { done: true }; } }; } };\n\
+           for (const v of it2) { if (v === 1) { return; } }\n\
+         }\n\
+         run();\n\
+         console.log(\"after\");\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0);
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn t0_clif_astral_string_parity() {
     // Astral string operations: T0, D0, Clif and Node must agree on
     // UTF-16 code-unit indexing/search wherever the result is a

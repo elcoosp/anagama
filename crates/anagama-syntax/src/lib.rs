@@ -420,6 +420,10 @@ struct Ctx {
     private_stack: Vec<Vec<(String, String)>>,
     /// Original source text, for Function.prototype.toString slices.
     source: String,
+    /// T0 method-shorthand hoist: the sealed TIR tier has no function-value
+    /// expression, so object-literal methods become top-level functions plus
+    /// a function reference. Drained into the module after conversion.
+    hoisted: Vec<FunctionDecl>,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -735,6 +739,7 @@ fn parse_source_with_type(
         super_calls: 0,
         private_stack: Vec::new(),
         source: source.to_string(),
+        hoisted: Vec::new(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -1034,6 +1039,7 @@ fn parse_source_with_type(
         }
     }
     module.strict = ctx.strict;
+    module.functions.append(&mut ctx.hoisted);
     ParseOutcome {
         module,
         semantic_diagnostics,
@@ -5335,7 +5341,13 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
                 head_is_var,
             )?);
         }
-        body.extend(stmt_as_block(ctx, &f.body));
+        // PAH54: a `return` out of the body would skip the post-loop close
+        // (the sealed tier has no try/finally). Rewrite each return to close
+        // first; IterClose is idempotent (done is latched), so ordering with
+        // nested loops stays inner-close then outer-close.
+        let mut user_body = stmt_as_block(ctx, &f.body);
+        close_on_return(ctx, &mut user_body, &iter_name);
+        body.extend(user_body);
         let mut loop_body = vec![Stmt {
             id: ctx.id(),
             kind: StmtKind::If {
@@ -5373,6 +5385,56 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
     })();
     ctx.pop_scope();
     r
+}
+
+/// PAH54: prepend `__t0_iter_close(iter)` to every `return` in a for-of body
+/// (recursively, but not into nested function bodies, whose returns belong to
+/// that function). A return skips the loop's post-close; closing first keeps
+/// IteratorClose observable on the same path as `break`.
+fn close_on_return(ctx: &mut Ctx, stmts: &mut [Stmt], iter: &str) {
+    for s in stmts.iter_mut() {
+        match &mut s.kind {
+            StmtKind::Return(_) => {
+                let inner = std::mem::replace(&mut s.kind, StmtKind::Block(Vec::new()));
+                let close = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(Expr::Call(
+                        Box::new(Expr::Ident("__t0_iter_close".to_string())),
+                        vec![Expr::Ident(iter.to_string())],
+                    )),
+                };
+                s.kind = StmtKind::Block(vec![
+                    close,
+                    Stmt {
+                        id: ctx.id(),
+                        kind: inner,
+                    },
+                ]);
+            }
+            StmtKind::If { then, els, .. } => {
+                close_on_return(ctx, then, iter);
+                close_on_return(ctx, els, iter);
+            }
+            StmtKind::While { body, .. } => close_on_return(ctx, body, iter),
+            StmtKind::For { body, .. } => close_on_return(ctx, body, iter),
+            StmtKind::ForIn { body, .. } => close_on_return(ctx, body, iter),
+            StmtKind::Block(ss) => close_on_return(ctx, ss, iter),
+            StmtKind::Labeled { body, .. } => {
+                close_on_return(ctx, std::slice::from_mut(body.as_mut()), iter)
+            }
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                close_on_return(ctx, body, iter);
+                close_on_return(ctx, catch_body, iter);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                close_on_return(ctx, body, iter);
+                close_on_return(ctx, finalizer, iter);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
@@ -5507,6 +5569,381 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
         strict,
         source: ctx.span_text(span),
     })
+}
+
+/// Is `key` one of the iterator-protocol methods whose JS call passes the
+/// iterator (or iterable) as `this`?
+fn iterator_method_key(key: &str) -> bool {
+    matches!(key, "__sym_iterator" | "next" | "return" | "throw")
+}
+
+/// PAH54: hoist an object-literal method (or non-arrow function-expression
+/// value) into a top-level T0 function and return a reference to it. The
+/// sealed TIR tier has no function-value expression, but it does represent
+/// a top-level function used as a value (`FnRef`), so this keeps the method
+/// callable through an object field.
+///
+/// For the iterator-protocol keys (`@@iterator`, `next`, `return`,
+/// `throw`) the method's `this` is carried by a leading `__this` parameter:
+/// syntax rewrites `this` in the body to that parameter and `this_ty` gives
+/// it the literal's static shape, while the T0 interpreter passes the
+/// iterator/iterable as the first argument when it drives the protocol.
+/// Without a static shape the field reads would be untyped, so the shape is
+/// inferred syntactically from the literal's fields.
+fn hoist_object_method(
+    ctx: &mut Ctx,
+    key: &str,
+    f: &Function<'_>,
+    span: oxc_span::Span,
+    this_ty: Option<TyExpr>,
+) -> Option<Expr> {
+    if f.generator {
+        ctx.err("generator method in object literal unsupported");
+        return None;
+    }
+    let outer_strict = ctx.strict;
+    let strict = outer_strict
+        || f.body
+            .as_ref()
+            .map(|b| has_use_strict(&b.directives))
+            .unwrap_or(false);
+    ctx.strict = strict;
+    ctx.push_scope();
+    let mut params: Vec<(String, Option<TyExpr>)> = Vec::new();
+    let mut defaults: Vec<Option<Expr>> = Vec::new();
+    for p in &f.params.items {
+        let pname = match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err("unsupported parameter pattern in object method");
+                "exparam".into()
+            }
+        };
+        let ty = p
+            .type_annotation
+            .as_ref()
+            .map(|a| convert_ty(ctx, &a.type_annotation));
+        let dflt = match &p.initializer {
+            Some(e) => convert_expr(ctx, e),
+            None => None,
+        };
+        defaults.push(dflt);
+        params.push((pname, ty));
+    }
+    let mut rest = None;
+    if let Some(r) = &f.params.rest {
+        let rname = match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
+            _ => {
+                ctx.err("unsupported rest parameter pattern");
+                "exparam".into()
+            }
+        };
+        let rty = r
+            .type_annotation
+            .as_ref()
+            .map(|a| convert_ty(ctx, &a.type_annotation));
+        rest = Some(params.len());
+        defaults.push(None);
+        params.push((rname, rty));
+    }
+    let bind_this = this_ty.is_some() && iterator_method_key(key);
+    let this_name = if bind_this {
+        let raw = format!("__this_{}", ctx.id());
+        let name = ctx.declare(&raw);
+        params.insert(0, (name.clone(), this_ty));
+        defaults.insert(0, None);
+        if let Some(r) = rest.as_mut() {
+            *r += 1;
+        }
+        Some(name)
+    } else {
+        None
+    };
+    let prev_async = ctx.async_body;
+    ctx.async_body = f.r#async;
+    let mut body = match &f.body {
+        Some(b) => {
+            predeclare_fn_decls(ctx, &b.statements);
+            b.statements
+                .iter()
+                .filter_map(|s| convert_stmt(ctx, s))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    ctx.async_body = prev_async;
+    if f.r#async {
+        body = async_desugar(ctx, "<method>", body)?;
+    }
+    if let Some(name) = &this_name {
+        for s in body.iter_mut() {
+            rewrite_this_stmt(s, name);
+        }
+    }
+    ctx.pop_scope();
+    ctx.strict = outer_strict;
+    let name = format!("__anagama_method_{}", ctx.id());
+    let ret = f
+        .return_type
+        .as_ref()
+        .map(|a| convert_ty(ctx, &a.type_annotation));
+    let node_id = ctx.id();
+    let source = ctx.span_text(span);
+    ctx.hoisted.push(FunctionDecl {
+        node_id,
+        name: name.clone(),
+        params,
+        rest,
+        defaults,
+        ret,
+        body,
+        exported: false,
+        strict,
+        source,
+    });
+    Some(Expr::Ident(name))
+}
+
+/// Replace `this` with `name` in a converted method body. Arrow functions
+/// keep the enclosing `this`; ordinary nested functions have their own and
+/// are left alone (their bodies are not entered).
+fn rewrite_this_stmt(s: &mut Stmt, name: &str) {
+    match &mut s.kind {
+        StmtKind::VarDecl { init, .. } => rewrite_this_expr(init, name),
+        StmtKind::Assign { target, value } => {
+            rewrite_this_expr(target, name);
+            rewrite_this_expr(value, name);
+        }
+        StmtKind::ExprStmt(e) | StmtKind::Throw(e) => rewrite_this_expr(e, name),
+        StmtKind::Return(Some(e)) => rewrite_this_expr(e, name),
+        StmtKind::If { cond, then, els } => {
+            rewrite_this_expr(cond, name);
+            for x in then.iter_mut().chain(els.iter_mut()) {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            rewrite_this_expr(cond, name);
+            for x in body.iter_mut() {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            rewrite_this_stmt(init, name);
+            rewrite_this_expr(cond, name);
+            rewrite_this_stmt(update, name);
+            for x in body.iter_mut() {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        StmtKind::ForIn { coll, body, .. } => {
+            rewrite_this_expr(coll, name);
+            for x in body.iter_mut() {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        StmtKind::Block(ss) => {
+            for x in ss.iter_mut() {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        StmtKind::Labeled { body, .. } => rewrite_this_stmt(body, name),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => {
+            for x in body.iter_mut().chain(catch_body.iter_mut()) {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        StmtKind::TryFinally { body, finalizer } => {
+            for x in body.iter_mut().chain(finalizer.iter_mut()) {
+                rewrite_this_stmt(x, name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_this_expr(e: &mut Expr, name: &str) {
+    match e {
+        Expr::Ident(n) if n == "this" => *n = name.to_string(),
+        Expr::FnExpr {
+            arrow,
+            body,
+            defaults,
+            ..
+        } => {
+            if *arrow {
+                for s in body.iter_mut() {
+                    rewrite_this_stmt(s, name);
+                }
+            }
+            for d in defaults.iter_mut().flatten() {
+                rewrite_this_expr(d, name);
+            }
+        }
+        Expr::BinOp(_, a, b) => {
+            rewrite_this_expr(a, name);
+            rewrite_this_expr(b, name);
+        }
+        Expr::UnaryNeg(x)
+        | Expr::UnaryPlus(x)
+        | Expr::UnaryNot(x)
+        | Expr::UnaryBitNot(x)
+        | Expr::Typeof(x)
+        | Expr::TemplateString(x)
+        | Expr::Delete(x)
+        | Expr::Spread(x)
+        | Expr::Await(x) => rewrite_this_expr(x, name),
+        Expr::IncDecMember { obj, key, .. } => {
+            rewrite_this_expr(obj, name);
+            if let MemberKey::Index(i) = key {
+                rewrite_this_expr(i, name);
+            }
+        }
+        Expr::Call(c, args) | Expr::New(c, args) => {
+            rewrite_this_expr(c, name);
+            for a in args.iter_mut() {
+                rewrite_this_expr(a, name);
+            }
+        }
+        Expr::AssignVal(t, v) => {
+            rewrite_this_expr(t, name);
+            rewrite_this_expr(v, name);
+        }
+        Expr::Sequence(es) | Expr::ArrayLit(es) => {
+            for x in es.iter_mut() {
+                rewrite_this_expr(x, name);
+            }
+        }
+        Expr::LogicalAssign { target, value, .. } => {
+            rewrite_this_expr(target, name);
+            rewrite_this_expr(value, name);
+        }
+        Expr::Member(o, _) => rewrite_this_expr(o, name),
+        Expr::Index(o, i) => {
+            rewrite_this_expr(o, name);
+            rewrite_this_expr(i, name);
+        }
+        Expr::ObjectLit(fs) => {
+            for (_, v) in fs.iter_mut() {
+                rewrite_this_expr(v, name);
+            }
+        }
+        Expr::TypeCast(x, _) => rewrite_this_expr(x, name),
+        Expr::Ternary(a, b, c) => {
+            rewrite_this_expr(a, name);
+            rewrite_this_expr(b, name);
+            rewrite_this_expr(c, name);
+        }
+        Expr::Logical { left, right, .. } => {
+            rewrite_this_expr(left, name);
+            rewrite_this_expr(right, name);
+        }
+        _ => {}
+    }
+}
+
+/// Static shape of an object literal as seen by the sealed tier, for typing
+/// a hoisted method's `this`. Only simple value forms are mirrored exactly;
+/// everything else is `any` (an untyped read is reported by the sealed tier
+/// rather than silently mis-typed). Field order matches the literal so
+/// offsets line up even when a nested type differs.
+fn object_literal_shape_ty(ctx: &mut Ctx, props: &[ObjectPropertyKind<'_>]) -> TyExpr {
+    let mut fields: Vec<(String, TyExpr)> = Vec::new();
+    for p in props {
+        match p {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                let key = match &prop.key {
+                    PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+                    PropertyKey::StaticStringLiteral(s) => {
+                        Some(s.value.as_str().unwrap_or("").to_string())
+                    }
+                    k => t0_symbol_iterator_key(ctx, k),
+                };
+                if let Some(k) = key
+                    && !fields.iter().any(|(n, _)| n == &k)
+                {
+                    fields.push((k, expression_shape_ty(&prop.value)));
+                }
+            }
+            ObjectPropertyKind::MethodProperty(prop) => {
+                let key = match &prop.key {
+                    PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+                    PropertyKey::StaticStringLiteral(s) => {
+                        Some(s.value.as_str().unwrap_or("").to_string())
+                    }
+                    k => t0_symbol_iterator_key(ctx, k),
+                };
+                if let Some(k) = key
+                    && !fields.iter().any(|(n, _)| n == &k)
+                {
+                    fields.push((k, TyExpr::Any));
+                }
+            }
+            ObjectPropertyKind::SpreadProperty(_) => {}
+        }
+    }
+    TyExpr::Obj(fields)
+}
+
+fn expression_shape_ty(e: &Expression<'_>) -> TyExpr {
+    match e {
+        Expression::NumericLiteral(_) => TyExpr::Num,
+        Expression::StringLiteral(_) => TyExpr::Str,
+        Expression::BooleanLiteral(_) => TyExpr::Bool,
+        Expression::ObjectExpression(o) => oxc_object_shape(o),
+        Expression::ArrayExpression(a) => {
+            let first = a.elements.first().map(|el| match el {
+                ArrayExpressionElement::NumericLiteral(_) => TyExpr::Num,
+                ArrayExpressionElement::StringLiteral(_) => TyExpr::Str,
+                ArrayExpressionElement::BooleanLiteral(_) => TyExpr::Bool,
+                ArrayExpressionElement::ObjectExpression(o) => oxc_object_shape(o),
+                _ => TyExpr::Any,
+            });
+            TyExpr::Arr(Box::new(first.unwrap_or(TyExpr::Any)))
+        }
+        _ => TyExpr::Any,
+    }
+}
+
+fn oxc_object_shape(o: &ObjectExpression<'_>) -> TyExpr {
+    let mut fields: Vec<(String, TyExpr)> = Vec::new();
+    for p in &o.properties {
+        let (k, t) = match p {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                let k = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                    PropertyKey::StaticStringLiteral(s) => {
+                        s.value.as_str().unwrap_or("").to_string()
+                    }
+                    _ => continue,
+                };
+                (k, expression_shape_ty(&p.value))
+            }
+            ObjectPropertyKind::MethodProperty(p) => {
+                let k = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                    PropertyKey::StaticStringLiteral(s) => {
+                        s.value.as_str().unwrap_or("").to_string()
+                    }
+                    _ => continue,
+                };
+                (k, TyExpr::Any)
+            }
+            ObjectPropertyKind::SpreadProperty(_) => continue,
+        };
+        if !fields.iter().any(|(n, _)| n == &k) {
+            fields.push((k, t));
+        }
+    }
+    TyExpr::Obj(fields)
 }
 
 /// PAH53: T0 has no Symbol value surface, but `Symbol.iterator` is the
@@ -6122,6 +6559,20 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             ctx.err("mixed accessor/data property unsupported");
                             return None;
                         }
+                        // PAH54: T0 hoists a function-expression value so the
+                        // sealed tier can represent it as a function reference.
+                        if ctx.for_of == ForOfLowering::NativeProtocol
+                            && let Expression::FunctionExpression(func) = &prop.value
+                        {
+                            let this_ty = if iterator_method_key(&key) {
+                                Some(object_literal_shape_ty(ctx, &o.properties))
+                            } else {
+                                None
+                            };
+                            let e = hoist_object_method(ctx, &key, func, prop.span, this_ty)?;
+                            fields.push((key, e));
+                            continue;
+                        }
                         fields.push((key, convert_expr(ctx, &prop.value)?));
                     }
                     ObjectPropertyKind::SpreadProperty(_) => {
@@ -6148,6 +6599,22 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                                 return None;
                             }
                         };
+                        // PAH54: T0 has no function-value expression in the
+                        // sealed tier, so a plain method is hoisted to a
+                        // top-level function; protocol methods get `this`.
+                        if ctx.for_of == ForOfLowering::NativeProtocol
+                            && acc_kind == oxc_ast::ast::ObjectMethodKind::Method
+                        {
+                            let this_ty = if iterator_method_key(&key) {
+                                Some(object_literal_shape_ty(ctx, &o.properties))
+                            } else {
+                                None
+                            };
+                            let e =
+                                hoist_object_method(ctx, &key, &prop.value, prop.span, this_ty)?;
+                            fields.push((key, e));
+                            continue;
+                        }
                         let fn_expr = convert_method_fn(ctx, &prop.value, prop.span)?;
                         match acc_kind {
                             oxc_ast::ast::ObjectMethodKind::Method => {

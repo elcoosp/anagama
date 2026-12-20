@@ -1249,6 +1249,39 @@ impl<'m> Vm<'m> {
         r
     }
 
+    /// PAH54: call an iterator-protocol method with its JS `this`.
+    /// T0 has no `this` register; a hoisted object-literal method takes
+    /// the receiver as a leading `__this_*` parameter instead, so only
+    /// those functions get the extra argument (a plain function
+    /// reference keeps JS's no-argument call).
+    fn call_protocol_method(
+        &mut self,
+        f: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        let callee = match f {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let wants_this = match &callee {
+            Value::Fn(cl) => self
+                .module
+                .functions
+                .get(cl.func as usize)
+                .and_then(|func| func.params.first())
+                .map(|(n, _)| n.starts_with("__this_"))
+                .unwrap_or(false),
+            _ => false,
+        };
+        let mut argv: Vec<Value> = Vec::with_capacity(args.len() + 1);
+        if wants_this {
+            argv.push(this);
+        }
+        argv.extend_from_slice(args);
+        self.call_fn_value(&callee, &argv)
+    }
+
     /// Stable id for an object-like value (primitives have none).
     fn obj_key(v: &Value) -> Option<usize> {
         match v {
@@ -2297,7 +2330,10 @@ impl<'m> Vm<'m> {
                         let m = self.get_field(v, "__sym_iterator")?.ok_or_else(|| {
                             format!("TypeError: {} is not iterable", v.kind_name())
                         })?;
-                        let it = self.call_fn_value(&m, &[])?;
+                        // PAH54: `@@iterator` is called with the iterable as
+                        // `this`; a hoisted method receives it as its first
+                        // parameter (plain functions keep the no-arg call).
+                        let it = self.call_protocol_method(&m, c.clone(), &[])?;
                         if !matches!(it, Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)) {
                             return Err("TypeError: iterator result is not an object".to_string());
                         }
@@ -2332,7 +2368,8 @@ impl<'m> Vm<'m> {
                         let next = self
                             .get_field(&obj, "next")?
                             .ok_or_else(|| "TypeError: iterator has no next method".to_string())?;
-                        let res = self.call_fn_value(&next, &[])?;
+                        // PAH54: `next` is called with the iterator as `this`.
+                        let res = self.call_protocol_method(&next, obj.clone(), &[])?;
                         if !matches!(res, Value::Obj { .. } | Value::ObjRt { .. }) {
                             return Err("TypeError: iterator result is not an object".into());
                         }
@@ -2373,7 +2410,9 @@ impl<'m> Vm<'m> {
                         match ret {
                             Value::Void | Value::Null => {}
                             Value::Fn(_) => {
-                                let r = self.call_fn_value(&ret, &[])?;
+                                // PAH54: `return` is called with the
+                                // iterator as `this`.
+                                let r = self.call_protocol_method(&ret, obj.clone(), &[])?;
                                 if !matches!(
                                     r,
                                     Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)
@@ -3527,6 +3566,59 @@ mod tests {
             lines,
             vec!["next", "7", "closed", "nextDone", "next3", "after"]
         );
+    }
+    #[test]
+    fn for_of_method_shorthand_this_state() {
+        // PAH54: object-literal method shorthand for the iterator protocol.
+        // The sealed tier has no function-value expression, so T0 hoists the
+        // methods to top-level functions; protocol methods receive the
+        // iterator/iterable as `this`, so state lives in object fields.
+        let (_, lines) = run_src_native(
+            "const iterable = {\n\
+               [Symbol.iterator]() {\n\
+                 return {\n\
+                   i: 0,\n\
+                   next() { this.i = this.i + 1; return { value: this.i, done: this.i > 3 }; },\n\
+                   return() { console.log(\"close\"); return { value: 0, done: true }; }\n\
+                 };\n\
+               }\n\
+             };\n\
+             for (const v of iterable) { console.log(v); if (v === 2) { break; } }\n\
+             const plain = { m() { return 41; } };\n\
+             console.log(plain.m() + 1);\n",
+        );
+        assert_eq!(lines, vec!["1", "2", "close", "42"]);
+    }
+    #[test]
+    fn for_of_protocol_plain_fn_keeps_no_args() {
+        // PAH54: only hoisted methods take the receiver. A plain `next`
+        // function reference is called with no arguments like JS, so its
+        // parameter is undefined rather than the iterator.
+        let (_, lines) = run_src_native(
+            "function next(step: number): any { console.log(step); return { value: 7, done: false }; }\n\
+             function makeIter(): any { return { next: next }; }\n\
+             const iterable = { [Symbol.iterator]: makeIter };\n\
+             for (const v of iterable) { console.log(v); break; }\n",
+        );
+        assert_eq!(lines, vec!["undefined", "7"]);
+    }
+    #[test]
+    fn for_of_close_on_body_return() {
+        // PAH54: a `return` out of the for-of body closes the iterator (the
+        // desugar inserts the close before the return); nested loops close
+        // innermost first. Normal exhaustion does not call `return`.
+        let (_, lines) = run_src_native(
+            "function run(): void {\n\
+               const outer = { [Symbol.iterator]() { return { i: 0, next() { this.i = this.i + 1; return { value: this.i, done: false }; }, return() { console.log(\"outer\"); return { done: true }; } }; } };\n\
+               const inner = { [Symbol.iterator]() { return { j: 0, next() { this.j = this.j + 1; return { value: this.j, done: false }; }, return() { console.log(\"inner\"); return { done: true }; } }; } };\n\
+               for (const a of outer) { for (const b of inner) { if (b === 1) { return; } } }\n\
+             }\n\
+             run();\n\
+             const simple = { [Symbol.iterator]() { return { k: 0, next() { this.k = this.k + 1; return { value: this.k, done: this.k > 1 }; }, return() { console.log(\"exhaust-close\"); return { done: true }; } }; } };\n\
+             for (const v of simple) { console.log(v); }\n\
+             console.log(\"after\");\n",
+        );
+        assert_eq!(lines, vec!["inner", "outer", "1", "after"]);
     }
     #[test]
     fn for_of_non_iterable_object_errs() {
