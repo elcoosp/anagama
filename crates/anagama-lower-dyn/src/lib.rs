@@ -8920,10 +8920,20 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// The Object constructor's `.prototype` (the user-visible
+    /// Object.prototype). `object_proto` is its own [[Prototype]]
+    /// anchor, so primitive-wrapper lookups need this one.
+    fn object_ctor_proto(&mut self) -> Value {
+        match self.builtin_object() {
+            Value::Fn(cl) => cl.proto.borrow().clone().unwrap_or(Value::Void),
+            _ => Value::Void,
+        }
+    }
+
     /// [[Set]] accessor lookup (Batch IB): walks own field then
     /// the prototype chain; returns the setter value (Fn, or
     /// Void for get-only) when an accessor owns the property.
-    fn find_accessor_setter(&self, obj: &Value, name: &str) -> Option<Value> {
+    fn find_accessor_setter(&mut self, obj: &Value, name: &str) -> Option<Value> {
         let mut cur = obj.clone();
         for _ in 0..16 {
             match &cur {
@@ -8954,7 +8964,23 @@ impl<'m> DynVm<'m> {
                         }
                     }
                 }
-                _ => return None,
+                _ => {
+                    // ToObject of a primitive wrapper ends at
+                    // Object.prototype. The wrapper prototypes
+                    // (Number/String/Boolean.prototype) are a recorded
+                    // subset, so only Object.prototype is consulted.
+                    if !matches!(
+                        cur,
+                        Value::Num(_) | Value::Str(_) | Value::Bool(_) | Value::BigInt(_)
+                    ) {
+                        return None;
+                    }
+                    let obj_proto = self.object_ctor_proto();
+                    if matches!(obj_proto, Value::Void) {
+                        return None;
+                    }
+                    cur = obj_proto;
+                }
             }
         }
         None
@@ -23502,6 +23528,28 @@ impl<'m> DynVm<'m> {
         Ok(())
     }
 
+    /// OrdinaryCallBindThis (ES2026 10.2.1.2) for the D0 value model:
+    /// strict callees keep the receiver primitive (Tdz is read as
+    /// undefined); sloppy callees replace null/undefined with the
+    /// global object and box primitive receivers. Wrapper identity is
+    /// a recorded subset: boxing uses `object_call`, so the result is
+    /// a generic object rather than a Number/String/Boolean wrapper.
+    fn coerce_call_this(&mut self, this: Value, strict: bool) -> Value {
+        if strict {
+            return match this {
+                Value::Tdz => Value::Void,
+                v => v,
+            };
+        }
+        match this {
+            Value::Tdz | Value::Void | Value::Null => self.global_object(),
+            v @ (Value::Num(_) | Value::Str(_) | Value::Bool(_) | Value::BigInt(_)) => {
+                self.object_call(&[v])
+            }
+            v => v,
+        }
+    }
+
     fn exec_prepared_inner(
         &mut self,
         f: &DynFn,
@@ -23512,17 +23560,15 @@ impl<'m> DynVm<'m> {
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Tdz);
         }
-        // Batch PAH21: the implicit `this` slot is never Tdz/Void on
-        // entry - plain calls seed the sloppy global object here
-        // (callers that bind a receiver already wrote a real value).
-        // Strict templates keep undefined instead (strict-mode this).
-        if f.this_offset == 1 && !locals.is_empty() && matches!(locals[0], Value::Tdz | Value::Void)
-        {
-            locals[0] = if f.strict {
-                Value::Void
-            } else {
-                self.global_object()
-            };
+        // Batch PAH21/PAH55: OrdinaryCallBindThis at the single call
+        // boundary - strict callees keep the passed this (Tdz reads as
+        // undefined); sloppy callees map null/undefined to the global
+        // object and box primitives. Callers may seed slot 0 directly
+        // (accessors, HOF callbacks, call/apply), so this must happen
+        // here rather than only in the call helpers.
+        if f.this_offset == 1 && !locals.is_empty() {
+            let cur = std::mem::replace(&mut locals[0], Value::Void);
+            locals[0] = self.coerce_call_this(cur, f.strict);
         }
         // `arguments` binding (unless a parameter occupies the
         // name): the full argv slice, extras included.
@@ -27709,9 +27755,31 @@ impl<'m> DynVm<'m> {
                         }
                         // JS boxes primitives on property reads:
                         // unknown names read undefined (methods are
-                        // intercepted earlier by name).
+                        // intercepted earlier by name). The wrapper
+                        // chain ends at Object.prototype; wrapper
+                        // prototypes are a recorded subset, so only
+                        // Object.prototype is consulted here.
                         if matches!(obj, Value::Num(_) | Value::Bool(_) | Value::Str(_)) {
-                            stack.push(Value::Void);
+                            let op = self.object_ctor_proto();
+                            let fv = if matches!(op, Value::Void) {
+                                Value::Void
+                            } else {
+                                self.field_get_value(&op, &name)
+                            };
+                            match accessor_parts(&fv) {
+                                Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                    let recv = obj.clone();
+                                    match self.call_accessor(&getter, &recv, &[]) {
+                                        Ok(v) => stack.push(v),
+                                        Err(DynFlow::Throw(v)) => {
+                                            unwind(&mut handlers, &mut stack, &mut pc, v)?
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Some(_) => stack.push(Value::Void),
+                                _ => stack.push(fv),
+                            }
                             continue;
                         }
                         return Err("D0 field access on non-object".into());
@@ -29196,6 +29264,79 @@ console.log("sub-str:" + m.toString());
                 "true",
                 "true",
                 "undef",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_accessor_this_boxing() {
+        // Batch PAH55: OrdinaryCallBindThis for accessors and callback
+        // positions. Sloppy callees box primitive receivers (including
+        // the wrapper reached from a primitive base) and map
+        // null/undefined to the global object; strict callees keep the
+        // receiver primitive. Accessor lookup on a primitive consults
+        // Object.prototype (wrapper prototypes are a recorded subset).
+        // Expected output verified against Node (CJS).
+        let (_v, out) = run(r#"var o = Object.create(Object.prototype);
+function tag(v){ return v === null ? "null" : v === undefined ? "undef" : typeof v; }
+Object.defineProperty(Object.prototype, "sb", { set(v){ console.log("sb:" + tag(this)); }, configurable: true });
+Object.defineProperty(Object.prototype, "ss", { set(v){ "use strict"; console.log("ss:" + tag(this)); }, configurable: true });
+Object.defineProperty(Object.prototype, "gb", { get(){ console.log("gb:" + tag(this)); return 1; }, configurable: true });
+Object.defineProperty(Object.prototype, "gs", { get(){ "use strict"; console.log("gs:" + tag(this)); return 1; }, configurable: true });
+Reflect.set(o, "sb", 1, 5);
+Reflect.set(o, "sb", 1, null);
+Reflect.set(o, "sb", 1, undefined);
+Reflect.set(o, "ss", 1, 5);
+Reflect.set(o, "ss", 1, null);
+Reflect.set(o, "ss", 1, undefined);
+Reflect.get(o, "gb", 5);
+Reflect.get(o, "gb", null);
+Reflect.get(o, "gs", 5);
+Reflect.get(o, "gs", null);
+(5).sb = 1;
+(5).ss = 1;
+console.log((5).gb);
+console.log((5).gs);
+var setter = Object.getOwnPropertyDescriptor(Object.prototype, "sb").set;
+setter.call(5);
+setter.call(null);
+var setterS = Object.getOwnPropertyDescriptor(Object.prototype, "ss").set;
+setterS.call(5);
+setterS.call(null);
+function sloppy(){ return tag(this) }
+function strict(){ "use strict"; return tag(this) }
+console.log(sloppy.call(5), strict.call(5), sloppy.call(null), strict.call(null));
+console.log([1].map(function(){ return tag(this) }, 5).join());
+try { (null).sb = 1 } catch(e) { console.log(e.constructor.name) }
+console.log([1].map(function(){ "use strict"; return tag(this) }, 5).join());
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "sb:object",
+                "sb:object",
+                "sb:object",
+                "ss:number",
+                "ss:null",
+                "ss:undef",
+                "gb:object",
+                "gb:object",
+                "gs:number",
+                "gs:null",
+                "sb:object",
+                "ss:number",
+                "gb:object",
+                "1",
+                "gs:number",
+                "1",
+                "sb:object",
+                "sb:object",
+                "ss:number",
+                "ss:null",
+                "object number object null",
+                "object",
+                "TypeError",
+                "number",
             ]
         );
     }
