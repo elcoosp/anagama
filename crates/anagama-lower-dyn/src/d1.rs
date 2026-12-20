@@ -13499,6 +13499,7 @@ f(true); f(false);
             globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
+            has_default_export: false,
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);

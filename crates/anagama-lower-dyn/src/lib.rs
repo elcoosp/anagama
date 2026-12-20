@@ -351,6 +351,9 @@ pub struct DynModule {
     /// Interned field-name lists (hidden-class shapes); object values
     /// carry the shape id in `Value::Obj.shape`.
     pub shapes: Vec<Vec<String>>,
+    /// The module has an `export default` (its exports surface is the
+    /// default value; `import()` wraps it as `{ default }`).
+    pub has_default_export: bool,
 }
 
 impl DynModule {
@@ -3092,6 +3095,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             globals_var,
             shapes: all_shapes,
             shape_kinds: all_shape_kinds,
+            has_default_export: module.has_default_export,
         })
     } else {
         Err(errors)
@@ -20863,6 +20867,50 @@ impl<'m> DynVm<'m> {
         self.host.as_mut()?.read_file(path).ok()
     }
 
+    /// Resolve symlinks along `path` through the Host `readlink`
+    /// capability (bounded). Hosts without link support leave the path
+    /// lexical, which is the pre-PAH54 behavior.
+    fn host_realpath(&mut self, path: &str) -> String {
+        let mut out = std::path::PathBuf::new();
+        let mut todo: std::collections::VecDeque<std::path::PathBuf> = std::path::Path::new(path)
+            .components()
+            .map(|c| std::path::PathBuf::from(c.as_os_str()))
+            .collect();
+        let mut hops = 0;
+        while let Some(seg) = todo.pop_front() {
+            let s = seg.to_string_lossy();
+            match s.as_ref() {
+                "/" => out.push("/"),
+                "." => {}
+                ".." => {
+                    out.pop();
+                }
+                _ => {
+                    out.push(&seg);
+                    if hops < 40 {
+                        let key = out.to_string_lossy().to_string();
+                        let link = self.host.as_mut().and_then(|h| h.readlink(&key).ok());
+                        if let Some(t) = link {
+                            hops += 1;
+                            let t = std::path::PathBuf::from(t);
+                            let base = out.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                            let joined = if t.is_absolute() { t } else { base.join(t) };
+                            out.pop();
+                            let comps: Vec<std::path::PathBuf> = joined
+                                .components()
+                                .map(|c| std::path::PathBuf::from(c.as_os_str()))
+                                .collect();
+                            for cc in comps.into_iter().rev() {
+                                todo.push_front(cc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.to_string_lossy().to_string()
+    }
+
     /// Build a catchable `ERR_INVALID_PACKAGE_CONFIG` Error (Node
     /// shape: message names the file, the parse failure is the cause).
     fn invalid_package_config(&mut self, path: &str, detail: &str) -> DynFlow {
@@ -20898,20 +20946,47 @@ impl<'m> DynVm<'m> {
         DynFlow::Throw(e)
     }
 
+    /// Build a catchable `ERR_PACKAGE_IMPORT_NOT_DEFINED` Error (Node
+    /// shape: TypeError with the specifier and, when known, the
+    /// package.json that has no matching `imports` entry).
+    fn package_import_not_defined(
+        &mut self,
+        spec: &str,
+        pkg: Option<&std::path::Path>,
+        from: &std::path::Path,
+    ) -> DynFlow {
+        let msg = match pkg {
+            Some(pj) => format!(
+                "Package import specifier \"{spec}\" is not defined in package {} imported from {}",
+                pj.display(),
+                from.display()
+            ),
+            None => format!(
+                "Package import specifier \"{spec}\" is not defined imported from {}",
+                from.display()
+            ),
+        };
+        let e = self.make_error(0xFFFF_FF91, &[Value::Str(msg)]);
+        let _ = self.dyn_field_set(
+            &e,
+            "code",
+            Value::Str("ERR_PACKAGE_IMPORT_NOT_DEFINED".to_string()),
+        );
+        DynFlow::Throw(e)
+    }
+
     /// Nearest package.json for a directory, honoring Node's scope
-    /// rules: the walk stops at a `node_modules` boundary (a package
-    /// inside node_modules never inherits the enclosing project's
-    /// config), and an unparsable nearest package.json is an error,
-    /// not "no config".
-    ///
-    /// Symlink realpath is not applied: the Host capability exposes
-    /// reads/stat only, so a symlinked entry resolves by its lexical
-    /// path (recorded remaining).
+    /// rules: symlinks are resolved first (the scope belongs to the
+    /// real location), the walk stops at a `node_modules` boundary (a
+    /// package inside node_modules never inherits the enclosing
+    /// project's config), and an unparsable nearest package.json is an
+    /// error, not "no config".
     fn nearest_package_scope(
         &mut self,
         from_dir: &std::path::Path,
     ) -> Result<Option<(std::path::PathBuf, anagama_interp::Json)>, DynFlow> {
-        let mut dir = Some(from_dir.to_path_buf());
+        let real = self.host_realpath(&from_dir.to_string_lossy());
+        let mut dir = Some(std::path::PathBuf::from(real));
         while let Some(d) = dir {
             if d.file_name().map(|n| n == "node_modules").unwrap_or(false) {
                 return Ok(None);
@@ -20932,7 +21007,8 @@ impl<'m> DynVm<'m> {
     /// Nearest package.json `type` for a host-resolved file (stops at
     /// node_modules; invalid nearest config is a catchable error).
     fn nearest_package_type(&mut self, file: &str) -> Result<Option<String>, DynFlow> {
-        let Some(dir) = std::path::Path::new(file).parent() else {
+        let real = self.host_realpath(file);
+        let Some(dir) = std::path::Path::new(&real).parent() else {
             return Ok(None);
         };
         match self.nearest_package_scope(dir)? {
@@ -21061,8 +21137,40 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// Package `exports` resolution for a bare specifier, if a
-    /// package.json with `exports` exists in the node_modules walk.
+    /// Resolve a package `exports` map to a concrete file path, or the
+    /// Node encapsulation error. Shared by node_modules and
+    /// self-reference resolution.
+    fn exports_target_path(
+        &mut self,
+        spec: &str,
+        subpath: &str,
+        mode: SpecMode,
+        pkg_dir: &std::path::Path,
+        key: &str,
+        exports: &anagama_interp::Json,
+    ) -> Result<std::path::PathBuf, DynFlow> {
+        let conds = mode.conditions();
+        let target = match Self::apply_exports(exports, subpath, &conds) {
+            Ok(t) => t,
+            Err(msg) => return Err(self.invalid_package_config(key, &msg)),
+        };
+        match target {
+            Some(t) => {
+                if !t.starts_with("./") {
+                    return Err(self.invalid_package_config(
+                        key,
+                        &format!("exports target must start with ./: {t}"),
+                    ));
+                }
+                Ok(pkg_dir.join(t))
+            }
+            None => Err(self.package_path_not_exported(spec, pkg_dir)),
+        }
+    }
+
+    /// Package `exports` resolution for a bare specifier: self-reference
+    /// through the nearest package's own name/exports first (Node
+    /// `packageSelfResolve`), then the node_modules walk.
     fn resolve_bare_exports(
         &mut self,
         spec: &str,
@@ -21074,6 +21182,23 @@ impl<'m> DynVm<'m> {
             .last()
             .cloned()
             .unwrap_or_else(|| self.base_dir.clone());
+        // LOAD_SELF_REFERENCE.
+        if let Some((pj, v)) = self.nearest_package_scope(&cur_dir)? {
+            let self_match = matches!(
+                json_get(&v, "name"),
+                Some(anagama_interp::Json::Str(n)) if *n == pkg_name
+            );
+            if self_match {
+                let exports = json_get(&v, "exports").cloned();
+                if let Some(exports) = exports {
+                    let pkg_dir = pj.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    let key = pj.to_string_lossy().to_string();
+                    let p =
+                        self.exports_target_path(spec, &subpath, mode, &pkg_dir, &key, &exports)?;
+                    return Ok(Some(p));
+                }
+            }
+        }
         let mut anc: Option<std::path::PathBuf> = Some(cur_dir);
         while let Some(dir) = anc {
             let pkg_dir = dir.join("node_modules").join(&pkg_name);
@@ -21084,24 +21209,10 @@ impl<'m> DynVm<'m> {
                     Ok(v) => v,
                     Err(e) => return Err(self.invalid_package_config(&key, &e)),
                 };
-                if let Some(exports) = json_get(&v, "exports") {
-                    let conds = mode.conditions();
-                    let target = match Self::apply_exports(exports, &subpath, &conds) {
-                        Ok(t) => t,
-                        Err(msg) => return Err(self.invalid_package_config(&key, &msg)),
-                    };
-                    return match target {
-                        Some(t) => {
-                            if !t.starts_with("./") {
-                                return Err(self.invalid_package_config(
-                                    &key,
-                                    &format!("exports target must start with ./: {t}"),
-                                ));
-                            }
-                            Ok(Some(pkg_dir.join(t)))
-                        }
-                        None => Err(self.package_path_not_exported(spec, &pkg_dir)),
-                    };
+                if let Some(exports) = json_get(&v, "exports").cloned() {
+                    let p =
+                        self.exports_target_path(spec, &subpath, mode, &pkg_dir, &key, &exports)?;
+                    return Ok(Some(p));
                 }
                 return Ok(None);
             }
@@ -21123,12 +21234,12 @@ impl<'m> DynVm<'m> {
             .cloned()
             .unwrap_or_else(|| self.base_dir.clone());
         let Some((pj, v)) = self.nearest_package_scope(&cur_dir)? else {
-            return Ok(None);
+            return Err(self.package_import_not_defined(spec, None, &cur_dir));
         };
         let pkg_root = pj.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let key = pj.to_string_lossy().to_string();
         let Some(anagama_interp::Json::Obj(map)) = json_get(&v, "imports") else {
-            return Ok(None);
+            return Err(self.package_import_not_defined(spec, Some(&pj), &cur_dir));
         };
         let conds = mode.conditions();
         let mut chosen: Result<Option<String>, String> = Ok(None);
@@ -21160,9 +21271,38 @@ impl<'m> DynVm<'m> {
         match chosen {
             Ok(Some(t)) if t.starts_with("./") => Ok(Some(ImportsTarget::Path(pkg_root.join(t)))),
             Ok(Some(t)) => Ok(Some(ImportsTarget::Bare(t))),
-            Ok(None) => Ok(None),
+            Ok(None) => Err(self.package_import_not_defined(spec, Some(&pj), &cur_dir)),
             Err(msg) => Err(self.invalid_package_config(&key, &msg)),
         }
+    }
+
+    /// ESM namespace shape for dynamic import: a default export becomes
+    /// `{ default: value }` (never the raw value); otherwise named
+    /// exports are copied from the D0 exports surface.
+    fn esm_namespace(&mut self, surface: Value, has_default: bool) -> Result<Value, DynFlow> {
+        let ns = self.empty_obj();
+        if has_default {
+            let _ = self.dyn_field_set(&ns, "default", surface);
+            return Ok(ns);
+        }
+        if matches!(
+            surface,
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) | Value::Arr(_)
+        ) {
+            let entries = self.object_keys_values_entries(2, &surface)?;
+            if let Value::Arr(a) = entries {
+                for e in a.borrow().elems.iter() {
+                    if let Value::Arr(kv) = e {
+                        let kv = kv.borrow();
+                        if let (Some(Value::Str(k)), Some(v)) = (kv.elems.first(), kv.elems.get(1))
+                        {
+                            let _ = self.dyn_field_set(&ns, k, v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ns)
     }
 
     /// Load + execute a required module (Batch FR): resolves
@@ -21432,7 +21572,8 @@ impl<'m> DynVm<'m> {
             self.exports_stack.pop();
             return Err("D0 call depth exceeded".into());
         }
-        if let Some(parent) = std::path::Path::new(&resolved).parent() {
+        let real = self.host_realpath(&resolved);
+        if let Some(parent) = std::path::Path::new(&real).parent() {
             self.dir_stack.push(parent.to_path_buf());
         }
         self.depth += 1;
@@ -21466,7 +21607,13 @@ impl<'m> DynVm<'m> {
         match r {
             Ok(_) => {
                 self.require_cache.insert(resolved, exports.clone());
-                Ok(exports)
+                // Dynamic import exposes an ESM namespace: a default
+                // export is `{ default: value }`, never the raw value.
+                if mode == SpecMode::Import && kind == anagama_syntax::PathModuleKind::Module {
+                    self.esm_namespace(exports, loaded.has_default_export)
+                } else {
+                    Ok(exports)
+                }
             }
             Err(e) => Err(e),
         }
@@ -27812,6 +27959,120 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
     }
 
     #[test]
+    fn d0_dynamic_import_esm_namespace_shape() {
+        // Node: a default-only ESM import() namespace is `{ default }`;
+        // named-only ESM exposes just its named exports (no default).
+        let out = anagama_syntax::parse_source(
+            "import(\"./def.mjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.default); });\n\
+             import(\"./named.mjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.x); console.log(ns.default === undefined); });\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/def.mjs", "export default 42;\n")
+            .with_file("/modtest/named.mjs", "export const x = 1;\n");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["default", "42", "x", "1", "true"]);
+    }
+
+    #[test]
+    fn d0_require_realpaths_symlinked_entry_for_package_scope() {
+        // Node realpaths before scoping: a symlinked entry under
+        // node_modules is governed by its real location's package.json
+        // (type:module here), not by the node_modules boundary.
+        let out =
+            anagama_syntax::parse_source("const v = require(\"pkg/x.js\");\nconsole.log(v);\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/package.json", "{\"type\":\"module\"}")
+            .with_file(
+                "/modtest/lib/x.js",
+                "console.log(this === undefined);\nexport default 5;\n",
+            )
+            .with_link("/modtest/node_modules/pkg/x.js", "../../lib/x.js");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["true", "5"]);
+    }
+
+    #[test]
+    fn d0_exports_conditions_use_priority_order() {
+        // `default` sorts first in source order but loses to the active
+        // mode condition (node > require/import > default).
+        let out = anagama_syntax::parse_source(
+            "console.log(require(\"pkg\").which);\n\
+             import(\"pkg\").then(ns => console.log(ns.which));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/node_modules/pkg/package.json",
+                r#"{"exports":{".":{"default":"./def.js","import":"./esm.js","require":"./cjs.js"}}}"#,
+            )
+            .with_file("/modtest/node_modules/pkg/def.js", "module.exports={which:'def'};")
+            .with_file("/modtest/node_modules/pkg/esm.js", "module.exports={which:'esm'};")
+            .with_file("/modtest/node_modules/pkg/cjs.js", "module.exports={which:'cjs'};");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["cjs", "esm"]);
+    }
+
+    #[test]
+    fn d0_package_self_reference_via_exports() {
+        // Node packageSelfResolve: the package imports itself by name
+        // through its own exports, with encapsulation for the rest.
+        let out = anagama_syntax::parse_source(
+            "console.log(require(\"mypkg\").v);\n\
+             import(\"mypkg/sub\").then(ns => console.log(ns.s));\n\
+             try { require(\"mypkg/secret\"); } catch (e) { console.log(e.code); }\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/package.json",
+                r#"{"name":"mypkg","exports":{".":"./index.js","./sub":"./sub.js"}}"#,
+            )
+            .with_file("/modtest/index.js", "module.exports = { v: 1 };")
+            .with_file("/modtest/sub.js", "module.exports = { s: 2 };");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["1", "ERR_PACKAGE_PATH_NOT_EXPORTED", "2"]);
+    }
+
+    #[test]
+    fn d0_unmapped_imports_reports_not_defined() {
+        // Node: any unmapped `#specifier` is ERR_PACKAGE_IMPORT_NOT_DEFINED,
+        // with or without a package.json.
+        let out = anagama_syntax::parse_source(
+            "try { require(\"#nope\"); } catch (e) { console.log(e.code); }\n\
+             import(\"#nope\").catch(e => console.log(e.code));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/package.json", r##"{"imports":{"#a":"./a.js"}}"##)
+            .with_file("/modtest/a.js", "module.exports = 1;");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+                "ERR_PACKAGE_IMPORT_NOT_DEFINED"
+            ]
+        );
+    }
+
+    #[test]
     fn d0_path_relative_equal_is_empty() {
         // Batch PAH3: equal paths give "" (was "."), which made
         // is-path-inside report a path as inside itself.
@@ -28721,6 +28982,7 @@ console.log(r.w);
             globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
+            has_default_export: false,
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[]).unwrap_err();
@@ -28748,6 +29010,7 @@ console.log(r.w);
             globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
+            has_default_export: false,
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
@@ -28772,6 +29035,7 @@ console.log(r.w);
             globals_var: vec![],
             shapes: vec![],
             shape_kinds: Default::default(),
+            has_default_export: false,
         };
         let mut vm = DynVm::new(&m);
         let v = vm

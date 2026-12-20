@@ -29,6 +29,11 @@ pub trait Host {
     fn stat(&mut self, _path: &str) -> Result<StatInfo, String> {
         Err("stat unsupported by host".into())
     }
+    /// Symlink target for `path` (realpath support, PAH54); hosts
+    /// without link support inherit an explicit Err.
+    fn readlink(&mut self, _path: &str) -> Result<String, String> {
+        Err("readlink unsupported by host".into())
+    }
     fn print(&mut self, text: &str);
 }
 
@@ -102,6 +107,14 @@ impl Host for RealHost {
         }
         std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
     }
+    fn readlink(&mut self, path: &str) -> Result<String, String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: readlink {path}"));
+        }
+        std::fs::read_link(path)
+            .map(|p| p.to_string_lossy().to_string())
+            .map_err(|e| format!("readlink {path}: {e}"))
+    }
     fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
         if !self.caps.allows(path) {
             return Err(format!("capability denied: stat {path}"));
@@ -136,6 +149,9 @@ pub struct SimHost {
     rng_state: u64,
     clock_ms: i64,
     pub files: BTreeMap<String, String>,
+    /// Simulated symlinks: link path -> target (absolute or relative
+    /// to the link's parent).
+    pub links: BTreeMap<String, String>,
     pub out: Vec<String>,
     pub calls: Vec<String>,
 }
@@ -147,6 +163,7 @@ impl SimHost {
             rng_state: seed ^ 0x2545_F491_4F6C_DD1D,
             clock_ms: 1_700_000_000_000,
             files: BTreeMap::new(),
+            links: BTreeMap::new(),
             out: Vec::new(),
             calls: Vec::new(),
         }
@@ -155,9 +172,52 @@ impl SimHost {
         self.files.insert(path.to_string(), content.to_string());
         self
     }
+    pub fn with_link(mut self, path: &str, target: &str) -> Self {
+        self.links.insert(path.to_string(), target.to_string());
+        self
+    }
     pub fn deny_all(mut self) -> Self {
         self.caps = CapTable::none();
         self
+    }
+    /// Lexically resolve symlinks in `path` against `links` (bounded).
+    fn follow_links(&self, path: &str) -> String {
+        let mut out = std::path::PathBuf::new();
+        let mut todo: std::collections::VecDeque<std::path::PathBuf> = std::path::Path::new(path)
+            .components()
+            .map(|c| std::path::PathBuf::from(c.as_os_str()))
+            .collect();
+        let mut hops = 0;
+        while let Some(seg) = todo.pop_front() {
+            let s = seg.to_string_lossy();
+            match s.as_ref() {
+                "/" => out.push("/"),
+                "." => {}
+                ".." => {
+                    out.pop();
+                }
+                _ => {
+                    out.push(&seg);
+                    if hops < 40
+                        && let Some(t) = self.links.get(&out.to_string_lossy().to_string())
+                    {
+                        hops += 1;
+                        let t = std::path::PathBuf::from(t);
+                        let base = out.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                        let joined = if t.is_absolute() { t } else { base.join(t) };
+                        out.pop();
+                        let comps: Vec<std::path::PathBuf> = joined
+                            .components()
+                            .map(|c| std::path::PathBuf::from(c.as_os_str()))
+                            .collect();
+                        for cc in comps.into_iter().rev() {
+                            todo.push_front(cc);
+                        }
+                    }
+                }
+            }
+        }
+        out.to_string_lossy().to_string()
     }
 }
 
@@ -177,17 +237,30 @@ impl Host for SimHost {
         if !self.caps.allows(path) {
             return Err(format!("capability denied: read {path}"));
         }
+        let real = self.follow_links(path);
         self.files
             .get(path)
+            .or_else(|| self.files.get(&real))
             .cloned()
             .ok_or_else(|| format!("no such file: {path}"))
+    }
+    fn readlink(&mut self, path: &str) -> Result<String, String> {
+        self.calls.push(format!("readlink:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: readlink {path}"));
+        }
+        self.links
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("not a symlink: {path}"))
     }
     fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
         self.calls.push(format!("stat:{path}"));
         if !self.caps.allows(path) {
             return Err(format!("capability denied: stat {path}"));
         }
-        match self.files.get(path) {
+        let real = self.follow_links(path);
+        match self.files.get(path).or_else(|| self.files.get(&real)) {
             Some(content) => Ok(StatInfo {
                 mode: 0o100644,
                 uid: 0,

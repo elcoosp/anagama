@@ -321,6 +321,11 @@ pub struct SyntaxModule {
     /// Module toplevel is strict (`'use strict'` directive, or ESM
     /// source type inferred from module syntax).
     pub strict: bool,
+    /// The module has an `export default` (D0 desugars it to a
+    /// `module.exports` assignment; dynamic import uses this to build
+    /// the `{ default }` namespace).
+    #[serde(default)]
+    pub has_default_export: bool,
 }
 
 impl SyntaxModule {
@@ -960,6 +965,7 @@ fn parse_source_with_type(
                 // `module.exports = expr` assignment (D0 CJS
                 // interop surface); declarations also register
                 // the named function.
+                module.has_default_export = true;
                 match &d.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                         if let Some(fd) = convert_function(&mut ctx, f) {

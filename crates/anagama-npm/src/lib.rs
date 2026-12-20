@@ -30,10 +30,25 @@ pub struct Resolved {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolveError {
-    NotFound { spec: String, from: PathBuf },
-    NotExported { spec: String, package: PathBuf },
-    InvalidConfig { path: PathBuf, msg: String },
-    UnsupportedDirImport { path: PathBuf },
+    NotFound {
+        spec: String,
+        from: PathBuf,
+    },
+    NotExported {
+        spec: String,
+        package: PathBuf,
+    },
+    PackageImportNotDefined {
+        spec: String,
+        package: Option<PathBuf>,
+    },
+    InvalidConfig {
+        path: PathBuf,
+        msg: String,
+    },
+    UnsupportedDirImport {
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for ResolveError {
@@ -51,6 +66,17 @@ impl std::fmt::Display for ResolveError {
                 "ERR_PACKAGE_PATH_NOT_EXPORTED: '{spec}' is not exported by {}",
                 package.display()
             ),
+            ResolveError::PackageImportNotDefined { spec, package } => match package {
+                Some(p) => write!(
+                    f,
+                    "ERR_PACKAGE_IMPORT_NOT_DEFINED: Package import specifier \"{spec}\" is not defined in package {}",
+                    p.display()
+                ),
+                None => write!(
+                    f,
+                    "ERR_PACKAGE_IMPORT_NOT_DEFINED: Package import specifier \"{spec}\" is not defined"
+                ),
+            },
             ResolveError::InvalidConfig { path, msg } => {
                 write!(f, "ERR_INVALID_PACKAGE_CONFIG: {}: {msg}", path.display())
             }
@@ -75,27 +101,82 @@ fn is_file(p: &Path) -> bool {
     p.is_file()
 }
 
+/// Lexically resolve symlinks in `path` (bounded), using the real
+/// filesystem `readlink` seam. Missing components stay lexical, which
+/// matches Node's realpath-then-fallback behavior for probes.
+fn realpath(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut todo: std::collections::VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut hops = 0;
+    while let Some(seg) = todo.pop_front() {
+        let s = seg.to_string_lossy();
+        match s.as_ref() {
+            "/" => out.push("/"),
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => {
+                out.push(&seg);
+                if hops < 40
+                    && let Ok(t) = std::fs::read_link(&out)
+                {
+                    hops += 1;
+                    let base = out.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    let joined = if t.is_absolute() { t } else { base.join(t) };
+                    out.pop();
+                    let comps: Vec<PathBuf> = joined
+                        .components()
+                        .map(|c| PathBuf::from(c.as_os_str()))
+                        .collect();
+                    for cc in comps.into_iter().rev() {
+                        todo.push_front(cc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Nearest package.json `type` for `path`, walking up from its directory.
 /// The nearest package.json wins even when it has no `type` (Node stops
-/// there; it does not keep climbing).
-pub fn package_type(path: &Path) -> Option<String> {
-    let pj = nearest_package_json(path.parent()?)?;
-    let v = read_json(&pj)?;
-    v.get("type").and_then(|t| t.as_str()).map(str::to_string)
+/// there; it does not keep climbing). An unparsable nearest package.json
+/// is an `ERR_INVALID_PACKAGE_CONFIG`, not "no type".
+pub fn package_type(path: &Path) -> Result<Option<String>, ResolveError> {
+    // Realpath the file first: the package scope belongs to the real
+    // location, not the symlinked lexical path.
+    let real = realpath(path);
+    let Some(dir) = real.parent() else {
+        return Ok(None);
+    };
+    let Some(pj) = nearest_package_json(dir) else {
+        return Ok(None);
+    };
+    let Some(v) = read_json(&pj) else {
+        return Err(ResolveError::InvalidConfig {
+            path: pj,
+            msg: "unparsable package.json".into(),
+        });
+    };
+    Ok(v.get("type").and_then(|t| t.as_str()).map(str::to_string))
 }
 
 /// Format implied by the file itself: extension wins, then the nearest
 /// package.json `type` (`module` => ESM, otherwise CJS).
-pub fn format_of_path(path: &Path) -> Format {
-    match path.extension().and_then(|e| e.to_str()) {
+pub fn format_of_path(path: &Path) -> Result<Format, ResolveError> {
+    Ok(match path.extension().and_then(|e| e.to_str()) {
         Some("mjs") => Format::Esm,
         Some("cjs") => Format::Cjs,
         Some("json") => Format::Json,
-        _ => match package_type(path).as_deref() {
+        _ => match package_type(path)?.as_deref() {
             Some("module") => Format::Esm,
             _ => Format::Cjs,
         },
-    }
+    })
 }
 
 fn active_conditions(mode: Mode, custom: &[&str]) -> Vec<String> {
@@ -143,10 +224,17 @@ fn resolve_target(
             Ok(None)
         }
         Json::Object(map) => {
-            for (key, val) in map {
-                if key == "default" || conditions.iter().any(|c| c == key) {
+            // Node matches condition keys in insertion order; the JSON
+            // value type here is unordered (or source-ordered), so use
+            // the documented priority: node, mode condition, custom
+            // conditions, then `default`.
+            for c in conditions {
+                if let Some(val) = map.get(c) {
                     return resolve_target(val, conditions, capture, pkg_path);
                 }
+            }
+            if let Some(val) = map.get("default") {
+                return resolve_target(val, conditions, capture, pkg_path);
             }
             Ok(None)
         }
@@ -256,7 +344,11 @@ fn probe_file(base: &Path, mode: Mode) -> Option<PathBuf> {
 }
 
 fn nearest_package_json(from_dir: &Path) -> Option<PathBuf> {
-    let mut dir = Some(from_dir);
+    // Node resolves symlinks before computing the package scope: a
+    // symlinked entry is scoped by its real location, not its lexical
+    // node_modules path.
+    let real = realpath(from_dir);
+    let mut dir = Some(real.as_path());
     while let Some(d) = dir {
         // Node's package scope stops at a node_modules boundary: a
         // package inside node_modules never inherits the enclosing
@@ -293,14 +385,14 @@ fn resolve_relative(spec: &str, from_file: &Path, mode: Mode) -> Result<Resolved
             && let Some(found) = probe_file(&base.join(main), mode)
         {
             return Ok(Resolved {
-                format: format_of_path(&found),
+                format: format_of_path(&found)?,
                 path: found,
                 package_json: Some(pjd),
             });
         }
         if let Some(found) = probe_file(&base, mode) {
             return Ok(Resolved {
-                format: format_of_path(&found),
+                format: format_of_path(&found)?,
                 path: found,
                 package_json: pj,
             });
@@ -312,7 +404,7 @@ fn resolve_relative(spec: &str, from_file: &Path, mode: Mode) -> Result<Resolved
     }
     match probe_file(&base, mode) {
         Some(found) => Ok(Resolved {
-            format: format_of_path(&found),
+            format: format_of_path(&found)?,
             path: found,
             package_json: pj,
         }),
@@ -330,9 +422,9 @@ fn resolve_imports(
 ) -> Result<Resolved, ResolveError> {
     let from_dir = from_file.parent().unwrap_or(Path::new("."));
     let Some(pj) = nearest_package_json(from_dir) else {
-        return Err(ResolveError::NotFound {
+        return Err(ResolveError::PackageImportNotDefined {
             spec: spec.into(),
-            from: from_file.to_path_buf(),
+            package: None,
         });
     };
     let Some(v) = read_json(&pj) else {
@@ -342,9 +434,9 @@ fn resolve_imports(
         });
     };
     let Some(imports) = v.get("imports") else {
-        return Err(ResolveError::NotFound {
+        return Err(ResolveError::PackageImportNotDefined {
             spec: spec.into(),
-            from: from_file.to_path_buf(),
+            package: Some(pj),
         });
     };
     let pkg_root = pj.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -381,7 +473,7 @@ fn resolve_imports(
             let p = pkg_root.join(&t);
             if is_file(&p) {
                 Ok(Resolved {
-                    format: format_of_path(&p),
+                    format: format_of_path(&p)?,
                     path: p,
                     package_json: Some(pj),
                 })
@@ -392,9 +484,9 @@ fn resolve_imports(
                 })
             }
         }
-        None => Err(ResolveError::NotFound {
+        None => Err(ResolveError::PackageImportNotDefined {
             spec: spec.into(),
-            from: from_file.to_path_buf(),
+            package: Some(pj),
         }),
     }
 }
@@ -419,10 +511,33 @@ fn resolve_bare(
             None => (spec.to_string(), String::new()),
         }
     };
-    let mut dir = from_file
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
+    let from_dir = from_file.parent().unwrap_or(Path::new("."));
+    // LOAD_SELF_REFERENCE: a package resolves itself by name through
+    // its own `exports` before any node_modules walk (Node
+    // packageSelfResolve).
+    if let Some(pj) = nearest_package_json(from_dir)
+        && let Some(v) = read_json(&pj)
+        && v.get("name").and_then(|n| n.as_str()) == Some(pkg_name.as_str())
+        && let Some(exports) = v.get("exports")
+    {
+        let pkg_dir = pj.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        return match apply_exports(exports, &subpath, conditions, &pkg_dir, &pj)? {
+            Some(p) if is_file(&p) => Ok(Resolved {
+                format: format_of_path(&p)?,
+                path: p,
+                package_json: Some(pj),
+            }),
+            Some(p) => Err(ResolveError::NotFound {
+                spec: spec.into(),
+                from: p,
+            }),
+            None => Err(ResolveError::NotExported {
+                spec: spec.into(),
+                package: pkg_dir,
+            }),
+        };
+    }
+    let mut dir = from_dir.to_path_buf();
     loop {
         let pkg_dir = dir.join("node_modules").join(&pkg_name);
         if pkg_dir.is_dir() {
@@ -436,7 +551,7 @@ fn resolve_bare(
                 if let Some(exports) = v.get("exports") {
                     return match apply_exports(exports, &subpath, conditions, &pkg_dir, pj)? {
                         Some(p) if is_file(&p) => Ok(Resolved {
-                            format: format_of_path(&p),
+                            format: format_of_path(&p)?,
                             path: p,
                             package_json: pj_some,
                         }),
@@ -456,7 +571,7 @@ fn resolve_bare(
                     match probe_file(&pkg_dir.join(main), mode) {
                         Some(found) => {
                             return Ok(Resolved {
-                                format: format_of_path(&found),
+                                format: format_of_path(&found)?,
                                 path: found,
                                 package_json: pj_some,
                             });
@@ -479,7 +594,7 @@ fn resolve_bare(
             match probe_file(&base, mode) {
                 Some(found) => {
                     return Ok(Resolved {
-                        format: format_of_path(&found),
+                        format: format_of_path(&found)?,
                         path: found,
                         package_json: pj_some,
                     });
@@ -658,25 +773,43 @@ mod tests {
         t.w("package.json", r#"{"type":"module"}"#);
         t.w("pkg/a.js", "export const a = 1");
         assert_eq!(
-            package_type(&t.root.join("pkg/a.js")).as_deref(),
+            package_type(&t.root.join("pkg/a.js")).unwrap().as_deref(),
             Some("module")
         );
-        assert_eq!(format_of_path(&t.root.join("pkg/a.js")), Format::Esm);
+        assert_eq!(
+            format_of_path(&t.root.join("pkg/a.js")).unwrap(),
+            Format::Esm
+        );
         // Nearest package.json wins over the outer one.
         t.w("pkg/sub/package.json", r#"{"type":"commonjs"}"#);
         t.w("pkg/sub/b.js", "module.exports = 1");
-        assert_eq!(format_of_path(&t.root.join("pkg/sub/b.js")), Format::Cjs);
+        assert_eq!(
+            format_of_path(&t.root.join("pkg/sub/b.js")).unwrap(),
+            Format::Cjs
+        );
         // Explicit extensions override the package type.
         t.w("pkg/c.cjs", "module.exports = 1");
-        assert_eq!(format_of_path(&t.root.join("pkg/c.cjs")), Format::Cjs);
+        assert_eq!(
+            format_of_path(&t.root.join("pkg/c.cjs")).unwrap(),
+            Format::Cjs
+        );
         t.w("pkg/d.mjs", "export default 1");
-        assert_eq!(format_of_path(&t.root.join("pkg/d.mjs")), Format::Esm);
+        assert_eq!(
+            format_of_path(&t.root.join("pkg/d.mjs")).unwrap(),
+            Format::Esm
+        );
         // A nearest package.json without "type" stops the walk.
         t.w("other/e.js", "1");
-        assert_eq!(format_of_path(&t.root.join("other/e.js")), Format::Esm);
+        assert_eq!(
+            format_of_path(&t.root.join("other/e.js")).unwrap(),
+            Format::Esm
+        );
         t.w("other/package.json", r#"{"name":"other"}"#);
-        assert_eq!(package_type(&t.root.join("other/e.js")), None);
-        assert_eq!(format_of_path(&t.root.join("other/e.js")), Format::Cjs);
+        assert_eq!(package_type(&t.root.join("other/e.js")).unwrap(), None);
+        assert_eq!(
+            format_of_path(&t.root.join("other/e.js")).unwrap(),
+            Format::Cjs
+        );
         // Resolution reports the format of the resolved file's own scope.
         t.w("pkg/consumer.js", "import './a.js'");
         let r = resolve("./a.js", &t.root.join("pkg/consumer.js"), Mode::Import, &[]).unwrap();
@@ -704,15 +837,20 @@ mod tests {
         let t = Tree::new("nmboundary");
         t.w("package.json", r#"{"type":"module"}"#);
         t.w("node_modules/pkg/x.js", "module.exports = 1");
-        assert_eq!(package_type(&t.root.join("node_modules/pkg/x.js")), None);
         assert_eq!(
-            format_of_path(&t.root.join("node_modules/pkg/x.js")),
+            package_type(&t.root.join("node_modules/pkg/x.js")).unwrap(),
+            None
+        );
+        assert_eq!(
+            format_of_path(&t.root.join("node_modules/pkg/x.js")).unwrap(),
             Format::Cjs
         );
         // The package's own config still applies inside its scope.
         t.w("node_modules/pkg/package.json", r#"{"type":"module"}"#);
         assert_eq!(
-            package_type(&t.root.join("node_modules/pkg/x.js")).as_deref(),
+            package_type(&t.root.join("node_modules/pkg/x.js"))
+                .unwrap()
+                .as_deref(),
             Some("module")
         );
     }
@@ -730,6 +868,107 @@ mod tests {
         assert!(rd.path.ends_with("browser.js"), "{rd:?}");
         let rn = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
         assert!(rn.path.ends_with("node.js"), "{rn:?}");
+    }
+
+    #[test]
+    fn conditional_exports_priority_not_source_order() {
+        // Source order puts `default` first; Node's condition set is
+        // matched in priority order (node > require/import > default).
+        let t = Tree::new("condprio");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"exports":{".":{"default":"./def.js","import":"./esm.js","require":"./cjs.cjs"}}}"#,
+        );
+        t.w("node_modules/pkg/def.js", "1");
+        t.w("node_modules/pkg/esm.js", "1");
+        t.w("node_modules/pkg/cjs.cjs", "1");
+        let rr = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
+        assert!(rr.path.ends_with("cjs.cjs"), "{rr:?}");
+        let ri = resolve("pkg", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(ri.path.ends_with("esm.js"), "{ri:?}");
+    }
+
+    #[test]
+    fn package_type_invalid_config_is_error() {
+        let t = Tree::new("badtype");
+        t.w("bad/package.json", "{ not json");
+        t.w("bad/x.js", "1");
+        let err = package_type(&t.root.join("bad/x.js")).unwrap_err();
+        assert!(matches!(err, ResolveError::InvalidConfig { .. }), "{err:?}");
+        assert!(format_of_path(&t.root.join("bad/x.js")).is_err());
+        let rerr = resolve("../bad/x.js", &t.from(), Mode::Require, &[]).unwrap_err();
+        assert!(
+            matches!(rerr, ResolveError::InvalidConfig { .. }),
+            "{rerr:?}"
+        );
+        // A valid package.json still resolves normally.
+        t.w("ok/package.json", r#"{"type":"module"}"#);
+        t.w("ok/y.js", "1");
+        assert_eq!(
+            format_of_path(&t.root.join("ok/y.js")).unwrap(),
+            Format::Esm
+        );
+    }
+
+    #[test]
+    fn self_reference_uses_own_exports() {
+        // Node packageSelfResolve: `mypkg` from inside mypkg resolves
+        // through mypkg's own `exports`, without a node_modules copy.
+        let t = Tree::new("selfref");
+        t.w(
+            "package.json",
+            r#"{"name":"mypkg","exports":{".":"./index.js","./sub":"./sub.js"}}"#,
+        );
+        t.w("index.js", "module.exports = 1");
+        t.w("sub.js", "module.exports = 2");
+        let r = resolve("mypkg", &t.from(), Mode::Require, &[]).unwrap();
+        assert!(r.path.ends_with("index.js"), "{r:?}");
+        let s = resolve("mypkg/sub", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(s.path.ends_with("sub.js"), "{s:?}");
+        // Unexported subpath is still encapsulated.
+        let e = resolve("mypkg/secret", &t.from(), Mode::Require, &[]).unwrap_err();
+        assert!(matches!(e, ResolveError::NotExported { .. }), "{e:?}");
+    }
+
+    #[test]
+    fn unmapped_imports_reports_not_defined() {
+        let t = Tree::new("impnotdef");
+        t.w("package.json", r##"{"imports":{"#a":"./a.js"}}"##);
+        t.w("a.js", "1");
+        let e = resolve("#nope", &t.from(), Mode::Import, &[]).unwrap_err();
+        assert!(
+            matches!(e, ResolveError::PackageImportNotDefined { .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("ERR_PACKAGE_IMPORT_NOT_DEFINED"));
+        // No package scope at all still reports the Node error code.
+        let t2 = Tree::new("impnotdef2");
+        let e2 = resolve("#nope", &t2.from(), Mode::Import, &[]).unwrap_err();
+        assert!(
+            matches!(
+                e2,
+                ResolveError::PackageImportNotDefined { package: None, .. }
+            ),
+            "{e2:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_realpath_applied_to_package_scope() {
+        // Node resolves symlinks before computing the package scope: a
+        // symlinked entry under node_modules is scoped by its real
+        // location, not by the node_modules boundary.
+        let t = Tree::new("realpath");
+        t.w("app/package.json", r#"{"type":"module"}"#);
+        t.w("app/lib/x.js", "export default 1");
+        let pkg = t.root.join("app/node_modules/pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        std::os::unix::fs::symlink("../../lib/x.js", pkg.join("x.js")).unwrap();
+        let linked = pkg.join("x.js");
+        // Lexical scope would stop at node_modules and report no type.
+        assert_eq!(package_type(&linked).unwrap().as_deref(), Some("module"));
+        assert_eq!(format_of_path(&linked).unwrap(), Format::Esm);
     }
 }
 
