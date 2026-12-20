@@ -20086,6 +20086,28 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Nearest package.json `type` for a host-resolved file: walks up
+    /// from the file's directory through the host file map (D0's
+    /// filesystem is a capability, not ambient `std::fs`).
+    fn nearest_package_type(&mut self, file: &str) -> Option<String> {
+        let mut dir = std::path::Path::new(file).parent();
+        while let Some(d) = dir {
+            let pj = d.join("package.json").to_string_lossy().to_string();
+            let host = self.host.as_mut()?;
+            if let Ok(text) = host.read_file(&pj) {
+                return match anagama_interp::parse_json(&text) {
+                    Ok(anagama_interp::Json::Obj(fields)) => match fields.get("type") {
+                        Some(anagama_interp::Json::Str(t)) => Some(t.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            dir = d.parent();
+        }
+        None
+    }
+
     /// Load + execute a required module (Batch FR): resolves
     /// against base_dir/node_modules, remaps its function indices
     /// into the extra-fn table, swaps in its globals, executes
@@ -20217,7 +20239,16 @@ impl<'m> DynVm<'m> {
             self.require_cache.insert(resolved, v.clone());
             return Ok(v);
         }
-        let out = anagama_syntax::parse_source_with_path(&text, std::path::Path::new(&resolved));
+        // Module kind follows the resolved file's own package scope:
+        // .mjs/.cjs by extension, .js by nearest package.json "type".
+        let package_type = self.nearest_package_type(&resolved);
+        let kind =
+            anagama_syntax::module_kind(std::path::Path::new(&resolved), package_type.as_deref());
+        let out = anagama_syntax::parse_source_with_module_kind(
+            &text,
+            kind,
+            anagama_syntax::ForOfLowering::IteratorProtocol,
+        );
         let hard: Vec<&String> = out
             .errors
             .iter()
@@ -20316,7 +20347,7 @@ impl<'m> DynVm<'m> {
         // Batch PAH21: required-module toplevel `this` is the new
         // module's exports object.
         let mut main_locals = vec![Value::Void; main_tmpl.locals.len()];
-        if main_tmpl.this_offset == 1 && !main_locals.is_empty() {
+        if main_tmpl.this_offset == 1 && !main_locals.is_empty() && !main_tmpl.strict {
             let ev = self
                 .exports_cells
                 .get(exports_cell_idx)
@@ -20473,9 +20504,14 @@ impl<'m> DynVm<'m> {
             })
             .ok_or_else(|| format!("no function {name}"))?;
         self.depth += 1;
-        // Batch PAH21: CJS toplevel `this` is module.exports.
+        // Batch PAH21: CJS toplevel `this` is module.exports. ESM
+        // toplevel is strict, where `this` is undefined instead.
         let r = if f.name == "__anagama_toplevel__" {
-            let ev = self.current_exports_value();
+            let ev = if f.strict {
+                Value::Void
+            } else {
+                self.current_exports_value()
+            };
             self.exec_with_this(&f, args, Some(ev), None)
         } else {
             self.exec(&f, args)
@@ -26303,6 +26339,60 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
             .with_base_dir(std::path::PathBuf::from("/modtest"));
         vm.call("main", &[]).unwrap();
         assert_eq!(vm.output, vec!["true", "TypeError"]);
+    }
+
+    #[test]
+    fn d0_require_honors_nearest_package_type() {
+        // A required .js file follows its nearest package.json "type":
+        // type:module is strict ESM (toplevel this undefined, frozen
+        // writes throw), type:commonjs stays sloppy, and .cjs wins over
+        // a surrounding type:module.
+        let out = anagama_syntax::parse_source(
+            "const esm = require(\"./pkg/esm.js\");\n\
+             const legacy = require(\"./pkg/legacy.cjs\");\n\
+             const sloppy = require(\"./cjs/sloppy.js\");\n\
+             console.log(esm.dbl(21));\n\
+             console.log(legacy());\n\
+             console.log(sloppy());\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/pkg/package.json", "{\"type\":\"module\"}")
+            .with_file(
+                "/modtest/pkg/esm.js",
+                "export function dbl(x) { return x * 2; }\n\
+                 console.log(this === undefined);\n\
+                 try { Object.freeze({a:1}).a = 2; console.log(\"no-throw\"); } catch(e){ console.log(e.name); }\n",
+            )
+            .with_file(
+                "/modtest/pkg/legacy.cjs",
+                "module.exports = function() { return this === globalThis; };\n",
+            )
+            .with_file("/modtest/cjs/package.json", "{\"type\":\"commonjs\"}")
+            .with_file(
+                "/modtest/cjs/sloppy.js",
+                "console.log((function () { return this === globalThis; })());\n\
+                 console.log((function () { \"use strict\"; return this === undefined; })());\n\
+                 var o = Object.freeze({a:1}); o.a = 2; console.log(o.a);\n\
+                 module.exports = function() { return this === globalThis; };\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "true",
+                "TypeError",
+                "true",
+                "true",
+                "1",
+                "42",
+                "true",
+                "true"
+            ]
+        );
     }
 
     #[test]

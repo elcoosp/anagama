@@ -607,9 +607,61 @@ pub fn parse_source_with_for_of(source: &str, for_of: ForOfLowering) -> ParseOut
     parse_source_with_type(source, SourceType::ts(), for_of)
 }
 
+/// Module kind implied by a path and its nearest package.json.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathModuleKind {
+    /// No explicit extension or package.json `type`: oxc infers module vs
+    /// script from the source text.
+    Unambiguous,
+    /// ESM: module code, strict even without a directive.
+    Module,
+    /// CommonJS: script code, sloppy unless directed.
+    CommonJs,
+}
+
+/// Nearest package.json `type` for `path`, walking up from its directory.
+/// The nearest package.json wins even when it has no `type` (Node stops
+/// there; it does not keep climbing).
+pub fn nearest_package_type(path: &std::path::Path) -> Option<String> {
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        let pj = d.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&pj) {
+            let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
+            return match parsed.get("type") {
+                Some(serde_json::Value::String(t)) => Some(t.clone()),
+                _ => None,
+            };
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Extension wins (`.mjs`/`.mts` module, `.cjs`/`.cts` script); otherwise
+/// the nearest package.json `type` decides.
+pub fn module_kind(path: &std::path::Path, package_type: Option<&str>) -> PathModuleKind {
+    match path.extension().and_then(std::ffi::OsStr::to_str) {
+        Some("mjs" | "mts") => return PathModuleKind::Module,
+        Some("cjs" | "cts") => return PathModuleKind::CommonJs,
+        _ => {}
+    }
+    match package_type {
+        Some("module") => PathModuleKind::Module,
+        Some("commonjs") => PathModuleKind::CommonJs,
+        _ => PathModuleKind::Unambiguous,
+    }
+}
+
+/// Path-implied module kind, reading the nearest package.json from disk.
+pub fn module_kind_for_path(path: &std::path::Path) -> PathModuleKind {
+    module_kind(path, nearest_package_type(path).as_deref())
+}
+
 /// Parse a file whose module kind is implied by its path: `.mjs`/`.mts`
-/// are always modules (ESM is strict even without import/export). Other
-/// extensions keep oxc's unambiguous source-type inference.
+/// are always modules (ESM is strict even without import/export) and
+/// `.cjs`/`.cts` are always scripts. Other extensions read the nearest
+/// package.json `type`, keeping oxc's unambiguous inference when absent.
 pub fn parse_source_with_path(source: &str, path: &std::path::Path) -> ParseOutcome {
     parse_source_with_path_for_of(source, path, ForOfLowering::IteratorProtocol)
 }
@@ -620,11 +672,22 @@ pub fn parse_source_with_path_for_of(
     path: &std::path::Path,
     for_of: ForOfLowering,
 ) -> ParseOutcome {
-    let esm = matches!(
-        path.extension().and_then(std::ffi::OsStr::to_str),
-        Some("mjs" | "mts")
-    );
-    parse_source_with_type(source, SourceType::ts().with_module(esm), for_of)
+    parse_source_with_module_kind(source, module_kind_for_path(path), for_of)
+}
+
+/// Parse with an explicit module kind (used by callers whose filesystem is
+/// behind a host capability rather than `std::fs`, e.g. D0 `require`).
+pub fn parse_source_with_module_kind(
+    source: &str,
+    kind: PathModuleKind,
+    for_of: ForOfLowering,
+) -> ParseOutcome {
+    let source_type = match kind {
+        PathModuleKind::Unambiguous => SourceType::ts(),
+        PathModuleKind::Module => SourceType::ts().with_module(true),
+        PathModuleKind::CommonJs => SourceType::ts().with_commonjs(true),
+    };
+    parse_source_with_type(source, source_type, for_of)
 }
 
 fn parse_source_with_type(
@@ -5388,6 +5451,50 @@ mod tests {
             std::path::Path::new("plain.js"),
         );
         assert!(!out.module.strict);
+    }
+
+    #[test]
+    fn package_type_decides_path_module_kind() {
+        let root =
+            std::env::temp_dir().join(format!("anagama-syntax-esmtype-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        let plain = "function f() { return this; }\n";
+
+        // Walk-up from a nested file finds the package type.
+        let out = parse_source_with_path(plain, &root.join("pkg/a.js"));
+        assert!(out.module.strict, ".js under type:module is ESM");
+        assert!(out.module.function("f").unwrap().strict);
+
+        // Explicit extensions override the package type.
+        let out = parse_source_with_path(plain, &root.join("pkg/b.cjs"));
+        assert!(!out.module.strict, ".cjs stays a sloppy script");
+        let out = parse_source_with_path(plain, &root.join("pkg/c.mjs"));
+        assert!(out.module.strict, ".mjs stays a module");
+
+        // Nearest package.json wins: a nested commonjs package.
+        std::fs::write(root.join("pkg/sub/package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        let out = parse_source_with_path(plain, &root.join("pkg/sub/d.js"));
+        assert!(!out.module.strict, "nested type:commonjs wins");
+
+        // A nearest package.json without "type" stops the walk.
+        std::fs::write(root.join("other/package.json"), r#"{"name":"other"}"#).unwrap();
+        let out = parse_source_with_path(plain, &root.join("other/e.js"));
+        assert!(
+            !out.module.strict,
+            "nearest package.json without type => CJS"
+        );
+
+        // Host-backed callers pass the kind explicitly.
+        let out = parse_source_with_module_kind(
+            plain,
+            PathModuleKind::Module,
+            ForOfLowering::IteratorProtocol,
+        );
+        assert!(out.module.strict);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

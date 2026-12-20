@@ -75,20 +75,26 @@ fn is_file(p: &Path) -> bool {
     p.is_file()
 }
 
-fn format_of(path: &Path, package_json: Option<&Path>) -> Format {
+/// Nearest package.json `type` for `path`, walking up from its directory.
+/// The nearest package.json wins even when it has no `type` (Node stops
+/// there; it does not keep climbing).
+pub fn package_type(path: &Path) -> Option<String> {
+    let pj = nearest_package_json(path.parent()?)?;
+    let v = read_json(&pj)?;
+    v.get("type").and_then(|t| t.as_str()).map(str::to_string)
+}
+
+/// Format implied by the file itself: extension wins, then the nearest
+/// package.json `type` (`module` => ESM, otherwise CJS).
+pub fn format_of_path(path: &Path) -> Format {
     match path.extension().and_then(|e| e.to_str()) {
         Some("mjs") => Format::Esm,
         Some("cjs") => Format::Cjs,
         Some("json") => Format::Json,
-        _ => {
-            if let Some(pj) = package_json
-                && let Some(v) = read_json(pj)
-                && v.get("type").and_then(|t| t.as_str()) == Some("module")
-            {
-                return Format::Esm;
-            }
-            Format::Cjs
-        }
+        _ => match package_type(path).as_deref() {
+            Some("module") => Format::Esm,
+            _ => Format::Cjs,
+        },
     }
 }
 
@@ -281,14 +287,14 @@ fn resolve_relative(spec: &str, from_file: &Path, mode: Mode) -> Result<Resolved
             && let Some(found) = probe_file(&base.join(main), mode)
         {
             return Ok(Resolved {
-                format: format_of(&found, Some(&pjd)),
+                format: format_of_path(&found),
                 path: found,
                 package_json: Some(pjd),
             });
         }
         if let Some(found) = probe_file(&base, mode) {
             return Ok(Resolved {
-                format: format_of(&found, pj.as_deref()),
+                format: format_of_path(&found),
                 path: found,
                 package_json: pj,
             });
@@ -300,7 +306,7 @@ fn resolve_relative(spec: &str, from_file: &Path, mode: Mode) -> Result<Resolved
     }
     match probe_file(&base, mode) {
         Some(found) => Ok(Resolved {
-            format: format_of(&found, pj.as_deref()),
+            format: format_of_path(&found),
             path: found,
             package_json: pj,
         }),
@@ -369,7 +375,7 @@ fn resolve_imports(
             let p = pkg_root.join(&t);
             if is_file(&p) {
                 Ok(Resolved {
-                    format: format_of(&p, Some(&pj)),
+                    format: format_of_path(&p),
                     path: p,
                     package_json: Some(pj),
                 })
@@ -424,7 +430,7 @@ fn resolve_bare(
                 if let Some(exports) = v.get("exports") {
                     return match apply_exports(exports, &subpath, conditions, &pkg_dir, pj)? {
                         Some(p) if is_file(&p) => Ok(Resolved {
-                            format: format_of(&p, Some(pj)),
+                            format: format_of_path(&p),
                             path: p,
                             package_json: pj_some,
                         }),
@@ -444,7 +450,7 @@ fn resolve_bare(
                     match probe_file(&pkg_dir.join(main), mode) {
                         Some(found) => {
                             return Ok(Resolved {
-                                format: format_of(&found, Some(pj)),
+                                format: format_of_path(&found),
                                 path: found,
                                 package_json: pj_some,
                             });
@@ -467,7 +473,7 @@ fn resolve_bare(
             match probe_file(&base, mode) {
                 Some(found) => {
                     return Ok(Resolved {
-                        format: format_of(&found, pj_some.as_deref()),
+                        format: format_of_path(&found),
                         path: found,
                         package_json: pj_some,
                     });
@@ -638,6 +644,37 @@ mod tests {
             matches!(dirm, Err(ResolveError::UnsupportedDirImport { .. })),
             "{dirm:?}"
         );
+    }
+
+    #[test]
+    fn package_type_walks_up_and_extensions_override() {
+        let t = Tree::new("pkgtype");
+        t.w("package.json", r#"{"type":"module"}"#);
+        t.w("pkg/a.js", "export const a = 1");
+        assert_eq!(
+            package_type(&t.root.join("pkg/a.js")).as_deref(),
+            Some("module")
+        );
+        assert_eq!(format_of_path(&t.root.join("pkg/a.js")), Format::Esm);
+        // Nearest package.json wins over the outer one.
+        t.w("pkg/sub/package.json", r#"{"type":"commonjs"}"#);
+        t.w("pkg/sub/b.js", "module.exports = 1");
+        assert_eq!(format_of_path(&t.root.join("pkg/sub/b.js")), Format::Cjs);
+        // Explicit extensions override the package type.
+        t.w("pkg/c.cjs", "module.exports = 1");
+        assert_eq!(format_of_path(&t.root.join("pkg/c.cjs")), Format::Cjs);
+        t.w("pkg/d.mjs", "export default 1");
+        assert_eq!(format_of_path(&t.root.join("pkg/d.mjs")), Format::Esm);
+        // A nearest package.json without "type" stops the walk.
+        t.w("other/e.js", "1");
+        assert_eq!(format_of_path(&t.root.join("other/e.js")), Format::Esm);
+        t.w("other/package.json", r#"{"name":"other"}"#);
+        assert_eq!(package_type(&t.root.join("other/e.js")), None);
+        assert_eq!(format_of_path(&t.root.join("other/e.js")), Format::Cjs);
+        // Resolution reports the format of the resolved file's own scope.
+        t.w("pkg/consumer.js", "import './a.js'");
+        let r = resolve("./a.js", &t.root.join("pkg/consumer.js"), Mode::Import, &[]).unwrap();
+        assert_eq!(r.format, Format::Esm);
     }
 
     #[test]
