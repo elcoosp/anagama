@@ -55,14 +55,28 @@ fn pristine_corpus_outcomes_pinned() {
     // is-odd's dependency is vendored as a resolvable node_modules entry.
     #[cfg(unix)]
     {
-        // Symlink every vendored dir (entries + dep-only packages
-        // like mime-types/mime-db) into the temp node_modules.
+        // Materialize every vendored dir (entries + dep-only packages
+        // like mime-types/mime-db) into the temp node_modules. Real
+        // directories, not symlinks: module resolution realpaths an
+        // entry, and a symlinked package would lose the node_modules
+        // walk-up that its dependencies rely on.
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let src = entry.path();
+                let dst = to.join(entry.file_name());
+                if src.is_dir() {
+                    copy_dir(&src, &dst);
+                } else {
+                    std::fs::copy(&src, &dst).unwrap();
+                }
+            }
+        }
         let vendor = corpus_root().join("vendor");
         if let Ok(rd) = std::fs::read_dir(&vendor) {
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                let link = dir.join("node_modules").join(&name);
-                let _ = std::os::unix::fs::symlink(entry.path(), &link);
+                copy_dir(&entry.path(), &dir.join("node_modules").join(&name));
             }
         }
     }
@@ -160,7 +174,11 @@ fn pristine_corpus_outcomes_pinned() {
                     .iter()
                     .map(|v| v.as_str().unwrap().to_string())
                     .collect();
-                assert_eq!(ran_output, Some(want), "{name}: anagama run output");
+                assert_eq!(
+                    ran_output,
+                    Some(want),
+                    "{name}: anagama run output (errors: {anagama_errors:?})"
+                );
             }
             other => panic!("{name}: unknown expected_anagama {other}"),
         }
