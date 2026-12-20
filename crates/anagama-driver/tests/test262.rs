@@ -1810,6 +1810,72 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-try-finally-loop",
         "function f() {\n  let log = \"\";\n  for (let i = 0; i < 3; i++) {\n    try { if (i === 1) { continue; } log = log + \"t\" + i; } finally { log = log + \"f\" + i; }\n  }\n  return log;\n}\nconsole.log(f());\nfunction g() {\n  let log = \"\";\n  for (const v of [1, 2, 3]) {\n    try { if (v === 2) { break; } log = log + \"b\" + v; } finally { log = log + \"z\" + v; }\n  }\n  return log;\n}\nconsole.log(g());\nfunction h() {\n  let log = \"\";\n  for (let i = 0; i < 3; i++) {\n    try { if (i === 1) { return log + \"ret\"; } log = log + i; } finally { log = log + \"!\"; }\n  }\n  return log;\n}\nconsole.log(h());\n",
     ),
+    // Batch PAH53: PAH53 surface pinned on D0 vs Node. The sealed tier
+    // rejects every shape here (T0 probe: private accessors and static
+    // blocks are "unsupported callee", matchAll/search/native toString
+    // are "unsupported in M1 subset", named-group replace and BigInt
+    // literals are explicitly "D0 only", dynamic import is an unknown
+    // function, array HOF statics are an unknown identifier), and tsgo
+    // is absent in this worktree, so typed coverage is skipped: no
+    // PAH53 case is added to CASES. T0-only and D1-only features are
+    // likewise not pinned here. Each case was run on D0 (twice) and on
+    // Node with identical output.
+    (
+        "d0-function-tostring-source-slice",
+        "function add(a, b) { return a + b; }\nconst src = add.toString();\nconsole.log(src.includes(\"function add\"));\nconsole.log(src.indexOf(\"return a + b\") > 0);\nconst arrow = (x) => x * 2;\nconsole.log(arrow.toString().includes(\"x * 2\"));\nconst m = { m(a) { return a; } };\nconsole.log(m.m.toString().includes(\"m(a)\"));\nclass K { k() { return 1; } }\nconsole.log(K.prototype.k.toString().includes(\"k()\"));\nconsole.log(add.toString() === add.toString());\n",
+    ),
+    (
+        "d0-function-tostring-accessor-async-class",
+        "const o = { get g() { return 1; }, set s(v) {} };\nconst gd = Object.getOwnPropertyDescriptor(o, \"g\").get;\nconsole.log(gd.toString().includes(\"return 1\"));\nconst sd = Object.getOwnPropertyDescriptor(o, \"s\").set;\nconsole.log(sd.toString().includes(\"set\"));\nconsole.log((async function af(a) { return a; }).toString().includes(\"async\"));\nconsole.log((class Q { m() { return 2; } }).toString().includes(\"class Q\"));\n",
+    ),
+    (
+        "d0-native-function-tostring",
+        "console.log(Math.max.toString());\nconsole.log(Math.min.toString());\nconsole.log(Math.floor.toString());\nconsole.log(parseInt.toString());\nconsole.log(isNaN.toString());\nconsole.log(Object.keys.toString());\n",
+    ),
+    (
+        "d0-private-accessor-compound-update",
+        "class C {\n  #n = 10;\n  get n() { return this.#n; }\n  set n(v) { this.#n = v; }\n  inc() { this.#n += 5; return this.#n; }\n  post() { return this.#n++; }\n  pre() { return ++this.#n; }\n}\nconst c = new C();\nconsole.log(c.n);\nconsole.log(c.inc());\nconsole.log(c.post());\nconsole.log(c.n);\nconsole.log(c.pre());\nconsole.log(c.n);\n",
+    ),
+    (
+        "d0-static-field-block-accessors",
+        "class S {\n  static a = 1;\n  static #b = 2;\n  static { S.a = S.a + S.#b; }\n  static get sum() { return S.a; }\n  static set sum(v) { S.a = v; }\n  static { this.extra = 10; }\n}\nconsole.log(S.sum);\nS.sum = 7;\nconsole.log(S.sum);\nconsole.log(S.extra);\n",
+    ),
+    (
+        "d0-computed-object-keys",
+        "const k = \"x\";\nconst n = 1;\nconst o = { [k + n]: 10, [k]: 20, [\"y\"]: 30 };\nconsole.log(JSON.stringify(o));\nconsole.log(o.x1 + o.x + o.y);\nconst sym = Symbol(\"s\");\nconst p = { [sym]: 1, [\"a\" + \"b\"]: 2, [2]: \"two\", [1]: \"one\" };\nconsole.log(p.ab);\nconsole.log(p[2]);\nconsole.log(Object.keys(p).join(\",\"));\nconsole.log(p[sym]);\n",
+    ),
+    (
+        "d0-reflect-apply-arraylike",
+        "function f(a, b, c) { return a + b + c + this.base; }\nconst arrayLike = { 0: 1, 1: 2, 2: 3, length: 3 };\nconsole.log(Reflect.apply(f, { base: 10 }, arrayLike));\nconsole.log(Reflect.apply(f, { base: 0 }, { 0: 4, 1: 5, 2: 6, length: 3 }));\nconsole.log(Reflect.apply(Math.max, null, { 0: 3, 1: 9, 2: 2, length: 3 }));\nconsole.log(Reflect.apply(function () { return arguments.length; }, null, { 0: 1, length: 1 }));\n",
+    ),
+    (
+        "d0-dynamic-import-promise-sync",
+        "const p = import(\"data:text/javascript,export default 42\");\nconsole.log(p instanceof Promise);\nconsole.log(typeof p.then);\nconsole.log(Object.prototype.toString.call(p));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-matchall-iterator-next",
+        "const it = \"a1b22\".matchAll(/([0-9]+)/g);\nconst r1 = it.next();\nconsole.log(r1.done, r1.value[0], r1.value[1], r1.value.index);\nconst r2 = it.next();\nconsole.log(r2.done, r2.value[0], r2.value.index);\nconst r3 = it.next();\nconsole.log(r3.done, r3.value);\nconsole.log(typeof it[Symbol.iterator]);\n",
+    ),
+    (
+        "d0-replace-named-groups",
+        "console.log(\"2024-01\".replace(/(?<y>[0-9]{4})-(?<m>[0-9]{2})/, \"$<m>/$<y>\"));\nconsole.log(\"abc\".replace(/(?<x>b)/, \"[$<x>]\"));\nconsole.log(\"abc\".replace(/(?<x>b)/, \"[$<nope>]\"));\nconsole.log(\"abc\".replace(/(b)/, \"$<x>\"));\nconsole.log(\"ab\".replace(/(?<a>a)(?<b>b)/, \"$<b>$<a>\"));\n",
+    ),
+    (
+        "d0-bigint-shifts",
+        "console.log(1n << 3n);\nconsole.log(8n >> 2n);\nconsole.log(-8n >> 1n);\nconsole.log(1n << 70n);\nconsole.log(-1n >> 100n);\nconsole.log(3n << 0n);\nconsole.log(1n << -1n);\nconsole.log(-1n << 2n);\n",
+    ),
+    (
+        "d0-string-search-coercion",
+        "console.log(\"abc\".search(undefined));\nconsole.log(\"xundefined\".search(undefined));\nconsole.log(\"abc\".search());\nconsole.log(\"undefined\".search(\"undefined\"));\nconsole.log(\"anullb\".search(null));\nconsole.log(\"abc\".search(/x/g));\nconsole.log(\"abc\".search(\"\"));\n",
+    ),
+    (
+        "d0-array-hof-first-class",
+        "const map = Array.prototype.map;\nconsole.log(map.call([1, 2, 3], (x) => x * 2).join(\",\"));\nconsole.log([].filter.call([1, 2, 3], (x) => x > 1).join(\",\"));\nconsole.log([].reduce.call([1, 2, 3], (a, b) => a + b, 0));\nconsole.log([].slice.call([1, 2, 3], 1).join(\",\"));\nconsole.log([].map.call([10, 20], function (x) { return x + this.k; }, { k: 1 }).join(\",\"));\nconsole.log([].map.call([1, 2], String).join(\"|\"));\n",
+    ),
+    (
+        "d0-try-finally-nested-loop",
+        "function f() {\n  let out = \"\";\n  outer: for (let i = 0; i < 3; i++) {\n    for (let j = 0; j < 3; j++) {\n      try {\n        if (j === 1) { continue outer; }\n        if (i === 2) { break outer; }\n        out += i + \"\" + j;\n      } finally {\n        out += \"f\" + i + j + \";\";\n      }\n    }\n  }\n  return out;\n}\nconsole.log(f());\n",
+    ),
 ];
 
 #[test]
