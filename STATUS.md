@@ -1,5 +1,5 @@
 ---
-milestone: PAH12 wrap-up (corpus 309, D0 breadth fixes)
+milestone: PAH47 swarm wrap-up (7-agent D0 wave, corpus 418)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -5931,6 +5931,74 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     sentinel (repinned); is-zero removed from the pin set (runs but
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
+
+878. **Object integrity statics** (D0, swarm objstatics):
+    `Object.defineProperties`, `freeze`/`isFrozen`, `seal`/`isSealed`,
+    `preventExtensions`/`isExtensible` over the shared `prop_attrs`
+    side table plus a non-extensible identity set; own-key
+    enumeration factored into `own_string_names`;
+    `dyn_field_set`/`dyn_array_set`/`define_own_property` honor
+    non-extensibility. Recorded subset: strict-mode writes on frozen
+    objects do not throw (strictness untracked at these sites);
+    symbol keys excluded from integrity checks. Test
+    `d0_object_integrity_statics_matrix`.
+
+879. **Array-index accessor descriptors** (D0, swarm arrdesc):
+    `ArrayGet`/`ArraySet` on canonical indices invoke getter/setter
+    (`this` = array; setter-only reads undefined, getter-only writes
+    no-op); `Object.keys`/gOPD stay PAH36-consistent. Test
+    `d0_array_index_accessor_descriptors`.
+
+880. **Symbol/Math cache-key collision** (D0, swarm mathlog):
+    `symbol_ctor` and `builtin_math` both memoized at
+    `closure_cache0` key `0xFFFF_FF10`, so touching `Symbol` first
+    made every Math method undefined. The Symbol ctor now memoizes in
+    `sentinel_singletons`. Test
+    `d0_math_log10_log2_and_symbol_cache_isolated`. Recorded 1-2 ulp
+    libm diffs (`expm1`, `atanh`).
+
+881. **Loop capture var vs let** (D0/syntax, swarm capture):
+    per-iteration rebox only for `let`/`const` in for init and body;
+    `StmtKind::ForIn` carries `is_var`; a for-in `var` head is seeded
+    at fn entry (pre-read undefined, not TDZ); for-of desugar (incl.
+    destructuring) passes the head kind. Tests
+    `d0_for_loop_var_shared_let_per_iteration`,
+    `d0_for_in_var_pre_read_and_capture`,
+    `d0_for_of_var_shared_let_per_iteration`. Recorded: top-level
+    `let` shares the module-global binding; for-in body `let` not
+    reboxed.
+
+882. **Buffer/Uint8Array views** (D0, swarm buffer): `subarray` and
+    `Buffer.slice` share the backing store both directions incl.
+    nested views; element reads/writes and set/fill/write go through
+    the window; byte-aware `indexOf`/`lastIndexOf`/`includes` with
+    offset/encoding; `alloc`/`allocUnsafe` numeric sizes validate
+    (RangeError). Recorded: non-numeric sizes stay lenient; snapshot
+    array methods on a view can be stale after parent writes.
+
+883. **JSON surrogates + gap UTF-16** (swarm jsonunicode): `\u`
+    escape pairs combine into one scalar in the T0 parser and the
+    shared LIR/Clif JSON helpers; the stringify gap truncates at 10
+    UTF-16 units (literal and computed). Recorded: lone surrogates
+    stay unrepresentable in UTF-8 `Value::Str` (U+FFFD; Node keeps
+    the lone half).
+
+884. **UTF-16 code-unit string ops** (D0, swarm utf16, D9 remainder):
+    `.length`, `s[i]`, `split("")`, `indexOf`, `slice`,
+    `charAt`/`charCodeAt`/`at` and for-in length are code-unit based
+    via canonical helpers in anagama-interp. Recorded remaining:
+    `substring`/`substr`/`lastIndexOf`/`includes`/`startsWith`/
+    `endsWith`/`padStart`, Object.keys on string primitives,
+    D1/sealed indexing; lone surrogate halves unrepresentable.
+
+885. **Swarm integration**: seven agents worked in isolated git
+    worktrees (one branch each); branches merged sequentially with the
+    shared test-module conflicts resolved keeping every test; clippy
+    collapsible-if fixes in the merged JSON surrogate paths; corpus
+    `color-name` deliberately flipped to run (probe now Node-exact).
+    Follow-ups: ABA-safe identity for the integrity side tables
+    (`WeakKey`) and for-of `var` capture. Final: 202 lower-dyn lib
+    tests, test262 12, differential 29, corpus 418, clippy clean.
 
 877. **Missing builtins bundle** (agent37-missing patch applied):
     Promise.allSettled/any (AggregateError-like with name/errors and
