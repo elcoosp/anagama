@@ -937,6 +937,13 @@ impl<'a> FnLower<'a> {
                     let v = self.lower_expr(env, inner, None)?;
                     return self.lower_typeof_str(v);
                 }
+                // PAH53: codePointAt is Num-typed but its OOB result is the
+                // undefined sentinel at T0, so its typeof needs a runtime
+                // check too.
+                if ity == Ty::Num && self.maybe_undef_num(env, inner) {
+                    let v = self.lower_expr(env, inner, None)?;
+                    return self.lower_typeof_maybe_undef_num(v);
+                }
                 // Other types are folded statically; keep the operand's
                 // effects.
                 let _ = self.lower_expr(env, inner, None)?;
@@ -1410,6 +1417,54 @@ impl<'a> FnLower<'a> {
         self.branch_cur(join_b, vec![und_s]);
         self.cur = else_end;
         self.branch_cur(join_b, vec![str_s]);
+        self.cur = join_b;
+        Ok(ids[0])
+    }
+
+    /// PAH53: a Num-typed expression whose runtime value may be the
+    /// undefined sentinel. Today that is codePointAt on a Str receiver
+    /// (its T0 OOB result is Void; the compiled tiers keep NaN).
+    fn maybe_undef_num(&mut self, env: &Env, e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::Call(callee, _)
+                if matches!(&**callee, Expr::Member(obj, m)
+                    if m == "codePointAt" && self.infer(env, obj) == Ty::Str)
+        )
+    }
+
+    /// PAH53: `typeof` on a Num that may be the codePointAt undefined
+    /// sentinel. Render to text and match "undefined": T0's Void renders
+    /// as "undefined", while every F64 (including the LIR NaN) renders as
+    /// a number, so the compiled tiers keep their static "number".
+    fn lower_typeof_maybe_undef_num(&mut self, v: u32) -> Result<u32, String> {
+        let s = self.emit(Op::NumToStr(v), true);
+        let und = self.emit(Op::ConstStr("undefined".into()), true);
+        let cond = self.emit(Op::StrEq(s, und), true);
+        let (then_b, _) = self.new_block(vec![]);
+        let (else_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = then_b;
+        let und_s = self.emit(Op::ConstStr("undefined".into()), true);
+        let then_end = self.cur;
+        self.cur = else_b;
+        let num_s = self.emit(Op::ConstStr("number".into()), true);
+        let else_end = self.cur;
+        let (join_b, ids) = self.new_block(vec![Ty::Str]);
+        self.cur = then_end;
+        self.branch_cur(join_b, vec![und_s]);
+        self.cur = else_end;
+        self.branch_cur(join_b, vec![num_s]);
         self.cur = join_b;
         Ok(ids[0])
     }

@@ -1860,6 +1860,15 @@ impl<'m> Vm<'m> {
                         CmpOp::Gt => s > t,
                         CmpOp::Ge => s >= t,
                     },
+                    // PAH53: the undefined sentinel (codePointAt OOB)
+                    // compares by identity for ===/!== and is false in
+                    // relational position, as in JS. Without this it
+                    // would reach the numeric coercion below and Err.
+                    (Value::Void, _) | (_, Value::Void) => match op {
+                        CmpOp::Eq => matches!((&x, &y), (Value::Void, Value::Void)),
+                        CmpOp::Ne => !matches!((&x, &y), (Value::Void, Value::Void)),
+                        _ => false,
+                    },
                     _ => {
                         let (m, n) = (x.as_num()?, y.as_num()?);
                         match op {
@@ -2254,7 +2263,12 @@ impl<'m> Vm<'m> {
             // Batch OT: string search (byte-indexed, mirroring
             // RefVm; values via to_display like StrEq).
             Op::NumToStr(x) => {
-                let s = js_num_to_string(vals[*x as usize].as_num()?);
+                // PAH53: a Void reaching a numeric string conversion is
+                // JS undefined, e.g. codePointAt OOB in T0.
+                let s = match &vals[*x as usize] {
+                    Value::Void => "undefined".to_string(),
+                    v => js_num_to_string(v.as_num()?),
+                };
                 set(Value::Str(s), vals);
             }
             Op::BoolToStr(x) => {
@@ -2458,12 +2472,20 @@ impl<'m> Vm<'m> {
             Op::StrCharCode { src, idx, mode } => {
                 let s = vals[*src as usize].to_display();
                 let i = vals[*idx as usize].as_num()? as i64;
-                let n = match mode {
-                    1 => utf16_char_code_at(&s, i),
-                    2 => utf16_code_point_at(&s, i),
-                    _ => str_char_code_at(&s, i),
-                };
-                set(Value::Num(n), vals);
+                // PAH53: codePointAt OOB is the real undefined (Void) in
+                // T0, matching Node/D0/D1. charCodeAt (mode 1) stays NaN
+                // and the legacy compare (mode 0) is unchanged; the F64
+                // helper keeps NaN for the LIR op either way.
+                if *mode == 2 && (i < 0 || i >= s.encode_utf16().count() as i64) {
+                    set(Value::Void, vals);
+                } else {
+                    let n = match mode {
+                        1 => utf16_char_code_at(&s, i),
+                        2 => utf16_code_point_at(&s, i),
+                        _ => str_char_code_at(&s, i),
+                    };
+                    set(Value::Num(n), vals);
+                }
             }
             Op::StrRepeat { src, count } => {
                 let s = vals[*src as usize].to_display();
@@ -3354,6 +3376,61 @@ console.log(t.codePointAt(1));
         let m = anagama_lower::lower_module(&out.module, &resolved).unwrap();
         assert!(matches!(run_entry(&m, "f").unwrap().0, Value::Void));
         assert!(matches!(run_entry(&m, "g").unwrap().0, Value::Str(ref s) if s == "a"));
+    }
+    #[test]
+    fn code_point_at_out_of_range_is_undefined() {
+        // PAH53: codePointAt OOB is the real undefined value (Void),
+        // matching Node/D0/D1; charCodeAt stays NaN and in-range code
+        // points stay numbers. typeof branches at run time for the
+        // sentinel (compiled tiers keep their F64 "number").
+        let (_, lines) = run_src(
+            "console.log(\"a\".codePointAt(9));\n\
+             console.log(\"a\".codePointAt(0));\n\
+             console.log(\"a\".codePointAt(-1));\n\
+             console.log(typeof \"a\".codePointAt(9));\n\
+             console.log(typeof \"a\".codePointAt(0));\n\
+             console.log(\"a\".codePointAt(9) === undefined);\n\
+             console.log(\"a\".codePointAt(9) !== undefined);\n\
+             console.log(\"a\".codePointAt(0) === 97);\n\
+             console.log(\"a\".codePointAt(9) === null);\n\
+             console.log(\"a\".charCodeAt(9));\n\
+             console.log(\"a\".charCodeAt(0));\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "undefined",
+                "97",
+                "undefined",
+                "undefined",
+                "number",
+                "true",
+                "false",
+                "true",
+                "false",
+                "NaN",
+                "97",
+            ]
+        );
+    }
+    #[test]
+    fn code_point_at_oob_value_is_void() {
+        // PAH53: the OOB sentinel is Void at the interp value level, so
+        // typeof and identity agree with Node; in-range stays Num and
+        // charCodeAt OOB stays NaN.
+        let out = anagama_syntax::parse_source(
+            "function f(): number { return \"abc\".codePointAt(9); }\n\
+             function g(): number { return \"abc\".codePointAt(1); }\n\
+             function h(): number { return \"abc\".charCodeAt(9); }\n",
+        );
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let m = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        let f = run_entry(&m, "f").unwrap().0;
+        assert!(matches!(f, Value::Void));
+        assert_eq!(f.kind_name(), "undefined");
+        assert!(matches!(run_entry(&m, "g").unwrap().0, Value::Num(n) if n == 98.0));
+        let h = run_entry(&m, "h").unwrap().0;
+        assert!(matches!(h, Value::Num(n) if n.is_nan()));
     }
     #[test]
     fn object_integrity_statics_matrix() {
