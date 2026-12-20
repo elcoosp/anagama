@@ -3514,6 +3514,11 @@ impl PropAttrs {
     };
 }
 
+/// EventEmitter listener table value: validated identity token plus
+/// (type, original fn, callback fn, once) entries (Batch PAH48).
+type EmitterListeners =
+    std::collections::HashMap<usize, (WeakKey, Vec<(String, Value, Value, bool)>)>;
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn anagama_host::Host>>,
@@ -3594,8 +3599,7 @@ pub struct DynVm<'m> {
     /// EventEmitter listener table (Batch GA): instance key ->
     /// (type, original fn, callback fn, once) entries. Batch PAH48:
     /// token-validated like proto_links.
-    emitter_listeners:
-        std::collections::HashMap<usize, (WeakKey, Vec<(String, Value, Value, bool)>)>,
+    emitter_listeners: EmitterListeners,
     /// Resolved path -> exports memo (Batch FR).
     require_cache: std::collections::HashMap<String, Value>,
     /// Map/Set states by monotonic collection id (Batch HE;
@@ -13512,13 +13516,13 @@ impl<'m> DynVm<'m> {
                 work.push(cb.clone());
             }
         }
-        if let Some(key) = Self::obj_key(v) {
-            if let Some(st) = self.stream_states.get(&key) {
-                work.push(st.obj.clone());
-                work.extend(st.chunks.iter().cloned());
-                if let Some(d) = &st.dest {
-                    work.push(d.clone());
-                }
+        if let Some(key) = Self::obj_key(v)
+            && let Some(st) = self.stream_states.get(&key)
+        {
+            work.push(st.obj.clone());
+            work.extend(st.chunks.iter().cloned());
+            if let Some(d) = &st.dest {
+                work.push(d.clone());
             }
         }
         if let Some(id) = self.coll_key(v, "__anagama_weakmap_id") {
