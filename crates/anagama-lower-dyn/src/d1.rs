@@ -1060,7 +1060,7 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         let mut succ: Vec<usize> = Vec::new();
         match &f.code[pc] {
             ByteInst::Return | ByteInst::Throw => {}
-            ByteInst::Jump(t) => succ.push(*t as usize),
+            ByteInst::Jump(t) | ByteInst::JumpFinally { target: t, .. } => succ.push(*t as usize),
             ByteInst::JumpIfFalse(t)
             | ByteInst::JumpIfNullish(t)
             | ByteInst::JumpIfUndefined(t) => {
@@ -1103,6 +1103,316 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         }
     }
     None
+}
+
+/// Pending completion recorded for one finally dispatch entry.
+#[derive(Clone, Copy)]
+enum FinPending {
+    Normal,
+    Return(u32),
+    Throw(u32),
+    Jump { target: u32, unwind_to: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct FinEntry {
+    id: f64,
+    pending: FinPending,
+}
+
+/// One finally region: its pending-id slot, the saved abrupt value slot,
+/// the handler depth it was entered at, and the forward patches to its
+/// finalizer/continuation labels.
+struct FinCtx {
+    pending_local: u32,
+    throw_local: u32,
+    handler_index: usize,
+    setup_out: usize,
+    fin_patches: Vec<usize>,
+    after_patches: Vec<usize>,
+    entries: Vec<FinEntry>,
+    next_id: f64,
+}
+
+/// Explicit-finally elimination (PAH51). D1 has no runtime handler
+/// stack, so try/finally is rewritten into structured bytecode before
+/// lowering: the SetupFinally becomes a synthetic SetupTry whose catch
+/// saves an implicit throw, abrupt exits store a pending id and jump to
+/// the shared finalizer, and EndFinally dispatches that id. A completion
+/// inside the finalizer is rewritten against the enclosing finally (if
+/// any), so it overrides the pending one and nested finalizers resume in
+/// order. Regions are processed in pc order with a lexical context stack,
+/// which matches D0's handler nesting.
+struct FinallyElim {
+    out: Vec<ByteInst>,
+    ctxs: Vec<FinCtx>,
+    by_site: HashMap<u32, usize>,
+    active: Vec<usize>,
+    depth: usize,
+    locals: Vec<String>,
+    cell_locals: Vec<bool>,
+    next_local: u32,
+    /// New pc of every original instruction (a label points at the
+    /// first instruction its original pc expanded to).
+    orig_pos: Vec<usize>,
+    /// Copied jumps still holding an original-pc target.
+    remap: Vec<(usize, u32, RemapKind)>,
+}
+
+#[derive(Clone, Copy)]
+enum RemapKind {
+    Jump,
+    JumpIfFalse,
+    SetupTry,
+}
+
+impl FinallyElim {
+    fn fresh_local(&mut self) -> u32 {
+        let i = self.next_local;
+        self.next_local += 1;
+        self.locals.push(format!("__fin_{i}"));
+        self.cell_locals.push(false);
+        i
+    }
+
+    fn push(&mut self, inst: ByteInst) -> usize {
+        self.out.push(inst);
+        self.out.len() - 1
+    }
+
+    fn patch_jump(&mut self, at: usize, target: usize) {
+        self.out[at] = ByteInst::Jump(target as u32);
+    }
+
+    fn add_entry(&mut self, ci: usize, pending: FinPending) -> f64 {
+        let id = self.ctxs[ci].next_id;
+        self.ctxs[ci].next_id += 1.0;
+        self.ctxs[ci].entries.push(FinEntry { id, pending });
+        id
+    }
+
+    /// Return: run the innermost active finalizer first. Its dispatch
+    /// re-enters this path for the next enclosing finalizer, or emits
+    /// the real Return when none is left.
+    fn emit_return(&mut self) {
+        if let Some(ci) = self.active.last().copied() {
+            let slot = self.fresh_local();
+            self.push(ByteInst::StoreLocalDecl(slot));
+            let id = self.add_entry(ci, FinPending::Return(slot));
+            let pending = self.ctxs[ci].pending_local;
+            self.push(ByteInst::ConstNum(id));
+            self.push(ByteInst::StoreLocalDecl(pending));
+            let j = self.push(ByteInst::Jump(u32::MAX));
+            self.ctxs[ci].fin_patches.push(j);
+        } else {
+            self.push(ByteInst::Return);
+        }
+    }
+
+    /// break/continue leaving a try: run every crossed finalizer, then
+    /// reach the target. Uncrossed handlers (catches) need no unwinding
+    /// in D1's static model, so the jump becomes a plain Jump.
+    fn emit_jump_finally(&mut self, target: u32, unwind_to: u32) {
+        if let Some(ci) = self.active.last().copied()
+            && self.ctxs[ci].handler_index >= unwind_to as usize
+        {
+            let id = self.add_entry(ci, FinPending::Jump { target, unwind_to });
+            let pending = self.ctxs[ci].pending_local;
+            self.push(ByteInst::ConstNum(id));
+            self.push(ByteInst::StoreLocalDecl(pending));
+            let j = self.push(ByteInst::Jump(u32::MAX));
+            self.ctxs[ci].fin_patches.push(j);
+            return;
+        }
+        let at = self.push(ByteInst::Jump(target));
+        self.remap.push((at, target, RemapKind::Jump));
+    }
+
+    fn emit_dispatch(&mut self, ci: usize) {
+        let entries = self.ctxs[ci].entries.clone();
+        let pending = self.ctxs[ci].pending_local;
+        for e in entries {
+            self.push(ByteInst::LoadLocal(pending));
+            self.push(ByteInst::ConstNum(e.id));
+            self.push(ByteInst::BinOp(BinOpKind::Eq));
+            let jf = self.push(ByteInst::JumpIfFalse(u32::MAX));
+            match e.pending {
+                FinPending::Normal => {
+                    let j = self.push(ByteInst::Jump(u32::MAX));
+                    self.ctxs[ci].after_patches.push(j);
+                }
+                FinPending::Return(slot) => {
+                    self.push(ByteInst::LoadLocal(slot));
+                    self.emit_return();
+                }
+                FinPending::Throw(slot) => {
+                    self.push(ByteInst::LoadLocal(slot));
+                    self.push(ByteInst::Throw);
+                }
+                FinPending::Jump { target, unwind_to } => {
+                    self.emit_jump_finally(target, unwind_to);
+                }
+            }
+            let next = self.out.len();
+            self.out[jf] = ByteInst::JumpIfFalse(next as u32);
+        }
+        // Pending ids are exhaustive; resume normally if one is missing.
+        let j = self.push(ByteInst::Jump(u32::MAX));
+        self.ctxs[ci].after_patches.push(j);
+        let after = self.out.len();
+        let patches = std::mem::take(&mut self.ctxs[ci].after_patches);
+        for p in patches {
+            self.patch_jump(p, after);
+        }
+    }
+
+    fn step(&mut self, inst: &ByteInst) -> Result<(), String> {
+        match inst {
+            ByteInst::SetupFinally { site, .. } => {
+                let pending_local = self.fresh_local();
+                let throw_local = self.fresh_local();
+                let setup_out = self.push(ByteInst::SetupTry { catch_pc: u32::MAX });
+                let ci = self.ctxs.len();
+                self.ctxs.push(FinCtx {
+                    pending_local,
+                    throw_local,
+                    handler_index: self.depth,
+                    setup_out,
+                    fin_patches: Vec::new(),
+                    after_patches: Vec::new(),
+                    entries: Vec::new(),
+                    next_id: 0.0,
+                });
+                self.by_site.insert(*site, ci);
+                self.active.push(ci);
+                self.depth += 1;
+            }
+            ByteInst::EnterFinally => {
+                let ci = self
+                    .active
+                    .pop()
+                    .ok_or("D1 finally: EnterFinally without SetupFinally")?;
+                self.depth -= 1;
+                self.push(ByteInst::EndTry);
+                let id = self.add_entry(ci, FinPending::Normal);
+                let pending = self.ctxs[ci].pending_local;
+                self.push(ByteInst::ConstNum(id));
+                self.push(ByteInst::StoreLocalDecl(pending));
+                let j = self.push(ByteInst::Jump(u32::MAX));
+                self.ctxs[ci].fin_patches.push(j);
+                let catch_pos = self.out.len();
+                let setup_out = self.ctxs[ci].setup_out;
+                self.out[setup_out] = ByteInst::SetupTry {
+                    catch_pc: catch_pos as u32,
+                };
+                let throw_local = self.ctxs[ci].throw_local;
+                self.push(ByteInst::StoreLocalDecl(throw_local));
+                let id = self.add_entry(ci, FinPending::Throw(throw_local));
+                self.push(ByteInst::ConstNum(id));
+                self.push(ByteInst::StoreLocalDecl(pending));
+                let j = self.push(ByteInst::Jump(u32::MAX));
+                self.ctxs[ci].fin_patches.push(j);
+                let fin_pos = self.out.len();
+                let patches = std::mem::take(&mut self.ctxs[ci].fin_patches);
+                for p in patches {
+                    self.patch_jump(p, fin_pos);
+                }
+            }
+            ByteInst::EndFinally { site } => {
+                let ci = *self
+                    .by_site
+                    .get(site)
+                    .ok_or("D1 finally: EndFinally without SetupFinally")?;
+                self.emit_dispatch(ci);
+            }
+            ByteInst::JumpFinally { target, unwind_to } => {
+                self.emit_jump_finally(*target, *unwind_to);
+            }
+            ByteInst::Return => self.emit_return(),
+            ByteInst::SetupTry { catch_pc } => {
+                self.depth += 1;
+                let at = self.push(inst.clone());
+                self.remap.push((at, *catch_pc, RemapKind::SetupTry));
+            }
+            ByteInst::EndTry => {
+                self.depth = self.depth.saturating_sub(1);
+                self.push(inst.clone());
+            }
+            ByteInst::Jump(target) => {
+                let at = self.push(inst.clone());
+                self.remap.push((at, *target, RemapKind::Jump));
+            }
+            ByteInst::JumpIfFalse(target) => {
+                let at = self.push(inst.clone());
+                self.remap.push((at, *target, RemapKind::JumpIfFalse));
+            }
+            other => {
+                self.push(other.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn eliminate_finally(f: &DynFn) -> Result<DynFn, String> {
+    let has_finally = f.code.iter().any(|i| {
+        matches!(
+            i,
+            ByteInst::SetupFinally { .. }
+                | ByteInst::EnterFinally
+                | ByteInst::EndFinally { .. }
+                | ByteInst::JumpFinally { .. }
+        )
+    });
+    if !has_finally {
+        return Ok(f.clone());
+    }
+    let base = f.locals.len().max(f.params.len());
+    let mut locals = f.locals.clone();
+    locals.resize(base, String::new());
+    let mut cell_locals = f.cell_locals.clone();
+    cell_locals.resize(base, false);
+    let mut el = FinallyElim {
+        out: Vec::with_capacity(f.code.len()),
+        ctxs: Vec::new(),
+        by_site: HashMap::new(),
+        active: Vec::new(),
+        depth: 0,
+        locals,
+        cell_locals,
+        next_local: base as u32,
+        orig_pos: Vec::with_capacity(f.code.len()),
+        remap: Vec::new(),
+    };
+    for inst in &f.code {
+        el.orig_pos.push(el.out.len());
+        el.step(inst)?;
+    }
+    if !el.active.is_empty() {
+        return Err(format!("D1 finally: unmatched SetupFinally in {}", f.name));
+    }
+    let end = el.out.len();
+    for (at, target, kind) in std::mem::take(&mut el.remap) {
+        let new = el.orig_pos.get(target as usize).copied().unwrap_or(end);
+        el.out[at] = match kind {
+            RemapKind::Jump => ByteInst::Jump(new as u32),
+            RemapKind::JumpIfFalse => ByteInst::JumpIfFalse(new as u32),
+            RemapKind::SetupTry => ByteInst::SetupTry {
+                catch_pc: new as u32,
+            },
+        };
+    }
+    // Any leftover JumpFinally crosses no finalizer (all were eliminated).
+    for inst in &mut el.out {
+        if let ByteInst::JumpFinally { target, .. } = inst {
+            *inst = ByteInst::Jump(*target);
+        }
+    }
+    let mut g = f.clone();
+    g.code = el.out;
+    g.locals = el.locals;
+    g.cell_locals = el.cell_locals;
+    Ok(g)
 }
 
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
@@ -1317,6 +1627,17 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             if !changed {
                 break;
             }
+        }
+        // Several throw sites of one kind are still one kind: the
+        // call-site ambiguity check below counts distinct kinds.
+        for ks in eff.values_mut() {
+            let mut uniq: Vec<Kind> = Vec::new();
+            for k in ks.iter().copied() {
+                if !uniq.contains(&k) {
+                    uniq.push(k);
+                }
+            }
+            *ks = uniq;
         }
         let sets = eff.clone();
         let kinds = eff
@@ -1768,6 +2089,23 @@ fn lower_fn_full(
     f: &DynFn,
     seeds: LowerSeeds<'_>,
 ) -> Result<LowerFullOut, String> {
+    // PAH51: rewrite try/finally into explicit dispatch before the
+    // linear simulation below (it has no runtime handler stack).
+    let transformed;
+    let f = if f.code.iter().any(|i| {
+        matches!(
+            i,
+            ByteInst::SetupFinally { .. }
+                | ByteInst::EnterFinally
+                | ByteInst::EndFinally { .. }
+                | ByteInst::JumpFinally { .. }
+        )
+    }) {
+        transformed = eliminate_finally(f)?;
+        &transformed
+    } else {
+        f
+    };
     // leaders: 0, jump targets, instructions after terminators
     let mut leaders: Vec<usize> = vec![0];
     for (i, inst) in f.code.iter().enumerate() {
@@ -12354,5 +12692,158 @@ f();
         anagama_lir::validate(&lir).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);
         vm.call("f", &[]).unwrap();
+    }
+
+    /// PAH51: try/finally runs its finalizer exactly once for every
+    /// completion, and a completion in the finalizer overrides the
+    /// pending one. Node-verified (node --experimental-strip-types).
+    #[test]
+    fn d1_try_finally_completions() {
+        let src = r#"function f(){ try { return 1 } finally { console.log("fin") } }
+console.log(f());
+function g(){ try { throw 2 } finally { return 3 } }
+console.log(g());
+function h(){ try { return 1 } finally { throw 4 } }
+try { h(); } catch (e) { console.log("caught " + e); }
+function c(){ try { throw 5 } catch(e) { console.log("catch " + e) } finally { console.log("fin2") } }
+c();
+function u(){ try { throw 6 } finally { console.log("fin3") } }
+try { u(); } catch(e) { console.log("outer " + e); }
+function o(){ try { return 1 } finally { return 2 } }
+console.log(o());
+function n(){ try { console.log("body n") } finally { console.log("fin n") } return 9; }
+console.log(n());
+"#;
+        let expected = vec![
+            "fin", "1", "3", "caught 4", "catch 5", "fin2", "fin3", "outer 6", "2", "body n",
+            "fin n", "9",
+        ];
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, expected);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, expected);
+    }
+
+    /// PAH51: break/continue (plain and labeled) leaving a try run the
+    /// finalizer once per exit, including a continue inside the
+    /// finalizer itself. Node-verified.
+    #[test]
+    fn d1_try_finally_loops() {
+        let src = r#"let i = 0;
+while (i < 3) {
+  i++;
+  try {
+    if (i === 2) continue;
+    if (i === 3) break;
+    console.log("body " + i);
+  } finally {
+    console.log("fin " + i);
+  }
+}
+let out = "";
+outer: for (let a=0; a<3; a++) {
+  try {
+    if (a===1) continue outer;
+    if (a===2) break outer;
+    out += "a" + a + ";";
+  } finally {
+    out += "f" + a + ";";
+  }
+}
+console.log(out);
+for (let i=0;i<3;i++) {
+  try {
+    console.log("body2 " + i);
+  } finally {
+    if (i === 1) continue;
+    console.log("fin2 " + i);
+  }
+}
+"#;
+        let expected = vec![
+            "body 1",
+            "fin 1",
+            "fin 2",
+            "fin 3",
+            "a0;f0;f1;f2;",
+            "body2 0",
+            "fin2 0",
+            "body2 1",
+            "body2 2",
+            "fin2 2",
+        ];
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, expected);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, expected);
+    }
+
+    /// PAH51: nested finalizers resume the pending completion in order;
+    /// a throw caught inside the finalizer does not cancel it, and an
+    /// inner completion overrides an outer pending one. Node-verified.
+    #[test]
+    fn d1_try_finally_nested_override() {
+        let src = r#"function e(){ try { try { return 1 } finally { return 2 } } finally { console.log("e outer") } }
+console.log(e());
+function q(){ try { return 1 } finally { try { throw 2 } catch(err) { console.log("inner caught " + err) } } }
+console.log(q());
+function x(){ try { try { return 1 } finally { throw 2 } } catch(err) { console.log("caught " + err); return 0 } }
+console.log(x());
+function s(){ try { return 1 } finally { try { return 2 } finally { console.log("s inner") } } }
+console.log(s());
+"#;
+        let expected = vec![
+            "e outer",
+            "2",
+            "inner caught 2",
+            "1",
+            "caught 2",
+            "0",
+            "s inner",
+            "2",
+        ];
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, expected);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, expected);
+    }
+
+    /// PAH51: an implicit throw from a call inside try goes through the
+    /// finalizer before the outer catch sees it. Node-verified.
+    #[test]
+    fn d1_try_finally_call_throw() {
+        let src = r#"function boom(){ throw 7 }
+function k(){ try { boom(); } finally { console.log("k fin") } }
+try { k(); } catch(e) { console.log("k caught " + e) }
+"#;
+        let expected = vec!["k fin", "k caught 7"];
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, expected);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, expected);
     }
 }
