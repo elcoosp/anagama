@@ -11886,7 +11886,7 @@ impl<'m> DynVm<'m> {
                     // Map keys normalize -0 to +0.
                     let key =
                         match self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])? {
-                            Value::Num(n) if n == 0.0 => Value::Num(0.0),
+                            Value::Num(0.0) => Value::Num(0.0),
                             k => k,
                         };
                     let entries = self.map_states.get_mut(&id).unwrap();
