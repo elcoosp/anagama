@@ -271,6 +271,10 @@ pub enum ByteInst {
     /// via the host, executes it with isolated globals, pushes
     /// its `module.exports`.
     Require,
+    /// Dynamic `import(spec)` (ESM): loads the module like
+    /// `require` (import conditions) and pushes a promise settled
+    /// with its namespace / rejected with the load error.
+    DynamicImport,
     /// Push current `module.exports` top (Batch FR).
     LoadExports,
     /// Pop value into current `module.exports` top (Batch FR).
@@ -1858,6 +1862,17 @@ impl Lower {
                         self.emit(ByteInst::Require);
                         return;
                     }
+                    if name == "__anagama_dynamic_import__" {
+                        if spread_counts.is_some() || args.len() != 1 {
+                            self.errors
+                                .push("D0: import() requires exactly one argument".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::DynamicImport);
+                        return;
+                    }
                     // Batch FV: builtin global calls (Number,
                     // isFinite, parseFloat, ...) and calls through
                     // global variables holding functions.
@@ -3099,7 +3114,10 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
         // arrow free vars shadowed the by-name paths with TDZ
         // locals (require(...) in arrows was a ReferenceError).
         if fn_index.contains_key(name)
-            || matches!(name, "console" | "JSON" | "require" | "eval" | "Function")
+            || matches!(
+                name,
+                "console" | "JSON" | "require" | "eval" | "Function" | "__anagama_dynamic_import__"
+            )
         {
             return;
         }
@@ -3678,6 +3696,41 @@ impl PropAttrs {
 /// (type, original fn, callback fn, once) entries (Batch PAH48).
 type EmitterListeners =
     std::collections::HashMap<usize, (WeakKey, Vec<(String, Value, Value, bool)>)>;
+
+/// Module resolution mode: selects the package.json condition set
+/// (`require` vs `import`) for `exports`/`imports`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecMode {
+    Require,
+    Import,
+}
+
+impl SpecMode {
+    /// Active conditions in Node priority order for the supported
+    /// subset. `default` is last; source key order is unavailable
+    /// (the JSON value type is an unordered map).
+    fn conditions(self) -> [&'static str; 3] {
+        match self {
+            SpecMode::Require => ["node", "require", "default"],
+            SpecMode::Import => ["node", "import", "default"],
+        }
+    }
+}
+
+/// Result of a `#imports` lookup: a local path, or a bare specifier
+/// that is resolved recursively.
+enum ImportsTarget {
+    Path(std::path::PathBuf),
+    Bare(String),
+}
+
+/// Object-field lookup on the interpreter's JSON value.
+fn json_get<'a>(v: &'a anagama_interp::Json, key: &str) -> Option<&'a anagama_interp::Json> {
+    match v {
+        anagama_interp::Json::Obj(map) => map.get(key),
+        _ => None,
+    }
+}
 
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
@@ -20733,26 +20786,312 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// Nearest package.json `type` for a host-resolved file: walks up
-    /// from the file's directory through the host file map (D0's
-    /// filesystem is a capability, not ambient `std::fs`).
-    fn nearest_package_type(&mut self, file: &str) -> Option<String> {
-        let mut dir = std::path::Path::new(file).parent();
+    /// Host read through the capability layer; `None` when no host is
+    /// bound or the file does not exist.
+    fn host_read(&mut self, path: &str) -> Option<String> {
+        self.host.as_mut()?.read_file(path).ok()
+    }
+
+    /// Build a catchable `ERR_INVALID_PACKAGE_CONFIG` Error (Node
+    /// shape: message names the file, the parse failure is the cause).
+    fn invalid_package_config(&mut self, path: &str, detail: &str) -> DynFlow {
+        let e = self.make_error(
+            0xFFFF_FF90,
+            &[Value::Str(format!("Invalid package config {path}."))],
+        );
+        let _ = self.dyn_field_set(
+            &e,
+            "code",
+            Value::Str("ERR_INVALID_PACKAGE_CONFIG".to_string()),
+        );
+        let cause = self.make_error(0xFFFF_FF93, &[Value::Str(detail.to_string())]);
+        let _ = self.dyn_field_set(&e, "cause", cause);
+        DynFlow::Throw(e)
+    }
+
+    /// Build a catchable `ERR_PACKAGE_PATH_NOT_EXPORTED` Error.
+    fn package_path_not_exported(&mut self, spec: &str, pkg_dir: &std::path::Path) -> DynFlow {
+        let pj = pkg_dir.join("package.json");
+        let e = self.make_error(
+            0xFFFF_FF90,
+            &[Value::Str(format!(
+                "Package subpath '{spec}' is not defined by \"exports\" in {}",
+                pj.display()
+            ))],
+        );
+        let _ = self.dyn_field_set(
+            &e,
+            "code",
+            Value::Str("ERR_PACKAGE_PATH_NOT_EXPORTED".to_string()),
+        );
+        DynFlow::Throw(e)
+    }
+
+    /// Nearest package.json for a directory, honoring Node's scope
+    /// rules: the walk stops at a `node_modules` boundary (a package
+    /// inside node_modules never inherits the enclosing project's
+    /// config), and an unparsable nearest package.json is an error,
+    /// not "no config".
+    ///
+    /// Symlink realpath is not applied: the Host capability exposes
+    /// reads/stat only, so a symlinked entry resolves by its lexical
+    /// path (recorded remaining).
+    fn nearest_package_scope(
+        &mut self,
+        from_dir: &std::path::Path,
+    ) -> Result<Option<(std::path::PathBuf, anagama_interp::Json)>, DynFlow> {
+        let mut dir = Some(from_dir.to_path_buf());
         while let Some(d) = dir {
-            let pj = d.join("package.json").to_string_lossy().to_string();
-            let host = self.host.as_mut()?;
-            if let Ok(text) = host.read_file(&pj) {
+            if d.file_name().map(|n| n == "node_modules").unwrap_or(false) {
+                return Ok(None);
+            }
+            let pj = d.join("package.json");
+            let key = pj.to_string_lossy().to_string();
+            if let Some(text) = self.host_read(&key) {
                 return match anagama_interp::parse_json(&text) {
-                    Ok(anagama_interp::Json::Obj(fields)) => match fields.get("type") {
-                        Some(anagama_interp::Json::Str(t)) => Some(t.clone()),
-                        _ => None,
-                    },
-                    _ => None,
+                    Ok(j) => Ok(Some((pj, j))),
+                    Err(e) => Err(self.invalid_package_config(&key, &e)),
                 };
             }
-            dir = d.parent();
+            dir = d.parent().map(|p| p.to_path_buf());
         }
-        None
+        Ok(None)
+    }
+
+    /// Nearest package.json `type` for a host-resolved file (stops at
+    /// node_modules; invalid nearest config is a catchable error).
+    fn nearest_package_type(&mut self, file: &str) -> Result<Option<String>, DynFlow> {
+        let Some(dir) = std::path::Path::new(file).parent() else {
+            return Ok(None);
+        };
+        match self.nearest_package_scope(dir)? {
+            Some((_, anagama_interp::Json::Obj(fields))) => Ok(match fields.get("type") {
+                Some(anagama_interp::Json::Str(t)) => Some(t.clone()),
+                _ => None,
+            }),
+            _ => Ok(None),
+        }
+    }
+
+    /// Split a bare specifier into package name + subpath.
+    fn split_package_spec(spec: &str) -> (String, String) {
+        if let Some(rest) = spec.strip_prefix('@') {
+            match rest.split_once('/') {
+                Some((scope, rem)) => match rem.split_once('/') {
+                    Some((name, sub)) => (format!("@{scope}/{name}"), sub.to_string()),
+                    None => (format!("@{scope}/{rem}"), String::new()),
+                },
+                None => (spec.to_string(), String::new()),
+            }
+        } else {
+            match spec.split_once('/') {
+                Some((name, sub)) => (name.to_string(), sub.to_string()),
+                None => (spec.to_string(), String::new()),
+            }
+        }
+    }
+
+    /// Resolve an exports/imports target value (string/array/conditional
+    /// object) against the active conditions. `Err` is an invalid config
+    /// message. Condition-object keys are matched in Node priority order
+    /// for the subset we support (node, require/import, default) because
+    /// the JSON value type does not preserve source key order.
+    fn resolve_condition_target(
+        target: &anagama_interp::Json,
+        conditions: &[&str],
+        capture: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        use anagama_interp::Json;
+        match target {
+            Json::Str(s) => Ok(Some(match capture {
+                Some(cap) => s.replace('*', cap),
+                None => s.clone(),
+            })),
+            Json::Void => Ok(None),
+            Json::Arr(items) => {
+                for item in items {
+                    if let Some(t) = Self::resolve_condition_target(item, conditions, capture)? {
+                        return Ok(Some(t));
+                    }
+                }
+                Ok(None)
+            }
+            Json::Obj(map) => {
+                for c in conditions {
+                    if let Some(v) = map.get(*c) {
+                        return Self::resolve_condition_target(v, conditions, capture);
+                    }
+                }
+                Ok(None)
+            }
+            other => Err(format!(
+                "exports/imports target must be string/object/array, got {}",
+                other.kind()
+            )),
+        }
+    }
+
+    /// Apply a package.json `exports` value to a subpath ("" = ".").
+    /// Returns the raw target string (still `./`-relative).
+    fn apply_exports(
+        exports: &anagama_interp::Json,
+        subpath: &str,
+        conditions: &[&str],
+    ) -> Result<Option<String>, String> {
+        use anagama_interp::Json;
+        let key = if subpath.is_empty() {
+            ".".to_string()
+        } else {
+            format!("./{subpath}")
+        };
+        match exports {
+            Json::Str(_) | Json::Arr(_) => {
+                if key != "." {
+                    return Ok(None);
+                }
+                Self::resolve_condition_target(exports, conditions, None)
+            }
+            Json::Obj(map) => {
+                let has_subpath_keys = map.keys().any(|k| k.starts_with('.'));
+                if !has_subpath_keys {
+                    if key != "." {
+                        return Ok(None);
+                    }
+                    return Self::resolve_condition_target(exports, conditions, None);
+                }
+                if let Some(v) = map.get(&key) {
+                    return Self::resolve_condition_target(v, conditions, None);
+                }
+                // Pattern keys: longest matching prefix wins.
+                let mut best: Option<(usize, &String, &Json)> = None;
+                for (k, v) in map {
+                    if let Some(star) = k.find('*') {
+                        let (pre, post) = (&k[..star], &k[star + 1..]);
+                        if key.starts_with(pre)
+                            && key.ends_with(post)
+                            && key.len() >= pre.len() + post.len()
+                            && best.map(|(bl, _, _)| pre.len() > bl).unwrap_or(true)
+                        {
+                            best = Some((pre.len(), k, v));
+                        }
+                    }
+                }
+                match best {
+                    Some((_, k, v)) => {
+                        let star = k.find('*').unwrap();
+                        let (pre, post) = (&k[..star], &k[star + 1..]);
+                        let cap = &key[pre.len()..key.len() - post.len()];
+                        Self::resolve_condition_target(v, conditions, Some(cap))
+                    }
+                    None => Ok(None),
+                }
+            }
+            _ => Err("exports must be string/object/array".into()),
+        }
+    }
+
+    /// Package `exports` resolution for a bare specifier, if a
+    /// package.json with `exports` exists in the node_modules walk.
+    fn resolve_bare_exports(
+        &mut self,
+        spec: &str,
+        mode: SpecMode,
+    ) -> Result<Option<std::path::PathBuf>, DynFlow> {
+        let (pkg_name, subpath) = Self::split_package_spec(spec);
+        let cur_dir = self
+            .dir_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.base_dir.clone());
+        let mut anc: Option<std::path::PathBuf> = Some(cur_dir);
+        while let Some(dir) = anc {
+            let pkg_dir = dir.join("node_modules").join(&pkg_name);
+            let pj = pkg_dir.join("package.json");
+            let key = pj.to_string_lossy().to_string();
+            if let Some(text) = self.host_read(&key) {
+                let v = match anagama_interp::parse_json(&text) {
+                    Ok(v) => v,
+                    Err(e) => return Err(self.invalid_package_config(&key, &e)),
+                };
+                if let Some(exports) = json_get(&v, "exports") {
+                    let conds = mode.conditions();
+                    let target = match Self::apply_exports(exports, &subpath, &conds) {
+                        Ok(t) => t,
+                        Err(msg) => return Err(self.invalid_package_config(&key, &msg)),
+                    };
+                    return match target {
+                        Some(t) => {
+                            if !t.starts_with("./") {
+                                return Err(self.invalid_package_config(
+                                    &key,
+                                    &format!("exports target must start with ./: {t}"),
+                                ));
+                            }
+                            Ok(Some(pkg_dir.join(t)))
+                        }
+                        None => Err(self.package_path_not_exported(spec, &pkg_dir)),
+                    };
+                }
+                return Ok(None);
+            }
+            anc = dir.parent().map(|p| p.to_path_buf());
+        }
+        Ok(None)
+    }
+
+    /// `#imports` resolution: returns a path target, a bare target to
+    /// resolve recursively, or None when no mapping applies.
+    fn resolve_imports_target(
+        &mut self,
+        spec: &str,
+        mode: SpecMode,
+    ) -> Result<Option<ImportsTarget>, DynFlow> {
+        let cur_dir = self
+            .dir_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.base_dir.clone());
+        let Some((pj, v)) = self.nearest_package_scope(&cur_dir)? else {
+            return Ok(None);
+        };
+        let pkg_root = pj.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let key = pj.to_string_lossy().to_string();
+        let Some(anagama_interp::Json::Obj(map)) = json_get(&v, "imports") else {
+            return Ok(None);
+        };
+        let conds = mode.conditions();
+        let mut chosen: Result<Option<String>, String> = Ok(None);
+        if let Some(t) = map.get(spec) {
+            chosen = Self::resolve_condition_target(t, &conds, None);
+        } else {
+            let mut best: Option<(usize, String, anagama_interp::Json)> = None;
+            for (k, val) in map {
+                if let Some(star) = k.find('*') {
+                    let (pre, post) = (&k[..star], &k[star + 1..]);
+                    if spec.starts_with(pre)
+                        && spec.ends_with(post)
+                        && best
+                            .as_ref()
+                            .map(|(bl, _, _)| pre.len() > *bl)
+                            .unwrap_or(true)
+                    {
+                        best = Some((pre.len(), k.clone(), val.clone()));
+                    }
+                }
+            }
+            if let Some((pre_len, k, val)) = best {
+                let star = k.find('*').unwrap_or(pre_len);
+                let post = &k[star + 1..];
+                let cap = &spec[pre_len..spec.len() - post.len()];
+                chosen = Self::resolve_condition_target(&val, &conds, Some(cap));
+            }
+        }
+        match chosen {
+            Ok(Some(t)) if t.starts_with("./") => Ok(Some(ImportsTarget::Path(pkg_root.join(t)))),
+            Ok(Some(t)) => Ok(Some(ImportsTarget::Bare(t))),
+            Ok(None) => Ok(None),
+            Err(msg) => Err(self.invalid_package_config(&key, &msg)),
+        }
     }
 
     /// Load + execute a required module (Batch FR): resolves
@@ -20762,6 +21101,10 @@ impl<'m> DynVm<'m> {
     /// Known limit: static calls inside the loaded module
     /// resolve by name in the host module (name-based call_dyn).
     fn require_module(&mut self, spec: &str) -> Result<Value, DynFlow> {
+        self.require_module_mode(spec, SpecMode::Require)
+    }
+
+    fn require_module_mode(&mut self, spec: &str, mode: SpecMode) -> Result<Value, DynFlow> {
         // Node builtin modules (Batch FY/GA): url/path/util/
         // events shims; other builtins resolve as files and
         // Err explicitly.
@@ -20779,6 +21122,35 @@ impl<'m> DynVm<'m> {
             "zlib" => return Ok(self.builtin_zlib()),
             _ => {}
         }
+        // Pre-resolve `#imports` and package `exports` to a concrete
+        // file when the nearest package config defines them. Bare
+        // targets from #imports re-enter the loop (bounded).
+        let mut spec_owned = spec.to_string();
+        let mut forced: Option<std::path::PathBuf> = None;
+        for _ in 0..8 {
+            if spec_owned.starts_with('#') {
+                match self.resolve_imports_target(&spec_owned, mode)? {
+                    Some(ImportsTarget::Path(p)) => {
+                        forced = Some(p);
+                        break;
+                    }
+                    Some(ImportsTarget::Bare(b)) => {
+                        spec_owned = b;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if !(spec_owned.starts_with("./")
+                || spec_owned.starts_with("../")
+                || spec_owned.starts_with('/'))
+                && let Some(p) = self.resolve_bare_exports(&spec_owned, mode)?
+            {
+                forced = Some(p);
+            }
+            break;
+        }
+        let spec = spec_owned.as_str();
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
         let rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
         let cur_dir = self
@@ -20786,7 +21158,9 @@ impl<'m> DynVm<'m> {
             .last()
             .cloned()
             .unwrap_or_else(|| self.base_dir.clone());
-        if rel {
+        if let Some(p) = &forced {
+            candidates.push(p.clone());
+        } else if rel {
             let p = cur_dir.join(spec);
             candidates.push(p.clone());
             candidates.push(p.with_extension("js"));
@@ -20814,7 +21188,7 @@ impl<'m> DynVm<'m> {
         }
         // package.json "main" candidates (Batch GV): bare-spec
         // dirs may point at non-index entries (once.js etc).
-        if !rel {
+        if !rel && forced.is_none() {
             let mut mains: Vec<std::path::PathBuf> = Vec::new();
             let mut anc: Option<&std::path::Path> = Some(cur_dir.as_path());
             while let Some(dir) = anc {
@@ -20888,7 +21262,7 @@ impl<'m> DynVm<'m> {
         }
         // Module kind follows the resolved file's own package scope:
         // .mjs/.cjs by extension, .js by nearest package.json "type".
-        let package_type = self.nearest_package_type(&resolved);
+        let package_type = self.nearest_package_type(&resolved)?;
         let kind =
             anagama_syntax::module_kind(std::path::Path::new(&resolved), package_type.as_deref());
         let out = anagama_syntax::parse_source_with_module_kind(
@@ -22904,8 +23278,46 @@ impl<'m> DynVm<'m> {
                         continue;
                     };
                     let spec = spec.clone();
-                    let v = self.require_module(&spec)?;
+                    let v = match self.require_module(&spec) {
+                        Ok(v) => v,
+                        // A load/config error is a JS throw: unwind to a
+                        // surrounding try/catch like any other throw.
+                        Err(DynFlow::Throw(e)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, e)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     stack.push(v);
+                }
+                ByteInst::DynamicImport => {
+                    let spec_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let spec = match &spec_v {
+                        Value::Str(s) => s.clone(),
+                        other => other.to_display(),
+                    };
+                    let promise = self.new_promise();
+                    let key = self.promise_key(&promise);
+                    match self.require_module_mode(&spec, SpecMode::Import) {
+                        Ok(ns) => {
+                            if let Some(k) = key {
+                                self.resolve_promise(k, ns);
+                            }
+                        }
+                        Err(DynFlow::Throw(v)) => {
+                            if let Some(k) = key {
+                                self.reject_promise(k, v);
+                            }
+                        }
+                        Err(DynFlow::Error(msg)) => {
+                            let msg = msg.strip_prefix("Error: ").unwrap_or(&msg).to_string();
+                            let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+                            if let Some(k) = key {
+                                self.reject_promise(k, e);
+                            }
+                        }
+                    }
+                    stack.push(promise);
                 }
                 ByteInst::MakeRegExp { pattern, flags } => {
                     // Validate now (JS SyntaxError at literal eval).
@@ -27162,6 +27574,117 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "true"
             ]
         );
+    }
+
+    #[test]
+    fn d0_dynamic_import_returns_promise_namespace() {
+        // `import(path)` lowers to a promise over the require
+        // substrate: .then sees the module namespace (module.exports
+        // surface in D0), and load failures reject instead of throw.
+        let out = anagama_syntax::parse_source(
+            "import(\"./dep.js\").then(ns => { console.log(ns.dbl(21)); });\n\
+             import(\"./missing.js\").catch(e => { console.log(e.message.indexOf(\"Cannot find module\") === 0); });\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/dep.js",
+            "module.exports = { dbl: function(x) { return x * 2; } };\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["42", "true"]);
+    }
+
+    #[test]
+    fn d0_require_honors_exports_and_imports_conditions() {
+        let out = anagama_syntax::parse_source(
+            "console.log(require(\"pkg\").which);\n\
+             console.log(require(\"pkg/feature\").which);\n\
+             import(\"pkg\").then(ns => console.log(ns.which));\n\
+             console.log(require(\"#dep\").which);\n\
+             import(\"#dep\").then(ns => console.log(ns.which));\n\
+             try { require(\"pkg/secret\"); } catch (e) { console.log(e.code); }\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/package.json",
+                r##"{"imports":{"#dep":{"require":"./cjs-dep.js","import":"./esm-dep.js","default":"./def-dep.js"}}}"##,
+            )
+            .with_file(
+                "/modtest/node_modules/pkg/package.json",
+                r#"{"name":"pkg","exports":{".":{"require":"./cjs.js","import":"./esm.js","default":"./def.js"},"./feature":"./feature.js"}}"#,
+            )
+            .with_file("/modtest/node_modules/pkg/cjs.js", "module.exports = { which: 'cjs' };")
+            .with_file("/modtest/node_modules/pkg/esm.js", "module.exports = { which: 'esm' };")
+            .with_file("/modtest/node_modules/pkg/def.js", "module.exports = { which: 'def' };")
+            .with_file(
+                "/modtest/node_modules/pkg/feature.js",
+                "module.exports = { which: 'feature' };",
+            )
+            .with_file(
+                "/modtest/node_modules/pkg/secret.js",
+                "module.exports = { which: 'secret' };",
+            )
+            .with_file("/modtest/cjs-dep.js", "module.exports = { which: 'cjs-dep' };")
+            .with_file("/modtest/esm-dep.js", "module.exports = { which: 'esm-dep' };")
+            .with_file("/modtest/def-dep.js", "module.exports = { which: 'def-dep' };");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "cjs",
+                "feature",
+                "cjs-dep",
+                "ERR_PACKAGE_PATH_NOT_EXPORTED",
+                "esm",
+                "esm-dep",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_invalid_package_json_is_catchable() {
+        // An unparsable nearest package.json is a catchable
+        // ERR_INVALID_PACKAGE_CONFIG, not "no type".
+        let out = anagama_syntax::parse_source(
+            "try { require(\"./bad/x.js\"); } catch (e) { console.log(e.name + \":\" + e.code); }\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/bad/package.json", "{ not json")
+            .with_file("/modtest/bad/x.js", "module.exports = 1;\n");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["Error:ERR_INVALID_PACKAGE_CONFIG"]);
+    }
+
+    #[test]
+    fn d0_package_type_walk_stops_at_node_modules() {
+        // A file inside node_modules never inherits the enclosing
+        // project's package.json type: pkg/x.js stays sloppy CJS.
+        let out = anagama_syntax::parse_source(
+            "const f = require(\"./node_modules/pkg/x.js\");\nconsole.log(f());\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/package.json", "{\"type\":\"module\"}")
+            .with_file(
+                "/modtest/node_modules/pkg/x.js",
+                "module.exports = function() { return this === globalThis; };\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["true"]);
     }
 
     #[test]

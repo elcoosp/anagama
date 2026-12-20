@@ -258,6 +258,12 @@ fn probe_file(base: &Path, mode: Mode) -> Option<PathBuf> {
 fn nearest_package_json(from_dir: &Path) -> Option<PathBuf> {
     let mut dir = Some(from_dir);
     while let Some(d) = dir {
+        // Node's package scope stops at a node_modules boundary: a
+        // package inside node_modules never inherits the enclosing
+        // project's package.json.
+        if d.file_name().map(|n| n == "node_modules").unwrap_or(false) {
+            return None;
+        }
         let cand = d.join("package.json");
         if is_file(&cand) {
             return Some(cand);
@@ -675,6 +681,40 @@ mod tests {
         t.w("pkg/consumer.js", "import './a.js'");
         let r = resolve("./a.js", &t.root.join("pkg/consumer.js"), Mode::Import, &[]).unwrap();
         assert_eq!(r.format, Format::Esm);
+    }
+
+    #[test]
+    fn imports_conditions_follow_mode() {
+        let t = Tree::new("importscond");
+        t.w(
+            "package.json",
+            r##"{"name":"root","imports":{"#dep":{"import":"./esm.js","require":"./cjs.cjs","default":"./def.js"}}}"##,
+        );
+        t.w("esm.js", "export default 1");
+        t.w("cjs.cjs", "module.exports = 1");
+        t.w("def.js", "module.exports = 1");
+        let ri = resolve("#dep", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(ri.path.ends_with("esm.js"), "{ri:?}");
+        let rr = resolve("#dep", &t.from(), Mode::Require, &[]).unwrap();
+        assert!(rr.path.ends_with("cjs.cjs"), "{rr:?}");
+    }
+
+    #[test]
+    fn node_modules_boundary_stops_type_walk() {
+        let t = Tree::new("nmboundary");
+        t.w("package.json", r#"{"type":"module"}"#);
+        t.w("node_modules/pkg/x.js", "module.exports = 1");
+        assert_eq!(package_type(&t.root.join("node_modules/pkg/x.js")), None);
+        assert_eq!(
+            format_of_path(&t.root.join("node_modules/pkg/x.js")),
+            Format::Cjs
+        );
+        // The package's own config still applies inside its scope.
+        t.w("node_modules/pkg/package.json", r#"{"type":"module"}"#);
+        assert_eq!(
+            package_type(&t.root.join("node_modules/pkg/x.js")).as_deref(),
+            Some("module")
+        );
     }
 
     #[test]

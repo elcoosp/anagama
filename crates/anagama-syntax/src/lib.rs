@@ -6297,6 +6297,24 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             ctx.err("unexpected 'super' in subset");
             None
         }
+        Expression::ImportExpression(ie) => {
+            // Dynamic `import(src)` desugars to a runtime helper call
+            // (D0 implements it as a promise over the require substrate).
+            // Import attributes / deferred phases are outside the subset.
+            if ie.options.is_some() {
+                ctx.err("import() options are unsupported in the subset");
+                return None;
+            }
+            if ie.phase.is_some() {
+                ctx.err("import() phases are unsupported in the subset");
+                return None;
+            }
+            let src = convert_expr(ctx, &ie.source)?;
+            Some(Expr::Call(
+                Box::new(Expr::Ident("__anagama_dynamic_import__".to_string())),
+                vec![src],
+            ))
+        }
         other => {
             ctx.err(format!("unsupported expression at span {:?}", other.span()));
             None
