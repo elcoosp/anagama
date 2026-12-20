@@ -18054,10 +18054,13 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// TZif transition table (Batch KS): (start_epoch_sec, gmtoff_sec)
-    /// pairs covering all instants; empty means UTC fallback.
-    fn tz_transitions() -> &'static Vec<(i64, i32)> {
-        static CACHE: std::sync::OnceLock<Vec<(i64, i32)>> = std::sync::OnceLock::new();
+    /// TZif transition table (Batch KS): (start_epoch_sec,
+    /// gmtoff_sec, abbreviation) triples covering all instants;
+    /// empty means UTC fallback. The abbreviation is the TZif short
+    /// name (e.g. CET/CEST), the closest thing to Node's ICU long
+    /// zone name that the zone file carries.
+    fn tz_transitions() -> &'static Vec<(i64, i32, String)> {
+        static CACHE: std::sync::OnceLock<Vec<(i64, i32, String)>> = std::sync::OnceLock::new();
         CACHE.get_or_init(|| {
             fn be32(d: &[u8], o: usize) -> Option<u32> {
                 d.get(o..o + 4)
@@ -18067,7 +18070,11 @@ impl<'m> DynVm<'m> {
                 d.get(o..o + 8)
                     .map(|b| i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
             }
-            fn parse_block(d: &[u8], hdr: usize, wide: bool) -> Option<(Vec<(i64, i32)>, usize)> {
+            fn parse_block(
+                d: &[u8],
+                hdr: usize,
+                wide: bool,
+            ) -> Option<(Vec<(i64, i32, String)>, usize)> {
                 if d.len() < hdr + 44 {
                     return None;
                 }
@@ -18090,28 +18097,39 @@ impl<'m> DynVm<'m> {
                 }
                 let idxs: Vec<u8> = d.get(off..off + timecnt)?.to_vec();
                 off += timecnt;
-                let mut types: Vec<(i32, u8)> = Vec::new();
+                let mut types: Vec<(i32, u8, u8)> = Vec::new();
                 for _ in 0..typecnt {
                     let g = be32(d, off)? as i32;
                     let dst = *d.get(off + 4)?;
-                    types.push((g, dst));
+                    let abbrind = *d.get(off + 5)?;
+                    types.push((g, dst, abbrind));
                     off += 6;
                 }
+                let chars = d.get(off..off + charcnt)?;
+                let abbr_of = |idx: u8| -> String {
+                    let start = idx as usize;
+                    let end = chars[start..]
+                        .iter()
+                        .position(|b| *b == 0)
+                        .map(|p| start + p)
+                        .unwrap_or(chars.len());
+                    String::from_utf8_lossy(&chars[start..end]).into_owned()
+                };
                 let total = types
                     .iter()
-                    .find(|(_, dst)| *dst == 0)
+                    .find(|(_, dst, _)| *dst == 0)
                     .or_else(|| types.first())
-                    .map(|t| t.0)
-                    .unwrap_or(0);
-                let mut out: Vec<(i64, i32)> = vec![(i64::MIN, total)];
+                    .map(|t| (t.0, t.2))
+                    .unwrap_or((0, 0));
+                let mut out: Vec<(i64, i32, String)> = vec![(i64::MIN, total.0, abbr_of(total.1))];
                 for (i, t) in times.iter().enumerate() {
-                    let ty = types.get(idxs[i] as usize).copied().unwrap_or((0, 0));
-                    out.push((*t, ty.0));
+                    let ty = types.get(idxs[i] as usize).copied().unwrap_or((0, 0, 0));
+                    out.push((*t, ty.0, abbr_of(ty.2)));
                 }
                 let consumed = off + charcnt + leapcnt * (tsz + 4) + isstdcnt + isutcnt;
                 Some((out, consumed))
             }
-            fn load(path: &std::path::Path) -> Option<Vec<(i64, i32)>> {
+            fn load(path: &std::path::Path) -> Option<Vec<(i64, i32, String)>> {
                 let d = std::fs::read(path).ok()?;
                 if d.len() < 44 || &d[0..4] != b"TZif" {
                     return None;
@@ -18125,9 +18143,11 @@ impl<'m> DynVm<'m> {
             }
             // POSIX TZ string std-offset subset: letters then signed
             // hh[:mm]; POSIX sign is west-positive (EST5 = UTC-5).
-            fn posix_offset(tz: &str) -> Option<Vec<(i64, i32)>> {
+            // The leading letters are the abbreviation (CET-1 -> CET).
+            fn posix_offset(tz: &str) -> Option<Vec<(i64, i32, String)>> {
                 let tz = tz.strip_prefix(':').unwrap_or(tz);
                 let pos_sign_end = tz.find(|c: char| c.is_ascii_digit() || c == '-' || c == '+')?;
+                let abbr: String = tz[..pos_sign_end].to_string();
                 let rest = &tz[pos_sign_end..];
                 let (sign, rest) = if let Some(r) = rest.strip_prefix('-') {
                     (1i32, r)
@@ -18145,7 +18165,7 @@ impl<'m> DynVm<'m> {
                 } else {
                     0
                 };
-                Some(vec![(i64::MIN, sign * (h * 3600 + m * 60))])
+                Some(vec![(i64::MIN, sign * (h * 3600 + m * 60), abbr)])
             }
             if let Ok(tz) = std::env::var("TZ") {
                 let tz = tz.trim();
@@ -18182,14 +18202,32 @@ impl<'m> DynVm<'m> {
         }
         let t = (ms / 1000.0) as i64;
         let mut off = tr[0].1 as i64;
-        for &(start, o) in tr.iter() {
-            if t >= start {
-                off = o as i64;
+        for (start, o, _) in tr.iter() {
+            if t >= *start {
+                off = *o as i64;
             } else {
                 break;
             }
         }
         off * 1000
+    }
+
+    /// TZif short zone abbreviation at an epoch-ms instant (e.g.
+    /// "CET"/"CEST"), empty when the zone table is unavailable.
+    /// Node prints ICU's localized long name here; the abbreviation
+    /// is the honest subset the zone file actually carries.
+    fn tz_abbreviation(ms: f64) -> &'static str {
+        let tr = Self::tz_transitions();
+        let t = (ms / 1000.0) as i64;
+        let mut abbr = "";
+        for (start, _, name) in tr.iter() {
+            if t >= *start {
+                abbr = name.as_str();
+            } else {
+                break;
+            }
+        }
+        abbr
     }
 
     /// Resolve a LOCAL wall-clock ms to an epoch-ms instant via the
@@ -18216,7 +18254,7 @@ impl<'m> DynVm<'m> {
                 tr[i].0 as f64 * 1000.0 + off as f64 * 1000.0
             };
             let end = match tr.get(i + 1) {
-                Some((s, _)) => *s as f64 * 1000.0 + off as f64 * 1000.0,
+                Some((s, _, _)) => *s as f64 * 1000.0 + off as f64 * 1000.0,
                 None => f64::INFINITY,
             };
             if local_ms >= start && local_ms < end {
@@ -18350,13 +18388,21 @@ impl<'m> DynVm<'m> {
             Some(sign * ((hh * 60 + mm) * 60_000) as f64)
         }
         let mut rest = s.trim();
-        // Optional weekday prefix "Wed, ".
-        if let Some(pos) = rest.find(", ") {
-            let head = &rest[..pos].trim();
+        // Optional weekday prefix "Wed " or "Wed, " (toString
+        // round-trips carry no comma before the month).
+        if let Some((head, tail)) = rest.split_once(char::is_whitespace) {
+            let head = head.trim_end_matches(',');
             const WDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
             if head.len() == 3 && WDAYS.contains(&head.to_ascii_lowercase().as_str()) {
-                rest = rest[pos + 2..].trim();
+                rest = tail.trim_start();
             }
+        }
+        // Optional trailing ICU zone parenthetical " (CET)" /
+        // " (Central European Standard Time)": Node ignores it.
+        if rest.ends_with(')')
+            && let Some(pos) = rest.rfind('(')
+        {
+            rest = rest[..pos].trim_end();
         }
         // Optional trailing zone token, stripped before the time so
         // "13:30:00 GMT" keeps its clock intact.
@@ -18653,10 +18699,26 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Zone parenthetical for toString/toTimeString: the TZif short
+    /// abbreviation (e.g. "(CET)") when available, else the numeric
+    /// "(GMT+HH:MM)" form. Node prints ICU's localized long name
+    /// ("(Central European Standard Time)") which TZif does not
+    /// carry, so the abbreviation is the recorded subset.
+    fn date_zone_paren(ms: f64, off_ms: i64) -> String {
+        let abbr = Self::tz_abbreviation(ms);
+        if !abbr.is_empty() {
+            return format!("({abbr})");
+        }
+        let mins = off_ms / 60_000;
+        let sign = if mins < 0 { '-' } else { '+' };
+        let a = mins.abs();
+        format!("(GMT{}{:02}:{:02})", sign, a / 60, a % 60)
+    }
+
     /// JS Date.prototype.toString form (Batch D0): the host-local
-    /// wall clock plus its GMT offset. The trailing zone name is a
-    /// numeric offset, not ICU's localized long name (recorded
-    /// subset).
+    /// wall clock plus its GMT offset. The trailing zone name is the
+    /// TZif abbreviation in parentheses (recorded subset: Node uses
+    /// ICU's localized long name).
     fn date_string(ms: f64) -> String {
         const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const MONS: [&str; 12] = [
@@ -18673,7 +18735,7 @@ impl<'m> DynVm<'m> {
         let sign = if mins < 0 { '-' } else { '+' };
         let a = mins.abs();
         format!(
-            "{} {} {:02} {} {:02}:{:02}:{:02} GMT{}{:02}{:02} (GMT{}{:02}:{:02})",
+            "{} {} {:02} {} {:02}:{:02}:{:02} GMT{}{:02}{:02} {}",
             WDAYS[wd as usize],
             MONS[mo as usize],
             d,
@@ -18684,9 +18746,7 @@ impl<'m> DynVm<'m> {
             sign,
             a / 60,
             a % 60,
-            sign,
-            a / 60,
-            a % 60
+            Self::date_zone_paren(ms, off_ms)
         )
     }
 
@@ -18710,10 +18770,8 @@ impl<'m> DynVm<'m> {
     }
 
     /// Date.prototype.toTimeString (Batch D0-missing): local wall
-    /// clock plus numeric GMT offset. Recorded subset: Node appends
-    /// the ICU zone name in parentheses; we print the numeric
-    /// "(GMT+01:00)" form used by Date.prototype.toString, so the
-    /// "HH:MM:SS GMT+HHMM" prefix matches exactly.
+    /// clock plus numeric GMT offset and the zone parenthetical
+    /// (TZif abbreviation subset, see date_zone_paren).
     fn date_to_time_string(ms: f64) -> String {
         let off_ms = Self::local_offset_ms(ms);
         let Some((_, _, _, _, h, mi, s, _)) = Self::date_parts(ms + off_ms as f64) else {
@@ -18723,16 +18781,14 @@ impl<'m> DynVm<'m> {
         let sign = if mins < 0 { '-' } else { '+' };
         let a = mins.abs();
         format!(
-            "{:02}:{:02}:{:02} GMT{}{:02}{:02} (GMT{}{:02}:{:02})",
+            "{:02}:{:02}:{:02} GMT{}{:02}{:02} {}",
             h,
             mi,
             s,
             sign,
             a / 60,
             a % 60,
-            sign,
-            a / 60,
-            a % 60
+            Self::date_zone_paren(ms, off_ms)
         )
     }
 
@@ -25272,6 +25328,37 @@ mod tests {
                 "date-only-utc=1995-12-25 0",
                 "invalid=true"
             ]
+        );
+    }
+
+    #[test]
+    fn d0_date_zone_name_and_roundtrip() {
+        // PAH52: toString/toTimeString end with the TZif abbreviation
+        // in parentheses (Node prints ICU's localized long zone name;
+        // recorded subset), the numeric zone token stays in the
+        // string, and a toString-shaped legacy string round-trips to
+        // the same instant (weekday without comma, trailing zone,
+        // optional zone parenthetical). The fixed-offset rows hold in
+        // any host zone; the local rows are guarded to a CET/CEST
+        // zone and otherwise print the skip sentinel.
+        let (_v, out) = run(
+            "function p(l, v) { console.log(l + '=' + v); }\nconst rt = new Date('Thu Jan 01 1970 00:00:00 GMT+0100');\np('roundtrip-ms', rt.getTime());\np('roundtrip-numeric', rt.toString().match(/GMT[+-][0-9]{4}/) !== null);\np('roundtrip-paren-ms', new Date('Thu Jan 01 1970 00:00:00 GMT+0100 (CET)').getTime());\np('roundtrip-long-ms', new Date('Thu Jan 01 1970 00:00:00 GMT+0100 (Central European Standard Time)').getTime());\nlet local = 'skip';\nif (new Date(0).getTimezoneOffset() === -60 && new Date('2020-07-01T12:00:00').getTimezoneOffset() === -120) {\nlocal = [new Date(0).toString(), new Date(0).toTimeString(), new Date(0).toDateString(), new Date('2020-07-01T12:00:00').toString(), rt.toString()].join('|');\n}\np('local', local);\n",
+        );
+        assert_eq!(
+            &out[..4],
+            &[
+                "roundtrip-ms=-3600000",
+                "roundtrip-numeric=true",
+                "roundtrip-paren-ms=-3600000",
+                "roundtrip-long-ms=-3600000",
+            ]
+        );
+        if out[4] == "local=skip" {
+            return;
+        }
+        assert_eq!(
+            out[4],
+            "local=Thu Jan 01 1970 01:00:00 GMT+0100 (CET)|01:00:00 GMT+0100 (CET)|Thu Jan 01 1970|Wed Jul 01 2020 12:00:00 GMT+0200 (CEST)|Thu Jan 01 1970 00:00:00 GMT+0100 (CET)"
         );
     }
 
