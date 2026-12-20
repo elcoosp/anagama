@@ -7880,6 +7880,41 @@ mod tests {
     }
 
     #[test]
+    fn d1_string_utf16_units() {
+        use anagama_cg::Backend as _;
+        // D9: length, index read, charAt/at, slice and indexOf are
+        // UTF-16 code-unit based, matching D0/Node where a half
+        // surrogate is representable. A trailing surrogate half is
+        // unrepresentable in the UTF-8-backed value type, so it reads
+        // "" (Node yields a lone surrogate): `s[1] === ""` is true here
+        // (Node false) and `s.slice(1).length` is 1 (Node 2), documented.
+        let src = "function f() { const s = \"\\u{1F600}a\"; console.log(s.length); console.log(s[0]); console.log(s[1] === \"\"); console.log(s[2]); console.log(s.indexOf(\"a\")); console.log(s.indexOf(\"a\", 2)); console.log(s.slice(1).length); console.log(s.slice(2)); console.log(s.slice(0, 2)); console.log(s.charAt(2)); console.log(s.at(2)); console.log(s.at(-1)); console.log(s.at(9)); }\nf();\n";
+        let expect = "3\n😀\ntrue\na\n2\n2\n1\na\n😀\na\na\na\nundefined\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect);
+    }
+
+    #[test]
     fn d1_object_keys_values_entries() {
         use anagama_cg::Backend as _;
         // Batch PW: decomposed Object.keys/values/entries over the
@@ -8086,6 +8121,15 @@ mod tests {
                 "anagama_str_slice",
                 h::anagama_str_slice as *const () as usize,
             ),
+            (
+                "anagama_str_index_of",
+                h::anagama_str_index_of as *const () as usize,
+            ),
+            (
+                "anagama_str_char",
+                h::anagama_str_char as *const () as usize,
+            ),
+            ("anagama_str_at", h::anagama_str_at as *const () as usize),
             (
                 "anagama_int_to_str",
                 h::anagama_int_to_str as *const () as usize,

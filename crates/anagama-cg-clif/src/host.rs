@@ -95,7 +95,9 @@ pub extern "C" fn anagama_utf16_len(ptr: i64) -> i64 {
 
 /// JS string indexing semantics for the print slice: in-range yields a
 /// 1-char string; out-of-range (including negative) yields "undefined",
-/// matching JS display of `undefined` under console.log.
+/// matching JS display of `undefined` under console.log. D9: the index is
+/// a UTF-16 code unit (a trailing surrogate unit is unrepresentable and
+/// reads ""), shared with the T0 helper.
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_char_at(ptr: i64, idx: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
@@ -103,8 +105,8 @@ pub extern "C" fn anagama_str_char_at(ptr: i64, idx: i64) -> i64 {
     if idx < 0 {
         return alloc_str_bytes(b"undefined");
     }
-    match s.chars().nth(idx as usize) {
-        Some(c) => alloc_str_bytes(c.to_string().as_bytes()),
+    match anagama_lir::utf16_char_at(&s, idx as usize) {
+        Some(c) => alloc_str_bytes(c.as_bytes()),
         None => alloc_str_bytes(b"undefined"),
     }
 }
@@ -195,12 +197,13 @@ pub extern "C" fn anagama_str_includes(a: i64, b: i64) -> i64 {
 /// Slice semantics shared with RefVm/D0: negative indices count from
 /// the end (clamped); end == i64::MAX means "to the end" (D1 sentinel
 /// for the omitted-end form, since JS negative ends are meaningful).
+/// D9: positions and the result are UTF-16 code units (a slice never
+/// splits a scalar; see `anagama_lir::utf16_slice`).
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len() as i64;
+    let len = anagama_lir::utf16_len(&s) as i64;
     let norm = |v: i64| -> usize {
         let v = if v < 0 { len + v } else { v };
         v.clamp(0, len) as usize
@@ -211,32 +214,19 @@ pub extern "C" fn anagama_str_slice(ptr: i64, start: i64, end: i64) -> i64 {
     } else {
         norm(end)
     };
-    if lo >= hi {
-        alloc_str_bytes(b"")
-    } else {
-        let out: String = chars[lo..hi].iter().collect();
-        alloc_str_bytes(out.as_bytes())
-    }
+    alloc_str_bytes(anagama_lir::utf16_slice(&s, lo, hi).as_bytes())
 }
 
-/// Batch ON: string search host fns (byte semantics; position
-/// clamped to [0, len], i64::MAX = "to the end" sentinel from D1).
+/// Batch ON: string search host fns. D9: indexOf works in UTF-16
+/// code units (position clamped to [0, len]; i64::MAX = "to the end"
+/// sentinel from D1), via the shared T0 helper.
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_index_of(a: i64, b: i64, pos: i64) -> i64 {
     let hay = unsafe { str_bytes(a) };
     let ndl = unsafe { str_bytes(b) };
-    let p = pos.clamp(0, hay.len() as i64) as usize;
-    if ndl.is_empty() {
-        return p as i64;
-    }
-    if hay.len() < ndl.len() || p > hay.len() - ndl.len() {
-        return -1;
-    }
-    hay[p..]
-        .windows(ndl.len())
-        .position(|w| w == ndl.as_slice())
-        .map(|i| (p + i) as i64)
-        .unwrap_or(-1)
+    let hay = String::from_utf8_lossy(&hay);
+    let ndl = String::from_utf8_lossy(&ndl);
+    anagama_lir::utf16_index_of(&hay, &ndl, pos.max(0) as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -274,12 +264,18 @@ pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
     hay[..p].ends_with(ndl.as_slice()) as i64
 }
 
-/// Batch PF: charAt.
+/// Batch PF: charAt. D9: UTF-16 code-unit index (a trailing surrogate
+/// unit is unrepresentable and reads "").
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_char(ptr: i64, idx: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
-    alloc_str_bytes(anagama_lir::str_char_at(&s, idx).as_bytes())
+    let out = if idx < 0 {
+        ""
+    } else {
+        anagama_lir::utf16_char_at(&s, idx as usize).unwrap_or("")
+    };
+    alloc_str_bytes(out.as_bytes())
 }
 
 /// Batch PO2: string split (allocates Arr with header len).
@@ -391,7 +387,7 @@ pub extern "C" fn anagama_arr_join(arr: i64, sep: i64, _unused: i64, aux: i64) -
     alloc_str_bytes(s.as_bytes())
 }
 
-/// Batch PO: substring/substr (mode 1 = substr) and at().
+/// Batch PO: substring/substr (mode 1 = substr).
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_substring(ptr: i64, a: i64, b: i64, mode: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
@@ -404,11 +400,20 @@ pub extern "C" fn anagama_str_substring(ptr: i64, a: i64, b: i64, mode: i64) -> 
     alloc_str_bytes(out.as_bytes())
 }
 
+/// Batch PO: at() (D9: UTF-16 code unit, negative from end; OOB ->
+/// the literal "undefined" text).
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_at(ptr: i64, idx: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
-    alloc_str_bytes(anagama_lir::str_at(&s, idx).as_bytes())
+    let len = anagama_lir::utf16_len(&s) as i64;
+    let i = if idx < 0 { len + idx } else { idx };
+    let out = if i < 0 {
+        "undefined"
+    } else {
+        anagama_lir::utf16_char_at(&s, i as usize).unwrap_or("undefined")
+    };
+    alloc_str_bytes(out.as_bytes())
 }
 
 /// Batch PI: string-pattern replace (mode 1 = global).
