@@ -9186,11 +9186,12 @@ impl<'m> DynVm<'m> {
             }
             return Ok(false);
         }
-        let dst = if Self::is_object_value(&recv) {
-            recv
-        } else {
-            target.clone()
-        };
+        // A primitive receiver cannot hold the new property:
+        // OrdinarySetWithOwnDescriptor answers false (Node).
+        if !Self::is_object_value(&recv) {
+            return Ok(false);
+        }
+        let dst = recv;
         if matches!(&dst, Value::Arr(_))
             && anagama_interp::array_index_of(&Value::Str(name.clone())).is_some()
         {
@@ -9202,6 +9203,70 @@ impl<'m> DynVm<'m> {
             self.dyn_field_set(&dst, &name, val.clone())?;
         }
         Ok(true)
+    }
+
+    /// IsConstructor subset matching the construct core's supported
+    /// builtin sentinels and non-arrow templates.
+    fn is_constructor_value(&self, v: &Value) -> bool {
+        let Value::Fn(cl) = v else {
+            return false;
+        };
+        if let Some(t) = self.tmpl_by_idx(cl.func) {
+            return !t.non_constructible;
+        }
+        matches!(
+            cl.func,
+            u32::MAX | 0xFFFF_FF11 | 0xFFFF_FF90
+                ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F
+        )
+    }
+
+    /// CreateListFromArrayLike for Reflect.apply/construct: the list
+    /// must be an Object (primitive strings included throw), `length`
+    /// goes through ToLength (RangeError past 2^53-1; the D0 subset
+    /// caps the materialized list at 1e6 like Array(n)), and each
+    /// index is read with Get so holes and missing keys are undefined.
+    fn reflect_args_list(&mut self, args: &Value) -> Result<Vec<Value>, DynFlow> {
+        if !Self::is_object_value(args) {
+            return Err(
+                self.throw_class_str("TypeError: CreateListFromArrayLike called on non-object")
+            );
+        }
+        let len_v = match args {
+            // Arrays keep length in their element vector; a Fn's
+            // length is its arity unless an own prop shadows it.
+            Value::Arr(a) => Value::Num(a.borrow().elems.len() as f64),
+            Value::Fn(_) => match self.get_method(args, "length")? {
+                Some(v) => v,
+                None => Value::Num(self.fn_arity(args).unwrap_or(0) as f64),
+            },
+            _ => self.get_method(args, "length")?.unwrap_or(Value::Void),
+        };
+        let len_f = self.to_number_vm(&len_v)?;
+        if len_f.is_nan() || len_f <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let len = len_f.floor();
+        if len > 9_007_199_254_740_991.0 || len > 1_000_000.0 {
+            return Err(
+                self.throw_class_str("RangeError: Invalid array-like length (subset cap 1000000)")
+            );
+        }
+        let n = len as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = match args {
+                Value::Arr(a) => match a.borrow().elems.get(i) {
+                    Some(Value::Hole) | None => Value::Void,
+                    Some(v) => v.clone(),
+                },
+                _ => self
+                    .get_method(args, &i.to_string())?
+                    .unwrap_or(Value::Void),
+            };
+            out.push(v);
+        }
+        Ok(out)
     }
 
     /// PAH50: Reflect.construct subset. Builtin constructors reuse
@@ -9220,6 +9285,14 @@ impl<'m> DynVm<'m> {
                 target.to_display()
             )));
         };
+        // newTarget (when given) must be a constructor as well: an
+        // explicit undefined is not the same as omitting the argument.
+        if !self.is_constructor_value(new_target) {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: {} is not a constructor",
+                new_target.to_display()
+            )));
+        }
         match cl.func {
             0xFFFF_FF11 => return self.builtin_dispatch(0xFFFF_FF11, args),
             u32::MAX => return Ok(self.object_call(args)),
@@ -10952,42 +11025,52 @@ impl<'m> DynVm<'m> {
                 }
                 let this_arg = argv.get(1).cloned().unwrap_or(Value::Void);
                 let args = argv.get(2).cloned().unwrap_or(Value::Void);
-                let Value::Arr(a) = args else {
-                    return Err(self.throw_class_str(
-                        "TypeError: Reflect.apply arguments list must be an array-like object",
-                    ));
-                };
-                let list: Vec<Value> = a
-                    .borrow()
-                    .elems
-                    .iter()
-                    .map(|v| match v {
-                        Value::Hole => Value::Void,
-                        v => v.clone(),
-                    })
-                    .collect();
+                let list = self.reflect_args_list(&args)?;
                 return self.call_fn_value_this(&target, &this_arg, &list);
             }
             0xFFFF_FE5F => {
                 // Reflect.construct(target, argumentsList[, newTarget]).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
-                let args = argv.get(1).cloned().unwrap_or(Value::Void);
-                let new_target = argv.get(2).cloned().unwrap_or_else(|| target.clone());
-                let Value::Arr(a) = args else {
-                    return Err(self.throw_class_str(
-                        "TypeError: Reflect.construct arguments list must be an array-like object",
-                    ));
+                if !self.is_constructor_value(&target) {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: {} is not a constructor",
+                        target.to_display()
+                    )));
+                }
+                let new_target = match argv.get(2) {
+                    Some(v) => v.clone(),
+                    None => target.clone(),
                 };
-                let list: Vec<Value> = a
-                    .borrow()
-                    .elems
-                    .iter()
-                    .map(|v| match v {
-                        Value::Hole => Value::Void,
-                        v => v.clone(),
-                    })
-                    .collect();
+                if !self.is_constructor_value(&new_target) {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: {} is not a constructor",
+                        new_target.to_display()
+                    )));
+                }
+                let args = argv.get(1).cloned().unwrap_or(Value::Void);
+                let list = self.reflect_args_list(&args)?;
                 return self.reflect_construct(&target, &list, &new_target);
+            }
+            0xFFFF_FE60 => {
+                // Reflect.isExtensible(target): primitives throw.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self
+                        .throw_class_str("TypeError: Reflect.isExtensible called on non-object"));
+                }
+                return Ok(Value::Bool(self.is_extensible(&target)));
+            }
+            0xFFFF_FE61 => {
+                // Reflect.preventExtensions(target): primitives throw;
+                // true once the object is marked non-extensible.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.preventExtensions called on non-object",
+                    ));
+                }
+                self.prevent_extensions(&target);
+                return Ok(Value::Bool(true));
             }
             0xFFFF_FF4F => {
                 // Date() plain call: current-date string (UTC
@@ -19644,6 +19727,8 @@ impl<'m> DynVm<'m> {
             ("setPrototypeOf", 0xFFFF_FE5D),
             ("apply", 0xFFFF_FE5E),
             ("construct", 0xFFFF_FE5F),
+            ("isExtensible", 0xFFFF_FE60),
+            ("preventExtensions", 0xFFFF_FE61),
         ] {
             let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
         }
@@ -26553,6 +26638,86 @@ show("rconstruct-noncall", () => Reflect.construct(1, []));
                 "rconstruct-arr:[1,2]",
                 "rconstruct-newtarget:[1,true,false]",
                 "rconstruct-noncall:THROW:TypeError",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_reflect_arraylike_and_surface() {
+        // PAH53: Reflect.apply/construct take any array-like arguments
+        // list (CreateListFromArrayLike: length ToLength'd, indices via
+        // Get, holes/missing keys undefined); explicit undefined
+        // newTarget and primitive targets throw; set with a primitive
+        // receiver answers false; isExtensible/preventExtensions join
+        // the namespace. Expected output verified against Node 26.
+        let (_v, out) = run(r#"function show(label, fn) {
+  try { console.log(label + ":" + JSON.stringify(fn())); }
+  catch (e) { console.log(label + ":THROW:" + e.name); }
+}
+var a1 = {length: 3}; a1[0] = 1; a1[1] = 5; a1[2] = 3;
+show("apply-arrlike", function () { return Reflect.apply(Math.max, null, a1); });
+show("apply-hole", function () { return Reflect.apply(function (a, b) { return [a, b]; }, null, [1, , 3]); });
+var a2 = {length: "2"}; a2[0] = "x"; a2[1] = "y";
+show("apply-lenstr", function () { return Reflect.apply(function (a, b) { return [a, b]; }, null, a2); });
+show("apply-lenneg", function () { return Reflect.apply(function () { return 1; }, null, {length: -1}); });
+var a3 = {length: 1.9}; a3[0] = "x"; a3[1] = "y";
+show("apply-lenfraction", function () { return Reflect.apply(function (a, b) { return [a, b]; }, null, a3); });
+show("apply-lennan", function () { return Reflect.apply(function () { return arguments.length; }, null, {length: NaN}); });
+show("apply-str", function () { return Reflect.apply(Math.max, null, "abc"); });
+show("apply-num", function () { return Reflect.apply(Math.max, null, 5); });
+show("apply-undef", function () { return Reflect.apply(Math.max, null, undefined); });
+show("apply-lenbig", function () { return Reflect.apply(function () { return 1; }, null, {length: 9007199254740992}); });
+var a4 = {length: 2}; a4[0] = 1; a4[1] = 2;
+show("construct-arrlike", function () { return Reflect.construct(Array, a4); });
+show("construct-hole", function () { return Reflect.construct(Array, [1, , 3]); });
+show("construct-str", function () { return Reflect.construct(Array, "ab"); });
+show("construct-newtarget-undef", function () { function A() { this.a = 1; } var o = Reflect.construct(A, [], undefined); return [o.a, o instanceof A]; });
+show("construct-newtarget-arrow", function () { function A() {} var o = Reflect.construct(A, [], function () {}); return o instanceof A; });
+show("set-recv-prim", function () { return Reflect.set({a: 1}, "a", 2, 5); });
+show("set-recv-prim-new", function () { return Reflect.set({}, "a", 2, 5); });
+show("set-recv-inherited", function () { var o = Object.create({a: 1}); return Reflect.set(o, "a", 2, "x"); });
+show("get-recv-prim", function () { return Reflect.get({a: 1}, "a", 5); });
+show("ext-obj", function () { return Reflect.isExtensible({}); });
+show("ext-frozen", function () { return Reflect.isExtensible(Object.freeze({})); });
+show("prev-obj", function () { var o = {}; var r = Reflect.preventExtensions(o); return [r, Reflect.isExtensible(o)]; });
+show("prev-arr", function () { var a = [1]; var r = Reflect.preventExtensions(a); return [r, Reflect.isExtensible(a)]; });
+show("prev-sealed", function () { var o = Object.seal({}); return Reflect.preventExtensions(o); });
+show("ext-prim", function () { return Reflect.isExtensible("abc"); });
+show("prev-prim", function () { return Reflect.preventExtensions(1); });
+show("def-frozen", function () { return Reflect.defineProperty(Object.freeze({x: 1}), "x", {value: 2}); });
+show("def-new-frozen", function () { return Reflect.defineProperty(Object.freeze({}), "y", {value: 2}); });
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "apply-arrlike:5",
+                "apply-hole:[1,null]",
+                "apply-lenstr:[\"x\",\"y\"]",
+                "apply-lenneg:1",
+                "apply-lenfraction:[\"x\",null]",
+                "apply-lennan:0",
+                "apply-str:THROW:TypeError",
+                "apply-num:THROW:TypeError",
+                "apply-undef:THROW:TypeError",
+                "apply-lenbig:THROW:RangeError",
+                "construct-arrlike:[1,2]",
+                "construct-hole:[1,null,3]",
+                "construct-str:THROW:TypeError",
+                "construct-newtarget-undef:THROW:TypeError",
+                "construct-newtarget-arrow:false",
+                "set-recv-prim:false",
+                "set-recv-prim-new:false",
+                "set-recv-inherited:false",
+                "get-recv-prim:1",
+                "ext-obj:true",
+                "ext-frozen:false",
+                "prev-obj:[true,false]",
+                "prev-arr:[true,false]",
+                "prev-sealed:true",
+                "ext-prim:THROW:TypeError",
+                "prev-prim:THROW:TypeError",
+                "def-frozen:false",
+                "def-new-frozen:false",
             ]
         );
     }
