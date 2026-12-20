@@ -5420,7 +5420,8 @@ fn arr_method_value(
                 let f = to_number_js(&args[1]) as i64;
                 let len = a.borrow().elems.len() as i64;
                 if f < 0 {
-                    (len + f).max(0) as usize
+                    // saturating: -Infinity must clamp to 0, not wrap.
+                    len.saturating_add(f).max(0) as usize
                 } else {
                     f as usize
                 }
@@ -5487,7 +5488,7 @@ fn arr_method_value(
             let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
             let rel = if idx < 0 { len + idx } else { idx };
             if rel < 0 || rel >= len {
-                return Err("RangeError: Invalid index".into());
+                return Err(vm.throw_class_str("RangeError: Invalid index"));
             }
             // Batch PAF2: with() materializes holes (dense copy).
             let mut elems: Vec<Value> = a
@@ -5535,7 +5536,8 @@ fn arr_method_value(
                 let f = to_number_js(&args[1]) as i64;
                 let len = a.borrow().elems.len() as i64;
                 if f < 0 {
-                    (len + f).max(0) as usize
+                    // saturating: -Infinity must clamp to 0, not wrap.
+                    len.saturating_add(f).max(0) as usize
                 } else {
                     f as usize
                 }
@@ -5571,9 +5573,12 @@ fn arr_method_value(
             if args.len() > 1 {
                 return Err("D0 array flat bad arity".into());
             }
+            // JS: depth is ToIntegerOrInfinity with undefined (and a
+            // missing argument) defaulting to 1; negative clamps to 0
+            // by the flatten guard below.
             let depth = match args.first() {
-                None => 1i64,
-                Some(v) => as_num(v)? as i64,
+                None | Some(Value::Void) => 1i64,
+                Some(v) => to_number_js(v) as i64,
             };
             fn flatten_into(out: &mut Vec<Value>, elems: &[Value], depth: i64) {
                 for v in elems {
@@ -17503,6 +17508,21 @@ impl<'m> DynVm<'m> {
     /// Call with an explicit `this` (Batch PAH21): bound targets keep
     /// the bound this; templates seed slot 0 (sloppy-coerced);
     /// recv-taking sentinels get the receiver prefix.
+    /// JS IsCallable guard for Array HOF callback positions: a
+    /// missing/non-callable callback throws a catchable TypeError
+    /// before any element is visited (Node checks the callback first,
+    /// even on an empty array).
+    fn require_callable(&mut self, v: &Value) -> Result<(), DynFlow> {
+        if matches!(v, Value::Fn(_)) {
+            Ok(())
+        } else {
+            Err(DynFlow::Throw(self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(format!("{} is not a function", v.to_display()))],
+            )))
+        }
+    }
+
     fn call_fn_value_this(
         &mut self,
         fv: &Value,
@@ -17512,7 +17532,10 @@ impl<'m> DynVm<'m> {
         let (target, this_v, args) =
             Self::unwrap_bound(fv.clone(), this_arg.clone(), argv.to_vec());
         let Value::Fn(cl) = &target else {
-            return Err("D0 callback is not a function".into());
+            return Err(DynFlow::Throw(self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(format!("{} is not a function", fv.to_display()))],
+            )));
         };
         if cl.func == 0xFFFF_FF4E {
             // `bind` itself (no captures): existing error path.
@@ -17563,7 +17586,10 @@ impl<'m> DynVm<'m> {
 
     fn call_fn_value(&mut self, fv: &Value, argv: &[Value]) -> Result<Value, DynFlow> {
         let Value::Fn(cl) = fv else {
-            return Err("D0 callback is not a function".into());
+            return Err(DynFlow::Throw(self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(format!("{} is not a function", fv.to_display()))],
+            )));
         };
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
@@ -23729,6 +23755,7 @@ impl<'m> DynVm<'m> {
                             return Err("D0 filter on non-array".into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         // Batch HOF: capture the length once; read each
                         // index live (holes/deleted indices are skipped)
                         // and keep the pre-callback element value.
@@ -23761,6 +23788,7 @@ impl<'m> DynVm<'m> {
                         argv0.reverse();
                         let recv = stack.pop().ok_or("D0 stack underflow")?;
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         // Batch HE: Map/Set forEach arrive via the
                         // ArrCall method-name list; delegate.
                         if self.coll_key(&recv, "__anagama_map_id").is_some() {
@@ -24005,6 +24033,7 @@ impl<'m> DynVm<'m> {
                             return Err("D0 flatMap on non-array".into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         // Batch HOF: capture the length once; read each
                         // index live (hole sources are skipped).
                         let len = a.borrow().elems.len();
@@ -24047,6 +24076,7 @@ impl<'m> DynVm<'m> {
                             return Err(format!("D0 {method} on non-array").into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         let backwards = method == "reduceRight";
                         // Batch HOF: capture the length once; read each
                         // index live. Absent indices are skipped with
@@ -24116,6 +24146,7 @@ impl<'m> DynVm<'m> {
                             return Err(format!("D0 {method} on non-array").into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         // Batch HOF: capture the length once; read each
                         // index live (holes/deleted indices are skipped).
                         let len = a.borrow().elems.len();
@@ -24154,6 +24185,7 @@ impl<'m> DynVm<'m> {
                             return Err(format!("D0 {method} on non-array").into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         // Batch HOF: capture the length once; read each
                         // index live. Unlike the other HOFs, find visits
                         // absent indices as undefined and returns the
@@ -24200,6 +24232,7 @@ impl<'m> DynVm<'m> {
                             return Err("D0 map on non-array".into());
                         };
                         let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                        self.require_callable(&cb)?;
                         // Batch HOF: capture the length once; read each
                         // index live. Holes/deleted indices stay holes in
                         // the pre-sized result; only visited indices
@@ -26131,6 +26164,83 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "3||1||2",
                 "9||2",
                 "keep"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_method_audit_vs_node() {
+        // PAH52: Array.prototype audit against Node (v26) across the
+        // find family, at/includes/indexOf/lastIndexOf with holes,
+        // NaN (SameValueZero) and -0, flat/flatMap depth coercion,
+        // reduceRight, immutable variants, live iterators, join and
+        // slice/splice edge arguments. Expected lines are the exact
+        // Node output; with() out of range is a catchable RangeError.
+        let (_v, out) = run(r#"function p(l, v) { console.log(l + '=' + String(v)); }
+var a = [1, , 3];
+p('find-hole', a.find(function (x, i) { return i === 1; }));
+p('find-undef', a.find(function (x) { return x === undefined; }));
+p('findIndex-hole', a.findIndex(function (x, i) { return i === 1; }));
+p('indexOf-hole', a.indexOf(undefined));
+p('includes-hole', a.includes(undefined));
+p('lastIndexOf-hole', a.lastIndexOf(undefined));
+p('includes-nan', [NaN].includes(NaN));
+p('indexOf-nan', [NaN].indexOf(NaN));
+p('includes-negzero', [0].includes(-0));
+p('indexOf-negzero', [-0].indexOf(0));
+p('findLast', [1, 2, 3, 2].findLast(function (x) { return x === 2; }));
+p('findLastIndex', [1, 2, 3, 2].findLastIndex(function (x) { return x === 2; }));
+p('at-neg', [1, 2, 3].at(-1));
+p('at-hole', [1, , 3].at(1));
+p('flat-undef', [1, [2]].flat(undefined).join(','));
+p('flat-str', [1, [2, [3]]].flat('1').join(','));
+p('flat-neg', [1, [2]].flat(-1).join(','));
+p('flatMap', [1, 2].flatMap(function (x) { return [x, x * 2]; }).join(','));
+p('reduceRight', ['a', 'b', 'c'].reduceRight(function (acc, x) { return acc + x; }, ''));
+p('toReversed', [1, 2, 3].toReversed().join(','));
+p('toSpliced', [1, 2, 3, 4].toSpliced(1, 2, 9).join(','));
+p('toSorted', [3, 1, 2].toSorted().join(','));
+p('with', [1, 2, 3].with(-1, 9).join(','));
+try { [1, 2].with(2, 9); } catch (e) { p('with-oob', e.name); }
+var la = [10, 20];
+var it = la.values();
+la[0] = 99;
+p('values-live', it.next().value);
+p('join-undef', [1, undefined, 2].join('-'));
+p('slice-1-undef', [1, 2, 3].slice(1, undefined).join(','));
+p('splice-neg', [1, 2, 3].splice(-1, 1).join(','));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "find-hole=undefined",
+                "find-undef=undefined",
+                "findIndex-hole=1",
+                "indexOf-hole=-1",
+                "includes-hole=true",
+                "lastIndexOf-hole=-1",
+                "includes-nan=true",
+                "indexOf-nan=-1",
+                "includes-negzero=true",
+                "indexOf-negzero=0",
+                "findLast=2",
+                "findLastIndex=3",
+                "at-neg=3",
+                "at-hole=undefined",
+                "flat-undef=1,2",
+                "flat-str=1,2,3",
+                "flat-neg=1,2",
+                "flatMap=1,2,2,4",
+                "reduceRight=cba",
+                "toReversed=3,2,1",
+                "toSpliced=1,9,4",
+                "toSorted=1,2,3",
+                "with=1,2,9",
+                "with-oob=RangeError",
+                "values-live=99",
+                "join-undef=1--2",
+                "slice-1-undef=2,3",
+                "splice-neg=3",
             ]
         );
     }
