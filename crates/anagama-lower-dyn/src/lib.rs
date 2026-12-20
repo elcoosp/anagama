@@ -5674,6 +5674,16 @@ fn same_value_zero(a: &Value, b: &Value) -> bool {
     dyn_eq(a, b)
 }
 
+std::thread_local! {
+    /// Symbol identity table: a `__sym_N` property name recovers the
+    /// original symbol value, so Reflect.ownKeys and
+    /// Object.getOwnPropertySymbols hand back the same identity the
+    /// program created. Symbols are the only owners of these values
+    /// once the program drops its reference (objects store just the
+    /// name), so the table keeps them alive.
+    static SYMBOL_VALUES: RefCell<HashMap<u64, Value>> = RefCell::new(HashMap::new());
+}
+
 /// Symbol value constructor (Batch LB): tagged Arr with
 /// [description, unique-id] elems; identity via Rc.
 /// Symbol value with optional description (Batch LE): None
@@ -5687,7 +5697,9 @@ fn make_symbol_value_opt(desc: Option<&str>) -> Value {
     };
     let mut av = anagama_interp::ArrVal::new(vec![first, Value::Num(id as f64)]);
     av.set_prop("__anagama_symbol", Value::Bool(true));
-    Value::Arr(Rc::new(RefCell::new(av)))
+    let v = Value::Arr(Rc::new(RefCell::new(av)));
+    SYMBOL_VALUES.with(|m| m.borrow_mut().insert(id, v.clone()));
+    v
 }
 
 /// Symbol description text (Batch LE) for display/toString.
@@ -5706,12 +5718,15 @@ fn symbol_desc(v: &Value) -> Option<String> {
 }
 
 fn make_symbol_value(desc: &str) -> Value {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut av =
-        anagama_interp::ArrVal::new(vec![Value::Str(desc.to_string()), Value::Num(id as f64)]);
-    av.set_prop("__anagama_symbol", Value::Bool(true));
-    Value::Arr(Rc::new(RefCell::new(av)))
+    // One shared counter: a second counter here could hand two
+    // distinct symbols the same `__sym_N` property name.
+    make_symbol_value_opt(Some(desc))
+}
+
+/// Symbol value for a stored `__sym_N` property name, if known.
+fn symbol_value_from_name(name: &str) -> Option<Value> {
+    let id = name.strip_prefix("__sym_")?.parse::<u64>().ok()?;
+    SYMBOL_VALUES.with(|m| m.borrow().get(&id).cloned())
 }
 
 /// Synthesized shape/prop key for a symbol value (Batch LB).
@@ -8119,11 +8134,13 @@ impl<'m> DynVm<'m> {
         let mut names: Vec<String> = Vec::new();
         match target {
             Value::Obj { shape, .. } => {
-                for (i, n) in self.shape_names(shape.get()).iter().enumerate() {
-                    if n.starts_with("__sym_") {
-                        continue;
-                    }
-                    if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool") {
+                let shape_names = self.shape_names(shape.get());
+                // OrdinaryOwnPropertyKeys: integer indices ascending,
+                // then string keys in insertion order. Symbol keys
+                // (`__sym_N`) and internal tags are not string names.
+                for i in ordered_field_indices(&shape_names) {
+                    let n = &shape_names[i];
+                    if n.starts_with("__sym_") || n.starts_with("__anagama_") {
                         continue;
                     }
                     names.push(n.clone());
@@ -8142,7 +8159,7 @@ impl<'m> DynVm<'m> {
                 // later-added named props in insertion order.
                 names.push("length".to_string());
                 for (n, _) in &b.props {
-                    if !n.starts_with("__sym_") {
+                    if !n.starts_with("__sym_") && !n.starts_with("__anagama_") {
                         names.push(n.clone());
                     }
                 }
@@ -8156,12 +8173,17 @@ impl<'m> DynVm<'m> {
                 names.push("length".to_string());
             }
             Value::Fn(cl) => {
-                for (n, _) in cl.props.borrow().iter() {
-                    names.push(n.clone());
-                }
                 names.push("length".to_string());
                 names.push("name".to_string());
                 names.push("prototype".to_string());
+                for (n, _) in cl.props.borrow().iter() {
+                    if n.starts_with("__sym_") || n.starts_with("__anagama_") {
+                        continue;
+                    }
+                    if !names.iter().any(|m| m == n) {
+                        names.push(n.clone());
+                    }
+                }
             }
             _ => {}
         }
@@ -10191,23 +10213,41 @@ impl<'m> DynVm<'m> {
                         self.throw_class_str("TypeError: Reflect.ownKeys called on non-object")
                     );
                 }
+                // OrdinaryOwnPropertyKeys order: integer indices
+                // ascending, then string keys, then symbol keys (each
+                // in insertion order). Symbol keys come back as the
+                // original symbol values, not their `__sym_N` names.
                 let elems: Vec<Value> = match &target {
-                    Value::Obj { shape, .. } => self
-                        .shape_names(shape.get())
-                        .iter()
-                        .map(|n| Value::Str(n.clone()))
-                        .collect(),
+                    Value::Obj { shape, .. } => {
+                        let names = self.shape_names(shape.get());
+                        let mut strs: Vec<Value> = Vec::new();
+                        let mut syms: Vec<Value> = Vec::new();
+                        for i in ordered_field_indices(&names) {
+                            let n = &names[i];
+                            if let Some(sym) = symbol_value_from_name(n) {
+                                syms.push(sym);
+                            } else if !n.starts_with("__anagama_") {
+                                strs.push(Value::Str(n.clone()));
+                            }
+                        }
+                        strs.extend(syms);
+                        strs
+                    }
                     Value::Fn(cl) => {
                         let mut out: Vec<Value> = vec![
                             Value::Str("length".to_string()),
                             Value::Str("name".to_string()),
                             Value::Str("prototype".to_string()),
                         ];
+                        let mut syms: Vec<Value> = Vec::new();
                         for (n, _) in cl.props.borrow().iter() {
-                            if !out.iter().any(|v| matches!(v, Value::Str(s) if s == n)) {
+                            if let Some(sym) = symbol_value_from_name(n) {
+                                syms.push(sym);
+                            } else if !out.iter().any(|v| matches!(v, Value::Str(s) if s == n)) {
                                 out.push(Value::Str(n.clone()));
                             }
                         }
+                        out.extend(syms);
                         out
                     }
                     Value::Arr(a) => {
@@ -10221,13 +10261,15 @@ impl<'m> DynVm<'m> {
                             .map(|(i, _)| Value::Str(i.to_string()))
                             .collect();
                         out.push(Value::Str("length".to_string()));
-                        out
-                    }
-                    Value::Str(s) => {
-                        let mut out: Vec<Value> = (0..anagama_interp::utf16_len(s))
-                            .map(|i| Value::Str(i.to_string()))
-                            .collect();
-                        out.push(Value::Str("length".to_string()));
+                        let mut syms: Vec<Value> = Vec::new();
+                        for (n, _) in &b.props {
+                            if let Some(sym) = symbol_value_from_name(n) {
+                                syms.push(sym);
+                            } else if !n.starts_with("__anagama_") {
+                                out.push(Value::Str(n.clone()));
+                            }
+                        }
+                        out.extend(syms);
                         out
                     }
                     _ => Vec::new(),
@@ -11984,6 +12026,42 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Arr(Rc::new(RefCell::new(
                     anagama_interp::ArrVal::new(names),
                 ))));
+            }
+            0xFFFF_FE0B => {
+                // Object.getOwnPropertySymbols(target): own symbol
+                // keys in insertion order. Primitives box (no own
+                // symbols); null/undefined throw.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(target, Value::Null | Value::Void) {
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert undefined or null to object"));
+                }
+                let mut syms: Vec<Value> = Vec::new();
+                match &target {
+                    Value::Obj { shape, .. } => {
+                        for n in self.shape_names(shape.get()) {
+                            if let Some(sym) = symbol_value_from_name(&n) {
+                                syms.push(sym);
+                            }
+                        }
+                    }
+                    Value::Arr(a) => {
+                        for (n, _) in &a.borrow().props {
+                            if let Some(sym) = symbol_value_from_name(n) {
+                                syms.push(sym);
+                            }
+                        }
+                    }
+                    Value::Fn(cl) => {
+                        for (n, _) in cl.props.borrow().iter() {
+                            if let Some(sym) = symbol_value_from_name(n) {
+                                syms.push(sym);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(Self::arr_value(syms));
             }
             0xFFFF_FF89 => {
                 // Object.getPrototypeOf subset. Recv-prefixed via
@@ -15651,6 +15729,7 @@ impl<'m> DynVm<'m> {
         let v = self.sentinel_cached(0xFFFF_FF10);
         for ws in [
             "iterator",
+            "asyncIterator",
             "toStringTag",
             "hasInstance",
             "toPrimitive",
@@ -15661,6 +15740,9 @@ impl<'m> DynVm<'m> {
             "search",
             "split",
             "unscopables",
+            "isConcatSpreadable",
+            "dispose",
+            "asyncDispose",
         ] {
             let sv = make_symbol_value(&format!("Symbol.{ws}"));
             let _ = self.dyn_field_set(&v, ws, sv);
@@ -15753,6 +15835,14 @@ impl<'m> DynVm<'m> {
     fn is_iterator_symbol(&mut self, v: &Value) -> bool {
         let sym = self.iterator_symbol();
         dyn_eq(v, &sym)
+    }
+
+    /// Identity test against a well-known symbol singleton
+    /// (`Symbol.iterator`, `Symbol.unscopables`, ...).
+    fn is_well_known_symbol(&mut self, v: &Value, name: &str) -> bool {
+        let ctor = self.symbol_ctor();
+        let wk = self.field_get_value(&ctor, name);
+        dyn_eq(v, &wk)
     }
 
     /// Declared name of a sentinel builtin (Batch PAH22).
@@ -16994,10 +17084,19 @@ impl<'m> DynVm<'m> {
                     || !matches!(self.proto_lookup(obj, name, 0), Value::Void)
                     || (name == "size" && self.coll_size_value(obj).is_some())
                     || self.obj_has_anchor_fallback(obj, name)
+                    // String wrappers inherit String.prototype[@@iterator].
+                    || (self.string_wrapper_len(obj).is_some()
+                        && self.is_well_known_symbol(key, "iterator"))
             }
             Value::Arr(a) => {
+                // Arrays are iterable and expose Array.prototype's
+                // @@unscopables; both are inherited, not own props.
+                let proto_sym = symbol_key(key).is_some()
+                    && (self.is_well_known_symbol(key, "iterator")
+                        || self.is_well_known_symbol(key, "unscopables"));
                 let b = a.borrow();
-                b.prop(name).is_some()
+                proto_sym
+                    || b.prop(name).is_some()
                     || name == "length"
                     || self.obj_has_anchor_fallback(obj, name)
                     || name
@@ -24242,6 +24341,7 @@ impl<'m> DynVm<'m> {
                                 | "create"
                                 | "defineProperty"
                                 | "getOwnPropertyNames"
+                                | "getOwnPropertySymbols"
                                 | "getOwnPropertyDescriptor"
                                 | "getPrototypeOf"
                                 | "setPrototypeOf"
@@ -24263,6 +24363,7 @@ impl<'m> DynVm<'m> {
                                 "assign" => 0xFFFF_FF83,
                                 "defineProperty" => 0xFFFF_FF85,
                                 "getOwnPropertyNames" => 0xFFFF_FF88,
+                                "getOwnPropertySymbols" => 0xFFFF_FE0B,
                                 "getOwnPropertyDescriptor" => 0xFFFF_FF05,
                                 "getPrototypeOf" => 0xFFFF_FF89,
                                 "setPrototypeOf" => 0xFFFF_FF8A,
@@ -25694,6 +25795,45 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "0",
                 "E5:TypeError",
                 "E6:TypeError"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_symbol_keys_in_ownkeys_and_getownpropertysymbols() {
+        // Symbol keys: `in` sees inherited well-known symbols, Reflect
+        // .ownKeys / Object.getOwnPropertySymbols return the original
+        // symbol values in OrdinaryOwnPropertyKeys order (indices,
+        // strings, symbols), and the Symbol()/Symbol.for() identity
+        // counters cannot collide. Expected output verified against
+        // Node 26.
+        //
+        // Recorded subsets (not asserted here): computed object-literal
+        // keys `{[s]: 1}` are still rejected by the syntax front end
+        // (assignment covers the same storage); String() of a native
+        // function prints the short "function" form; Array.prototype
+        // .find is not modelled.
+        let (_v, out) = run(
+            "var s = Symbol(\"x\");\nconsole.log(s.description, String(s), s.toString(), typeof s);\nconsole.log(Symbol() !== Symbol(), Symbol.for(\"k\") === Symbol.for(\"k\"), Symbol.keyFor(Symbol.for(\"k\")), Symbol.keyFor(s));\nconsole.log(Symbol(\"x\") !== s);\nvar o = {};\no[s] = 1;\nconsole.log(o[s], o[Symbol(\"x\")]);\nconsole.log(Object.getOwnPropertySymbols(o).length, Object.getOwnPropertySymbols(o)[0] === s);\nconsole.log(Reflect.ownKeys(o).length, Reflect.ownKeys(o)[0] === s, String(Reflect.ownKeys(o)[0]));\nvar o2 = {};\no2.b = 1;\no2[2] = 2;\no2[1] = 3;\no2[s] = 4;\no2.a = 5;\nconsole.log(Reflect.ownKeys(o2).map(function (k) { return typeof k + \":\" + String(k); }).join(\"|\"));\nconsole.log(Object.getOwnPropertyNames(o2).join(\",\"));\nconsole.log(Object.keys(o2).join(\",\"));\nvar cnt = 0;\nfor (var k in o2) { cnt++; }\nconsole.log(cnt);\nconsole.log(JSON.stringify(o2));\nconsole.log(Symbol.iterator in {}, Symbol.iterator in [], Symbol.iterator in new Map(), Symbol.iterator in new String(\"ab\"));\nconsole.log(typeof [][Symbol.iterator], Symbol.asyncIterator in {}, typeof Symbol.asyncIterator, typeof Symbol.isConcatSpreadable, typeof Symbol.dispose);\nvar a = Symbol(), b = Symbol.for(\"k2\");\nvar o3 = {};\no3[a] = 1;\no3[b] = 2;\nconsole.log(o3[a], o3[b]);\ntry { Object.getOwnPropertySymbols(null); } catch (e) { console.log(e.name); }\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "x Symbol(x) Symbol(x) symbol",
+                "true true k undefined",
+                "true",
+                "1 undefined",
+                "1 true",
+                "1 true Symbol(x)",
+                "string:1|string:2|string:b|string:a|symbol:Symbol(x)",
+                "1,2,b,a",
+                "1,2,b,a",
+                "4",
+                "{\"1\":3,\"2\":2,\"b\":1,\"a\":5}",
+                "false true true true",
+                "function false symbol symbol symbol",
+                "1 2",
+                "TypeError",
             ]
         );
     }
