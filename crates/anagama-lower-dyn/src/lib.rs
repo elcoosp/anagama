@@ -11682,9 +11682,9 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Bool(has));
             }
             0xFFFF_FFBB => {
-                // Array.from(source[, mapFn]) subset (Batch NF):
-                // arrays, strings, Map/Set holders, array-likes;
-                // thisArg ignored (recorded).
+                // Array.from(source[, mapFn[, thisArg]]) subset (Batch NF):
+                // arrays, strings, Map/Set holders, array-likes; mapFn
+                // is called with thisArg bound (PAH50).
                 let src = argv.first().cloned().unwrap_or(Value::Void);
                 let mut elems: Vec<Value> = Vec::new();
                 if let Some(id) = self.coll_key(&src, "__anagama_map_id") {
@@ -11741,9 +11741,14 @@ impl<'m> DynVm<'m> {
                     && matches!(f, Value::Fn(_))
                 {
                     let f = f.clone();
+                    let this_arg = argv.get(2).cloned().unwrap_or(Value::Void);
                     let mut out = Vec::with_capacity(elems.len());
                     for (i, e) in elems.into_iter().enumerate() {
-                        out.push(self.call_fn_value(&f, &[e, Value::Num(i as f64)])?);
+                        out.push(self.call_fn_value_this(
+                            &f,
+                            &this_arg,
+                            &[e, Value::Num(i as f64)],
+                        )?);
                     }
                     elems = out;
                 }
@@ -24894,6 +24899,45 @@ console.log(Math.log2(3), Math.log2(5));
                 "6:6",
                 "21 -0.3010299956639812 0.3010299956639812",
                 "1.584962500721156 2.321928094887362",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_ctor_from_of() {
+        // PAH50: Array(length/args/invalid length), Array.from with
+        // mapFn + thisArg and iterator drain, Array.of. Oracle: the
+        // same source under Node.
+        let (_v, out) = run(r#"function t(label, f) {
+  try {
+    var a = f();
+    console.log(label, a.length, JSON.stringify(a), Object.keys(a).join(","));
+  } catch (e) {
+    console.log(label, e.name + ": " + e.message);
+  }
+}
+t("neg", () => Array(-1));
+t("frac", () => Array(1.5));
+t("len", () => Array(3));
+t("args", () => Array(1, 2));
+t("map", () => Array.from([1, 2, 3], (x) => x * 2));
+t("thisArg", () => Array.from([1, 2], function (x) { return x + this.k; }, { k: 10 }));
+t("iter", () => Array.from(new Set([7, 8])));
+t("of0", () => Array.of());
+t("of1", () => Array.of(1));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "neg RangeError: Invalid array length",
+                "frac RangeError: Invalid array length",
+                "len 3 [null,null,null] ",
+                "args 2 [1,2] 0,1",
+                "map 3 [2,4,6] 0,1,2",
+                "thisArg 2 [11,12] 0,1",
+                "iter 2 [7,8] 0,1",
+                "of0 0 [] ",
+                "of1 1 [1] 0",
             ]
         );
     }
