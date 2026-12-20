@@ -5042,8 +5042,8 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         }
         "slice" => {
             arity(1..=2)?;
-            let chars: Vec<char> = s.chars().collect();
-            let len = chars.len() as i64;
+            // D9: positions and the result are UTF-16 code units.
+            let len = anagama_interp::utf16_len(s) as i64;
             let norm = |mut v: f64| -> usize {
                 if v.is_nan() {
                     v = 0.0;
@@ -5060,11 +5060,7 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
                 None | Some(Value::Void) => len as usize,
                 Some(v) => norm(to_number_js(v)),
             };
-            if start >= end {
-                Value::Str(String::new())
-            } else {
-                Value::Str(chars[start..end].iter().collect())
-            }
+            Value::Str(anagama_interp::utf16_slice(s, start, end).to_string())
         }
         "codePointAt" => {
             // Batch IE: UTF-16 code-unit indexing with
@@ -5131,34 +5127,31 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Str(s.repeat(count as usize))
         }
         "at" => {
-            // Batch IK: String.prototype.at (char-indexed subset).
+            // Batch IK: String.prototype.at.
+            // D9: UTF-16 code-unit index (negative counts from the end).
             arity(0..=1)?;
             let raw = args.first().map(to_number_js).unwrap_or(0.0);
-            let len = s.chars().count() as i64;
+            let len = anagama_interp::utf16_len(s) as i64;
             let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
             let i = if idx < 0 { len + idx } else { idx };
             if i < 0 || i >= len {
                 return Ok(Value::Void);
             }
-            let ch = s
-                .chars()
-                .nth(i as usize)
+            return Ok(anagama_interp::utf16_char_at(s, i as usize)
                 .map(|c| Value::Str(c.to_string()))
-                .unwrap_or(Value::Void);
-            return Ok(ch);
+                .unwrap_or(Value::Void));
         }
         "charAt" => {
             arity(0..=1)?;
+            // D9: UTF-16 code-unit index (a trailing surrogate unit is
+            // unrepresentable and reads "").
             let i = args.first().map(to_number_js).unwrap_or(0.0).trunc();
             let ch = if i < 0.0 {
-                String::new()
+                ""
             } else {
-                s.chars()
-                    .nth(i as usize)
-                    .map(|c| c.to_string())
-                    .unwrap_or_default()
+                anagama_interp::utf16_char_at(s, i as usize).unwrap_or("")
             };
-            Value::Str(ch)
+            Value::Str(ch.to_string())
         }
         "substring" => {
             arity(1..=2)?;
@@ -5226,16 +5219,15 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         "charCodeAt" => {
             // Batch NF: ToIntegerOrInfinity; out of range is
             // NaN (a saturating cast read char 0 for -1).
+            // D9: the exact UTF-16 code unit (surrogates are numbers,
+            // so this half needs no representation compromise).
             let raw = args.first().map(to_number_js).unwrap_or(0.0);
             let i = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
-            let len = s.chars().count() as i64;
-            if i < 0 || i >= len {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            if i < 0 || i >= units.len() as i64 {
                 Value::Num(f64::NAN)
             } else {
-                match s.chars().nth(i as usize) {
-                    Some(c) => Value::Num(c as u32 as f64),
-                    None => Value::Num(f64::NAN),
-                }
+                Value::Num(units[i as usize] as f64)
             }
         }
         "lastIndexOf" => {
@@ -19679,9 +19671,13 @@ impl<'m> DynVm<'m> {
                     if let Value::Str(s) = &arr {
                         // Batch HH: string keys from for-in
                         // (`b[key]`) parse as indices; "length"
-                        // reads the char count; other keys Void.
+                        // reads the code-unit count; other keys Void.
+                        // D9: indices and length are UTF-16 code units
+                        // (see anagama_interp::utf16_char_at).
                         let ch = match &idx {
-                            Value::Str(k) if k == "length" => Value::Num(s.chars().count() as f64),
+                            Value::Str(k) if k == "length" => {
+                                Value::Num(anagama_interp::utf16_len(s) as f64)
+                            }
                             // Batch PAB3: computed Str fallbacks mirror
                             // dot access (toString FFC5, hasOwnProperty,
                             // constructor String).
@@ -19693,18 +19689,17 @@ impl<'m> DynVm<'m> {
                             Value::Str(k) => match k.trim().parse::<f64>() {
                                 // Batch NF: canonical index only
                                 // (trunc check; "1.5"/"-1" read Void).
-                                Ok(n) if n >= 0.0 && n == n.trunc() && n < 4_294_967_295.0 => s
-                                    .chars()
-                                    .nth(n as usize)
-                                    .map(|c| Value::Str(c.to_string()))
-                                    .unwrap_or(Value::Void),
+                                Ok(n) if n >= 0.0 && n == n.trunc() && n < 4_294_967_295.0 => {
+                                    anagama_interp::utf16_char_at(s, n as usize)
+                                        .map(|c| Value::Str(c.to_string()))
+                                        .unwrap_or(Value::Void)
+                                }
                                 _ => Value::Void,
                             },
                             Value::Num(n)
                                 if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 =>
                             {
-                                s.chars()
-                                    .nth(*n as usize)
+                                anagama_interp::utf16_char_at(s, *n as usize)
                                     .map(|c| Value::Str(c.to_string()))
                                     .unwrap_or(Value::Void)
                             }
@@ -20080,7 +20075,8 @@ impl<'m> DynVm<'m> {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     let n = match &v {
                         Value::Arr(a) => a.borrow().elems.len() as f64,
-                        Value::Str(s) => s.chars().count() as f64,
+                        // D9: string length is UTF-16 code units.
+                        Value::Str(s) => anagama_interp::utf16_len(s) as f64,
                         _ => return Err("D0 length on non-array/string".into()),
                     };
                     stack.push(Value::Num(n));
@@ -20094,7 +20090,10 @@ impl<'m> DynVm<'m> {
                             stack.push(Value::Void)
                         }
                         Value::Arr(a) => stack.push(Value::Num(a.borrow().elems.len() as f64)),
-                        Value::Str(s) => stack.push(Value::Num(s.chars().count() as f64)),
+                        // D9: string length is UTF-16 code units.
+                        Value::Str(s) => {
+                            stack.push(Value::Num(anagama_interp::utf16_len(s) as f64))
+                        }
                         Value::Obj { shape, fields } => {
                             // A3: iterator .length reads the remaining
                             // count (for-of index-loop shim; JS reads
@@ -20284,7 +20283,10 @@ impl<'m> DynVm<'m> {
                                 })
                                 .count() as f64
                         }
-                        Value::Str(s) => s.chars().count() as f64,
+                        // D9: for-in over a string enumerates code-unit
+                        // indices (the keys are the same either way for
+                        // BMP text).
+                        Value::Str(s) => anagama_interp::utf16_len(s) as f64,
                         // Batch NS: own + inherited enumerable keys.
                         Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
                             self.forin_names(&v).len() as f64
@@ -21329,21 +21331,16 @@ impl<'m> DynVm<'m> {
                             let Value::Str(needle) = &argv[0] else {
                                 return Err("D0 string indexOf arg must be string".into());
                             };
-                            let from_char = if argv.len() > 1 {
-                                to_number_js(&argv[1]).max(0.0) as usize
+                            // D9: search and report in UTF-16 code units.
+                            let from_unit = if argv.len() > 1 {
+                                let f = to_number_js(&argv[1]);
+                                if f.is_nan() { 0 } else { f.max(0.0) as usize }
                             } else {
                                 0
                             };
-                            let byte_from = s
-                                .char_indices()
-                                .nth(from_char)
-                                .map(|(b, _)| b)
-                                .unwrap_or(s.len());
-                            let n = match s[byte_from..].find(needle.as_str()) {
-                                Some(byte) => s[..byte_from + byte].chars().count() as f64,
-                                None => -1.0,
-                            };
-                            stack.push(Value::Num(n));
+                            stack.push(Value::Num(anagama_interp::utf16_index_of(
+                                s, needle, from_unit,
+                            ) as f64));
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
@@ -21386,21 +21383,16 @@ impl<'m> DynVm<'m> {
                             let Value::Str(needle) = &argv[0] else {
                                 return Err("D0 string indexOf arg must be string".into());
                             };
-                            let from_char = if argv.len() > 1 {
-                                to_number_js(&argv[1]).max(0.0) as usize
+                            // D9: search and report in UTF-16 code units.
+                            let from_unit = if argv.len() > 1 {
+                                let f = to_number_js(&argv[1]);
+                                if f.is_nan() { 0 } else { f.max(0.0) as usize }
                             } else {
                                 0
                             };
-                            let byte_from = s
-                                .char_indices()
-                                .nth(from_char)
-                                .map(|(b, _)| b)
-                                .unwrap_or(s.len());
-                            let n = match s[byte_from..].find(needle.as_str()) {
-                                Some(byte) => s[..byte_from + byte].chars().count() as f64,
-                                None => -1.0,
-                            };
-                            stack.push(Value::Num(n));
+                            stack.push(Value::Num(anagama_interp::utf16_index_of(
+                                s, needle, from_unit,
+                            ) as f64));
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
@@ -23736,6 +23728,62 @@ console.log("from-len:" + Buffer.from("abc").length + ":" + Buffer.from([1,2,300
                 "allocUnsafe-2:OK:2",
                 "alloc-fill:AAAA",
                 "from-len:3:1,2,44,255",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_utf16_index_length_split_indexof_slice() {
+        // D9 remainder in D0: `.length`, `s[i]`, `split("")`,
+        // `indexOf` and `slice` address UTF-16 code units. Lone
+        // surrogates are unrepresentable in the UTF-8-backed value
+        // type, so a trailing surrogate unit reads "" and a leading
+        // unit reads the whole scalar (Node reads the lone halves);
+        // for-of stays code-point based because it skips the "".
+        let (_v, out) = run(r#"const s = "\u{1F600}";
+console.log(s.length);
+console.log(s[0] === "\u{1F600}", s[1] === "", s[2]);
+const t = "a\u{1F600}b";
+console.log(t.length);
+console.log(t[1] === "\u{1F600}", t[2] === "", t[3]);
+const parts = "\u{1F600}a".split("");
+console.log(parts.length, parts[0] === "\u{1F600}", parts[1] === "", parts[2], parts.join("") === "\u{1F600}a");
+console.log("\u{1F642}a".indexOf("a"));
+console.log("a\u{1F642}b".indexOf("b"));
+console.log("\u{1F642}a".indexOf("a", 1));
+console.log("abc".indexOf("", 10), "abc".indexOf("a", 10));
+console.log("a\u{1F642}b".slice(1, 3) === "\u{1F642}");
+console.log("a\u{1F642}b".slice(0, 3) === "a\u{1F642}");
+console.log("a\u{1F642}b".slice(2, 4) === "b");
+let n = 0;
+let acc = "";
+for (const c of "a\u{1F642}b") { n = n + 1; acc = acc + c; }
+console.log(n, acc === "a\u{1F642}b");
+console.log("\u{1F600}".charCodeAt(0), "\u{1F600}".charCodeAt(1), isNaN("\u{1F600}".charCodeAt(2)));
+console.log("a\u{1F600}b".charCodeAt(1), "a\u{1F600}b".charCodeAt(3));
+console.log("\u{1F600}".charAt(0) === "\u{1F600}", "\u{1F600}".charAt(1) === "", "\u{1F600}".charAt(2) === "");
+console.log("\u{1F600}".at(0) === "\u{1F600}", "\u{1F600}".at(1) === "", "\u{1F600}".at(2) === undefined);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "2",
+                "true true undefined",
+                "4",
+                "true true b",
+                "3 true true a true",
+                "2",
+                "3",
+                "2",
+                "3 -1",
+                "true",
+                "true",
+                "true",
+                "3 true",
+                "55357 56832 true",
+                "55357 98",
+                "true true true",
+                "true true true",
             ]
         );
     }

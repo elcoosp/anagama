@@ -254,6 +254,98 @@ pub fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
+/// D9: byte offset of the next scalar boundary at or after UTF-16
+/// code-unit offset `unit`. A unit that addresses the trailing half
+/// of a surrogate pair rounds up to the following scalar (lone
+/// surrogates are unrepresentable in the UTF-8-backed value type).
+pub fn utf16_boundary(s: &str, unit: usize) -> usize {
+    let mut u = 0;
+    for (b, c) in s.char_indices() {
+        if u >= unit {
+            return b;
+        }
+        u += c.len_utf16();
+    }
+    s.len()
+}
+
+/// D9: JavaScript `s[unit]` in UTF-16 code-unit space. The leading
+/// unit of a scalar yields the whole scalar; the trailing unit of a
+/// surrogate pair yields `""` (a lone surrogate cannot be stored, and
+/// the empty string keeps the for-of desugar's existing empty-item
+/// skip so code-point iteration still visits each scalar once).
+/// `None` is out of range (undefined).
+pub fn utf16_char_at(s: &str, unit: usize) -> Option<&str> {
+    let mut u = 0;
+    for (b, c) in s.char_indices() {
+        let n = c.len_utf16();
+        if unit == u {
+            return Some(&s[b..b + c.len_utf8()]);
+        }
+        if n == 2 && unit == u + 1 {
+            return Some("");
+        }
+        u += n;
+    }
+    None
+}
+
+/// D9: UTF-16 code-unit slice. Both boundaries round up to the next
+/// scalar start, so a scalar is included iff its leading unit is in
+/// `[start, end)` and a slice never splits a scalar (a partial
+/// surrogate pair is unrepresentable). Consecutive slices therefore
+/// neither drop nor duplicate a scalar.
+pub fn utf16_slice(s: &str, start: usize, end: usize) -> &str {
+    let len = utf16_len(s);
+    let start = start.min(len);
+    let end = end.min(len);
+    if start >= end {
+        return "";
+    }
+    let bs = utf16_boundary(s, start);
+    let be = utf16_boundary(s, end);
+    if bs >= be { "" } else { &s[bs..be] }
+}
+
+/// D9: JavaScript `String.prototype.indexOf` in UTF-16 code-unit
+/// space. `from` is clamped like the spec (negative handled by the
+/// caller); a `from` inside a surrogate pair rounds up, which cannot
+/// hide a match because a representable needle never starts with a
+/// lone surrogate.
+pub fn utf16_index_of(s: &str, needle: &str, from: usize) -> i64 {
+    let len = utf16_len(s);
+    if needle.is_empty() {
+        return from.min(len) as i64;
+    }
+    if from >= len {
+        return -1;
+    }
+    let byte_from = utf16_boundary(s, from);
+    match s[byte_from..].find(needle) {
+        Some(rel) => {
+            let before = utf16_len(&s[..byte_from]);
+            let matched = utf16_len(&s[byte_from..byte_from + rel]);
+            (before + matched) as i64
+        }
+        None => -1,
+    }
+}
+
+/// D9: `split("")` in UTF-16 code-unit space. A surrogate pair yields
+/// its scalar for the leading unit and `""` for the trailing unit
+/// (consistent with `utf16_char_at`; joining the parts rebuilds the
+/// original string).
+pub fn utf16_split_units(s: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(utf16_len(s));
+    for c in s.chars() {
+        out.push(c.to_string());
+        if c.len_utf16() == 2 {
+            out.push(String::new());
+        }
+    }
+    out
+}
+
 /// Canonical array index (Batch NF): integer-valued,
 /// 0 <= n < 2^32-1, for Num values or canonical numeric
 /// strings ("0", "12"; not "01", "-1", "1.5").
@@ -406,7 +498,8 @@ pub fn str_split(s: &str, sep: &str, limit: i64) -> Vec<String> {
         return Vec::new();
     }
     let parts: Vec<String> = if sep.is_empty() {
-        s.chars().map(|c| c.to_string()).collect()
+        // D9: empty separator splits into UTF-16 code units.
+        utf16_split_units(s)
     } else {
         s.split(sep).map(|p| p.to_string()).collect()
     };
