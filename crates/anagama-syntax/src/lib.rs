@@ -186,6 +186,9 @@ pub enum Expr {
         /// from an enclosing strict function/module): `this` is not
         /// coerced to the global object.
         strict: bool,
+        /// Explicit `name` for Function.prototype.name (class methods;
+        /// None lets the tier infer or fall back to an anonymous name).
+        name: Option<String>,
         /// Original source slice (Function.prototype.toString), None
         /// for synthetic functions produced by desugaring.
         source: Option<String>,
@@ -1541,6 +1544,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
         rest: None,
         defaults: Vec::new(),
         arrow: true,
+        name: None,
         strict: ctx.strict,
         source: None,
     };
@@ -1569,6 +1573,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
         rest: None,
         defaults: vec![None, None],
         arrow: true,
+        name: None,
         strict: ctx.strict,
         source: None,
     };
@@ -1580,6 +1585,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
             rest: None,
             defaults: vec![None],
             arrow: true,
+            name: None,
             strict: ctx.strict,
             source: None,
         };
@@ -1716,6 +1722,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -1747,6 +1754,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -1836,6 +1844,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -1867,6 +1876,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -1997,6 +2007,7 @@ fn build_segments(
                     rest: None,
                     defaults: vec![None],
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -2047,6 +2058,7 @@ fn build_segments(
                             rest: None,
                             defaults: Vec::new(),
                             arrow: true,
+                            name: None,
                             strict: ctx.strict,
                             source: None,
                         },
@@ -2065,6 +2077,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -2078,6 +2091,7 @@ fn build_segments(
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -2096,6 +2110,7 @@ fn build_segments(
                     rest: None,
                     defaults: vec![None],
                     arrow: true,
+                    name: None,
                     strict: ctx.strict,
                     source: None,
                 };
@@ -2745,6 +2760,7 @@ fn throwing_fn(ctx: &mut Ctx, msg: String, param: Option<String>) -> Expr {
         rest: None,
         defaults: Vec::new(),
         arrow: false,
+        name: None,
         strict: true,
         source: None,
     }
@@ -2880,6 +2896,7 @@ fn iife_arrow(_ctx: &mut Ctx, params: Vec<String>, body: Vec<Stmt>, args: Vec<Ex
             rest: None,
             defaults: Vec::new(),
             arrow: true,
+            name: None,
             strict: true,
             source: None,
         }),
@@ -3176,6 +3193,34 @@ fn call_with_receiver(method: Expr, receiver: Expr, args: Vec<Expr>) -> Expr {
     )
 }
 
+/// Name a converted function expression (Function.prototype.name).
+fn name_fn(mut e: Expr, name: Option<String>) -> Expr {
+    if let Some(n) = name
+        && let Expr::FnExpr { name: slot, .. } = &mut e
+    {
+        *slot = Some(n);
+    }
+    e
+}
+
+/// Node's inferred name for a class element: the property key for a
+/// method, `get k` / `set k` for an accessor. Computed keys are only
+/// known at run time, so they stay unnamed here.
+fn class_element_name(key: &PropertyKey<'_>, accessor: Option<bool>) -> Option<String> {
+    let base = match key {
+        PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+        PropertyKey::StaticStringLiteral(s) => s.value.as_str()?.to_string(),
+        PropertyKey::StaticNumericLiteral(n) => format!("{}", n.value),
+        PropertyKey::PrivateIdentifier(id) => format!("#{}", id.name),
+        _ => return None,
+    };
+    Some(match accessor {
+        Some(true) => format!("get {base}"),
+        Some(false) => format!("set {base}"),
+        None => base,
+    })
+}
+
 /// One `get`/`set` accessor emitted as a descriptor merge (Batch
 /// PAH52). There is no per-element class op, so the accessor is
 /// installed with Object.defineProperty while keeping a paired
@@ -3188,6 +3233,7 @@ fn convert_class_accessor(
     span: oxc_span::Span,
     is_get: bool,
 ) -> Option<Vec<Stmt>> {
+    let fn_name = class_element_name(key, Some(is_get));
     let mut out = Vec::new();
     // The key value is used twice (lookup + define); computed keys may
     // have effects, so bind them to a local first.
@@ -3221,7 +3267,7 @@ fn convert_class_accessor(
             Expr::Ident(tmp)
         }
     };
-    let value = convert_class_method(ctx, f, span)?;
+    let value = name_fn(convert_class_method(ctx, f, span)?, fn_name);
     let seq = ctx.id();
     let desc = ctx.declare(&format!("__anagama_desc_{seq}"));
     // let d = Object.getOwnPropertyDescriptor(base, key) || {};
@@ -3317,6 +3363,7 @@ fn convert_static_block(
         rest: None,
         defaults: Vec::new(),
         arrow: false,
+        name: None,
         strict: true,
         source: None,
     };
@@ -3339,6 +3386,7 @@ fn static_this_wrap(ctx: &mut Ctx, class_name: &str, value: Expr) -> Expr {
         rest: None,
         defaults: Vec::new(),
         arrow: false,
+        name: None,
         strict: true,
         source: None,
     };
@@ -3348,10 +3396,9 @@ fn static_this_wrap(ctx: &mut Ctx, class_name: &str, value: Expr) -> Expr {
     )
 }
 
-/// The (unbound) method value `S.prototype.m` / `S.m` for `super.m`
-/// (Batch PAH51). Instance methods read through the superclass
-/// prototype, static methods through the constructor itself.
-fn super_member(ctx: &mut Ctx, name: Option<String>, index: Option<Expr>) -> Option<Expr> {
+/// The object `super` property access starts from (Batch PAH51):
+/// `S.prototype` for instance elements, `S` itself for static ones.
+fn super_base(ctx: &mut Ctx) -> Option<Expr> {
     let Some(cc) = ctx.class_stack.last() else {
         ctx.err("'super' outside a class body");
         return None;
@@ -3360,16 +3407,123 @@ fn super_member(ctx: &mut Ctx, name: Option<String>, index: Option<Expr>) -> Opt
         ctx.err("'super' in a class without extends");
         return None;
     };
-    let base = if cc.is_static {
+    Some(if cc.is_static {
         Expr::Ident(sup)
     } else {
         Expr::Member(Box::new(Expr::Ident(sup)), "prototype".to_string())
-    };
-    Some(match (name, index) {
-        (Some(n), _) => Expr::Member(Box::new(base), n),
-        (None, Some(i)) => Expr::Index(Box::new(base), Box::new(i)),
-        (None, None) => base,
     })
+}
+
+/// `super.m` / `super[k]` (Batch PAH51/54): spec Get with the *current*
+/// `this` as receiver, so a superclass accessor sees the derived
+/// instance (Node: `class S extends W { m(){ return super.v } }` runs
+/// W's getter with `this` = the S instance). A plain `S.prototype.m`
+/// read would invoke the getter with the prototype as receiver.
+fn super_member(ctx: &mut Ctx, name: Option<String>, index: Option<Expr>) -> Option<Expr> {
+    let base = super_base(ctx)?;
+    let key = match (name, index) {
+        (Some(n), _) => Expr::Str(n),
+        (None, Some(i)) => i,
+        (None, None) => return Some(base),
+    };
+    Some(Expr::Call(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("Reflect".to_string())),
+            "get".to_string(),
+        )),
+        vec![base, key, Expr::Ident("this".to_string())],
+    ))
+}
+
+/// Arithmetic compound operators supported for `super.k op= v`.
+fn super_assign_op(op: AssignmentOperator) -> Option<Option<BinOpKind>> {
+    Some(match op {
+        AssignmentOperator::Assign => None,
+        AssignmentOperator::Addition => Some(BinOpKind::Add),
+        AssignmentOperator::Subtraction => Some(BinOpKind::Sub),
+        AssignmentOperator::Multiplication => Some(BinOpKind::Mul),
+        AssignmentOperator::Division => Some(BinOpKind::Div),
+        AssignmentOperator::Remainder => Some(BinOpKind::Rem),
+        AssignmentOperator::Exponential => Some(BinOpKind::Pow),
+        AssignmentOperator::ShiftLeft => Some(BinOpKind::Shl),
+        AssignmentOperator::ShiftRight => Some(BinOpKind::Shr),
+        AssignmentOperator::ShiftRightZeroFill => Some(BinOpKind::UShr),
+        AssignmentOperator::BitwiseOR => Some(BinOpKind::BitOr),
+        AssignmentOperator::BitwiseXOR => Some(BinOpKind::BitXor),
+        AssignmentOperator::BitwiseAnd => Some(BinOpKind::BitAnd),
+        _ => return None,
+    })
+}
+
+/// `super.k = v` / `super[k] op= v` (Batch PAH54): spec [[Set]] on the
+/// superclass base with `this` as receiver (Reflect.set), so a
+/// superclass setter or an inherited writable data property behaves as
+/// in Node instead of writing onto the superclass prototype. Key and
+/// RHS evaluate once, key first; the expression value is the assigned
+/// value, like an ordinary assignment.
+fn super_set(
+    ctx: &mut Ctx,
+    name: Option<String>,
+    index: Option<Expr>,
+    op: Option<BinOpKind>,
+    value: Expr,
+) -> Option<Expr> {
+    let base = super_base(ctx)?;
+    let key = match (name, index) {
+        (Some(n), _) => Expr::Str(n),
+        (None, Some(i)) => i,
+        (None, None) => {
+            ctx.err("'super' without a member");
+            return None;
+        }
+    };
+    let k = Expr::Ident("__k".to_string());
+    let v = Expr::Ident("__v".to_string());
+    let set = Expr::Call(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("Reflect".to_string())),
+            "set".to_string(),
+        )),
+        vec![
+            base.clone(),
+            k.clone(),
+            v.clone(),
+            Expr::Ident("this".to_string()),
+        ],
+    );
+    let body = match op {
+        None => Expr::Sequence(vec![set, v]),
+        Some(op) => {
+            let get = Expr::Call(
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident("Reflect".to_string())),
+                    "get".to_string(),
+                )),
+                vec![base, k, Expr::Ident("this".to_string())],
+            );
+            Expr::Sequence(vec![
+                Expr::AssignVal(
+                    Box::new(v.clone()),
+                    Box::new(Expr::BinOp(op, Box::new(get), Box::new(v))),
+                ),
+                set,
+                Expr::Ident("__v".to_string()),
+            ])
+        }
+    };
+    Some(Expr::Call(
+        Box::new(Expr::FnExpr {
+            params: vec!["__k".to_string(), "__v".to_string()],
+            body: vec![synth_stmt(ctx, StmtKind::Return(Some(body)))],
+            rest: None,
+            defaults: Vec::new(),
+            arrow: true,
+            name: None,
+            strict: ctx.strict,
+            source: None,
+        }),
+        vec![key, value],
+    ))
 }
 
 /// `super.m(args)` / `super[k](args)` -> `meth.call(this, args...)`.
@@ -3418,8 +3572,18 @@ fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
             ("call", all)
         }
     };
-    let callee = Expr::Member(Box::new(Expr::Ident(sup)), callee_name.to_string());
-    Some(Expr::Call(Box::new(callee), all))
+    let callee = Expr::Member(Box::new(Expr::Ident(sup.clone())), callee_name.to_string());
+    // Re-arm the construction ticket for the superclass guard (Batch
+    // PAH54): `super(...)` is a [[Construct]], so the superclass
+    // constructor may run, but any later `A.call(this)` must not.
+    let arm = Expr::AssignVal(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("this".to_string())),
+            "__anagama_construct".to_string(),
+        )),
+        Box::new(Expr::Ident(sup)),
+    );
+    Some(Expr::Sequence(vec![arm, Expr::Call(Box::new(callee), all)]))
 }
 
 /// Convert one class method body into a function expression (Batch
@@ -3456,6 +3620,7 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
         rest,
         defaults,
         arrow: false,
+        name: None,
         strict: true,
         source,
     })
@@ -3513,7 +3678,15 @@ fn private_method_inits(ctx: &mut Ctx, methods: &[&MethodDefinition<'_>]) -> Opt
             return None;
         }
         let key = private_key_or_err(ctx, id.name.as_str())?;
-        let value = convert_class_method(ctx, &m.value, m.span)?;
+        let accessor = match m.kind {
+            MethodDefinitionKind::Get => Some(true),
+            MethodDefinitionKind::Set => Some(false),
+            _ => None,
+        };
+        let value = name_fn(
+            convert_class_method(ctx, &m.value, m.span)?,
+            class_element_name(&m.key, accessor),
+        );
         match m.kind {
             MethodDefinitionKind::Method => out.push(define_hidden(
                 ctx,
@@ -3608,7 +3781,7 @@ fn build_class_constructor(
             ctx.err("'super' in a class without extends");
             return None;
         };
-        let callee = Expr::Member(Box::new(Expr::Ident(sup)), "apply".to_string());
+        let callee = Expr::Member(Box::new(Expr::Ident(sup.clone())), "apply".to_string());
         let call = Expr::Call(
             Box::new(callee),
             vec![
@@ -3616,7 +3789,17 @@ fn build_class_constructor(
                 Expr::Ident("args".to_string()),
             ],
         );
-        stmts.push(synth_stmt(ctx, StmtKind::ExprStmt(call)));
+        let arm = Expr::AssignVal(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("this".to_string())),
+                "__anagama_construct".to_string(),
+            )),
+            Box::new(Expr::Ident(sup)),
+        );
+        stmts.push(synth_stmt(
+            ctx,
+            StmtKind::ExprStmt(Expr::Sequence(vec![arm, call])),
+        ));
         stmts.extend(setup);
     } else if !derived {
         stmts.splice(0..0, setup);
@@ -3624,9 +3807,12 @@ fn build_class_constructor(
     // Class constructors throw when [[Call]]ed without `new`. There is
     // no new.target in D0, so the runtime tags the fresh instance with a
     // hidden marker for the duration of construction (Batch PAH53).
-    // Unlike `this instanceof A`, the marker rejects
-    // `A.call(Object.create(A.prototype))` and `A.call(existing)` while
-    // `new`, `Reflect.construct` and `super(...)` keep it.
+    // The marker holds the constructor itself and the guard *consumes*
+    // it (Batch PAH54): a nested `A.call(this)` from another
+    // constructor sees no matching ticket and throws like Node, while
+    // the desugared `super(...)` re-arms it with the superclass just
+    // before the call. `new`, Reflect.construct and `super(...)` keep
+    // working; `A.call(existing)` does not.
     let constructing = Expr::Logical {
         and: true,
         left: Box::new(Expr::Ident("this".to_string())),
@@ -3636,7 +3822,7 @@ fn build_class_constructor(
                 Box::new(Expr::Ident("this".to_string())),
                 "__anagama_construct".to_string(),
             )),
-            Box::new(Expr::Bool(true)),
+            Box::new(Expr::Ident(class_name.to_string())),
         )),
     };
     let not_instance = Expr::UnaryNot(Box::new(constructing));
@@ -3657,6 +3843,17 @@ fn build_class_constructor(
             els: Vec::new(),
         },
     );
+    let consume = synth_stmt(
+        ctx,
+        StmtKind::Assign {
+            target: Expr::Member(
+                Box::new(Expr::Ident("this".to_string())),
+                "__anagama_construct".to_string(),
+            ),
+            value: Expr::Bool(false),
+        },
+    );
+    stmts.insert(0, consume);
     stmts.insert(0, guard);
     Some(synth_stmt(
         ctx,
@@ -4005,7 +4202,15 @@ fn convert_class_inner(
             PropertyKey::PrivateIdentifier(id) => {
                 if m.r#static {
                     let key = private_key_or_err(ctx, id.name.as_str())?;
-                    let value = convert_class_method(ctx, &m.value, m.span)?;
+                    let accessor = match m.kind {
+                        MethodDefinitionKind::Get => Some(true),
+                        MethodDefinitionKind::Set => Some(false),
+                        _ => None,
+                    };
+                    let value = name_fn(
+                        convert_class_method(ctx, &m.value, m.span)?,
+                        class_element_name(&m.key, accessor),
+                    );
                     Some(match m.kind {
                         MethodDefinitionKind::Method => {
                             vec![define_hidden(ctx, Expr::Ident(inner.clone()), &key, value)]
@@ -4040,8 +4245,10 @@ fn convert_class_inner(
                     m.kind == MethodDefinitionKind::Get,
                 ),
                 _ => class_key_expr(ctx, base, key).and_then(|target| {
-                    convert_class_method(ctx, &m.value, m.span)
-                        .map(|value| vec![synth_stmt(ctx, StmtKind::Assign { target, value })])
+                    convert_class_method(ctx, &m.value, m.span).map(|value| {
+                        let value = name_fn(value, class_element_name(key, None));
+                        vec![synth_stmt(ctx, StmtKind::Assign { target, value })]
+                    })
                 }),
             },
         };
@@ -4103,6 +4310,7 @@ fn convert_class_inner(
             rest: None,
             defaults: Vec::new(),
             arrow: true,
+            name: None,
             strict: ctx.strict,
             source: None,
         }),
@@ -4166,6 +4374,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         Statement::BlockStatement(b) => StmtKind::Block(convert_block(ctx, b)),
         Statement::ExpressionStatement(e) => {
             if let Expression::AssignmentExpression(a) = &e.expression {
+                if is_super_target(&a.left) {
+                    let v = convert_super_assignment(ctx, a)?;
+                    return Some(Stmt {
+                        id,
+                        kind: StmtKind::ExprStmt(v),
+                    });
+                }
                 let target = match &a.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => {
                         Expr::Ident(ctx.resolve(&id.name))
@@ -5576,6 +5791,7 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
         rest,
         defaults,
         arrow: false,
+        name: None,
         strict,
         source: ctx.span_text(span),
     })
@@ -5670,8 +5886,6 @@ fn hoist_object_method(
     } else {
         None
     };
-    let prev_async = ctx.async_body;
-    ctx.async_body = f.r#async;
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
@@ -5682,7 +5896,6 @@ fn hoist_object_method(
         }
         None => Vec::new(),
     };
-    ctx.async_body = prev_async;
     if f.r#async {
         body = async_desugar(ctx, "<method>", body)?;
     }
@@ -5974,6 +6187,32 @@ fn t0_symbol_iterator_key(ctx: &Ctx, key: &PropertyKey<'_>) -> Option<String> {
     None
 }
 
+/// `super.k = v` / `super[k] op= v` as an expression (Batch PAH54).
+fn convert_super_assignment(ctx: &mut Ctx, a: &AssignmentExpression<'_>) -> Option<Expr> {
+    let (name, index) = match &a.left {
+        AssignmentTarget::StaticMemberExpression(m) => (Some(m.property.name.to_string()), None),
+        AssignmentTarget::ComputedMemberExpression(m) => {
+            (None, Some(convert_expr(ctx, &m.expression)?))
+        }
+        _ => unreachable!("only called for super member targets"),
+    };
+    let Some(op) = super_assign_op(a.operator) else {
+        ctx.err("logical assignment to 'super' member unsupported in subset");
+        return None;
+    };
+    let value = convert_expr(ctx, &a.right)?;
+    super_set(ctx, name, index, op, value)
+}
+
+/// Is this assignment target a `super` member expression?
+fn is_super_target(t: &AssignmentTarget<'_>) -> bool {
+    match t {
+        AssignmentTarget::StaticMemberExpression(m) => matches!(m.object, Expression::Super(_)),
+        AssignmentTarget::ComputedMemberExpression(m) => matches!(m.object, Expression::Super(_)),
+        _ => false,
+    }
+}
+
 pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     if ctx.depth >= MAX_NESTING_DEPTH {
         ctx.err("expression nested too deeply (max 512)");
@@ -6262,6 +6501,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         }
         Expression::AssignmentExpression(a) => {
+            if is_super_target(&a.left) {
+                return convert_super_assignment(ctx, a);
+            }
             let target = match &a.left {
                 AssignmentTarget::AssignmentTargetIdentifier(id) => {
                     Expr::Ident(ctx.resolve(&id.name))
@@ -6574,6 +6816,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         rest: None,
                         defaults: Vec::new(),
                         arrow: true,
+                        name: None,
                         strict: ctx.strict,
                         source: None,
                     }),
@@ -6798,6 +7041,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 rest,
                 defaults,
                 arrow: false,
+                name: None,
                 strict,
                 source,
             };
@@ -6826,6 +7070,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         rest: None,
                         defaults: Vec::new(),
                         arrow: true,
+                        name: None,
                         strict: ctx.strict,
                         source: None,
                     }),
@@ -6872,6 +7117,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 rest,
                 defaults,
                 arrow: true,
+                name: None,
                 strict,
                 source,
             })

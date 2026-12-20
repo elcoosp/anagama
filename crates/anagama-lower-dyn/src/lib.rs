@@ -2160,6 +2160,7 @@ impl Lower {
                 defaults,
                 arrow,
                 strict,
+                name,
                 source,
             } => {
                 self.closure_expr(
@@ -2169,7 +2170,7 @@ impl Lower {
                     defaults,
                     *arrow,
                     *strict,
-                    None,
+                    name.as_deref(),
                     source.clone(),
                 );
             }
@@ -9472,7 +9473,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         self.set_proto_link(&obj, proto);
         // Batch PAH53: Reflect.construct is a [[Construct]] too.
-        self.mark_constructing(&obj);
+        self.mark_constructing(&obj, Value::Fn(cl.clone()));
         let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
         if tmpl.this_offset == 1 && !locals2.is_empty() {
             locals2[0] = obj.clone();
@@ -9858,14 +9859,15 @@ impl<'m> DynVm<'m> {
         b[idx] = val;
     }
 
-    /// Batch PAH53: tag the fresh instance while its constructor runs.
-    /// Non-enumerable, so Object.keys/JSON inside the constructor do not
-    /// see it; the class guard only tests its identity.
-    fn mark_constructing(&mut self, obj: &Value) {
+    /// Batch PAH53/54: tag the fresh instance with the constructor that is
+    /// allowed to run while it is being constructed. Non-enumerable, so
+    /// Object.keys/JSON inside the constructor do not see it; the class
+    /// guard compares identity and consumes it.
+    fn mark_constructing(&mut self, obj: &Value, ctor: Value) {
         let Value::Obj { shape, fields } = obj else {
             return;
         };
-        self.obj_slot_set(shape, fields, CONSTRUCT_MARKER, Value::Bool(true));
+        self.obj_slot_set(shape, fields, CONSTRUCT_MARKER, ctor);
         self.set_prop_attrs(
             obj,
             CONSTRUCT_MARKER,
@@ -13511,8 +13513,18 @@ impl<'m> DynVm<'m> {
                 // throws a catchable TypeError on invalid
                 // redefinition; returns obj.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
+                // Batch PAH54: symbol keys use their synthesized
+                // `__sym_N` name, like the index paths.
                 let name = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
+                    Some(other) => match symbol_key(other) {
+                        Some(k) => k,
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: property name must be a string")
+                            );
+                        }
+                    },
                     _ => {
                         return Err(
                             self.throw_class_str("TypeError: property name must be a string")
@@ -24167,7 +24179,7 @@ impl<'m> DynVm<'m> {
                     self.set_proto_link(&obj, proto);
                     // Batch PAH53: construction marker for the class
                     // constructor guard (removed after the call).
-                    self.mark_constructing(&obj);
+                    self.mark_constructing(&obj, Value::Fn(cl.clone()));
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = obj.clone();
@@ -24813,9 +24825,26 @@ impl<'m> DynVm<'m> {
                     }
                     // Batch GL: string-index read on functions
                     // (copyProps idiom: `from[key]` on a ctor Fn).
+                    // Batch PAH54: symbol keys use their synthesized
+                    // `__sym_N` name, like objects (static
+                    // [Symbol.toStringTag] and friends).
                     if let Value::Fn(cl) = &arr {
-                        let Value::Str(name) = &idx else {
-                            return Err("D0 function index with non-string key".into());
+                        let name_owned: String;
+                        let name: &str = match &idx {
+                            Value::Str(name) => name.as_str(),
+                            Value::Num(n) => {
+                                name_owned = anagama_interp::js_num_to_string(*n);
+                                &name_owned
+                            }
+                            other => match symbol_key(other) {
+                                Some(k) => {
+                                    name_owned = k;
+                                    &name_owned
+                                }
+                                None => {
+                                    return Err("D0 function index with non-string key".into());
+                                }
+                            },
                         };
                         let v = if name == "prototype" {
                             self.ensure_proto(cl)
@@ -30848,6 +30877,61 @@ console.log('merge64: ' + seq(a));
                 "TypeError",
                 "true function",
                 "1 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_class_super_receiver_and_call_guard() {
+        // Batch PAH54: bare `super.x` reads/sets use Reflect.get/set
+        // with `this` as receiver (so a superclass accessor sees the
+        // derived instance), a nested `A.call(this)` from another
+        // constructor throws like Node even though `this` is an
+        // instance under construction, symbol-keyed static fields work,
+        // and class methods keep their real names. Expected output
+        // Node-verified (node 26) on the same source:
+        //   W:i / S:c / B:1 / 7 / 4 5 / TypeError /
+        //   Tt [object Tt] / m get g s / #p
+        let (_v, out) = run(
+            "class W { get v(){ return \"W:\" + this.tag; } static get sv(){ return \"S:\" + this.tag; } }\n\
+             class S extends W { get v(){ return \"S:\" + this.tag; } m(){ return super.v; } static sm(){ return super.sv; } }\n\
+             const s = new S(); s.tag = \"i\";\n\
+             console.log(s.m());\n\
+             S.tag = \"c\";\n\
+             console.log(S.sm());\n\
+             class B { set p(x){ this.got = \"B:\" + x; } }\n\
+             class D extends B { set p(x){ super.p = x; } }\n\
+             const d = new D(); d.p = 1;\n\
+             console.log(d.got);\n\
+             class G {}\n\
+             G.prototype.n = 2;\n\
+             class H extends G { bump(){ super.n += 5; return this.n; } }\n\
+             console.log(new H().bump());\n\
+             class A { constructor(x){ this.x = x; } }\n\
+             class C extends A { constructor(x){ super(x); this.y = x + 1; } }\n\
+             console.log(new C(4).x, new C(4).y);\n\
+             class A2 {}\n\
+             class B2 extends A2 { constructor(){ super(); try { A2.call(this); } catch(e){ console.log(e.name); } } }\n\
+             new B2();\n\
+             class T { static [Symbol.toStringTag] = \"Tt\"; }\n\
+             console.log(T[Symbol.toStringTag], Object.prototype.toString.call(T));\n\
+             class N { m(){} get g(){return 1} static s(){} }\n\
+             console.log(N.prototype.m.name, Object.getOwnPropertyDescriptor(N.prototype, \"g\").get.name, N.s.name);\n\
+             class Q { #p(){} f(){ return this.#p.name; } }\n\
+             console.log(new Q().f());\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "W:i",
+                "S:c",
+                "B:1",
+                "7",
+                "4 5",
+                "TypeError",
+                "Tt [object Tt]",
+                "m get g s",
+                "#p",
             ]
         );
     }
