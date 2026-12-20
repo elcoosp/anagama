@@ -27,15 +27,21 @@
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 //!
-//! RegExp slice (PAH52): literals are a static `Kind::Regex` carrying an
-//! index into the fn's literal table; `test`/`exec` (and `match`,
-//! `search`, `split`, `replace`/`replaceAll` with a regex argument) lower
-//! to LIR `REGEX_OP` host calls backed by the same engine as D0
-//! (`anagama-interp::regex`). Recorded gaps: no `new RegExp`, no
-//! `lastIndex` (every op starts at 0), exec's array is
-//! `[match, index-as-string, input]` (index/input are properties in JS),
-//! no-match returns an empty array instead of null, non-participating
-//! captures become the string "undefined", and no function replacements.
+//! RegExp slice (PAH52/PAH53): literals and constant-folded
+//! `RegExp(...)`/`new RegExp(...)` are a static `Kind::Regex` carrying an
+//! index into a module-wide literal table; `test`/`exec` (and `match`,
+//! `search`, `split`, `replace`/`replaceAll` with a regex argument)
+//! lower to LIR `REGEX_OP` host calls backed by the same engine as D0
+//! (`anagama-interp::regex`). A RegExp value may cross function, return
+//! and module-global boundaries: its runtime payload is a one-slot array
+//! holding `lastIndex`, which `test`/`exec` read and update for g/y
+//! regexes, while `source`/`flags`/`global`/`sticky`/... read the static
+//! literal. Recorded gaps: `exec` on no match returns an empty array
+//! instead of null, its index/input live as elements (`.index`/`.input`
+//! work only inside a function, not across module globals), captures are
+//! not spliced into it, non-participating captures become the string
+//! "undefined", function replacements are unsupported, and a RegExp
+//! cannot be an array element or a non-constant constructor argument.
 
 use crate::{ByteInst, DynFn, DynModule};
 use anagama_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
@@ -307,8 +313,18 @@ struct FnLower {
     /// Batch PS: seeded elem kinds by global index.
     global_elem_seed: Vec<Kind>,
     /// RegExp literals in this fn (pattern, flags), indexed by
-    /// `Kind::Regex` (PAH52).
+    /// `Kind::Regex` (PAH52). PAH53: seeded from the module-wide table.
     regex_lits: Vec<(String, String)>,
+    /// PAH53: SSA id -> constant string value (CONST_STR results).
+    str_consts: HashMap<u32, String>,
+    /// PAH53: SSA ids holding the builtin RegExp constructor
+    /// (`LoadBuiltin { kind: 24 }`).
+    regex_ctor: std::collections::HashSet<u32>,
+    /// PAH53: SSA ids of exec-shaped match arrays (FieldGet
+    /// `.index`/`.input` provenance).
+    exec_sites: std::collections::HashSet<u32>,
+    /// PAH53: local index -> holds an exec-shaped match array.
+    local_exec: std::collections::HashSet<u32>,
 }
 
 impl FnLower {
@@ -361,6 +377,8 @@ impl FnLower {
     fn ret_dummy(&mut self) -> u32 {
         match self.own_ret_kind {
             Kind::Str | Kind::IdxStr => self.const_str(""),
+            // PAH53: a RegExp slot is a Ptr; carry a fresh lastIndex cell.
+            Kind::Regex(_) => self.new_regex_value(),
             // Batch PJ: Arr slots need a real empty array (null
             // faults on ARR_LEN/LOAD_ARR header reads on CG tiers).
             Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
@@ -371,7 +389,29 @@ impl FnLower {
     fn const_str(&mut self, s: &str) -> u32 {
         let idx = self.strings.len() as u32;
         self.strings.push(s.to_string());
-        self.fresh(op::CONST_STR, LTy::Ptr, 0, 0, 0, 0, idx)
+        let v = self.fresh(op::CONST_STR, LTy::Ptr, 0, 0, 0, 0, idx);
+        self.str_consts.insert(v, s.to_string());
+        v
+    }
+    /// PAH53: runtime RegExp payload is a one-slot array holding
+    /// lastIndex (the pattern/flags live in the static literal table).
+    /// Sharing the array across assignments preserves JS's object
+    /// identity for lastIndex mutation.
+    fn new_regex_value(&mut self) -> u32 {
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1);
+        let idx0 = self.const_i(0);
+        let zero = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            idx0,
+            zero,
+            0,
+            0,
+        ));
+        arr
     }
     /// Emit a `REGEX_OP` host call (PAH52): the pattern/flags of the
     /// regex literal at `idx` are re-materialized as constants here, so
@@ -382,6 +422,7 @@ impl FnLower {
         idx: u32,
         subject: u32,
         extra: Option<u32>,
+        obj: Option<u32>,
         rty: LTy,
     ) -> Result<u32, String> {
         let (pat, flags) = self.regex_lit(idx).ok_or_else(|| {
@@ -391,10 +432,15 @@ impl FnLower {
         let fl = self.const_str(&flags);
         let start = self.pool.len() as i64;
         self.pool.extend([p, fl, subject]);
+        let mut n = 3;
         if let Some(v) = extra {
             self.pool.push(v);
+            n += 1;
         }
-        let n = if extra.is_some() { 4 } else { 3 };
+        if let Some(o) = obj {
+            self.pool.push(o);
+            n += 1;
+        }
         Ok(self.fresh(op::REGEX_OP, rty, 0, 0, n, start, aux))
     }
     /// (pattern, flags) of a regex literal kind. `None` means the kind
@@ -409,6 +455,65 @@ impl FnLower {
             Kind::Regex(i) => self.regex_lit(i).map(|(_, f)| f),
             _ => None,
         }
+    }
+    /// Intern (pattern, flags) into this fn's view of the module table.
+    fn intern_regex(&mut self, pattern: &str, flags: &str) -> u32 {
+        match self
+            .regex_lits
+            .iter()
+            .position(|(p, fl)| p == pattern && fl == flags)
+        {
+            Some(i) => i as u32,
+            None => {
+                let i = self.regex_lits.len() as u32;
+                self.regex_lits
+                    .push((pattern.to_string(), flags.to_string()));
+                i
+            }
+        }
+    }
+    /// PAH53: constant-fold `RegExp(pattern[, flags])` / `new RegExp(...)`
+    /// when both operands are compile-time constants. A RegExp source
+    /// copies its pattern and (absent/undefined flags) its flags.
+    fn fold_regex_ctor(&mut self, argvk: &[(u32, Kind)]) -> Result<(), String> {
+        let (pat, src_flags) = match argvk.first() {
+            None => (String::new(), String::new()),
+            Some((_, Kind::Regex(idx))) => self
+                .regex_lit(*idx)
+                .ok_or("D1 v0: RegExp kind crosses a function boundary unsupported")?,
+            Some((v, Kind::Str | Kind::IdxStr)) => (
+                self.str_consts
+                    .get(v)
+                    .cloned()
+                    .ok_or("D1 v0: RegExp constructor needs a constant pattern in D1")?,
+                String::new(),
+            ),
+            Some((_, k)) => {
+                return Err(format!(
+                    "D1 v0: RegExp constructor pattern kind {k:?} unsupported"
+                ));
+            }
+        };
+        let flags = match argvk.get(1) {
+            None => src_flags,
+            Some((_, Kind::Void)) => src_flags,
+            Some((v, Kind::Str | Kind::IdxStr)) => self
+                .str_consts
+                .get(v)
+                .cloned()
+                .ok_or("D1 v0: RegExp constructor needs constant flags in D1")?,
+            Some((_, k)) => {
+                return Err(format!(
+                    "D1 v0: RegExp constructor flags kind {k:?} unsupported"
+                ));
+            }
+        };
+        let flags = anagama_lir::regex_engine::normalize_flags(&flags)?;
+        anagama_lir::regex_engine::compile(&pat, &flags)?;
+        let idx = self.intern_regex(&pat, &flags);
+        let v = self.new_regex_value();
+        self.push_k(v, Kind::Regex(idx));
+        Ok(())
     }
     fn store_local(&mut self, idx: u32, val: u32) {
         let ia = self.const_i(idx as i64);
@@ -1248,6 +1353,10 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         if matches!(first, Kind::Arr { .. }) && live.iter().all(|k| *k == first) {
             return Some(first);
         }
+        // PAH53: exact RegExp literal index returns.
+        if matches!(first, Kind::Regex(_)) && live.iter().all(|k| *k == first) {
+            return Some(first);
+        }
     }
     None
 }
@@ -1567,6 +1676,25 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // host stores key by (id, index) so parallel tests cannot collide.
     static NEXT_GLOBALS_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let globals_id = NEXT_GLOBALS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // PAH53: intern every RegExp literal in the module once, in
+    // bytecode order. `Kind::Regex` indexes this shared table, so a
+    // regex value crossing a function or global boundary still
+    // resolves its pattern and flags.
+    let regex_lits: Vec<(String, String)> = {
+        let mut lits: Vec<(String, String)> = Vec::new();
+        for f in &m.functions {
+            for inst in &f.code {
+                if let ByteInst::MakeRegExp { pattern, flags } = inst {
+                    let flags = anagama_lir::regex_engine::normalize_flags(flags)?;
+                    anagama_lir::regex_engine::compile(pattern, &flags)?;
+                    if !lits.iter().any(|(p, fl)| p == pattern && fl == &flags) {
+                        lits.push((pattern.clone(), flags));
+                    }
+                }
+            }
+        }
+        lits
+    };
     let mut merged_global_kinds: std::collections::HashMap<u32, Kind> =
         std::collections::HashMap::new();
     // Batch PS: elem kinds for ArrIdx/PhiBool globals.
@@ -1600,6 +1728,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     global_kinds: Vec::new(),
                     pass_a: true,
                     global_elem_kinds: Vec::new(),
+                    regex_lits: &regex_lits,
                     exc_kinds: std::collections::HashMap::new(),
                     exc_sets: std::collections::HashMap::new(),
                     exc_kind: None,
@@ -1896,6 +2025,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         global_kinds: global_seed.clone(),
                         pass_a: false,
                         global_elem_kinds: elem_seed.clone(),
+                        regex_lits: &regex_lits,
                         exc_kinds: fn_exc_kinds.clone(),
                         exc_sets: fn_exc_sets.clone(),
                         exc_kind: module_exc_kind,
@@ -2076,6 +2206,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     global_kinds: global_seed.clone(),
                     pass_a: false,
                     global_elem_kinds: elem_seed.clone(),
+                    regex_lits: &regex_lits,
                     exc_kinds: fn_exc_kinds.clone(),
                     exc_sets: fn_exc_sets.clone(),
                     exc_kind: module_exc_kind,
@@ -2197,6 +2328,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             globals_id: 0,
             global_kinds: Vec::new(),
             global_elem_kinds: Vec::new(),
+            regex_lits: &[],
             pass_a: false,
             exc_kinds: std::collections::HashMap::new(),
             exc_sets: std::collections::HashMap::new(),
@@ -2229,6 +2361,10 @@ struct LowerSeeds<'a> {
     pass_a: bool,
     /// Batch PS: elem kinds for ArrIdx/PhiBool globals, by index.
     global_elem_kinds: Vec<Kind>,
+    /// PAH53: module-wide interned RegExp literals (pattern, flags).
+    /// `Kind::Regex` indexes this shared table, so a regex value may
+    /// cross a function or module-global boundary.
+    regex_lits: &'a [(String, String)],
 }
 
 fn lower_fn_full(
@@ -2318,7 +2454,11 @@ fn lower_fn_full(
         exc_kind: seeds.exc_kind,
         throw_kinds: Vec::new(),
         phi_slots: HashMap::new(),
-        regex_lits: Vec::new(),
+        regex_lits: seeds.regex_lits.to_vec(),
+        str_consts: HashMap::new(),
+        regex_ctor: std::collections::HashSet::new(),
+        exec_sites: std::collections::HashSet::new(),
+        local_exec: std::collections::HashSet::new(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -2459,13 +2599,20 @@ fn lower_fn_full(
                     }
                     let ty = if matches!(
                         k,
-                        Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. }
+                        Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::Obj { .. }
+                            | Kind::Regex(_)
                     ) {
                         LTy::Ptr
                     } else {
                         LTy::F64
                     };
                     let v = lo.load_local_typed(*i, ty);
+                    if lo.local_exec.contains(i) {
+                        lo.exec_sites.insert(v);
+                    }
                     if k == Kind::IdxStr
                         && let Some((sslot, islot)) = lo.local_charat.get(i).copied()
                     {
@@ -2477,6 +2624,11 @@ fn lower_fn_full(
                 }
                 ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) => {
                     let (v, k) = lo.pop_k()?;
+                    if lo.exec_sites.contains(&v) {
+                        lo.local_exec.insert(*i);
+                    } else {
+                        lo.local_exec.remove(i);
+                    }
                     // Kind-stable locals only (Batch EO): D1 locals have
                     // one static kind; a different-kind store would
                     // silently reinterpret the slot (e.g. object pointer
@@ -4441,12 +4593,6 @@ fn lower_fn_full(
                     lo.call_sites.push((*func, site_kinds));
                     let mut argv = Vec::new();
                     for (pos, (a, ka)) in argvk.into_iter().enumerate() {
-                        if matches!(ka, Kind::Regex(_)) {
-                            return Err(format!(
-                                "D1 v0: RegExp call argument unsupported in {}",
-                                f.name
-                            ));
-                        }
                         if ka == Kind::ArrIdx {
                             let (_, elem_slot, ek) = *lo
                                 .idx_results
@@ -4526,7 +4672,11 @@ fn lower_fn_full(
                     let rk = lo.call_ret_kinds.get(func).copied().unwrap_or(Kind::Num);
                     let rty = if matches!(
                         rk,
-                        Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }
+                        Kind::Obj { .. }
+                            | Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::Regex(_)
                     ) {
                         LTy::Ptr
                     } else {
@@ -4628,6 +4778,55 @@ fn lower_fn_full(
                         lo.cur_block = cont_b;
                     }
                 }
+                // PAH53: the RegExp constructor is recognized as a
+                // constant-folding callee; other builtin globals stay
+                // unsupported in D1.
+                ByteInst::LoadBuiltin { kind } => {
+                    if *kind == 24 {
+                        let v = lo.const_i(0);
+                        lo.regex_ctor.insert(v);
+                        lo.push_k(v, Kind::Num);
+                    } else {
+                        return Err(format!(
+                            "D1 v0: builtin global kind {kind} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                }
+                ByteInst::CallValue { argc } => {
+                    let mut argvk = Vec::new();
+                    for _ in 0..*argc {
+                        argvk.push(lo.pop_k()?);
+                    }
+                    argvk.reverse();
+                    let (callee, _) = lo.pop_k()?;
+                    if lo.regex_ctor.contains(&callee) {
+                        lo.fold_regex_ctor(&argvk)?;
+                    } else {
+                        return Err(format!(
+                            "D1 v0: call of a non-function value unsupported in {}",
+                            f.name
+                        ));
+                    }
+                }
+                ByteInst::NewCallValue { argc } => {
+                    // Stack: callee, args..., empty object.
+                    let _obj = lo.pop_k()?;
+                    let mut argvk = Vec::new();
+                    for _ in 0..*argc {
+                        argvk.push(lo.pop_k()?);
+                    }
+                    argvk.reverse();
+                    let (callee, _) = lo.pop_k()?;
+                    if lo.regex_ctor.contains(&callee) {
+                        lo.fold_regex_ctor(&argvk)?;
+                    } else {
+                        return Err(format!(
+                            "D1 v0: constructor call of a non-constructor value unsupported in {}",
+                            f.name
+                        ));
+                    }
+                }
                 ByteInst::StrCall { method, argc } => {
                     let mut argvk = Vec::new();
                     for _ in 0..*argc {
@@ -4705,8 +4904,25 @@ fn lower_fn_full(
                                 idx,
                                 recv,
                                 None,
+                                if global { None } else { Some(argvk[0].0) },
                                 LTy::Ptr,
                             )?;
+                            if global {
+                                // String.match with a global regex
+                                // resets lastIndex to 0 (PAH53).
+                                let i0 = lo.const_i(0);
+                                let z = lo.const_i(0);
+                                lo.emit(LInst::new(
+                                    op::STORE_ARR,
+                                    LTy::Void,
+                                    u32::MAX,
+                                    argvk[0].0,
+                                    i0,
+                                    z,
+                                    0,
+                                    0,
+                                ));
+                            }
                             lo.push_k(
                                 v,
                                 Kind::Arr {
@@ -4719,7 +4935,7 @@ fn lower_fn_full(
                             let Kind::Regex(idx) = argvk[0].1 else {
                                 unreachable!()
                             };
-                            let v = lo.emit_regex(3, idx, recv, None, LTy::F64)?;
+                            let v = lo.emit_regex(3, idx, recv, None, None, LTy::F64)?;
                             lo.push_k(v, Kind::Num);
                         }
                         "split"
@@ -4735,7 +4951,7 @@ fn lower_fn_full(
                             } else {
                                 lo.const_i(i64::MAX)
                             };
-                            let v = lo.emit_regex(4, idx, recv, Some(lim), LTy::Ptr)?;
+                            let v = lo.emit_regex(4, idx, recv, Some(lim), None, LTy::Ptr)?;
                             lo.push_k(
                                 v,
                                 Kind::Arr {
@@ -4758,7 +4974,7 @@ fn lower_fn_full(
                                 ));
                             }
                             let aux = if method == "replaceAll" { 6 } else { 5 };
-                            let v = lo.emit_regex(aux, idx, recv, Some(rarg), LTy::Ptr)?;
+                            let v = lo.emit_regex(aux, idx, recv, Some(rarg), None, LTy::Ptr)?;
                             lo.push_k(v, Kind::Str);
                         }
                         "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
@@ -5304,6 +5520,29 @@ fn lower_fn_full(
                 }
                 ByteInst::FieldGet(name) => {
                     let (obj, kobj) = lo.pop_k()?;
+                    if matches!(kobj, Kind::Arr { .. }) && lo.exec_sites.contains(&obj) {
+                        // PAH53: exec result exposes .index and .input
+                        // (stored at elements 1 and 2; the element form
+                        // remains a recorded subset gap).
+                        match name.as_str() {
+                            "index" => {
+                                let i1 = lo.const_i(1);
+                                let p = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i1, 0, 0, 0);
+                                let rd = lo.const_i(0);
+                                let md = lo.const_i(0);
+                                let n = lo.fresh(op::PARSE_NUM, LTy::F64, p, rd, md, 0, 0);
+                                lo.push_k(n, Kind::Num);
+                                continue;
+                            }
+                            "input" => {
+                                let i2 = lo.const_i(2);
+                                let p = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
+                                lo.push_k(p, Kind::Str);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if kobj == Kind::ArrIdx {
                         // Chained field access a[i].x (Batch EI):
                         // GUARD(aux=3) on the element pointer traps
@@ -5358,6 +5597,50 @@ fn lower_fn_full(
                             raw
                         };
                         lo.push_k(v, fk);
+                        continue;
+                    }
+                    if let Kind::Regex(idx) = kobj {
+                        // PAH53: RegExp accessors from the static
+                        // literal table; lastIndex lives in the
+                        // runtime payload's first slot.
+                        let (pat, fl) = lo
+                            .regex_lit(idx)
+                            .ok_or("D1 v0: RegExp kind crosses a function boundary unsupported")?;
+                        match name.as_str() {
+                            "lastIndex" => {
+                                let i0 = lo.const_i(0);
+                                let raw = lo.fresh(op::LOAD_ARR, LTy::I64, obj, i0, 0, 0, 0);
+                                let v = lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0);
+                                lo.push_k(v, Kind::Num);
+                            }
+                            "source" => {
+                                let v = lo.const_str(&pat);
+                                lo.push_k(v, Kind::Str);
+                            }
+                            "flags" => {
+                                let v = lo.const_str(&fl);
+                                lo.push_k(v, Kind::Str);
+                            }
+                            "global" | "ignoreCase" | "multiline" | "dotAll" | "sticky"
+                            | "unicode" => {
+                                let on = match name.as_str() {
+                                    "global" => fl.contains('g'),
+                                    "ignoreCase" => fl.contains('i'),
+                                    "multiline" => fl.contains('m'),
+                                    "dotAll" => fl.contains('s'),
+                                    "sticky" => fl.contains('y'),
+                                    _ => fl.contains('u') || fl.contains('v'),
+                                };
+                                let v = lo.const_f(if on { 1.0 } else { 0.0 });
+                                lo.push_k(v, Kind::Bool);
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "D1 v0: RegExp field {name} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                        }
                         continue;
                     }
                     if kobj == Kind::Num && lo.probe_obj {
@@ -5415,14 +5698,6 @@ fn lower_fn_full(
                         _ => unreachable!(),
                     };
                     let (val, kval) = lo.pop_k()?;
-                    // A RegExp kind indexes this fn's literal table and
-                    // cannot live in a static-shape field slot.
-                    if matches!(kval, Kind::Regex(_)) {
-                        return Err(format!(
-                            "D1 v0: RegExp as object field unsupported in {}",
-                            f.name
-                        ));
-                    }
                     let (old_v, kold) = if keep_old {
                         let p = lo.pop_k()?;
                         (p.0, p.1)
@@ -5430,6 +5705,40 @@ fn lower_fn_full(
                         (0, Kind::Void)
                     };
                     let (obj, kobj) = lo.pop_k()?;
+                    if let Kind::Regex(_) = kobj {
+                        // PAH53: only lastIndex is writable on a RegExp;
+                        // it is the payload array's first slot.
+                        if fname != "lastIndex" {
+                            return Err(format!(
+                                "D1 v0: RegExp field store {fname} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        if kval != Kind::Num {
+                            return Err(format!(
+                                "D1 v0: lastIndex store kind {kval:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let iv = lo.fresh(op::TO_INT_F, LTy::I64, val, 0, 0, 0, 0);
+                        let i0 = lo.const_i(0);
+                        lo.emit(LInst::new(
+                            op::STORE_ARR,
+                            LTy::Void,
+                            u32::MAX,
+                            obj,
+                            i0,
+                            iv,
+                            0,
+                            0,
+                        ));
+                        if keep_old {
+                            lo.push_k(old_v, kold);
+                        } else if dup_val {
+                            lo.push_k(val, kval);
+                        }
+                        continue;
+                    }
                     // Batch PAC: FieldSet on the LoadExports skip
                     // Void drops the store (exports_assign_stmt shape:
                     // LoadExports; val; FieldSetKeep), preserving the
@@ -7242,8 +7551,15 @@ fn lower_fn_full(
                     }
                     if lo.probe_obj && lo.global_kinds.is_empty() {
                         lo.probe_used = true;
+                        // PAH53: a RegExp store seen earlier in this fn
+                        // gives the probe a usable static kind instead
+                        // of a Num placeholder.
+                        let k = match lo.global_store_kinds.get(i) {
+                            Some(k @ Kind::Regex(_)) => *k,
+                            _ => Kind::Num,
+                        };
                         let v = lo.alloc();
-                        lo.push_k(v, Kind::Num);
+                        lo.push_k(v, k);
                         continue;
                     }
                     let k = lo
@@ -7306,14 +7622,6 @@ fn lower_fn_full(
                 }
                 ByteInst::StoreGlobal(i) => {
                     let (v, k) = lo.pop_k()?;
-                    // A RegExp kind indexes this fn's literal table, so
-                    // it cannot cross the module-global boundary.
-                    if matches!(k, Kind::Regex(_)) {
-                        return Err(format!(
-                            "D1 v0: RegExp in a module global unsupported in {}",
-                            f.name
-                        ));
-                    }
                     if *i > 0xFFFF {
                         return Err(format!("D1 v0: global index {i} too large in {}", f.name));
                     }
@@ -7611,6 +7919,7 @@ fn lower_fn_full(
                                 f.name
                             ));
                         }
+                        Ok((v, k @ Kind::Regex(_))) if lo.probe_obj || lo.own_ret_kind == k => v,
                         Ok((_v, Kind::Regex(_))) => {
                             return Err(format!("D1 v0: RegExp return unsupported in {}", f.name));
                         }
@@ -7631,7 +7940,11 @@ fn lower_fn_full(
                     // return must be an i64 zero to typecheck (EH).
                     let v = if matches!(
                         lo.own_ret_kind,
-                        Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }
+                        Kind::Obj { .. }
+                            | Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::Regex(_)
                     ) && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
                     {
                         lo.ret_dummy()
@@ -7775,12 +8088,25 @@ fn lower_fn_full(
                 ByteInst::MakeRegExp { pattern, flags } => {
                     // Validate now (a bad literal is a compile-time
                     // SyntaxError in JS), then carry only the literal
-                    // index as a static kind.
+                    // index as a static kind. The table is module-wide
+                    // (PAH53), so the index stays meaningful across
+                    // function and global boundaries.
                     let flags = anagama_lir::regex_engine::normalize_flags(flags)?;
                     anagama_lir::regex_engine::compile(pattern, &flags)?;
-                    let idx = lo.regex_lits.len() as u32;
-                    lo.regex_lits.push((pattern.clone(), flags));
-                    let v = lo.const_str(pattern);
+                    let idx = match lo
+                        .regex_lits
+                        .iter()
+                        .position(|(p, fl)| p == pattern && fl == &flags)
+                    {
+                        Some(i) => i as u32,
+                        None => {
+                            // `lower_fn` on a lone fn has no module table.
+                            let i = lo.regex_lits.len() as u32;
+                            lo.regex_lits.push((pattern.clone(), flags));
+                            i
+                        }
+                    };
+                    let v = lo.new_regex_value();
                     lo.push_k(v, Kind::Regex(idx));
                 }
                 ByteInst::BuiltinMethod { method, argc } => {
@@ -7791,6 +8117,22 @@ fn lower_fn_full(
                     argvk.reverse();
                     let (recv, rk) = lo.pop_k()?;
                     let Kind::Regex(idx) = rk else {
+                        // Probe pass (PAH53): a RegExp receiver may look
+                        // Num until call sites are collected.
+                        if lo.probe_obj && rk == Kind::Num {
+                            lo.probe_used = true;
+                            let dummy = lo.alloc();
+                            let dk = match method.as_str() {
+                                "test" => Kind::Bool,
+                                "exec" => Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
+                                _ => Kind::Num,
+                            };
+                            lo.push_k(dummy, dk);
+                            continue;
+                        }
                         return Err(format!(
                             "D1 v0: builtin method {method} on non-regex kind {rk:?} unsupported in {}",
                             f.name
@@ -7811,11 +8153,12 @@ fn lower_fn_full(
                     }
                     match method.as_str() {
                         "test" => {
-                            let v = lo.emit_regex(0, idx, subject, None, LTy::F64)?;
+                            let v = lo.emit_regex(0, idx, subject, None, Some(recv), LTy::F64)?;
                             lo.push_k(v, Kind::Bool);
                         }
                         "exec" => {
-                            let v = lo.emit_regex(1, idx, subject, None, LTy::Ptr)?;
+                            let v = lo.emit_regex(1, idx, subject, None, Some(recv), LTy::Ptr)?;
+                            lo.exec_sites.insert(v);
                             lo.push_k(
                                 v,
                                 Kind::Arr {
@@ -7867,15 +8210,19 @@ fn lower_fn_full(
             name: f.name.clone(),
             params: (0..f.params.len())
                 .map(|i| match seeds.param_kinds.get(i) {
-                    Some(Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }) => {
-                        LTy::Ptr
-                    }
+                    Some(
+                        Kind::Obj { .. }
+                        | Kind::Str
+                        | Kind::IdxStr
+                        | Kind::Arr { .. }
+                        | Kind::Regex(_),
+                    ) => LTy::Ptr,
                     _ => LTy::F64,
                 })
                 .collect(),
             ret: if matches!(
                 seeds.own_ret_kind,
-                Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. }
+                Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Regex(_)
             ) {
                 LTy::Ptr
             } else {
@@ -9229,8 +9576,11 @@ console.log(/b/i);
 
     #[test]
     fn d1_regexp_recorded_gaps_err() {
-        // PAH52 recorded gaps: each unsupported RegExp surface is an
-        // explicit Err, never a silent reinterpretation.
+        // PAH53 recorded gaps: each unsupported RegExp surface is an
+        // explicit Err, never a silent reinterpretation. (Behavioral
+        // gaps that do not Err - exec no-match/null, index/input as
+        // properties, "undefined" capture strings - are recorded in the
+        // module header and exercised by d1_regexp_subset_behavior.)
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
@@ -9238,28 +9588,158 @@ console.log(/b/i);
         };
         for (src, needle) in [
             (
-                "function f(r) { console.log(r); }\nf(/b/);\n",
-                "RegExp call argument",
-            ),
-            ("function g() { return /b/; }\n", "RegExp return"),
-            (
-                "let r = /b/;\nconsole.log(r);\n",
-                "RegExp in a module global",
-            ),
-            (
                 "console.log(\"ab\".matchAll(/b/g));\n",
                 "string method matchAll",
             ),
-            ("console.log(new RegExp(\"b\"));\n", "LoadBuiltin"),
             (
                 "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
                 "MakeClosure",
             ),
             ("const a = [/b/];\n", "array elements"),
+            (
+                "const m = /b/.exec(\"ab\");\nconsole.log(m.index);\n",
+                "field access on kind Arr",
+            ),
+            (
+                "const p = \"a+\";\nconsole.log(new RegExp(p).test(\"aa\"));\n",
+                "RegExp constructor",
+            ),
+            (
+                "const o = {r: /b/};\no.r.flags = \"x\";\n",
+                "RegExp field store",
+            ),
         ] {
             let e = err_of(src);
             assert!(e.contains(needle), "{src}: got {e}");
         }
+    }
+
+    #[test]
+    fn d1_regexp_cross_boundaries() {
+        // PAH53: the literal table is module-wide, so a RegExp value
+        // crosses call, return, module-global and object-field
+        // boundaries. Node-verified output.
+        let src = r#"function takes(r) { return r.test("ab"); }
+console.log(takes(/a/));
+function returns() { return /b/; }
+console.log(returns().test("ab"));
+let g = /c/;
+console.log(g.test("abc"));
+const o = {r: /d/};
+console.log(o.r.test("bd"));
+console.log(o.r.source);
+"#;
+        d1_string_backends(src, "true\ntrue\ntrue\ntrue\nd\n");
+    }
+
+    #[test]
+    fn d1_regexp_last_index() {
+        // PAH53: lastIndex is read/written for g/y test/exec/match
+        // (and reset to 0 on failure); a non-anchored regex ignores it.
+        // Node-verified output.
+        let src = r#"const r = /a/g;
+console.log(r.lastIndex);
+console.log(r.test("aa"));
+console.log(r.lastIndex);
+console.log(r.test("aa"));
+console.log(r.lastIndex);
+r.lastIndex = 0;
+console.log(r.test("ba"));
+console.log(r.lastIndex);
+const y = /a/y;
+y.lastIndex = 1;
+console.log(y.test("ba"));
+console.log(y.lastIndex);
+const z = /a/g;
+console.log(z.test("bbb"));
+console.log(z.lastIndex);
+console.log(r.source);
+console.log(r.flags);
+console.log(r.global);
+console.log(r.sticky);
+console.log(r.ignoreCase);
+const e = /a/g;
+const m1 = e.exec("aa");
+console.log(m1[0]);
+console.log(e.lastIndex);
+const m2 = e.exec("aa");
+console.log(m2[0]);
+console.log(e.lastIndex);
+e.lastIndex = 0;
+const m3 = e.exec("ba");
+console.log(m3[0]);
+console.log(e.lastIndex);
+const y2 = /a/y;
+y2.lastIndex = 1;
+const m4 = y2.exec("ba");
+console.log(m4[0]);
+console.log(y2.lastIndex);
+const z2 = /a/g;
+z2.lastIndex = 1;
+const m5 = z2.exec("bbb");
+console.log(z2.lastIndex);
+const ms = /a/y;
+ms.lastIndex = 1;
+const mm = "ba".match(ms);
+console.log(mm[0]);
+console.log(ms.lastIndex);
+const mg = /a/g;
+mg.lastIndex = 1;
+console.log("aa".match(mg).join(","));
+console.log(mg.lastIndex);
+"#;
+        d1_string_backends(
+            src,
+            "0\ntrue\n1\ntrue\n2\ntrue\n2\ntrue\n2\nfalse\n0\na\ng\ntrue\nfalse\nfalse\na\n1\na\n2\na\n2\na\n2\n0\na\n2\na,a\n0\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_constructor_folding() {
+        // PAH53: RegExp(...)/new RegExp(...) fold to a static literal
+        // when the operands are constants; a RegExp source copies its
+        // pattern and (absent flags) its flags. Node-verified output.
+        let src = r#"console.log(new RegExp("a+", "i").test("AAA"));
+console.log(RegExp("b+").test("abb"));
+const base = /c/g;
+console.log(new RegExp(base).flags);
+console.log(new RegExp(base, "i").flags);
+console.log(new RegExp(base, "").flags.length);
+console.log(new RegExp("d").source);
+"#;
+        d1_string_backends(src, "true\ntrue\ng\ni\n0\nd\n");
+    }
+
+    #[test]
+    fn d1_regexp_exec_properties() {
+        // PAH53: exec results expose .index/.input as properties when
+        // the match array stays within a function (direct or local).
+        // The element-form layout and cross-global provenance remain
+        // recorded gaps. Node-verified output.
+        let src = r#"function f() {
+  const m = /b/.exec("ab");
+  console.log(m.index);
+  console.log(m.input);
+  console.log(/c/.exec("abc").index);
+}
+f();
+"#;
+        d1_string_backends(src, "1\nab\n2\n");
+    }
+
+    #[test]
+    fn d1_regexp_subset_behavior() {
+        // PAH53 recorded behavioral gaps, pinned so they cannot drift
+        // silently into a different wrong answer:
+        // - exec on no match returns an empty array (Node: null)
+        // - non-participating split captures are the string "undefined"
+        //   (Node: undefined; console output is identical, join differs)
+        // Node: console.log("a||b"); console.log(null);
+        let src = r#"console.log("ab".split(/(x)?/).join("|"));
+const m = /z/.exec("ab");
+console.log(m.length);
+"#;
+        d1_string_backends(src, "a|undefined|b\n0\n");
     }
 
     #[test]

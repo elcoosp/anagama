@@ -124,12 +124,12 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ),
     (
         "anagama_regex_test",
-        &[LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::Ptr],
         LTy::F64,
     ),
     (
         "anagama_regex_exec",
-        &[LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::Ptr],
         LTy::Ptr,
     ),
     (

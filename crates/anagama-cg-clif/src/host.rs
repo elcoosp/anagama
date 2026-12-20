@@ -1083,24 +1083,52 @@ fn alloc_str_array(items: &[Option<String>]) -> i64 {
     ptr
 }
 
+/// First slot of a RegExp payload array (header-first: [len, lastIndex]).
+unsafe fn regex_last_index(obj: i64) -> i64 {
+    if obj == 0 {
+        0
+    } else {
+        unsafe { *(obj as *const i64).add(1) }
+    }
+}
+
+unsafe fn set_regex_last_index(obj: i64, n: i64) {
+    if obj != 0 {
+        unsafe {
+            *(obj as *mut i64).add(1) = n;
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn anagama_regex_test(pat: i64, flags: i64, subject: i64) -> f64 {
+pub extern "C" fn anagama_regex_test(pat: i64, flags: i64, subject: i64, obj: i64) -> f64 {
     let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
-    match anagama_lir::regex_engine::host_test(&p, &fl, &s) {
-        Ok(true) => 1.0,
+    let start = unsafe { regex_last_index(obj) };
+    match anagama_lir::regex_engine::test_at(&p, &fl, &s, start) {
+        Ok((b, next)) => {
+            unsafe { set_regex_last_index(obj, next) };
+            if b { 1.0 } else { 0.0 }
+        }
         _ => 0.0,
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn anagama_regex_exec(pat: i64, flags: i64, subject: i64) -> i64 {
+pub extern "C" fn anagama_regex_exec(pat: i64, flags: i64, subject: i64, obj: i64) -> i64 {
     let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
-    let items: Vec<Option<String>> = match anagama_lir::regex_engine::host_exec(&p, &fl, &s) {
-        Ok(Some(m)) => vec![
-            m.groups.first().cloned().flatten(),
-            Some(m.index.to_string()),
-            Some(s.clone()),
-        ],
+    let start = unsafe { regex_last_index(obj) };
+    let items: Vec<Option<String>> = match anagama_lir::regex_engine::exec_at(&p, &fl, &s, start) {
+        Ok((m, next)) => {
+            unsafe { set_regex_last_index(obj, next) };
+            match m {
+                Some(m) => vec![
+                    m.groups.first().cloned().flatten(),
+                    Some(m.index.to_string()),
+                    Some(s.clone()),
+                ],
+                None => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     };
     alloc_str_array(&items)

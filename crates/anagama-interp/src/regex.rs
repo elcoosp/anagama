@@ -463,6 +463,85 @@ pub fn split_value(
 pub struct HostMatch {
     pub groups: Vec<Option<String>>,
     pub index: usize,
+    /// End of the full match (lastIndex after a successful g/y op).
+    pub end: usize,
+}
+
+/// Clamp a JS lastIndex (ToLength-ish) to a char boundary of `subject`.
+fn clamp_start(subject: &str, start: i64) -> usize {
+    let len = subject.len();
+    let mut s = if start <= 0 {
+        0
+    } else if start as usize >= len {
+        len
+    } else {
+        start as usize
+    };
+    while s < len && !subject.is_char_boundary(s) {
+        s += 1;
+    }
+    s
+}
+
+/// `RegExp.prototype.test` honoring lastIndex for global/sticky
+/// regexes: returns (matched, next lastIndex). A non-anchored regex
+/// ignores lastIndex and leaves it untouched.
+pub fn test_at(
+    pattern: &str,
+    flags: &str,
+    subject: &str,
+    start: i64,
+) -> Result<(bool, i64), String> {
+    let re = compile(pattern, flags)?;
+    let anchored = flags.contains('g') || flags.contains('y');
+    if !anchored {
+        return Ok((re.is_match(subject), start));
+    }
+    let st = clamp_start(subject, start);
+    match re.captures_at(subject, st) {
+        Some(c) => {
+            let m = c.get(0).unwrap();
+            if flags.contains('y') && m.start() != st {
+                return Ok((false, 0));
+            }
+            Ok((true, m.end() as i64))
+        }
+        None => Ok((false, 0)),
+    }
+}
+
+/// `RegExp.prototype.exec` honoring lastIndex for global/sticky
+/// regexes: returns (match, next lastIndex).
+pub fn exec_at(
+    pattern: &str,
+    flags: &str,
+    subject: &str,
+    start: i64,
+) -> Result<(Option<HostMatch>, i64), String> {
+    let re = compile(pattern, flags)?;
+    let anchored = flags.contains('g') || flags.contains('y');
+    let st = if anchored {
+        clamp_start(subject, start)
+    } else {
+        0
+    };
+    match re.captures_at(subject, st) {
+        None => Ok((None, if anchored { 0 } else { start })),
+        Some(caps) => {
+            let m0 = caps.get(0).unwrap();
+            if flags.contains('y') && m0.start() != st {
+                return Ok((None, 0));
+            }
+            let hm = HostMatch {
+                groups: (0..caps.len())
+                    .map(|i| caps.get(i).map(|m| m.as_str().to_string()))
+                    .collect(),
+                index: m0.start(),
+                end: m0.end(),
+            };
+            Ok((Some(hm), if anchored { m0.end() as i64 } else { start }))
+        }
+    }
 }
 
 pub fn host_test(pattern: &str, flags: &str, subject: &str) -> Result<bool, String> {
@@ -477,6 +556,7 @@ pub fn host_exec(pattern: &str, flags: &str, subject: &str) -> Result<Option<Hos
             .map(|i| caps.get(i).map(|m| m.as_str().to_string()))
             .collect(),
         index: caps.get(0).map(|m| m.start()).unwrap_or(0),
+        end: caps.get(0).map(|m| m.end()).unwrap_or(0),
     }))
 }
 

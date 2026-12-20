@@ -2673,11 +2673,33 @@ impl<'m> RefVm<'m> {
                 let subject = self.str_of(arg(2));
                 let out = match inst.aux {
                     0 => {
-                        let b = rx::host_test(&pat, &flags, &subject)?;
+                        // PAH53: test honors lastIndex for g/y regexes.
+                        let obj = arg(3);
+                        let start = match self.heap.get(&obj) {
+                            Some(HeapObj::Arr(a)) => a.get(1).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        let (b, next) = rx::test_at(&pat, &flags, &subject, start)?;
+                        if let Some(HeapObj::Arr(a)) = self.heap.get_mut(&obj)
+                            && a.len() > 1
+                        {
+                            a[1] = next;
+                        }
                         fbits(if b { 1.0 } else { 0.0 })
                     }
                     1 => {
-                        let m = rx::host_exec(&pat, &flags, &subject)?;
+                        // PAH53: exec honors lastIndex for g/y regexes.
+                        let obj = arg(3);
+                        let start = match self.heap.get(&obj) {
+                            Some(HeapObj::Arr(a)) => a.get(1).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        let (m, next) = rx::exec_at(&pat, &flags, &subject, start)?;
+                        if let Some(HeapObj::Arr(a)) = self.heap.get_mut(&obj)
+                            && a.len() > 1
+                        {
+                            a[1] = next;
+                        }
                         let elems: Vec<i64> = match m {
                             None => Vec::new(),
                             Some(m) => {
