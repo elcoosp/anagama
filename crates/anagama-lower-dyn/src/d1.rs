@@ -43,10 +43,13 @@
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
 //! are elements 1/2, not properties) and a no-match exec still supports
-//! `.length`/element reads where JS throws on null; function
-//! replacements need a closure value; regex array elements must share one
-//! literal; a method cannot be called on a checked-get element; invalid
-//! runtime flags are not thrown.
+//! `.length`/element/`.index` reads where JS throws on null; function
+//! replacements need a closure value (D1 has no callable values beyond
+//! the RegExp constructor); invalid RegExp flags are a lowering error for
+//! constant operands and a host error for runtime operands, never a
+//! catchable SyntaxError. A method call on an out-of-range checked-get
+//! regex element traps (guarded pointer) rather than throwing TypeError,
+//! matching the existing checked-get field-access behavior.
 
 use crate::{ByteInst, DynFn, DynModule};
 use anagama_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
@@ -1129,7 +1132,10 @@ impl FnLower {
                     if pek != sek {
                         return Err("D1 v0: ArrIdx kind mismatch at leader merge".into());
                     }
-                    let ty = if matches!(pek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                    let ty = if matches!(
+                        pek,
+                        Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                    ) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -1306,7 +1312,10 @@ impl FnLower {
         for slot in &self.phi_slots[&succ].clone() {
             match *slot {
                 PhiSlot::One(s, k) => {
-                    let ty = if matches!(k, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                    let ty = if matches!(
+                        k,
+                        Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                    ) {
                         LTy::Ptr
                     } else {
                         LTy::F64
@@ -3043,8 +3052,10 @@ fn lower_fn_full(
                                 // Payload bits alternate F64/Ptr: I64
                                 // load/store copies them bit-exactly.
                                 LTy::I64
-                            } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
-                            {
+                            } else if matches!(
+                                ek,
+                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                            ) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -5599,6 +5610,18 @@ fn lower_fn_full(
                             depth: 1,
                             leaf: Leaf::Regex(idx),
                         },
+                        // PAH55: a heterogeneous regex array still has one
+                        // leaf kind; the runtime payload carries each
+                        // element's pattern/flags, so drop the static
+                        // literal (print/join read the payload).
+                        Kind::Regex(_)
+                            if elems.iter().all(|(_, k)| matches!(k, Kind::Regex(_))) =>
+                        {
+                            Kind::Arr {
+                                depth: 1,
+                                leaf: Leaf::Regex(None),
+                            }
+                        }
                         Kind::Arr { depth, leaf } if depth < 10 && all_same => Kind::Arr {
                             depth: depth + 1,
                             leaf,
@@ -7048,8 +7071,10 @@ fn lower_fn_full(
                         lo.cur_block = in_b;
                         let elem = lo.fresh(
                             op::LOAD_ARR,
-                            if matches!(elem_kind, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
-                            {
+                            if matches!(
+                                elem_kind,
+                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                            ) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -7160,7 +7185,7 @@ fn lower_fn_full(
                             op::LOAD_ARR,
                             if matches!(
                                 inner_elem_kind,
-                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }
+                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
                             ) {
                                 LTy::Ptr
                             } else {
@@ -8068,7 +8093,10 @@ fn lower_fn_full(
                         let ety = if k == Kind::NumStr {
                             // Payload bits alternate F64/Ptr: I64 only.
                             LTy::I64
-                        } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                        } else if matches!(
+                            ek,
+                            Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                        ) {
                             LTy::Ptr
                         } else {
                             LTy::F64
@@ -8175,8 +8203,10 @@ fn lower_fn_full(
                             elem_slot,
                             if k == Kind::NumStr {
                                 LTy::I64
-                            } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
-                            {
+                            } else if matches!(
+                                ek,
+                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                            ) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -8210,7 +8240,10 @@ fn lower_fn_full(
                         ));
                         let ety = if k == Kind::NumStr {
                             LTy::I64
-                        } else if matches!(ek, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. }) {
+                        } else if matches!(
+                            ek,
+                            Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                        ) {
                             LTy::Ptr
                         } else {
                             LTy::F64
@@ -8310,8 +8343,13 @@ fn lower_fn_full(
                                 packed_flag,
                             ));
                             let ety = if objnull_seed.is_some()
-                                || matches!(k, Kind::Str | Kind::Arr { .. } | Kind::Obj { .. })
-                            {
+                                || matches!(
+                                    k,
+                                    Kind::Str
+                                        | Kind::Arr { .. }
+                                        | Kind::Obj { .. }
+                                        | Kind::Regex(_)
+                                ) {
                                 LTy::Ptr
                             } else {
                                 LTy::F64
@@ -8626,6 +8664,47 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (recv, rk) = lo.pop_k()?;
+                    // PAH55: a RegExp element read from an array is a
+                    // checked get; guard its pointer (OOB traps like the
+                    // existing field-access path) and continue with the
+                    // element's RegExp kind so its methods lower.
+                    let (recv, rk) = if rk == Kind::ArrIdx {
+                        let (_, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&recv)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        match ek {
+                            Kind::Regex(idx) => {
+                                let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                                let guarded = lo.fresh(op::GUARD, LTy::Ptr, elem_p, 0, 0, 0, 3);
+                                (guarded, Kind::Regex(idx))
+                            }
+                            // Probe pass: the array base may still be a Num
+                            // placeholder, so the element kind is unknown.
+                            Kind::Num if lo.probe_obj => {
+                                lo.probe_used = true;
+                                let dummy = lo.alloc();
+                                let dk = match method.as_str() {
+                                    "test" => Kind::Bool,
+                                    "exec" => Kind::Arr {
+                                        depth: 1,
+                                        leaf: Leaf::Str,
+                                    },
+                                    _ => Kind::Num,
+                                };
+                                lo.push_k(dummy, dk);
+                                continue;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "D1 v0: builtin method {method} on checked-get kind {other:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                        }
+                    } else {
+                        (recv, rk)
+                    };
                     let Kind::Regex(_) = rk else {
                         // Probe pass (PAH53): a RegExp receiver may look
                         // Num until call sites are collected.
@@ -10154,22 +10233,36 @@ console.log(/b/i);
                 "string method matchAll",
             ),
             // A function replacement needs a closure value, which D1
-            // does not represent (recorded).
+            // does not represent (recorded). No alternative spelling helps:
+            // an arrow is MakeClosure, a named function is
+            // MakeClosureMemo, and a builtin global is an unsupported
+            // LoadBuiltin kind.
             (
                 "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
                 "MakeClosure",
             ),
-            // Regex array elements are uniform-literal only.
-            ("const a = [/b/, /c/];\n", "heterogeneous"),
-            // Calling a method on a checked-get element is a general
-            // ArrIdx limitation, not regex-specific.
             (
-                "const a = [/b/];\nconsole.log(a[0].test(\"ab\"));\n",
-                "non-regex kind ArrIdx",
+                "function rep(m) { return \"x\"; }\nconsole.log(\"ab\".replace(/b/, rep));\n",
+                "MakeClosureMemo",
             ),
+            (
+                "console.log(\"ab\".replace(/b/, String));\n",
+                "builtin global",
+            ),
+            // PAH55: heterogeneous regex arrays and method calls on
+            // checked-get regex elements now lower (see
+            // d1_regexp_array_elements); only genuinely unsupported
+            // surfaces stay pinned here.
             (
                 "const o = {r: /b/};\no.r.flags = \"x\";\n",
                 "RegExp field store",
+            ),
+            // PAH55 recorded: constant invalid flags are a lowering error,
+            // not a catchable SyntaxError (Node catches and exposes
+            // e.name === "SyntaxError").
+            (
+                "try { new RegExp(\"a\", \"zz\"); } catch (e) { console.log(e.name); }\n",
+                "Invalid flags",
             ),
         ] {
             let e = err_of(src);
@@ -10348,15 +10441,56 @@ console.log(z === null);
     fn d1_regexp_array_elements() {
         // PAH54: a uniformly-literal RegExp can be an array element; the
         // array prints/joins via the element's runtime payload.
+        // PAH55: heterogeneous regex arrays share one leaf kind (the
+        // payload carries each pattern/flags), and a method call on a
+        // checked-get regex element lowers through the guarded pointer.
         // Node-verified output (D1 prints arrays as their toString).
-        let src = r#"const a = [/b/];
+        let src = r#"const a = [/b/, /c/];
 console.log(a.length);
 console.log(a.join("|"));
 console.log(a[0]);
+console.log(a[1]);
 const b = [/x/i, /x/i];
 console.log(b.join("+"));
+console.log(a[0].test("ab"));
+console.log(a[1].test("ab"));
+console.log([/y/g][0].test("yy"));
+console.log(a[0].exec("ab")[0]);
 "#;
-        d1_string_backends(src, "1\n/b/\n/b/\n/x/i+/x/i\n");
+        d1_string_backends(
+            src,
+            "2\n/b/|/c/\n/b/\n/c/\n/x/i+/x/i\ntrue\nfalse\ntrue\nb\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_nomatch_access_recorded() {
+        // PAH55 recorded gap: a no-match exec is an empty D1 array, so
+        // `.length` and element reads do not throw. Node: TypeError
+        // ("Cannot read properties of null (reading 'length')" / "'0'").
+        // `.index` is worse (LOAD_ARR past the end), so it is only
+        // recorded in the module header, not executed here.
+        let src = r#"const m = /z/.exec("ab");
+console.log(m.length);
+console.log(m[0]);
+"#;
+        d1_string_backends(src, "0\nundefined\n");
+    }
+
+    #[test]
+    fn d1_regexp_invalid_runtime_flags_recorded() {
+        // PAH55 recorded gap: runtime flags are not validated at
+        // construction; the first REGEX_OP use is a host error, which D1
+        // cannot turn into a catchable SyntaxError (a catch binding around
+        // it does not even lower: the host error never enters the
+        // exception cell). Node prints "SyntaxError" from the catch.
+        let src = "const fl = \"zz\";\nnew RegExp(\"a\", fl).test(\"a\");\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        let e = vm.call("main", &[]).unwrap_err();
+        assert!(e.contains("Invalid flags"), "got: {e}");
     }
 
     #[test]
