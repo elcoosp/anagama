@@ -4736,6 +4736,64 @@ fn live_elems(v: &Value) -> Vec<Value> {
     }
 }
 
+/// JS string ordering compares UTF-16 code units, not Unicode scalar
+/// values (a supplementary character sorts before U+E000..U+FFFF).
+fn js_string_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// Stable bottom-up merge sort for Array.prototype.sort/toSorted.
+/// `cmp(a, b)` is the JS comparator result; NaN is treated as +0
+/// (SortCompare). Equal keys keep their input order, which is the
+/// stability V8 guarantees.
+fn stable_sort_values<F>(items: &mut Vec<Value>, mut cmp: F) -> Result<(), DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let n = items.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let mut buf = items.clone();
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = (lo + width).min(n);
+            let hi = (lo + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (lo, mid, lo);
+            while i < mid && j < hi {
+                let ord = cmp(&items[j], &items[i])?;
+                let ord = if ord.is_nan() { 0.0 } else { ord };
+                // Take the right run only when strictly smaller, so
+                // equal keys stay left-first.
+                if ord < 0.0 {
+                    buf[k] = items[j].clone();
+                    j += 1;
+                } else {
+                    buf[k] = items[i].clone();
+                    i += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                buf[k] = items[i].clone();
+                i += 1;
+                k += 1;
+            }
+            while j < hi {
+                buf[k] = items[j].clone();
+                j += 1;
+                k += 1;
+            }
+            lo += 2 * width;
+        }
+        std::mem::swap(items, &mut buf);
+        width *= 2;
+    }
+    Ok(())
+}
+
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
 fn arr_method_value(
@@ -22340,24 +22398,21 @@ impl<'m> DynVm<'m> {
                         match argv0.first() {
                             Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
                                 let cmp_fn = argv0[0].clone();
-                                for i in 1..elems.len() {
-                                    let mut j = i;
-                                    while j > 0 {
-                                        let r = self.call_fn_value(
-                                            &cmp_fn,
-                                            &[elems[j].clone(), elems[j - 1].clone()],
-                                        )?;
-                                        if self.to_number_vm(&r)? < 0.0 {
-                                            elems.swap(j - 1, j);
-                                            j -= 1;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
+                                stable_sort_values(&mut elems, |x, y| {
+                                    let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
+                                    self.to_number_vm(&r)
+                                })?;
                             }
                             _ => {
-                                elems.sort_by_cached_key(|x| x.to_display());
+                                stable_sort_values(&mut elems, |x, y| {
+                                    let xs = self.to_string_vm(x)?;
+                                    let ys = self.to_string_vm(y)?;
+                                    Ok(match js_string_cmp(&xs, &ys) {
+                                        std::cmp::Ordering::Less => -1.0,
+                                        std::cmp::Ordering::Equal => 0.0,
+                                        std::cmp::Ordering::Greater => 1.0,
+                                    })
+                                })?;
                             }
                         }
                         elems.extend(std::iter::repeat_n(Value::Void, trailing));
@@ -22388,26 +22443,21 @@ impl<'m> DynVm<'m> {
                         match argv0.first() {
                             Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
                                 let cmp_fn = argv0[0].clone();
-                                // Insertion sort (small arrays; stable).
-                                for i in 1..elems.len() {
-                                    let mut j = i;
-                                    while j > 0 {
-                                        let r = self.call_fn_value(
-                                            &cmp_fn,
-                                            &[elems[j].clone(), elems[j - 1].clone()],
-                                        )?;
-                                        let ord = self.to_number_vm(&r)?;
-                                        if ord < 0.0 {
-                                            elems.swap(j - 1, j);
-                                            j -= 1;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
+                                stable_sort_values(&mut elems, |x, y| {
+                                    let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
+                                    self.to_number_vm(&r)
+                                })?;
                             }
                             _ => {
-                                elems.sort_by_cached_key(|x| x.to_display());
+                                stable_sort_values(&mut elems, |x, y| {
+                                    let xs = self.to_string_vm(x)?;
+                                    let ys = self.to_string_vm(y)?;
+                                    Ok(match js_string_cmp(&xs, &ys) {
+                                        std::cmp::Ordering::Less => -1.0,
+                                        std::cmp::Ordering::Equal => 0.0,
+                                        std::cmp::Ordering::Greater => 1.0,
+                                    })
+                                })?;
                             }
                         }
                         elems.extend(std::iter::repeat_n(Value::Void, undef_n));
@@ -24238,7 +24288,7 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "1|2|3||",
                 "0,1,2,3",
                 "1|2|3||",
-                "1,3;2,3;2,1",
+                "1,3;2,1;2,3",
                 "30||10||20",
                 "0,2,4",
                 "3|2",
@@ -24250,6 +24300,34 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "3||1||2",
                 "9||2",
                 "keep"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_sort_stable_merge() {
+        // PAH50: stable merge sort replaces insertion sort. Expected
+        // output verified with Node (v22): default sort is string
+        // order (not numeric), equal keys keep input order, holes go
+        // last and undefined just before them, a NaN comparator result
+        // counts as 0, and a frozen array still throws through the
+        // checked-write path.
+        let (_v, out) = run(
+            "const a = [10, 1, 2, 20, 3];\na.sort();\nconsole.log(a.join('|'));\nconst tagged = [{k: 2, t: 'a'}, {k: 1, t: 'b'}, {k: 2, t: 'c'}, {k: 1, t: 'd'}, {k: 2, t: 'e'}, {k: 1, t: 'f'}];\ntagged.sort((x, y) => x.k - y.k);\nconsole.log(tagged.map(x => x.k + ':' + x.t).join(','));\nconst h = [3, , 1, undefined, 2];\nh.sort();\nconsole.log(h.join('|'));\nconsole.log(Object.keys(h).join(','));\nconst u = [undefined, 2, undefined, 1];\nu.sort();\nconsole.log(u.join('|') + ':' + u.length);\nconst n = [3, 1, 2, 5, 4];\nn.sort((x, y) => (x - y) || NaN);\nconsole.log(n.join(','));\nconst c = [5, 4, 3, 2, 1];\nc.sort(() => NaN);\nconsole.log(c.join(','));\nconst hc = [3, , 1, undefined, 2];\nhc.sort((x, y) => x - y);\nconsole.log(hc.join('|'));\ntry { Object.freeze([3, 1, 2]).sort(); console.log('frozen:NO'); } catch (e) { console.log('frozen:' + e.name); }\nconsole.log('frozen1:' + Object.freeze([3]).sort().join(','));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "1|10|2|20|3",
+                "1:b,1:d,1:f,2:a,2:c,2:e",
+                "1|2|3||",
+                "0,1,2,3",
+                "1|2||:4",
+                "1,2,3,4,5",
+                "5,4,3,2,1",
+                "1|2|3||",
+                "frozen:TypeError",
+                "frozen1:3",
             ]
         );
     }
