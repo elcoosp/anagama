@@ -5187,15 +5187,18 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
     r
 }
 
-/// T0-native `for-of` desugar (PAH52). The sealed TIR tier has no
-/// Symbol/method-call surface, so the iterator is driven by dedicated
-/// ops the T0 interpreter implements (`__t0_iter_init`/`step`/`value`/
-/// `close`). For built-in iterables (array/string) this is the protocol
-/// with the same observable order: `step` advances and reports `done`,
-/// `value` reads the current item, and `close` runs after the loop
-/// (break and fallthrough both reach it). A `return` out of the body
-/// skips `close`, which is unobservable for built-in iterators (they
-/// have no `return` method); user iterators are not T0 values yet.
+/// T0-native `for-of` desugar (PAH52/PAH53). The sealed TIR tier has no
+/// general Symbol/method-call surface, so the iterator is driven by
+/// dedicated ops the T0 interpreter implements (`__t0_iter_init`/`step`/
+/// `value`/`close`). For built-in iterables (array/string) this is the
+/// protocol with the same observable order: `step` advances and reports
+/// `done`, `value` reads the current item, and `close` runs after the
+/// loop (break and fallthrough both reach it). PAH53 also admits user
+/// iterator objects: `@@iterator` is the internal `__sym_iterator`
+/// field, `next`/`return` are function-valued fields, and `close` calls
+/// `return` only on abrupt exit. A `return` out of the body skips
+/// `close` (the sealed tier has no try/finally) - unobservable for
+/// built-in iterators, a recorded gap for user ones.
 fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKind> {
     let coll_expr = convert_expr(ctx, &f.right)?;
     ctx.push_scope();
@@ -5430,6 +5433,24 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
         strict,
         source: ctx.span_text(f.span),
     })
+}
+
+/// PAH53: T0 has no Symbol value surface, but `Symbol.iterator` is the
+/// one well-known symbol the native for-of protocol needs. In T0 mode it
+/// is represented as the internal shape field `__sym_iterator` (the same
+/// `__sym_` convention as class brands: never a JS string key, and
+/// skipped by Object.keys). Other tiers keep real symbols.
+fn t0_symbol_iterator_key(ctx: &Ctx, key: &PropertyKey<'_>) -> Option<String> {
+    if ctx.for_of != ForOfLowering::NativeProtocol {
+        return None;
+    }
+    if let PropertyKey::StaticMemberExpression(m) = key
+        && m.property.name == "iterator"
+        && matches!(&m.object, Expression::Identifier(id) if id.name == "Symbol")
+    {
+        return Some("__sym_iterator".to_string());
+    }
+    None
 }
 
 pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
@@ -5848,6 +5869,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 return super_member(ctx, None, Some(idx));
             }
             let obj = convert_expr(ctx, &m.object)?;
+            if ctx.for_of == ForOfLowering::NativeProtocol
+                && let Expression::StaticMemberExpression(mm) = &m.expression
+                && mm.property.name == "iterator"
+                && matches!(&mm.object, Expression::Identifier(id) if id.name == "Symbol")
+            {
+                return Some(Expr::Member(Box::new(obj), "__sym_iterator".to_string()));
+            }
             let idx = convert_expr(ctx, &m.expression)?;
             Some(Expr::Index(Box::new(obj), Box::new(idx)))
         }
@@ -6002,6 +6030,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                             PropertyKey::StaticStringLiteral(s) => {
                                 s.value.as_str().unwrap_or("").to_string()
+                            }
+                            k if t0_symbol_iterator_key(ctx, k).is_some() => {
+                                t0_symbol_iterator_key(ctx, k).unwrap()
                             }
                             _ => {
                                 ctx.err("unsupported object literal key");

@@ -116,8 +116,11 @@ pub enum Op {
     /// PAH52: native iterator over an array/string value (T0 runtime
     /// surface for the for-of protocol). `IterInit` makes the iterator,
     /// `IterStep` advances and returns done, `IterValue` reads the item
-    /// the last step produced, `IterClose` releases it (built-in
-    /// iterators have no `return`, so close is a no-op today).
+    /// the last step produced, `IterClose` releases it. PAH53: `IterInit`
+    /// also accepts an object carrying a callable `@@iterator`
+    /// (`__sym_iterator`), driving user iterator objects with their own
+    /// `next()`/`return()`; built-in array/string iterators have no
+    /// `return`, so close stays a no-op for them.
     IterInit {
         coll: u32,
     },
@@ -129,6 +132,18 @@ pub enum Op {
     },
     IterClose {
         iter: u32,
+    },
+    /// PAH53: a top-level function used as a value (T0 function surface:
+    /// no closures, no captures). `name` is the TIR function name.
+    FnRef {
+        name: String,
+    },
+    /// PAH53: call a function value held in `func` (T0 only; the callee is
+    /// resolved at run time, so this is the indirect call the sealed LIR
+    /// tier rejects). `this` binding is not part of the T0 subset.
+    CallValue {
+        func: u32,
+        args: Vec<u32>,
     },
     StrConcat(u32, u32),
     StrEq(u32, u32),
@@ -668,7 +683,8 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::IterClose { iter: a }
         | Op::NumPred(a, _)
         | Op::Print { value: a, .. } => out.push(*a),
-        Op::Call { args, .. } => out.extend(args.iter().copied()),
+        Op::Call { args, .. } | Op::CallValue { args, .. } => out.extend(args.iter().copied()),
+        Op::FnRef { .. } => {}
         Op::FieldGet { obj, .. } => out.push(*obj),
         Op::FieldSet { obj, val, .. } => out.extend([*obj, *val]),
         Op::ObjectNew { values, .. } | Op::ArrayNew { values } => {

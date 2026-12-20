@@ -1526,6 +1526,55 @@ fn t0_d0_for_of_iterator_parity() {
 }
 
 #[test]
+fn t0_for_of_user_iterator_node_parity() {
+    // PAH53: user-defined iterator objects in T0. `[Symbol.iterator]`
+    // maps to the internal `__sym_iterator` field and `next`/`return` are
+    // T0 function references. D0 is not in this comparison: its syntax
+    // converter still rejects computed object-literal keys
+    // (`[Symbol.iterator]`), so the same source cannot run there yet;
+    // T0 must at least agree with Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-useriter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "function next(): { value: number; done: boolean } { console.log(\"next\"); return { value: 7, done: false }; }\n\
+         function ret(): { value: number; done: boolean } { console.log(\"closed\"); return { value: 0, done: true }; }\n\
+         function makeIter(): any { return { next: next, return: ret }; }\n\
+         const iterable = { [Symbol.iterator]: makeIter };\n\
+         for (const v of iterable) { console.log(v); break; }\n\
+         function nextDone(): { value: number; done: boolean } { console.log(\"nextDone\"); return { value: 9, done: true }; }\n\
+         function ret2(): { value: number; done: boolean } { console.log(\"closed2\"); return { value: 0, done: true }; }\n\
+         function makeIter2(): any { return { next: nextDone, return: ret2 }; }\n\
+         const iterable2 = { [Symbol.iterator]: makeIter2 };\n\
+         for (const v of iterable2) { console.log(\"body\"); }\n\
+         console.log(\"after\");\n",
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "t0"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "t0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t0 = String::from_utf8_lossy(&out.stdout).into_owned();
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn t0_clif_astral_string_parity() {
     // Astral string operations: T0, D0, Clif and Node must agree on
     // UTF-16 code-unit indexing/search wherever the result is a

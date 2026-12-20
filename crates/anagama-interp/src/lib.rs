@@ -69,11 +69,15 @@ impl ArrVal {
 enum IterTarget {
     Arr(Rc<RefCell<ArrVal>>),
     Str(String),
+    /// PAH53: iterator object produced by a user `@@iterator`. Its
+    /// `next`/`return` methods are function values, so stepping and
+    /// closing are driven by the Vm (`IterStep`/`IterClose`), not here.
+    User(Value),
 }
 
-/// PAH52: T0's native iterator: a cursor over an array or string.
-/// `index` counts array elements or UTF-16 code units; `current` is
-/// the item produced by the last successful step.
+/// PAH52: T0's native iterator: a cursor over an array or string, or a
+/// user iterator object. `index` counts array elements or UTF-16 code
+/// units; `current` is the item produced by the last successful step.
 #[derive(Debug, Clone)]
 pub struct IterVal {
     target: IterTarget,
@@ -84,10 +88,11 @@ pub struct IterVal {
 
 impl IterVal {
     /// Advance one step; returns `done` (true also after exhaustion,
-    /// so a second call past the end stays done).
-    fn step(&mut self) -> bool {
+    /// so a second call past the end stays done). User iterators call
+    /// back into JS and are handled by the Vm instead.
+    fn step(&mut self) -> Result<bool, String> {
         if self.done {
-            return true;
+            return Ok(true);
         }
         let target = self.target.clone();
         match &target {
@@ -100,10 +105,10 @@ impl IterVal {
                         v => v.clone(),
                     };
                     self.index += 1;
-                    false
+                    Ok(false)
                 } else {
                     self.done = true;
-                    true
+                    Ok(true)
                 }
             }
             IterTarget::Str(s) => {
@@ -114,12 +119,13 @@ impl IterVal {
                     let ch = s[b..].chars().next().unwrap();
                     self.current = Value::Str(ch.to_string());
                     self.index += ch.len_utf16();
-                    false
+                    Ok(false)
                 } else {
                     self.done = true;
-                    true
+                    Ok(true)
                 }
             }
+            IterTarget::User(_) => Err("user iterator step requires the Vm".into()),
         }
     }
 }
@@ -1098,6 +1104,9 @@ pub struct Vm<'m> {
     prop_attrs: HashMap<(usize, String), (ObjToken, PropAttrs)>,
     /// Objects made non-extensible by preventExtensions/freeze/seal.
     non_extensible: HashMap<usize, ObjToken>,
+    /// PAH53: canonical function values for T0 `FnRef` (identity is
+    /// observable: `f === f` must hold for the same function).
+    fn_cache: HashMap<u32, Rc<ClosureVal>>,
 }
 
 impl<'m> Vm<'m> {
@@ -1114,6 +1123,7 @@ impl<'m> Vm<'m> {
             rt_side: HashMap::new(),
             prop_attrs: HashMap::new(),
             non_extensible: HashMap::new(),
+            fn_cache: HashMap::new(),
         }
         .with_rt()
     }
@@ -1171,6 +1181,72 @@ impl<'m> Vm<'m> {
             Value::Cell(c) => Self::iter_of(&c.borrow()),
             _ => None,
         }
+    }
+
+    /// PAH53: read an own property by name from a T0 value, following
+    /// the static shape of objects (the name is resolved to an offset).
+    /// `None` means the shape has no such field.
+    fn get_field(&mut self, v: &Value, name: &str) -> Result<Option<Value>, String> {
+        match v {
+            Value::Obj { shape, fields } => {
+                let sid = shape.get() as usize;
+                let Some(off) = self.module.shapes.get(sid).and_then(|s| s.offset(name)) else {
+                    return Ok(None);
+                };
+                Ok(fields.borrow().get(off).cloned())
+            }
+            Value::ObjRt { rref, shape, .. } => {
+                let sid = shape.get() as usize;
+                let Some((off, fty)) = self
+                    .module
+                    .shapes
+                    .get(sid)
+                    .and_then(|s| s.offset(name).map(|o| (o, s.fields[o].1.clone())))
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(self.rt_decode(*rref, off as u32, &fty)))
+            }
+            Value::Arr(a) => Ok(a.borrow().prop(name)),
+            Value::Fn(cl) => Ok(cl
+                .props
+                .borrow()
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                self.get_field(&inner, name)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// PAH53: call a T0 function value. In T0 a `Value::Fn` carries the
+    /// index of a TIR function (no captures, no `this`); extra arguments
+    /// are ignored like JS.
+    fn call_fn_value(&mut self, f: &Value, args: &[Value]) -> Result<Value, String> {
+        let f = match f {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let Value::Fn(cl) = f else {
+            return Err(format!("TypeError: {} is not a function", f.kind_name()));
+        };
+        let func = self
+            .module
+            .functions
+            .get(cl.func as usize)
+            .cloned()
+            .ok_or_else(|| "call of non-T0 function value".to_string())?;
+        if self.depth > 4096 {
+            return Err("call depth exceeded".into());
+        }
+        let n = args.len().min(func.params.len());
+        self.depth += 1;
+        let r = self.exec_function(&func, &args[..n]);
+        self.depth -= 1;
+        r
     }
 
     /// Stable id for an object-like value (primitives have none).
@@ -2216,6 +2292,17 @@ impl<'m> Vm<'m> {
                 let target = match &c {
                     Value::Arr(a) => IterTarget::Arr(a.clone()),
                     Value::Str(s) => IterTarget::Str(s.clone()),
+                    // PAH53: user iterable: call its `@@iterator`.
+                    v @ (Value::Obj { .. } | Value::ObjRt { .. }) => {
+                        let m = self.get_field(v, "__sym_iterator")?.ok_or_else(|| {
+                            format!("TypeError: {} is not iterable", v.kind_name())
+                        })?;
+                        let it = self.call_fn_value(&m, &[])?;
+                        if !matches!(it, Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)) {
+                            return Err("TypeError: iterator result is not an object".to_string());
+                        }
+                        IterTarget::User(it)
+                    }
                     other => {
                         return Err(format!(
                             "for-of over {} is not iterable in T0",
@@ -2236,8 +2323,34 @@ impl<'m> Vm<'m> {
             Op::IterStep { iter } => {
                 let it = Self::iter_of(&vals[*iter as usize])
                     .ok_or_else(|| "iterator step on non-iterator".to_string())?;
-                let done = it.borrow_mut().step();
-                set(Value::Bool(done), vals);
+                let target = it.borrow().target.clone();
+                if let IterTarget::User(obj) = target {
+                    // PAH53: `next()` returning { value, done }.
+                    if it.borrow().done {
+                        set(Value::Bool(true), vals);
+                    } else {
+                        let next = self
+                            .get_field(&obj, "next")?
+                            .ok_or_else(|| "TypeError: iterator has no next method".to_string())?;
+                        let res = self.call_fn_value(&next, &[])?;
+                        if !matches!(res, Value::Obj { .. } | Value::ObjRt { .. }) {
+                            return Err("TypeError: iterator result is not an object".into());
+                        }
+                        let done = self
+                            .get_field(&res, "done")?
+                            .map(|v| v.truthy())
+                            .unwrap_or(false);
+                        let value = self.get_field(&res, "value")?.unwrap_or(Value::Void);
+                        let mut b = it.borrow_mut();
+                        b.done = done;
+                        b.current = value;
+                        drop(b);
+                        set(Value::Bool(done), vals);
+                    }
+                } else {
+                    let done = it.borrow_mut().step()?;
+                    set(Value::Bool(done), vals);
+                }
             }
             Op::IterValue { iter } => {
                 let it = Self::iter_of(&vals[*iter as usize])
@@ -2246,12 +2359,70 @@ impl<'m> Vm<'m> {
                 set(v, vals);
             }
             Op::IterClose { iter } => {
-                // Built-in array/string iterators have no `return`
-                // method, so IteratorClose is a no-op (the observable
-                // part for T0's iterable surface).
+                // PAH52: built-in array/string iterators have no
+                // `return`, so IteratorClose is a no-op for them.
+                // PAH53: a user iterator is closed only on abrupt exit
+                // (break); normal exhaustion (done) does not call it.
                 if let Some(it) = Self::iter_of(&vals[*iter as usize]) {
+                    let target = it.borrow().target.clone();
+                    let done = it.borrow().done;
+                    if let IterTarget::User(obj) = target
+                        && !done
+                        && let Some(ret) = self.get_field(&obj, "return")?
+                    {
+                        match ret {
+                            Value::Void | Value::Null => {}
+                            Value::Fn(_) => {
+                                let r = self.call_fn_value(&ret, &[])?;
+                                if !matches!(
+                                    r,
+                                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)
+                                ) {
+                                    return Err(
+                                        "TypeError: iterator return result is not an object"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "TypeError: iterator return is not callable ({})",
+                                    other.kind_name()
+                                ));
+                            }
+                        }
+                    }
                     it.borrow_mut().done = true;
                 }
+            }
+            Op::FnRef { name } => {
+                // PAH53: canonical function value for a TIR function.
+                let idx = self
+                    .module
+                    .functions
+                    .iter()
+                    .position(|f| &f.name == name)
+                    .ok_or_else(|| format!("no function {name}"))? as u32;
+                let cl = match self.fn_cache.get(&idx) {
+                    Some(cl) => cl.clone(),
+                    None => {
+                        let cl = Rc::new(ClosureVal {
+                            func: idx,
+                            proto: Rc::new(RefCell::new(None)),
+                            props: Rc::new(RefCell::new(Vec::new())),
+                            captures: Rc::new(RefCell::new(Vec::new())),
+                        });
+                        self.fn_cache.insert(idx, cl.clone());
+                        cl
+                    }
+                };
+                set(Value::Fn(cl), vals);
+            }
+            Op::CallValue { func, args } => {
+                let f = vals[*func as usize].clone();
+                let argv: Vec<Value> = args.iter().map(|id| vals[*id as usize].clone()).collect();
+                let r = self.call_fn_value(&f, &argv)?;
+                set(r, vals);
             }
             Op::StrConcat(a, b) => {
                 let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
@@ -3326,6 +3497,49 @@ mod tests {
              console.log(t);\n",
         );
         assert_eq!(lines, vec!["60", "3", "b", "3", "14", "10"]);
+    }
+    #[test]
+    fn for_of_user_iterator_protocol() {
+        // PAH53: user iterables. `[Symbol.iterator]` is represented as
+        // the internal `__sym_iterator` shape field in T0, and iterator
+        // objects expose function-valued `next`/`return` fields (T0
+        // function references: no closures, no `this`). `return` runs on
+        // `break` but not on normal exhaustion; a missing `return` is a
+        // no-op close.
+        let (_, lines) = run_src_native(
+            "function next(): { value: number; done: boolean } { console.log(\"next\"); return { value: 7, done: false }; }\n\
+             function ret(): { value: number; done: boolean } { console.log(\"closed\"); return { value: 0, done: true }; }\n\
+             function makeIter(): any { return { next: next, return: ret }; }\n\
+             const iterable = { [Symbol.iterator]: makeIter };\n\
+             for (const v of iterable) { console.log(v); break; }\n\
+             function nextDone(): { value: number; done: boolean } { console.log(\"nextDone\"); return { value: 9, done: true }; }\n\
+             function ret2(): { value: number; done: boolean } { console.log(\"closed2\"); return { value: 0, done: true }; }\n\
+             function makeIter2(): any { return { next: nextDone, return: ret2 }; }\n\
+             const iterable2 = { [Symbol.iterator]: makeIter2 };\n\
+             for (const v of iterable2) { console.log(\"body\"); }\n\
+             function next3(): { value: number; done: boolean } { console.log(\"next3\"); return { value: 1, done: false }; }\n\
+             function makeIter3(): any { return { next: next3 }; }\n\
+             const iterable3 = { [Symbol.iterator]: makeIter3 };\n\
+             for (const v of iterable3) { break; }\n\
+             console.log(\"after\");\n",
+        );
+        assert_eq!(
+            lines,
+            vec!["next", "7", "closed", "nextDone", "next3", "after"]
+        );
+    }
+    #[test]
+    fn for_of_non_iterable_object_errs() {
+        // An object without a callable @@iterator is a TypeError in JS;
+        // T0 reports it as an explicit Err (no throw surface).
+        let out = anagama_syntax::parse_source_with_for_of(
+            "const o = { a: 1 };\nfor (const v of o) { console.log(v); }\n",
+            anagama_syntax::ForOfLowering::NativeProtocol,
+        );
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let m = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        let e = run_entry(&m, "main").unwrap_err();
+        assert!(e.contains("not iterable"), "{e}");
     }
     #[test]
     fn lone_surrogate_unit_reads() {

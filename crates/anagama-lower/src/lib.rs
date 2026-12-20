@@ -754,6 +754,11 @@ impl<'a> FnLower<'a> {
                 } else {
                     match env_get(env, name) {
                         Some((_, id)) => Ok(id),
+                        // PAH53: a top-level function used as a value is a
+                        // T0 function reference (no captures).
+                        None if self.sigs.contains_key(name) => {
+                            Ok(self.emit(Op::FnRef { name: name.clone() }, true))
+                        }
                         // Batch OJ: global numeric constants.
                         None if name == "NaN" => Ok(self.emit(Op::ConstNum(f64::NAN), true)),
                         None if name == "Infinity" => {
@@ -2318,6 +2323,36 @@ impl<'a> FnLower<'a> {
                             needle: nv,
                             from,
                         }
+                    },
+                    true,
+                ));
+            }
+            // PAH53: calling a function value stored in an object field
+            // (T0 user iterator protocol: `iter.next()`,
+            // `iterable[Symbol.iterator]()`). Only Any-typed fields are
+            // treated as callable; anything else keeps the Err below.
+            let oty = self.infer(env, obj);
+            if let Ty::Obj(sid) = oty
+                && self.sb.shape(sid).field_ty(m) == Some(Ty::Any)
+            {
+                let off = self.sb.shape(sid).offset(m).unwrap() as u32;
+                let ov = self.lower_expr(env, obj, None)?;
+                let fv = self.emit(
+                    Op::FieldGet {
+                        obj: ov,
+                        shape: sid,
+                        offset: off,
+                    },
+                    true,
+                );
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(self.lower_expr(env, a, None)?);
+                }
+                return Ok(self.emit(
+                    Op::CallValue {
+                        func: fv,
+                        args: vals,
                     },
                     true,
                 ));

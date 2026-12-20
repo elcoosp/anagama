@@ -1092,6 +1092,12 @@ fn lower_inst(
                 "native iterator ops are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
             );
         }
+        T::FnRef { .. } | T::CallValue { .. } => {
+            // PAH53: T0 function values and indirect calls (user
+            // iterator protocol); the sealed LIR tier has no indirect
+            // call surface.
+            return Err("function values are T0-only (run --tier t0; D0 for dynamic tiers)".into());
+        }
         T::FieldGet { obj, shape, offset } => {
             let lo = a(idmap, *obj);
             let field_ty = m
