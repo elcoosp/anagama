@@ -5411,6 +5411,35 @@ where
     power_sort_impl(items, n, &mut cmp)
 }
 
+/// First-class Array HOF method values: one sentinel code per
+/// method so `[].map` (and `Array.prototype.map`) is a callable
+/// value that invokes the shared array dispatch on its receiver.
+fn arr_hof_method(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0xFFFF_FE60 => "filter",
+        0xFFFF_FE61 => "forEach",
+        0xFFFF_FE62 => "toReversed",
+        0xFFFF_FE63 => "toSpliced",
+        0xFFFF_FE64 => "toSorted",
+        0xFFFF_FE65 => "sort",
+        0xFFFF_FE66 => "flatMap",
+        0xFFFF_FE67 => "reduce",
+        0xFFFF_FE68 => "reduceRight",
+        0xFFFF_FE69 => "some",
+        0xFFFF_FE6A => "every",
+        0xFFFF_FE6B => "find",
+        0xFFFF_FE6C => "findIndex",
+        0xFFFF_FE6D => "findLast",
+        0xFFFF_FE6E => "findLastIndex",
+        0xFFFF_FE6F => "map",
+        _ => return None,
+    })
+}
+
+fn arr_hof_code(name: &str) -> Option<u32> {
+    (0xFFFF_FE60..=0xFFFF_FE6F).find(|code| arr_hof_method(*code) == Some(name))
+}
+
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
 fn arr_method_value(
@@ -7114,6 +7143,75 @@ where
             .join()
             .expect("big-stack thread panicked")
     })
+}
+
+macro_rules! invoke_obj_method {
+    ($slf:ident, $stack:ident, $method:expr, $argv:expr, $recv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
+        let names = $slf.shape_names($shape.get());
+        let idx = names
+            .iter()
+            .position(|n| n.as_str() == $method.as_str())
+            .ok_or_else(|| format!("D0 object has no method {}", $method))?;
+        let fv = $fields
+            .borrow()
+            .get(idx)
+            .cloned()
+            .ok_or("D0 method field missing")?;
+        let Value::Fn(cl) = &fv else {
+            // Batch PAH2: catchable TypeError (macro sites
+            // have handlers/pc in scope).
+            unwind(
+                &mut $handlers,
+                &mut $stack,
+                &mut $pc,
+                $slf.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(format!("{} is not a function", fv.to_display()))],
+                ),
+            )?;
+            continue;
+        };
+        if cl.func >= 0xFFFF_FE00 {
+            // Batch NR: sentinel JS-throws unwind to
+            // handlers like user-function throws.
+            match $slf.dispatch_sentinel(cl, &$argv) {
+                Ok(r) => $stack.push(r),
+                Err(DynFlow::Throw(tv)) => unwind(&mut $handlers, &mut $stack, &mut $pc, tv)?,
+                Err(e) => return Err(e),
+            }
+            continue;
+        }
+        let tmpl = $slf
+            .tmpl_by_idx(cl.func)
+            .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
+            .clone();
+        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        if tmpl.this_offset == 1 && !locals2.is_empty() {
+            locals2[0] = $recv.clone();
+        }
+        let ncopy = $argv
+            .len()
+            .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+        for i in 0..ncopy {
+            locals2[tmpl.this_offset + i] = $argv[i].clone();
+        }
+        for (k, c) in cl.captures.borrow().iter().enumerate() {
+            if tmpl.params.len() + k < locals2.len() {
+                locals2[tmpl.params.len() + k] = c.clone();
+            }
+        }
+        if $slf.depth > $slf.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        $slf.depth += 1;
+        let r = $slf.exec_prepared(&tmpl, locals2, &$argv, Some(Value::Fn(cl.clone())));
+        $slf.depth -= 1;
+        match r {
+            Ok(v) => $stack.push(v),
+            Err(DynFlow::Throw(v)) => unwind(&mut $handlers, &mut $stack, &mut $pc, v)?,
+            Err(e) => return Err(e),
+        }
+    }};
 }
 
 impl<'m> DynVm<'m> {
@@ -11051,7 +11149,7 @@ impl<'m> DynVm<'m> {
                 let list = self.reflect_args_list(&args)?;
                 return self.reflect_construct(&target, &list, &new_target);
             }
-            0xFFFF_FE60 => {
+            0xFFFF_FE0D => {
                 // Reflect.isExtensible(target): primitives throw.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 if !Self::is_object_value(&target) {
@@ -11060,7 +11158,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Bool(self.is_extensible(&target)));
             }
-            0xFFFF_FE61 => {
+            0xFFFF_FE0E => {
                 // Reflect.preventExtensions(target): primitives throw;
                 // true once the object is marked non-extensible.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
@@ -11071,6 +11169,30 @@ impl<'m> DynVm<'m> {
                 }
                 self.prevent_extensions(&target);
                 return Ok(Value::Bool(true));
+            }
+            0xFFFF_FE60..=0xFFFF_FE6F => {
+                // First-class Array HOF method value (`[].map`):
+                // invoke the shared array dispatch on the receiver
+                // with the call arguments. Scratch stack/handler
+                // state: an unwind with no handlers re-surfaces as
+                // the Throw this dispatch returns.
+                let method = arr_hof_method(code).ok_or("D0 unknown array HOF sentinel")?;
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let args: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                let mut scratch: Vec<Value> = vec![recv];
+                scratch.extend(args.iter().cloned());
+                let mut handlers = HandlerStack::new();
+                let mut pc = 0usize;
+                self.exec_arr_call(
+                    method.to_string(),
+                    args.len() as u32,
+                    &mut scratch,
+                    &mut handlers,
+                    &mut pc,
+                )?;
+                return scratch
+                    .pop()
+                    .ok_or_else(|| "D0 array HOF produced no value".into());
             }
             0xFFFF_FF4F => {
                 // Date() plain call: current-date string (UTC
@@ -13548,7 +13670,8 @@ impl<'m> DynVm<'m> {
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
-                        || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
+                        || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
+                        || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func))
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![fv.clone(), argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -13596,7 +13719,8 @@ impl<'m> DynVm<'m> {
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
-                        || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func))
+                        || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
+                        || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func))
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -16906,6 +17030,14 @@ impl<'m> DynVm<'m> {
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
+        // First-class HOF method values: `[].map` and
+        // `Array.prototype.map` are the same callable sentinel that
+        // invokes the shared array dispatch on its receiver.
+        for code in 0xFFFF_FE60u32..=0xFFFF_FE6F {
+            if let Some(name) = arr_hof_method(code) {
+                let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+            }
+        }
         self.closure_cache0.insert(0xFFFF_FF11, a.clone());
         a
     }
@@ -18234,7 +18366,8 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55);
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55)
+                || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
@@ -19727,8 +19860,8 @@ impl<'m> DynVm<'m> {
             ("setPrototypeOf", 0xFFFF_FE5D),
             ("apply", 0xFFFF_FE5E),
             ("construct", 0xFFFF_FE5F),
-            ("isExtensible", 0xFFFF_FE60),
-            ("preventExtensions", 0xFFFF_FE61),
+            ("isExtensible", 0xFFFF_FE0D),
+            ("preventExtensions", 0xFFFF_FE0E),
         ] {
             let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
         }
@@ -21124,6 +21257,615 @@ impl<'m> DynVm<'m> {
         r
     }
 
+    /// Shared dispatch for `ArrCall` and `ArrCallSpread`: both put
+    /// `[recv, ...args]` on the stack, so the method dispatch (HOFs,
+    /// sort, immutable variants, generic tail) is identical once the
+    /// spread segments are expanded.
+    fn exec_arr_call(
+        &mut self,
+        method: String,
+        argc: u32,
+        mut stack: &mut Vec<Value>,
+        mut handlers: &mut HandlerStack,
+        mut pc: &mut usize,
+    ) -> Result<(), DynFlow> {
+        // The dispatch below was written as a match arm in the exec
+        // loop, where `continue` means "done with this instruction".
+        // A one-shot loop preserves that control flow.
+        let mut once = true;
+        loop {
+            if !once {
+                break;
+            }
+            once = false;
+            // Batch GV: Array.filter(callback).
+            if method == "filter" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 filter on non-array".into());
+                };
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                // Batch HOF: capture the length once; read each
+                // index live (holes/deleted indices are skipped)
+                // and keep the pre-callback element value.
+                let len = a.borrow().elems.len();
+                let mut kept: Vec<Value> = Vec::new();
+                for i in 0..len {
+                    let Some(el) = Self::arr_index_live(a, i) else {
+                        continue;
+                    };
+                    let r = self.call_fn_value_this(
+                        &cb,
+                        &argv0.get(1).cloned().unwrap_or(Value::Void),
+                        &[el.clone(), Value::Num(i as f64), recv.clone()],
+                    )?;
+                    if truthy(&r) {
+                        kept.push(el);
+                    }
+                }
+                stack.push(Value::Arr(Rc::new(RefCell::new(
+                    anagama_interp::ArrVal::new(kept),
+                ))));
+                continue;
+            }
+            // Batch GB: Array.forEach(callback).
+            if method == "forEach" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                // Batch HE: Map/Set forEach arrive via the
+                // ArrCall method-name list; delegate.
+                if self.coll_key(&recv, "__anagama_map_id").is_some() {
+                    let r = match self.builtin_dispatch(
+                        0xFFFF_FFF5,
+                        &[
+                            recv.clone(),
+                            cb.clone(),
+                            argv0.get(1).cloned().unwrap_or(Value::Void),
+                        ],
+                    ) {
+                        Ok(r) => r,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    stack.push(r);
+                    continue;
+                }
+                if self.coll_key(&recv, "__anagama_set_id").is_some() {
+                    let r = match self.builtin_dispatch(
+                        0xFFFF_FFFC,
+                        &[
+                            recv.clone(),
+                            cb.clone(),
+                            argv0.get(1).cloned().unwrap_or(Value::Void),
+                        ],
+                    ) {
+                        Ok(r) => r,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    stack.push(r);
+                    continue;
+                }
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 forEach on non-array".into());
+                };
+                // Batch HOF: capture the length once; read each
+                // index live (holes/deleted indices are skipped).
+                let len = a.borrow().elems.len();
+                for i in 0..len {
+                    let Some(el) = Self::arr_index_live(a, i) else {
+                        continue;
+                    };
+                    self.call_fn_value_this(
+                        &cb,
+                        &argv0.get(1).cloned().unwrap_or(Value::Void),
+                        &[el, Value::Num(i as f64), recv.clone()],
+                    )?;
+                }
+                stack.push(Value::Void);
+                continue;
+            }
+            // Batch GB: Array.sort([comparator]) — default
+            // is string conversion compare (JS default).
+            if method == "toReversed" || method == "toSpliced" {
+                // Batch NJ: immutable variants operate
+                // on a clone (splice mutates the clone).
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 toReversed/toSpliced on non-array".into());
+                };
+                // Batch PAF2: immutable variants materialize
+                // holes to present undefined (dense result).
+                let mut elems: Vec<Value> = a
+                    .borrow()
+                    .elems
+                    .iter()
+                    .map(|v| {
+                        if matches!(v, Value::Hole) {
+                            Value::Void
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect();
+                if method == "toReversed" {
+                    elems.reverse();
+                } else {
+                    let rc = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems.clone())));
+                    let _ = arr_method_value(self, &rc, "splice", &argv0)?;
+                    elems = rc.borrow().elems.clone();
+                }
+                stack.push(Self::arr_value(elems));
+                continue;
+            }
+            if method == "toSorted" {
+                // Batch NJ: sort a clone (default string
+                // compare or comparator insertion sort).
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 toSorted on non-array".into());
+                };
+                // Batch PAF2: partition defined values;
+                // toSorted writes dense (holes -> undefined).
+                let orig = a.borrow().elems.clone();
+                let trailing = orig
+                    .iter()
+                    .filter(|v| matches!(v, Value::Void | Value::Hole))
+                    .count();
+                let mut elems: Vec<Value> = orig
+                    .into_iter()
+                    .filter(|v| !matches!(v, Value::Void | Value::Hole))
+                    .collect();
+                match argv0.first() {
+                    Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
+                        let cmp_fn = argv0[0].clone();
+                        stable_sort_values(&mut elems, |x, y| {
+                            let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
+                            self.to_number_vm(&r)
+                        })?;
+                    }
+                    _ => {
+                        stable_sort_values(&mut elems, |x, y| {
+                            let xs = self.to_string_vm(x)?;
+                            let ys = self.to_string_vm(y)?;
+                            Ok(match js_string_cmp(&xs, &ys) {
+                                std::cmp::Ordering::Less => -1.0,
+                                std::cmp::Ordering::Equal => 0.0,
+                                std::cmp::Ordering::Greater => 1.0,
+                            })
+                        })?;
+                    }
+                }
+                elems.extend(std::iter::repeat_n(Value::Void, trailing));
+                stack.push(Self::arr_value(elems));
+                continue;
+            }
+            if method == "sort" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 sort on non-array".into());
+                };
+                // Batch PAF2: partition defined/undefined/
+                // holes; comparator and default key see
+                // defined values only.
+                let orig = a.borrow().elems.clone();
+                let sort_len = orig.len();
+                let undef_n = orig.iter().filter(|v| matches!(v, Value::Void)).count();
+                let hole_n = orig.iter().filter(|v| matches!(v, Value::Hole)).count();
+                let mut elems: Vec<Value> = orig
+                    .into_iter()
+                    .filter(|v| !matches!(v, Value::Void | Value::Hole))
+                    .collect();
+                match argv0.first() {
+                    Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
+                        let cmp_fn = argv0[0].clone();
+                        stable_sort_values(&mut elems, |x, y| {
+                            let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
+                            self.to_number_vm(&r)
+                        })?;
+                    }
+                    _ => {
+                        stable_sort_values(&mut elems, |x, y| {
+                            let xs = self.to_string_vm(x)?;
+                            let ys = self.to_string_vm(y)?;
+                            Ok(match js_string_cmp(&xs, &ys) {
+                                std::cmp::Ordering::Less => -1.0,
+                                std::cmp::Ordering::Equal => 0.0,
+                                std::cmp::Ordering::Greater => 1.0,
+                            })
+                        })?;
+                    }
+                }
+                elems.extend(std::iter::repeat_n(Value::Void, undef_n));
+                elems.extend(std::iter::repeat_n(Value::Hole, hole_n));
+                // Batch HOF: write back per index over the range
+                // captured at entry; a length change during the
+                // comparator (push/splice/length=) leaves the tail
+                // untouched instead of being discarded.
+                // PAH49: len < 2 performs no writes (spec), so
+                // even a frozen one-element array sorts fine.
+                if sort_len > 1 && self.arr_has_mutation_constraints(&recv) {
+                    // PAH49: sort writes through checked
+                    // [[Set]]/[[Delete]], so frozen indices
+                    // throw the platform TypeError.
+                    let mut pending: Option<Value> = None;
+                    for (i, v) in elems.into_iter().enumerate() {
+                        let r = if matches!(v, Value::Hole) {
+                            self.arr_mut_delete_index(&recv, i)
+                        } else {
+                            self.arr_mut_set_index(&recv, i, v)
+                        };
+                        match r {
+                            Ok(()) => {}
+                            Err(DynFlow::Throw(tv)) => {
+                                pending = Some(tv);
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if let Some(tv) = pending {
+                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        continue;
+                    }
+                } else {
+                    let mut cur = a.borrow_mut();
+                    for (i, v) in elems.into_iter().enumerate() {
+                        if i < cur.elems.len() {
+                            cur.elems[i] = v;
+                        } else {
+                            cur.elems.push(v);
+                        }
+                    }
+                }
+                stack.push(recv);
+                continue;
+            }
+            // Batch IH: Array.flatMap = map + flat(1)
+            // (non-array results kept as single elements).
+            if method == "flatMap" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 flatMap on non-array".into());
+                };
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                // Batch HOF: capture the length once; read each
+                // index live (hole sources are skipped).
+                let len = a.borrow().elems.len();
+                let mut out: Vec<Value> = Vec::new();
+                for i in 0..len {
+                    let Some(el) = Self::arr_index_live(a, i) else {
+                        continue;
+                    };
+                    let r = self.call_fn_value_this(
+                        &cb,
+                        &argv0.get(1).cloned().unwrap_or(Value::Void),
+                        &[el, Value::Num(i as f64), recv.clone()],
+                    )?;
+                    match &r {
+                        Value::Arr(inner) => out.extend(
+                            inner
+                                .borrow()
+                                .elems
+                                .iter()
+                                .filter(|v| !matches!(v, Value::Hole))
+                                .cloned(),
+                        ),
+                        other => out.push(other.clone()),
+                    }
+                }
+                stack.push(Value::Arr(Rc::new(RefCell::new(
+                    anagama_interp::ArrVal::new(out),
+                ))));
+                continue;
+            }
+            // Batch IT: Array.reduce/reduceRight.
+            if method == "reduce" || method == "reduceRight" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err(format!("D0 {method} on non-array").into());
+                };
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                let backwards = method == "reduceRight";
+                // Batch HOF: capture the length once; read each
+                // index live. Absent indices are skipped with
+                // `continue` (never `break`); indices appended
+                // past the captured length are never visited.
+                let len = a.borrow().elems.len();
+                let mut order: Box<dyn Iterator<Item = usize>> = if backwards {
+                    Box::new((0..len).rev())
+                } else {
+                    Box::new(0..len)
+                };
+                let mut acc = match argv0.get(1) {
+                    Some(init) => init.clone(),
+                    None => {
+                        // Seed is the first present index in
+                        // direction (present undefined counts),
+                        // scanned live.
+                        let mut seed = None;
+                        for i in order.by_ref() {
+                            if let Some(v) = Self::arr_index_live(a, i) {
+                                seed = Some(v);
+                                break;
+                            }
+                        }
+                        match seed {
+                            Some(v) => v,
+                            None => {
+                                // Batch PAH3: catchable TypeError.
+                                unwind(
+                                    &mut handlers,
+                                    &mut stack,
+                                    &mut pc,
+                                    self.make_error(
+                                        0xFFFF_FF91,
+                                        &[Value::Str(
+                                            "Reduce of empty array with no initial value"
+                                                .to_string(),
+                                        )],
+                                    ),
+                                )?;
+                                continue;
+                            }
+                        }
+                    }
+                };
+                for i in order {
+                    let Some(v) = Self::arr_index_live(a, i) else {
+                        continue;
+                    };
+                    acc = self.call_fn_value(&cb, &[acc, v, Value::Num(i as f64), recv.clone()])?;
+                }
+                stack.push(acc);
+                continue;
+            }
+            // Batch IQ: Array.some/every (short-circuit).
+            if method == "some" || method == "every" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err(format!("D0 {method} on non-array").into());
+                };
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                // Batch HOF: capture the length once; read each
+                // index live (holes/deleted indices are skipped).
+                let len = a.borrow().elems.len();
+                let is_some = method == "some";
+                let mut result = !is_some;
+                for i in 0..len {
+                    let Some(el) = Self::arr_index_live(a, i) else {
+                        continue;
+                    };
+                    let r = self.call_fn_value_this(
+                        &cb,
+                        &argv0.get(1).cloned().unwrap_or(Value::Void),
+                        &[el, Value::Num(i as f64), recv.clone()],
+                    )?;
+                    if truthy(&r) == is_some {
+                        result = truthy(&r);
+                        break;
+                    }
+                }
+                stack.push(Value::Bool(result));
+                continue;
+            }
+            // Batch IK/IN: Array.find/findIndex and
+            // findLast/findLastIndex (direction by name).
+            if matches!(
+                method.as_str(),
+                "find" | "findIndex" | "findLast" | "findLastIndex"
+            ) {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err(format!("D0 {method} on non-array").into());
+                };
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                // Batch HOF: capture the length once; read each
+                // index live. Unlike the other HOFs, find visits
+                // absent indices as undefined and returns the
+                // pre-callback value.
+                let len = a.borrow().elems.len();
+                let backwards = method.ends_with("Last") || method.ends_with("LastIndex");
+                let order: Box<dyn Iterator<Item = usize>> = if backwards {
+                    Box::new((0..len).rev())
+                } else {
+                    Box::new(0..len)
+                };
+                let mut found: Option<(usize, Value)> = None;
+                for i in order {
+                    let el = Self::arr_index_live(a, i).unwrap_or(Value::Void);
+                    let r = self.call_fn_value_this(
+                        &cb,
+                        &argv0.get(1).cloned().unwrap_or(Value::Void),
+                        &[el.clone(), Value::Num(i as f64), recv.clone()],
+                    )?;
+                    if truthy(&r) {
+                        found = Some((i, el));
+                        break;
+                    }
+                }
+                let out = if method.ends_with("Index") {
+                    found
+                        .map(|(i, _)| Value::Num(i as f64))
+                        .unwrap_or(Value::Num(-1.0))
+                } else {
+                    found.map(|(_, el)| el).unwrap_or(Value::Void)
+                };
+                stack.push(out);
+                continue;
+            }
+            // Batch FX: Array.map(callback) via call_fn_value.
+            if method == "map" {
+                let mut argv0 = Vec::new();
+                for _ in 0..argc {
+                    argv0.push(stack.pop().ok_or("D0 stack underflow")?);
+                }
+                argv0.reverse();
+                let recv = stack.pop().ok_or("D0 stack underflow")?;
+                let Value::Arr(a) = &recv else {
+                    return Err("D0 map on non-array".into());
+                };
+                let cb = argv0.first().cloned().unwrap_or(Value::Void);
+                self.require_callable(&cb)?;
+                // Batch HOF: capture the length once; read each
+                // index live. Holes/deleted indices stay holes in
+                // the pre-sized result; only visited indices
+                // assign.
+                let len = a.borrow().elems.len();
+                let mut mapped: Vec<Value> = vec![Value::Hole; len];
+                #[allow(clippy::needless_range_loop)] // index is the cb arg + live read
+                for i in 0..len {
+                    let Some(el) = Self::arr_index_live(a, i) else {
+                        continue;
+                    };
+                    let r = self.call_fn_value_this(
+                        &cb,
+                        &argv0.get(1).cloned().unwrap_or(Value::Void),
+                        &[el, Value::Num(i as f64), recv.clone()],
+                    )?;
+                    mapped[i] = r;
+                }
+                stack.push(Value::Arr(Rc::new(RefCell::new(
+                    anagama_interp::ArrVal::new(mapped),
+                ))));
+                continue;
+            }
+            let mut argv = Vec::new();
+            for _ in 0..argc {
+                argv.push(stack.pop().ok_or("D0 stack underflow")?);
+            }
+            argv.reverse();
+            let recv = stack.pop().ok_or("D0 stack underflow")?;
+            // Batch GI: Buffer.concat([...]) arrives via
+            // the ArrCall list (method-name collision).
+            if method == "concat" && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF) {
+                let r = match self.builtin_dispatch(0xFFFF_FF9A, &argv) {
+                    Ok(r) => r,
+                    Err(DynFlow::Throw(tv)) => {
+                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                stack.push(r);
+                continue;
+            }
+            // Batch PAH46: Buffer.indexOf/lastIndexOf/
+            // includes are byte-aware (offset + encoding).
+            if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
+                && Self::buffer_bytes(&recv).is_some()
+            {
+                match self.buffer_search(&recv, &method, &argv) {
+                    Ok(r) => stack.push(r),
+                    Err(DynFlow::Throw(tv)) => {
+                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+            match &recv {
+                Value::Arr(a) => match arr_method_value(self, a, &method, &argv) {
+                    Ok(v) => stack.push(v),
+                    Err(DynFlow::Throw(tv)) => {
+                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Value::Str(s) if method == "includes" => {
+                    let r = str_method_value(self, s, &method, &argv);
+                    self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
+                }
+                Value::Str(s) if method == "indexOf" => {
+                    if !(1..=2).contains(&argv.len()) {
+                        return Err("D0 string indexOf bad arity".into());
+                    }
+                    let Value::Str(needle) = &argv[0] else {
+                        return Err("D0 string indexOf arg must be string".into());
+                    };
+                    // D9: search and report in UTF-16 code units.
+                    let from_unit = if argv.len() > 1 {
+                        let f = to_number_js(&argv[1]);
+                        if f.is_nan() { 0 } else { f.max(0.0) as usize }
+                    } else {
+                        0
+                    };
+                    stack.push(Value::Num(
+                        anagama_interp::utf16_index_of(s, needle, from_unit) as f64,
+                    ));
+                }
+                Value::Obj { shape, fields } => {
+                    invoke_obj_method!(
+                        self, stack, method, argv, recv, shape, fields, handlers, pc
+                    );
+                }
+                _ => {
+                    return Err(format!("D0 array method {method} on non-array value").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn exec_prepared_inner(
         &mut self,
         f: &DynFn,
@@ -21274,76 +22016,6 @@ impl<'m> DynVm<'m> {
         let mut pc: usize = 0;
         let mut steps: u64 = 0;
         let mut handlers = HandlerStack::new();
-        macro_rules! invoke_obj_method {
-            ($slf:ident, $stack:ident, $method:expr, $argv:expr, $recv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
-                let names = $slf.shape_names($shape.get());
-                let idx = names
-                    .iter()
-                    .position(|n| n.as_str() == $method.as_str())
-                    .ok_or_else(|| format!("D0 object has no method {}", $method))?;
-                let fv = $fields
-                    .borrow()
-                    .get(idx)
-                    .cloned()
-                    .ok_or("D0 method field missing")?;
-                let Value::Fn(cl) = &fv else {
-                    // Batch PAH2: catchable TypeError (macro sites
-                    // have handlers/pc in scope).
-                    unwind(
-                        &mut $handlers,
-                        &mut $stack,
-                        &mut $pc,
-                        $slf.make_error(
-                            0xFFFF_FF91,
-                            &[Value::Str(format!("{} is not a function", fv.to_display()))],
-                        ),
-                    )?;
-                    continue;
-                };
-                if cl.func >= 0xFFFF_FE00 {
-                    // Batch NR: sentinel JS-throws unwind to
-                    // handlers like user-function throws.
-                    match $slf.dispatch_sentinel(cl, &$argv) {
-                        Ok(r) => $stack.push(r),
-                        Err(DynFlow::Throw(tv)) => {
-                            unwind(&mut $handlers, &mut $stack, &mut $pc, tv)?
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    continue;
-                }
-                let tmpl = $slf
-                    .tmpl_by_idx(cl.func)
-                    .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
-                    .clone();
-                let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
-                if tmpl.this_offset == 1 && !locals2.is_empty() {
-                    locals2[0] = $recv.clone();
-                }
-                let ncopy = $argv
-                    .len()
-                    .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
-                for i in 0..ncopy {
-                    locals2[tmpl.this_offset + i] = $argv[i].clone();
-                }
-                for (k, c) in cl.captures.borrow().iter().enumerate() {
-                    if tmpl.params.len() + k < locals2.len() {
-                        locals2[tmpl.params.len() + k] = c.clone();
-                    }
-                }
-                if $slf.depth > $slf.depth_limit {
-                    return Err("D0 call depth exceeded".into());
-                }
-                $slf.depth += 1;
-                let r = $slf.exec_prepared(&tmpl, locals2, &$argv, Some(Value::Fn(cl.clone())));
-                $slf.depth -= 1;
-                match r {
-                    Ok(v) => $stack.push(v),
-                    Err(DynFlow::Throw(v)) => unwind(&mut $handlers, &mut $stack, &mut $pc, v)?,
-                    Err(e) => return Err(e),
-                }
-            }};
-        }
         loop {
             steps += 1;
             if steps > 50_000_000 {
@@ -23135,6 +23807,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
+                            || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || cl.func == 0xFFFF_FE55
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
@@ -23272,6 +23945,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FF31..=0xFFFF_FF3F).contains(&cl.func)
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
+                            || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || cl.func == 0xFFFF_FE55
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
@@ -24631,655 +25305,17 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCall { method, argc } => {
-                    // Batch GV: Array.filter(callback).
-                    if method == "filter" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 filter on non-array".into());
-                        };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        // Batch HOF: capture the length once; read each
-                        // index live (holes/deleted indices are skipped)
-                        // and keep the pre-callback element value.
-                        let len = a.borrow().elems.len();
-                        let mut kept: Vec<Value> = Vec::new();
-                        for i in 0..len {
-                            let Some(el) = Self::arr_index_live(a, i) else {
-                                continue;
-                            };
-                            let r = self.call_fn_value_this(
-                                &cb,
-                                &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
-                            )?;
-                            if truthy(&r) {
-                                kept.push(el);
-                            }
-                        }
-                        stack.push(Value::Arr(Rc::new(RefCell::new(
-                            anagama_interp::ArrVal::new(kept),
-                        ))));
-                        continue;
-                    }
-                    // Batch GB: Array.forEach(callback).
-                    if method == "forEach" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        // Batch HE: Map/Set forEach arrive via the
-                        // ArrCall method-name list; delegate.
-                        if self.coll_key(&recv, "__anagama_map_id").is_some() {
-                            let r = match self.builtin_dispatch(
-                                0xFFFF_FFF5,
-                                &[
-                                    recv.clone(),
-                                    cb.clone(),
-                                    argv0.get(1).cloned().unwrap_or(Value::Void),
-                                ],
-                            ) {
-                                Ok(r) => r,
-                                Err(DynFlow::Throw(tv)) => {
-                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            };
-                            stack.push(r);
-                            continue;
-                        }
-                        if self.coll_key(&recv, "__anagama_set_id").is_some() {
-                            let r = match self.builtin_dispatch(
-                                0xFFFF_FFFC,
-                                &[
-                                    recv.clone(),
-                                    cb.clone(),
-                                    argv0.get(1).cloned().unwrap_or(Value::Void),
-                                ],
-                            ) {
-                                Ok(r) => r,
-                                Err(DynFlow::Throw(tv)) => {
-                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            };
-                            stack.push(r);
-                            continue;
-                        }
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 forEach on non-array".into());
-                        };
-                        // Batch HOF: capture the length once; read each
-                        // index live (holes/deleted indices are skipped).
-                        let len = a.borrow().elems.len();
-                        for i in 0..len {
-                            let Some(el) = Self::arr_index_live(a, i) else {
-                                continue;
-                            };
-                            self.call_fn_value_this(
-                                &cb,
-                                &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el, Value::Num(i as f64), recv.clone()],
-                            )?;
-                        }
-                        stack.push(Value::Void);
-                        continue;
-                    }
-                    // Batch GB: Array.sort([comparator]) — default
-                    // is string conversion compare (JS default).
-                    if method == "toReversed" || method == "toSpliced" {
-                        // Batch NJ: immutable variants operate
-                        // on a clone (splice mutates the clone).
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 toReversed/toSpliced on non-array".into());
-                        };
-                        // Batch PAF2: immutable variants materialize
-                        // holes to present undefined (dense result).
-                        let mut elems: Vec<Value> = a
-                            .borrow()
-                            .elems
-                            .iter()
-                            .map(|v| {
-                                if matches!(v, Value::Hole) {
-                                    Value::Void
-                                } else {
-                                    v.clone()
-                                }
-                            })
-                            .collect();
-                        if method == "toReversed" {
-                            elems.reverse();
-                        } else {
-                            let rc =
-                                Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems.clone())));
-                            let _ = arr_method_value(self, &rc, "splice", &argv0)?;
-                            elems = rc.borrow().elems.clone();
-                        }
-                        stack.push(Self::arr_value(elems));
-                        continue;
-                    }
-                    if method == "toSorted" {
-                        // Batch NJ: sort a clone (default string
-                        // compare or comparator insertion sort).
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 toSorted on non-array".into());
-                        };
-                        // Batch PAF2: partition defined values;
-                        // toSorted writes dense (holes -> undefined).
-                        let orig = a.borrow().elems.clone();
-                        let trailing = orig
-                            .iter()
-                            .filter(|v| matches!(v, Value::Void | Value::Hole))
-                            .count();
-                        let mut elems: Vec<Value> = orig
-                            .into_iter()
-                            .filter(|v| !matches!(v, Value::Void | Value::Hole))
-                            .collect();
-                        match argv0.first() {
-                            Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
-                                let cmp_fn = argv0[0].clone();
-                                stable_sort_values(&mut elems, |x, y| {
-                                    let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
-                                    self.to_number_vm(&r)
-                                })?;
-                            }
-                            _ => {
-                                stable_sort_values(&mut elems, |x, y| {
-                                    let xs = self.to_string_vm(x)?;
-                                    let ys = self.to_string_vm(y)?;
-                                    Ok(match js_string_cmp(&xs, &ys) {
-                                        std::cmp::Ordering::Less => -1.0,
-                                        std::cmp::Ordering::Equal => 0.0,
-                                        std::cmp::Ordering::Greater => 1.0,
-                                    })
-                                })?;
-                            }
-                        }
-                        elems.extend(std::iter::repeat_n(Value::Void, trailing));
-                        stack.push(Self::arr_value(elems));
-                        continue;
-                    }
-                    if method == "sort" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 sort on non-array".into());
-                        };
-                        // Batch PAF2: partition defined/undefined/
-                        // holes; comparator and default key see
-                        // defined values only.
-                        let orig = a.borrow().elems.clone();
-                        let sort_len = orig.len();
-                        let undef_n = orig.iter().filter(|v| matches!(v, Value::Void)).count();
-                        let hole_n = orig.iter().filter(|v| matches!(v, Value::Hole)).count();
-                        let mut elems: Vec<Value> = orig
-                            .into_iter()
-                            .filter(|v| !matches!(v, Value::Void | Value::Hole))
-                            .collect();
-                        match argv0.first() {
-                            Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
-                                let cmp_fn = argv0[0].clone();
-                                stable_sort_values(&mut elems, |x, y| {
-                                    let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
-                                    self.to_number_vm(&r)
-                                })?;
-                            }
-                            _ => {
-                                stable_sort_values(&mut elems, |x, y| {
-                                    let xs = self.to_string_vm(x)?;
-                                    let ys = self.to_string_vm(y)?;
-                                    Ok(match js_string_cmp(&xs, &ys) {
-                                        std::cmp::Ordering::Less => -1.0,
-                                        std::cmp::Ordering::Equal => 0.0,
-                                        std::cmp::Ordering::Greater => 1.0,
-                                    })
-                                })?;
-                            }
-                        }
-                        elems.extend(std::iter::repeat_n(Value::Void, undef_n));
-                        elems.extend(std::iter::repeat_n(Value::Hole, hole_n));
-                        // Batch HOF: write back per index over the range
-                        // captured at entry; a length change during the
-                        // comparator (push/splice/length=) leaves the tail
-                        // untouched instead of being discarded.
-                        // PAH49: len < 2 performs no writes (spec), so
-                        // even a frozen one-element array sorts fine.
-                        if sort_len > 1 && self.arr_has_mutation_constraints(&recv) {
-                            // PAH49: sort writes through checked
-                            // [[Set]]/[[Delete]], so frozen indices
-                            // throw the platform TypeError.
-                            let mut pending: Option<Value> = None;
-                            for (i, v) in elems.into_iter().enumerate() {
-                                let r = if matches!(v, Value::Hole) {
-                                    self.arr_mut_delete_index(&recv, i)
-                                } else {
-                                    self.arr_mut_set_index(&recv, i, v)
-                                };
-                                match r {
-                                    Ok(()) => {}
-                                    Err(DynFlow::Throw(tv)) => {
-                                        pending = Some(tv);
-                                        break;
-                                    }
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            if let Some(tv) = pending {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                        } else {
-                            let mut cur = a.borrow_mut();
-                            for (i, v) in elems.into_iter().enumerate() {
-                                if i < cur.elems.len() {
-                                    cur.elems[i] = v;
-                                } else {
-                                    cur.elems.push(v);
-                                }
-                            }
-                        }
-                        stack.push(recv);
-                        continue;
-                    }
-                    // Batch IH: Array.flatMap = map + flat(1)
-                    // (non-array results kept as single elements).
-                    if method == "flatMap" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 flatMap on non-array".into());
-                        };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        // Batch HOF: capture the length once; read each
-                        // index live (hole sources are skipped).
-                        let len = a.borrow().elems.len();
-                        let mut out: Vec<Value> = Vec::new();
-                        for i in 0..len {
-                            let Some(el) = Self::arr_index_live(a, i) else {
-                                continue;
-                            };
-                            let r = self.call_fn_value_this(
-                                &cb,
-                                &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el, Value::Num(i as f64), recv.clone()],
-                            )?;
-                            match &r {
-                                Value::Arr(inner) => out.extend(
-                                    inner
-                                        .borrow()
-                                        .elems
-                                        .iter()
-                                        .filter(|v| !matches!(v, Value::Hole))
-                                        .cloned(),
-                                ),
-                                other => out.push(other.clone()),
-                            }
-                        }
-                        stack.push(Value::Arr(Rc::new(RefCell::new(
-                            anagama_interp::ArrVal::new(out),
-                        ))));
-                        continue;
-                    }
-                    // Batch IT: Array.reduce/reduceRight.
-                    if method == "reduce" || method == "reduceRight" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err(format!("D0 {method} on non-array").into());
-                        };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        let backwards = method == "reduceRight";
-                        // Batch HOF: capture the length once; read each
-                        // index live. Absent indices are skipped with
-                        // `continue` (never `break`); indices appended
-                        // past the captured length are never visited.
-                        let len = a.borrow().elems.len();
-                        let mut order: Box<dyn Iterator<Item = usize>> = if backwards {
-                            Box::new((0..len).rev())
-                        } else {
-                            Box::new(0..len)
-                        };
-                        let mut acc = match argv0.get(1) {
-                            Some(init) => init.clone(),
-                            None => {
-                                // Seed is the first present index in
-                                // direction (present undefined counts),
-                                // scanned live.
-                                let mut seed = None;
-                                for i in order.by_ref() {
-                                    if let Some(v) = Self::arr_index_live(a, i) {
-                                        seed = Some(v);
-                                        break;
-                                    }
-                                }
-                                match seed {
-                                    Some(v) => v,
-                                    None => {
-                                        // Batch PAH3: catchable TypeError.
-                                        unwind(
-                                            &mut handlers,
-                                            &mut stack,
-                                            &mut pc,
-                                            self.make_error(
-                                                0xFFFF_FF91,
-                                                &[Value::Str(
-                                                    "Reduce of empty array with no initial value"
-                                                        .to_string(),
-                                                )],
-                                            ),
-                                        )?;
-                                        continue;
-                                    }
-                                }
-                            }
-                        };
-                        for i in order {
-                            let Some(v) = Self::arr_index_live(a, i) else {
-                                continue;
-                            };
-                            acc = self.call_fn_value(
-                                &cb,
-                                &[acc, v, Value::Num(i as f64), recv.clone()],
-                            )?;
-                        }
-                        stack.push(acc);
-                        continue;
-                    }
-                    // Batch IQ: Array.some/every (short-circuit).
-                    if method == "some" || method == "every" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err(format!("D0 {method} on non-array").into());
-                        };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        // Batch HOF: capture the length once; read each
-                        // index live (holes/deleted indices are skipped).
-                        let len = a.borrow().elems.len();
-                        let is_some = method == "some";
-                        let mut result = !is_some;
-                        for i in 0..len {
-                            let Some(el) = Self::arr_index_live(a, i) else {
-                                continue;
-                            };
-                            let r = self.call_fn_value_this(
-                                &cb,
-                                &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el, Value::Num(i as f64), recv.clone()],
-                            )?;
-                            if truthy(&r) == is_some {
-                                result = truthy(&r);
-                                break;
-                            }
-                        }
-                        stack.push(Value::Bool(result));
-                        continue;
-                    }
-                    // Batch IK/IN: Array.find/findIndex and
-                    // findLast/findLastIndex (direction by name).
-                    if matches!(
-                        method.as_str(),
-                        "find" | "findIndex" | "findLast" | "findLastIndex"
-                    ) {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err(format!("D0 {method} on non-array").into());
-                        };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        // Batch HOF: capture the length once; read each
-                        // index live. Unlike the other HOFs, find visits
-                        // absent indices as undefined and returns the
-                        // pre-callback value.
-                        let len = a.borrow().elems.len();
-                        let backwards = method.ends_with("Last") || method.ends_with("LastIndex");
-                        let order: Box<dyn Iterator<Item = usize>> = if backwards {
-                            Box::new((0..len).rev())
-                        } else {
-                            Box::new(0..len)
-                        };
-                        let mut found: Option<(usize, Value)> = None;
-                        for i in order {
-                            let el = Self::arr_index_live(a, i).unwrap_or(Value::Void);
-                            let r = self.call_fn_value_this(
-                                &cb,
-                                &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el.clone(), Value::Num(i as f64), recv.clone()],
-                            )?;
-                            if truthy(&r) {
-                                found = Some((i, el));
-                                break;
-                            }
-                        }
-                        let out = if method.ends_with("Index") {
-                            found
-                                .map(|(i, _)| Value::Num(i as f64))
-                                .unwrap_or(Value::Num(-1.0))
-                        } else {
-                            found.map(|(_, el)| el).unwrap_or(Value::Void)
-                        };
-                        stack.push(out);
-                        continue;
-                    }
-                    // Batch FX: Array.map(callback) via call_fn_value.
-                    if method == "map" {
-                        let mut argv0 = Vec::new();
-                        for _ in 0..argc {
-                            argv0.push(stack.pop().ok_or("D0 stack underflow")?);
-                        }
-                        argv0.reverse();
-                        let recv = stack.pop().ok_or("D0 stack underflow")?;
-                        let Value::Arr(a) = &recv else {
-                            return Err("D0 map on non-array".into());
-                        };
-                        let cb = argv0.first().cloned().unwrap_or(Value::Void);
-                        self.require_callable(&cb)?;
-                        // Batch HOF: capture the length once; read each
-                        // index live. Holes/deleted indices stay holes in
-                        // the pre-sized result; only visited indices
-                        // assign.
-                        let len = a.borrow().elems.len();
-                        let mut mapped: Vec<Value> = vec![Value::Hole; len];
-                        #[allow(clippy::needless_range_loop)] // index is the cb arg + live read
-                        for i in 0..len {
-                            let Some(el) = Self::arr_index_live(a, i) else {
-                                continue;
-                            };
-                            let r = self.call_fn_value_this(
-                                &cb,
-                                &argv0.get(1).cloned().unwrap_or(Value::Void),
-                                &[el, Value::Num(i as f64), recv.clone()],
-                            )?;
-                            mapped[i] = r;
-                        }
-                        stack.push(Value::Arr(Rc::new(RefCell::new(
-                            anagama_interp::ArrVal::new(mapped),
-                        ))));
-                        continue;
-                    }
-                    let mut argv = Vec::new();
-                    for _ in 0..argc {
-                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
-                    }
-                    argv.reverse();
-                    let recv = stack.pop().ok_or("D0 stack underflow")?;
-                    // Batch GI: Buffer.concat([...]) arrives via
-                    // the ArrCall list (method-name collision).
-                    if method == "concat"
-                        && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF)
-                    {
-                        let r = match self.builtin_dispatch(0xFFFF_FF9A, &argv) {
-                            Ok(r) => r,
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        stack.push(r);
-                        continue;
-                    }
-                    // Batch PAH46: Buffer.indexOf/lastIndexOf/
-                    // includes are byte-aware (offset + encoding).
-                    if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
-                        && Self::buffer_bytes(&recv).is_some()
-                    {
-                        match self.buffer_search(&recv, &method, &argv) {
-                            Ok(r) => stack.push(r),
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                        continue;
-                    }
-                    match &recv {
-                        Value::Arr(a) => match arr_method_value(self, a, &method, &argv) {
-                            Ok(v) => stack.push(v),
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        },
-                        Value::Str(s) if method == "includes" => {
-                            let r = str_method_value(self, s, &method, &argv);
-                            self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
-                        }
-                        Value::Str(s) if method == "indexOf" => {
-                            if !(1..=2).contains(&argv.len()) {
-                                return Err("D0 string indexOf bad arity".into());
-                            }
-                            let Value::Str(needle) = &argv[0] else {
-                                return Err("D0 string indexOf arg must be string".into());
-                            };
-                            // D9: search and report in UTF-16 code units.
-                            let from_unit = if argv.len() > 1 {
-                                let f = to_number_js(&argv[1]);
-                                if f.is_nan() { 0 } else { f.max(0.0) as usize }
-                            } else {
-                                0
-                            };
-                            stack.push(Value::Num(anagama_interp::utf16_index_of(
-                                s, needle, from_unit,
-                            ) as f64));
-                        }
-                        Value::Obj { shape, fields } => {
-                            invoke_obj_method!(
-                                self, stack, method, argv, recv, shape, fields, handlers, pc
-                            );
-                        }
-                        _ => {
-                            return Err(
-                                format!("D0 array method {method} on non-array value").into()
-                            );
-                        }
-                    }
+                    self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc)?;
                 }
                 ByteInst::ArrCallSpread { method, counts } => {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
+                    let argc = argv.len() as u32;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
-                    // Batch PAH46: Buffer.indexOf/lastIndexOf/
-                    // includes are byte-aware (offset + encoding).
-                    if (method == "indexOf" || method == "lastIndexOf" || method == "includes")
-                        && Self::buffer_bytes(&recv).is_some()
-                    {
-                        match self.buffer_search(&recv, &method, &argv) {
-                            Ok(r) => stack.push(r),
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                        continue;
-                    }
-                    match &recv {
-                        Value::Arr(a) => match arr_method_value(self, a, &method, &argv) {
-                            Ok(v) => stack.push(v),
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        },
-                        Value::Str(s) if method == "indexOf" => {
-                            if !(1..=2).contains(&argv.len()) {
-                                return Err("D0 string indexOf bad arity".into());
-                            }
-                            let Value::Str(needle) = &argv[0] else {
-                                return Err("D0 string indexOf arg must be string".into());
-                            };
-                            // D9: search and report in UTF-16 code units.
-                            let from_unit = if argv.len() > 1 {
-                                let f = to_number_js(&argv[1]);
-                                if f.is_nan() { 0 } else { f.max(0.0) as usize }
-                            } else {
-                                0
-                            };
-                            stack.push(Value::Num(anagama_interp::utf16_index_of(
-                                s, needle, from_unit,
-                            ) as f64));
-                        }
-                        Value::Obj { shape, fields } => {
-                            invoke_obj_method!(
-                                self, stack, method, argv, recv, shape, fields, handlers, pc
-                            );
-                        }
-                        _ => {
-                            return Err(
-                                format!("D0 array method {method} on non-array value").into()
-                            );
-                        }
-                    }
+                    // Rebuild the direct-call stack shape so spread
+                    // calls share ArrCall's dispatch (HOFs included).
+                    stack.push(recv);
+                    stack.extend(argv);
+                    self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc)?;
                 }
                 ByteInst::ObjectNew { shape } => {
                     // Runtime shape table (Batch FU): required
@@ -25475,6 +25511,10 @@ impl<'m> DynVm<'m> {
                                 _ => None,
                             };
                             if let Some(code) = code {
+                                stack.push(Self::sentinel_fn(code));
+                                continue;
+                            }
+                            if let Some(code) = arr_hof_code(&name) {
                                 stack.push(Self::sentinel_fn(code));
                                 continue;
                             }
@@ -28212,6 +28252,27 @@ console.log(r.w);
                 "nested=1,2,99",
                 "sort=1,2,3,7",
             ]
+        );
+    }
+
+    #[test]
+    fn d0_array_hof_spread_and_method_values() {
+        // Recorded Array-audit subsets: spread arguments reach the
+        // same HOF dispatch as direct calls, and first-class HOF
+        // method values (`[].map`) are callable sentinels that apply
+        // to the receiver. Expected output verified against Node.
+        // Still recorded: `[].map` and `Array.prototype.map` are
+        // distinct sentinel instances (identity false, like the
+        // mutator/iterator sentinels), `"map" in []` stays false
+        // (arrays do not consult Array.prototype for `in`), and a
+        // HOF sentinel invoked with a non-array receiver reports
+        // D0's non-array error instead of Node's TypeError.
+        let (_v, out) = run(
+            "var args = [x => x > 1];\nconsole.log([1,2].find(...args));\nvar f = [].map;\nconsole.log(typeof f);\nconsole.log(f.call([1,2], x => x * 2).join(','));\nvar g = [].find;\nconsole.log(g.call([1,2,3], x => x > 1));\nconsole.log([3,1,2].sort(...[(a,b) => a-b]).join(','));\nconsole.log([1,2,3].reduce(...[(a,b) => a+b, 10]));\nconsole.log([].filter.call([1,2,3], x => x % 2 === 1).join(','));\n",
+        );
+        assert_eq!(
+            out,
+            vec!["2", "function", "2,4", "2", "1,2,3", "16", "1,3",]
         );
     }
 
