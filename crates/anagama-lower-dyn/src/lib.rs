@@ -3496,6 +3496,10 @@ pub struct DynVm<'m> {
     /// Exports cell index of the currently executing template's
     /// home module (Batch GE), saved/restored per call.
     active_exports: Option<usize>,
+    /// Batch PAH48: strict-mode function code is executing. Saved and
+    /// restored per call so [[Set]]/[[Delete]] failures throw a
+    /// catchable TypeError only in strict code.
+    strict_code: bool,
     /// Microtask + nextTick queues (Batch GQ scheduler).
     microtasks: std::collections::VecDeque<Job>,
     next_ticks: std::collections::VecDeque<Job>,
@@ -5912,6 +5916,7 @@ impl<'m> DynVm<'m> {
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
             active_exports: None,
+            strict_code: false,
             require_cache: std::collections::HashMap::new(),
             emitter_listeners: std::collections::HashMap::new(),
             dir_stack: Vec::new(),
@@ -6383,10 +6388,23 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Batch PAH48: a rejected [[Set]]/[[Delete]] (non-writable or
+    /// non-configurable property, non-extensible object). Strict code
+    /// throws a catchable TypeError; sloppy code silently ignores the
+    /// mutation (false for deletes).
+    fn reject_mutation(&mut self, msg: String) -> Result<bool, DynFlow> {
+        if self.strict_code {
+            Err(self.throw_class_str(&format!("TypeError: {msg}")))
+        } else {
+            Ok(false)
+        }
+    }
+
     fn dyn_delete_field(&mut self, obj: &Value, name: &str) -> Result<bool, DynFlow> {
         // D0 sweep-v3: non-configurable properties are not deletable
-        // (sloppy delete returns false; strictness is not tracked).
+        // (sloppy delete returns false; strict code throws).
         if !self.prop_attrs_of(obj, name).configurable {
+            self.reject_mutation(format!("Cannot delete property '{name}'"))?;
             return Ok(false);
         }
         let result = match obj {
@@ -6430,6 +6448,7 @@ impl<'m> DynVm<'m> {
             (Value::Arr(a), Value::Num(n)) => {
                 let i = *n as usize;
                 if !self.prop_attrs_of(obj, &i.to_string()).configurable {
+                    self.reject_mutation(format!("Cannot delete property '{i}'"))?;
                     return Ok(false);
                 }
                 let mut b = a.borrow_mut();
@@ -6448,6 +6467,7 @@ impl<'m> DynVm<'m> {
                     );
                 }
                 if !self.prop_attrs_of(obj, name).configurable {
+                    self.reject_mutation(format!("Cannot delete property '{name}'"))?;
                     return Ok(false);
                 }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
@@ -6814,7 +6834,7 @@ impl<'m> DynVm<'m> {
             return self.dyn_array_set(arr, &Value::Str(k), val);
         }
         // Batch PAH46: no new properties on a non-extensible object
-        // (sloppy mode; strictness is not tracked, recorded).
+        // (sloppy ignores; strict throws).
         if !self.is_extensible(arr) {
             let name = match idx {
                 Value::Str(s) => Some(s.clone()),
@@ -6824,6 +6844,9 @@ impl<'m> DynVm<'m> {
             if let Some(name) = name
                 && !self.own_prop_exists(arr, &name)
             {
+                self.reject_mutation(format!(
+                    "Cannot add property {name}, object is not extensible"
+                ))?;
                 return Ok(());
             }
         }
@@ -6913,6 +6936,12 @@ impl<'m> DynVm<'m> {
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                     return Err(self.throw_class_str("RangeError: Invalid array length"));
                 }
+                if !self.prop_attrs_of(arr, "length").writable {
+                    self.reject_mutation(
+                        "Cannot assign to read only property 'length'".to_string(),
+                    )?;
+                    return Ok(());
+                }
                 // Batch PAF: length-extension writes holes.
                 a.borrow_mut().elems.resize(n as usize, Value::Hole);
                 return Ok(());
@@ -6922,6 +6951,10 @@ impl<'m> DynVm<'m> {
             // non-index names stay props. Falls through to the
             // shared element path below.
             if anagama_interp::array_index_of(idx).is_none() {
+                if !self.prop_attrs_of(arr, name).writable {
+                    self.reject_mutation(format!("Cannot assign to read only property '{name}'"))?;
+                    return Ok(());
+                }
                 a.borrow_mut().set_prop(name, val);
                 return Ok(());
             }
@@ -6934,7 +6967,12 @@ impl<'m> DynVm<'m> {
         let i = match idx {
             Value::Num(n) if *n >= 0.0 && *n == n.trunc() && *n < 4_294_967_295.0 => *n as usize,
             Value::Num(n) => {
-                a.borrow_mut().set_prop(&num_to_string_radix(*n, 10), val);
+                let key = num_to_string_radix(*n, 10);
+                if !self.prop_attrs_of(arr, &key).writable {
+                    self.reject_mutation(format!("Cannot assign to read only property '{key}'"))?;
+                    return Ok(());
+                }
+                a.borrow_mut().set_prop(&key, val);
                 return Ok(());
             }
             _ => {
@@ -6945,6 +6983,18 @@ impl<'m> DynVm<'m> {
                 match anagama_interp::array_index_of(&Value::Str(name.clone())) {
                     Some(ci) => ci,
                     None => {
+                        if !self.prop_attrs_of(arr, &name).writable {
+                            self.reject_mutation(format!(
+                                "Cannot assign to read only property '{name}'"
+                            ))?;
+                            return Ok(());
+                        }
+                        if !self.is_extensible(arr) && !self.own_prop_exists(arr, &name) {
+                            self.reject_mutation(format!(
+                                "Cannot add property {name}, object is not extensible"
+                            ))?;
+                            return Ok(());
+                        }
                         a.borrow_mut().set_prop(&name, val);
                         return Ok(());
                     }
@@ -6962,6 +7012,7 @@ impl<'m> DynVm<'m> {
         }
         // D0 sweep-v3: array element descriptors honor writable.
         if !self.prop_attrs_of(arr, &i.to_string()).writable {
+            self.reject_mutation(format!("Cannot assign to read only property '{i}'"))?;
             return Ok(());
         }
         let mut b = a.borrow_mut();
@@ -7467,18 +7518,21 @@ impl<'m> DynVm<'m> {
         if symbol_desc(obj).is_some() {
             return Ok(());
         }
-        // D0 sweep-v3: a non-writable own descriptor ignores writes
-        // (sloppy mode; strictness is not tracked, recorded).
+        // D0 sweep-v3: a non-writable own descriptor rejects writes
+        // (sloppy ignores; strict throws).
         if !self.prop_attrs_of(obj, name).writable {
+            self.reject_mutation(format!("Cannot assign to read only property '{name}'"))?;
             return Ok(());
         }
         // Batch PAH46: adding a new property to a non-extensible
-        // object is ignored (sloppy mode; strictness is not tracked,
-        // recorded).
+        // object rejects the write (sloppy ignores; strict throws).
         if matches!(obj, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))
             && !self.is_extensible(obj)
             && !self.own_prop_exists(obj, name)
         {
+            self.reject_mutation(format!(
+                "Cannot add property {name}, object is not extensible"
+            ))?;
             return Ok(());
         }
         if let Value::Arr(a) = obj {
@@ -7489,6 +7543,12 @@ impl<'m> DynVm<'m> {
                 let n = as_num(&val)?;
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                     return Err(self.throw_class_str("RangeError: Invalid array length"));
+                }
+                if !self.prop_attrs_of(obj, "length").writable {
+                    self.reject_mutation(
+                        "Cannot assign to read only property 'length'".to_string(),
+                    )?;
+                    return Ok(());
                 }
                 // Batch PAF: length-extension writes holes.
                 a.borrow_mut().elems.resize(n as usize, Value::Hole);
@@ -17651,7 +17711,9 @@ impl<'m> DynVm<'m> {
         } else {
             self.active_exports = saved;
         }
+        let saved_strict = std::mem::replace(&mut self.strict_code, f.strict);
         let r = self.exec_prepared_inner(f, locals, argv, callee);
+        self.strict_code = saved_strict;
         self.active_exports = saved;
         r
     }
@@ -24332,5 +24394,97 @@ for (let i = 0; i < 4000; i++) { const o = {a: 1}; o.a = 2; if (o.a === 1) stuck
 console.log('stale-attrs:' + stuck);
 "#);
         assert_eq!(out, vec!["sealed-false-positives:0", "stale-attrs:0"]);
+    }
+
+    #[test]
+    fn d0_strict_frozen_mutation_throws() {
+        // Batch PAH48: writes/deletes on frozen, sealed and
+        // non-extensible targets throw a catchable TypeError in strict
+        // code, while sloppy code keeps the silent-ignore behavior.
+        // Strictness follows lexical nesting (a function inside strict
+        // code is strict), but Function-constructed code stays sloppy.
+        // Expected output verified against Node 26.
+        let (_v, out) = run(
+            r#"function show(label, fn) { try { console.log(label + ':OK:' + String(fn())); } catch (e) { console.log(label + ':CAUGHT:' + e.name); } }
+function strictFrozen() {
+  'use strict';
+  var o = Object.freeze({ a: 1 });
+  show('s-frozen-set', function () { o.a = 2; });
+  show('s-frozen-del', function () { return delete o.a; });
+  var s = Object.seal({ b: 1 });
+  show('s-sealed-del', function () { return delete s.b; });
+  var p = Object.preventExtensions({ c: 1 });
+  show('s-nonext-add', function () { p.d = 2; });
+  var a = Object.freeze([1, 2]);
+  show('s-arr-set', function () { a[0] = 9; });
+  show('s-arr-del', function () { return delete a[0]; });
+  show('s-arr-len', function () { a.length = 0; });
+  var f = function q() {};
+  f.x = 1;
+  Object.freeze(f);
+  show('s-fn-set', function () { f.x = 2; });
+  show('s-fn-add', function () { f.y = 2; });
+  show('s-fn-del', function () { return delete f.x; });
+  return [o.a, s.b, p.d, a.length, a[0], f.x, f.y].join(',');
+}
+console.log('strict:' + strictFrozen());
+function sloppyFrozen() {
+  var o = Object.freeze({ a: 1 });
+  show('l-frozen-set', function () { o.a = 2; });
+  show('l-frozen-del', function () { return delete o.a; });
+  var s = Object.seal({ b: 1 });
+  show('l-sealed-del', function () { return delete s.b; });
+  var p = Object.preventExtensions({ c: 1 });
+  show('l-nonext-add', function () { p.d = 2; });
+  var a = Object.freeze([1, 2]);
+  show('l-arr-set', function () { a[0] = 9; });
+  show('l-arr-del', function () { return delete a[0]; });
+  show('l-arr-len', function () { a.length = 0; });
+  var f = function q() {};
+  f.x = 1;
+  Object.freeze(f);
+  show('l-fn-set', function () { f.x = 2; });
+  return [o.a, s.b, p.d, a.length, a[0], f.x].join(',');
+}
+console.log('sloppy:' + sloppyFrozen());
+var d = {};
+Object.defineProperty(d, 'x', { value: 1, writable: false, configurable: false });
+show('define-redef', function () { Object.defineProperty(d, 'x', { value: 2 }); });
+show('define-redef-config', function () { Object.defineProperty(d, 'x', { configurable: true }); });
+console.log('define-value:' + d.x);
+show('nested-inherit', function () { 'use strict'; return (function () { var z = Object.freeze({ a: 1 }); z.a = 2; return z.a; })(); });
+show('ctor-sloppy', function () { 'use strict'; var g = Function('var o = Object.freeze({a:1}); o.a = 2; return o.a;'); return g(); });
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "s-frozen-set:CAUGHT:TypeError",
+                "s-frozen-del:CAUGHT:TypeError",
+                "s-sealed-del:CAUGHT:TypeError",
+                "s-nonext-add:CAUGHT:TypeError",
+                "s-arr-set:CAUGHT:TypeError",
+                "s-arr-del:CAUGHT:TypeError",
+                "s-arr-len:CAUGHT:TypeError",
+                "s-fn-set:CAUGHT:TypeError",
+                "s-fn-add:CAUGHT:TypeError",
+                "s-fn-del:CAUGHT:TypeError",
+                "strict:1,1,,2,1,1,",
+                "l-frozen-set:OK:undefined",
+                "l-frozen-del:OK:false",
+                "l-sealed-del:OK:false",
+                "l-nonext-add:OK:undefined",
+                "l-arr-set:OK:undefined",
+                "l-arr-del:OK:false",
+                "l-arr-len:OK:undefined",
+                "l-fn-set:OK:undefined",
+                "sloppy:1,1,,2,1,1",
+                "define-redef:CAUGHT:TypeError",
+                "define-redef-config:CAUGHT:TypeError",
+                "define-value:1",
+                "nested-inherit:CAUGHT:TypeError",
+                "ctor-sloppy:OK:1",
+            ]
+        );
     }
 }
