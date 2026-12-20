@@ -303,6 +303,20 @@ const CASES: &[Case] = &[
         name: "utf16-lone-surrogate-numeric-typed",
         ts: "export function calc(): number { const s: string = \"\\u{1F600}\"; const a = s.charCodeAt(0) === 55357 ? 1 : 0; const b = s.charCodeAt(1) === 56832 ? 1 : 0; const c = s.codePointAt(0) === 128512 ? 1 : 0; const d = s.codePointAt(1) === 56832 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
     },
+    // Batch PAH52: features landed in PAH49-51 are D0-only at this
+    // HEAD (sealed lowering rejects BigInt literals, `new`,
+    // `instanceof`, Symbol calls, tagged templates, RegExp split,
+    // try/finally, `.sort`, Buffer and integrity statics), so their
+    // coverage lives in D0_CASES below. The for-of cases here run on
+    // the sealed index-loop desugar, not the iterator protocol.
+    Case {
+        name: "forof-string-break-typed",
+        ts: "export function calc(): number { let n: number = 0; for (const c of \"abcd\") { if (n === 2) { break; } n = n + 1; } return n; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "forof-string-skip-typed",
+        ts: "export function calc(): number { let n: number = 0; for (const c of \"abca\") { if (c === \"a\") { continue; } n = n + 1; } return n; }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {
@@ -1642,6 +1656,68 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-try-catch-rich",
         "function f(x) {\n  try {\n    if (x < 0) { throw new Error(\"neg\"); }\n    return \"ok\" + x;\n  } catch (e) {\n    return \"caught:\" + e.message;\n  }\n}\nconsole.log(f(1));\nconsole.log(f(-1));\nlet n = 0;\ntry { throw 41; } catch (e) { n = e + 1; }\nconsole.log(n);\ntry { JSON.parse(\"{\"); } catch (e) { console.log(e.name); }\nconsole.log(\"after\");\n",
+    ),
+    // Batch PAH52: PAH49-51 features the sealed tier rejects
+    // (typed skip recorded in CASES above), pinned on D0 vs Node.
+    (
+        "d0-bigint-ops",
+        "console.log(1n + 2n);\nconsole.log(5n * 3n);\nconsole.log(7n / 2n);\nconsole.log(2n ** 10n);\nconsole.log(1n - 3n);\nconsole.log(typeof 1n);\nconsole.log(3n > 2n);\nconsole.log(2n === 2n);\nconsole.log(1n == 1);\n",
+    ),
+    (
+        "d0-bigint-mixed-typeerror",
+        "try { const x = 1n + 1; console.log(x); } catch (e) { console.log(e.name); }\ntry { JSON.stringify(1n); } catch (e) { console.log(e.name); }\nconsole.log(String(42n) + \"!\");\n",
+    ),
+    (
+        "d0-class-members",
+        "class A { constructor(x) { this.x = x; } get() { return this.x + 1; } static s() { return 2; } }\nconst a = new A(41);\nconsole.log(a.get());\nconsole.log(A.s());\nclass F { n = 7; m = this.n + 1; }\nconsole.log(new F().m);\n",
+    ),
+    (
+        "d0-class-extends",
+        "class A { constructor(x) { this.x = x; } get() { return this.x; } }\nclass B extends A { y = 2; constructor(x) { super(x); } total() { return super.get() + this.y; } }\nconst b = new B(40);\nconsole.log(b.total());\nconsole.log(b instanceof A);\nconsole.log(b instanceof B);\nconsole.log({} instanceof A);\ntry { A(1); } catch (e) { console.log(e.name); }\n",
+    ),
+    (
+        "d0-symbol-key-in",
+        "const s = Symbol(\"k\");\nconst o = {};\no[s] = 41;\nconsole.log(s in o);\nconsole.log(Symbol(\"k\") in o);\nconsole.log(Object.getOwnPropertySymbols(o).length);\nconsole.log(Object.getOwnPropertySymbols(o)[0] === s);\nconsole.log(o[s]);\n",
+    ),
+    (
+        "d0-symbol-key-order",
+        "const s = Symbol(\"k\");\nconst o = {};\no.b = 1;\no[2] = 2;\no[1] = 3;\no[s] = 4;\no.a = 5;\nconsole.log(Reflect.ownKeys(o).map((k) => typeof k + \":\" + String(k)).join(\"|\"));\nconsole.log(Object.keys(o).join(\",\"));\nconsole.log(Object.getOwnPropertyNames(o).join(\",\"));\nconsole.log(Object.getOwnPropertySymbols(o).length);\n",
+    ),
+    (
+        "d0-forof-protocol",
+        "let s = 0;\nfor (const v of [1, 2, 3]) { s = s + v; }\nconsole.log(s);\nfor (const c of \"ab\") { console.log(c); }\nconst set = new Set([10, 20]);\nfor (const v of set) { console.log(v); }\n",
+    ),
+    (
+        "d0-forof-iterator-close",
+        "const log = [];\nconst it = {};\nit[Symbol.iterator] = function () { let i = 0; return { next: function () { i = i + 1; return { value: i, done: i > 3 }; }, return: function () { log.push(\"close\"); return { done: true }; } }; };\nfor (const v of it) { log.push(v); if (v === 2) { break; } }\nconsole.log(log.join(\",\"));\nconst thr = {};\nthr[Symbol.iterator] = function () { return { next: function () { return { value: 1, done: false }; }, return: function () { console.log(\"close-throw\"); return { done: true }; } }; };\ntry { for (const v of thr) { throw new Error(\"boom\"); } } catch (e) { console.log(e.message); }\n",
+    ),
+    (
+        "d0-tagged-template-identity",
+        "function tag(s, v) { return s; }\nfunction f(v) { return tag`x${v}y`; }\nconst a = f(1);\nconst b = f(2);\nconsole.log(a === b);\nconsole.log(a.raw === b.raw);\nconsole.log(a[0] + a[1] + a[2]);\nfunction g() { return tag`plain`; }\nconsole.log(g() === g());\n",
+    ),
+    (
+        "d0-map-set-negzero",
+        "const m = new Map();\nm.set(-0, 1);\nconsole.log(m.get(0));\nconsole.log(m.has(0));\nconsole.log(Object.is([...m.keys()][0], 0));\nconst s = new Set([-0]);\nconsole.log(s.has(0));\nconsole.log(Object.is([...s][0], 0));\n",
+    ),
+    (
+        "d0-stable-sort",
+        "const a = [{k: 1, v: 0}, {k: 1, v: 1}, {k: 0, v: 2}, {k: 1, v: 3}];\na.sort((x, y) => x.k - y.k);\nconsole.log(a.map((e) => e.v).join(\",\"));\nconst b = [\"b1\", \"a1\", \"b2\", \"a2\"];\nb.sort((x, y) => x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0);\nconsole.log(b.join(\",\"));\n",
+    ),
+    (
+        "d0-split-regexp-captures",
+        "console.log(JSON.stringify(\"a1b2\".split(/([0-9])/)));\nconsole.log(JSON.stringify(\"a1b2\".split(/[0-9]/)));\nconsole.log(JSON.stringify(\"x--y--z\".split(/(-+)/)));\nconsole.log(JSON.stringify(\"abc\".split(/(?:)/)));\nconsole.log(JSON.stringify(\"a,b,c\".split(/,/, 2)));\n",
+    ),
+    (
+        "d0-try-finally-completion",
+        "function f() { try { return 1; } finally { return 2; } }\nconsole.log(f());\nfunction g() { let x = 0; try { throw new Error(\"e\"); } finally { x = 5; } return x; }\ntry { g(); } catch (e) { console.log(e.message); }\nfunction h() { for (const v of [1, 2, 3]) { try { if (v === 2) { break; } } finally { console.log(\"fin\" + v); } } return 9; }\nconsole.log(h());\n",
+    ),
+    (
+        "d0-freeze-seal-strict",
+        "'use strict';\nconst o = {x: 1};\nObject.freeze(o);\ntry { o.x = 5; } catch (e) { console.log(e.name); }\nconsole.log(o.x);\nconsole.log(Object.isFrozen(o));\nconst p = {y: 1};\nObject.seal(p);\np.y = 2;\nconsole.log(p.y);\ntry { p.z = 3; } catch (e) { console.log(e.name); }\ntry { delete p.y; } catch (e) { console.log(e.name); }\nconsole.log(Object.keys(p).join(\",\"));\n",
+    ),
+    (
+        "d0-buffer-view-sharing",
+        "const b = Buffer.from([1, 2, 3, 4, 5]);\nconst v = b.subarray(1, 4);\nv[0] = 99;\nv[2] = 77;\nconsole.log(b[1]);\nconsole.log(b[3]);\nconsole.log(v.length);\nconsole.log(Array.from(v).join(\",\"));\nconsole.log(b.indexOf(99));\nconst w = b.slice(2);\nw[0] = 55;\nconsole.log(b[2]);\nconsole.log(w.length);\n",
     ),
 ];
 
