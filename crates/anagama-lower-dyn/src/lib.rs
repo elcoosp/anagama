@@ -15213,14 +15213,14 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF27 => Value::Num(n0.sqrt()),
             0xFFFF_FF29 => Value::Num(n0.ln()),
-            0xFFFF_FE22 => Value::Num(n0.log10()),
-            0xFFFF_FE23 => Value::Num(n0.log2()),
+            0xFFFF_FE22 => Value::Num(anagama_std::js_log10(n0)),
+            0xFFFF_FE23 => Value::Num(anagama_std::js_log2(n0)),
             0xFFFF_FE24 => Value::Num(n0.atan2(argv.get(1).map(to_number_js).unwrap_or(0.0))),
             0xFFFF_FE25 => Value::Num(n0.atan()),
             0xFFFF_FE26 => Value::Num(n0.asin()),
             0xFFFF_FE27 => Value::Num(n0.acos()),
             0xFFFF_FE28 => Value::Num(n0.cbrt()),
-            0xFFFF_FE29 => Value::Num(n0.ln_1p()),
+            0xFFFF_FE29 => Value::Num(anagama_std::js_log1p(n0)),
             0xFFFF_FE2A => Value::Num(anagama_std::js_expm1(n0)),
             // JS fround = round to the nearest f32, returned as f64.
             0xFFFF_FE2B => Value::Num((n0 as f32) as f64),
