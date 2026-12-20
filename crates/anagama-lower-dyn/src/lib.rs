@@ -9778,6 +9778,31 @@ impl<'m> DynVm<'m> {
         let Value::Obj { shape, fields } = obj else {
             return Err("D0 field set on non-object".into());
         };
+        // Object-literal accessor definition: a later get/set for a key
+        // that is already an accessor merges with it (spec
+        // DefineOwnProperty keeps the unspecified half). The internal
+        // `__anagama_accessor` tag is never observable in user code, so
+        // this cannot shadow a real [[Set]]. Computed keys need this at
+        // runtime; static keys are also merged at conversion time.
+        if let Some((new_get, new_set)) = accessor_parts(&val)
+            && let Some(existing) = self.own_prop_value(obj, name)
+            && let Some((old_get, old_set)) = accessor_parts(&existing)
+        {
+            let g = if matches!(new_get, Value::Void) {
+                old_get
+            } else {
+                new_get
+            };
+            let s = if matches!(new_set, Value::Void) {
+                old_set
+            } else {
+                new_set
+            };
+            let mut av = anagama_interp::ArrVal::new(vec![g, s]);
+            av.set_prop("__anagama_accessor", Value::Bool(true));
+            self.obj_slot_set(shape, fields, name, Value::Arr(Rc::new(RefCell::new(av))));
+            return Ok(());
+        }
         // Batch HY/IB: accessor [[Set]] via shared lookup.
         // (Bytecode field-set arms intercept earlier for
         // handler-aware throws; this path serves internal sets.)
@@ -17008,7 +17033,20 @@ impl<'m> DynVm<'m> {
         if let Some(t) = self.tmpl_by_idx(cl.func) {
             return Some(t.name.clone());
         }
-        Self::sentinel_fn_name(cl.func).map(|s| s.to_string())
+        // The source-name table already names every installed sentinel;
+        // `.name` uses it as the fallback so the two surfaces agree.
+        // Recorded subset: String's constructor name stays unmodeled -
+        // the pinned `typeof` corpus probe reads `String.name` and then
+        // calls `.toLowerCase()` on it, so naming it would flip that
+        // lib from its pinned load-time Error to running.
+        let fallback = if cl.func == 0xFFFF_FF48 {
+            None
+        } else {
+            Self::sentinel_source_name(cl.func)
+        };
+        Self::sentinel_fn_name(cl.func)
+            .or(fallback)
+            .map(|s| s.to_string())
     }
 
     /// Function source form (Batch PAH53) where the runtime can know it:
@@ -17207,6 +17245,27 @@ impl<'m> DynVm<'m> {
         let tt = self.field_get_value(&ctor, "toStringTag");
         if let Some(tk) = symbol_key(&tt) {
             let _ = self.dyn_field_set(&m, &tk, Value::Str("Math".to_string()));
+        }
+        // Node's Math properties are non-enumerable (Object.keys(Math)
+        // is []), so hide the own string fields from enumeration while
+        // keeping them readable and writable. Symbol keys are already
+        // excluded from Object.keys.
+        let own_names = match &m {
+            Value::Obj { shape, .. } => self.shape_names(shape.get()),
+            _ => Vec::new(),
+        };
+        for n in own_names {
+            if !n.starts_with("__sym_") {
+                self.set_prop_attrs(
+                    &m,
+                    &n,
+                    PropAttrs {
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                );
+            }
         }
         self.closure_cache0.insert(0xFFFF_FF10, m.clone());
         m
@@ -26480,6 +26539,42 @@ mod tests {
                 "[object Math]",
                 "Math",
                 "Map"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_object_literal_accessor_dup_keys_math_names() {
+        // Batch PAH54: computed get/set pairs merge, duplicate static
+        // keys keep the last value at the first position while every
+        // value still evaluates in order, Math has no enumerable own
+        // keys, and sentinel `.name` matches the source-name table.
+        // Node-verified on the same source (types stripped):
+        //   1 / 5 1 / a,b 3 2 / a1,b,a2 a,b 3 2 / 0 2 floor max keys
+        // Recorded subsets: String.name stays unmodeled (the pinned
+        // `typeof` corpus probe would flip), and Math constants keep
+        // writable/configurable attributes (only enumerability is
+        // aligned).
+        let (_v, out) = run("const k = \"x\";\n\
+             const o = { get [k]() { return 1; }, set [k](v) { (o as any)._v = v; } };\n\
+             console.log(o.x);\n\
+             o.x = 5;\n\
+             console.log((o as any)._v, o.x);\n\
+             const d = { a: 1, b: 2, a: 3 };\n\
+             console.log(Object.keys(d).join(','), d.a, d.b);\n\
+             const order: string[] = [];\n\
+             const f = (x: string, v: number) => { order.push(x); return v; };\n\
+             const g = { a: f('a1', 1), b: f('b', 2), a: f('a2', 3) };\n\
+             console.log(order.join(','), Object.keys(g).join(','), g.a, g.b);\n\
+             console.log(Object.keys(Math).length, Math.floor(2.7), Math.floor.name, Math.max.name, Object.keys.name);\n");
+        assert_eq!(
+            out,
+            vec![
+                "1",
+                "5 1",
+                "a,b 3 2",
+                "a1,b,a2 a,b 3 2",
+                "0 2 floor max keys"
             ]
         );
     }

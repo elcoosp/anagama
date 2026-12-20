@@ -5509,6 +5509,16 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
 /// Object-literal key as a value expression (Batch PAH53): static keys
 /// become their JS property-key string (numeric keys stay numeric and
 /// coerce at the index write), computed keys convert their expression.
+/// Static key name when the object-literal field path can represent it
+/// (identifier/string keys; numeric and computed keys desugar already).
+fn static_prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+        PropertyKey::StaticStringLiteral(s) => s.value.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
 fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
     if let Some(k) = t0_symbol_iterator_key(ctx, key) {
         return Some(Expr::Str(k));
@@ -6413,21 +6423,57 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // get/set pairs merge only for static keys (a computed key's
             // value is not known at conversion time - recorded subset).
             // Sealed/D1 tiers reject the FnExpr/AssignVal desugar cleanly.
-            let needs_desugar = o.properties.iter().any(|p| match p {
-                ObjectPropertyKind::SpreadProperty(_) => true,
-                ObjectPropertyKind::ObjectProperty(prop) => {
-                    !matches!(
-                        prop.key,
-                        PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-                    ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+            // A duplicated static data key also desugars: the plain field
+            // path stores both positions and reads the first, while JS
+            // keeps the last value at the first insertion position. Keys
+            // that also appear as accessors stay on the field path (the
+            // mixed accessor/data rejection is unchanged there).
+            let has_dup_data_key = {
+                let mut data: Vec<String> = Vec::new();
+                let mut accessor: Vec<String> = Vec::new();
+                for p in &o.properties {
+                    match p {
+                        ObjectPropertyKind::ObjectProperty(prop) => {
+                            if let Some(k) = static_prop_key_name(&prop.key) {
+                                data.push(k);
+                            }
+                        }
+                        ObjectPropertyKind::MethodProperty(prop) => {
+                            if let Some(k) = static_prop_key_name(&prop.key) {
+                                if matches!(
+                                    prop.kind,
+                                    oxc_ast::ast::ObjectMethodKind::Get
+                                        | oxc_ast::ast::ObjectMethodKind::Set
+                                ) {
+                                    accessor.push(k);
+                                } else {
+                                    data.push(k);
+                                }
+                            }
+                        }
+                        ObjectPropertyKind::SpreadProperty(_) => {}
+                    }
                 }
-                ObjectPropertyKind::MethodProperty(prop) => {
-                    !matches!(
-                        prop.key,
-                        PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-                    ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
-                }
-            });
+                data.iter()
+                    .enumerate()
+                    .any(|(i, k)| data[..i].contains(k) && !accessor.contains(k))
+            };
+            let needs_desugar = has_dup_data_key
+                || o.properties.iter().any(|p| match p {
+                    ObjectPropertyKind::SpreadProperty(_) => true,
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        !matches!(
+                            prop.key,
+                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                        ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+                    }
+                    ObjectPropertyKind::MethodProperty(prop) => {
+                        !matches!(
+                            prop.key,
+                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                        ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+                    }
+                });
             if needs_desugar {
                 ctx.push_scope();
                 let raw = format!("__obj_{}", ctx.id());
