@@ -220,6 +220,11 @@ pub enum StmtKind {
     /// loop with IntToStr; sealed TIR rejects it explicitly).
     ForIn {
         name: String,
+        /// True for a `var` head (or an existing assignment target):
+        /// one shared binding, no per-iteration capture. False for
+        /// `let`/`const` heads (per-iteration binding, TDZ before the
+        /// loop).
+        is_var: bool,
         coll: Box<Expr>,
         body: Vec<Stmt>,
     },
@@ -2832,6 +2837,14 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 body_s.extend(stmt_as_block(ctx, &f.body));
                 Some(StmtKind::ForIn {
                     name,
+                    is_var: match &f.left {
+                        ForStatementLeft::VariableDeclaration(v) => {
+                            v.kind == VariableDeclarationKind::Var
+                        }
+                        // Existing binding assigned each iteration:
+                        // no per-iteration binding.
+                        _ => true,
+                    },
                     coll: Box::new(coll_e),
                     body: body_s,
                 })

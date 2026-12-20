@@ -238,7 +238,9 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 emit_stmts(body, indent + 1, out);
                 out.push_str(&format!("{pad}}}\n"));
             }
-            StmtKind::ForIn { name, coll, body } => {
+            StmtKind::ForIn {
+                name, coll, body, ..
+            } => {
                 out.push_str(&format!(
                     "{pad}for (const {name} in {}) {{\n",
                     emit_expr(coll)

@@ -467,7 +467,17 @@ impl Lower {
                     Self::collect_var_names(std::slice::from_ref(update.as_ref()), out);
                     Self::collect_var_names(body, out);
                 }
-                StmtKind::ForIn { body, .. } => Self::collect_var_names(body, out),
+                StmtKind::ForIn {
+                    name, is_var, body, ..
+                } => {
+                    // A `var` (or assignment-target) for-in head is
+                    // function-scoped and hoisted: seed it at entry so a
+                    // read before the loop is undefined, not TDZ.
+                    if *is_var && !out.contains(name) {
+                        out.push(name.clone());
+                    }
+                    Self::collect_var_names(body, out);
+                }
                 StmtKind::Block(inner) => Self::collect_var_names(inner, out),
                 StmtKind::TryCatch {
                     body, catch_body, ..
@@ -2159,12 +2169,19 @@ impl Lower {
     /// Emit per-iteration re-boxing for cell locals declared
     /// directly in a loop body (JS let/const-per-iteration for
     /// body bindings; the loop variable itself stays shared —
-    /// pinned divergence, see STATUS Batch BE).
+    /// pinned divergence, see STATUS Batch BE). `var` body
+    /// declarations are function-scoped: one shared binding, no
+    /// re-boxing.
     fn rebox_body_declared(&mut self, body: &[Stmt]) {
         fn collect(ss: &[Stmt], out: &mut Vec<String>) {
             for s in ss {
                 match &s.kind {
-                    StmtKind::VarDecl { name, .. } | StmtKind::FnDecl { name, .. } => {
+                    StmtKind::VarDecl {
+                        name,
+                        is_var: false,
+                        ..
+                    }
+                    | StmtKind::FnDecl { name, .. } => {
                         if !out.contains(name) {
                             out.push(name.clone());
                         }
@@ -2412,13 +2429,17 @@ impl Lower {
             } => {
                 self.stmt(init);
                 // Per-iteration loop-variable binding (when the init
-                // declares a captured local): fresh cell carrying the
-                // current value at iteration entry (below) and again
-                // before the update (next iteration's env).
+                // declares a captured `let`/`const`): fresh cell
+                // carrying the current value at iteration entry (below)
+                // and again before the update (next iteration's env).
+                // A `var` init is function-scoped: one shared binding,
+                // so closures see the final value (Node: 3,3,3).
                 let loop_var_cell = match &init.kind {
-                    StmtKind::VarDecl { name, .. } if self.cell_names.contains(name) => {
-                        Some(self.local(name))
-                    }
+                    StmtKind::VarDecl {
+                        name,
+                        is_var: false,
+                        ..
+                    } if self.cell_names.contains(name) => Some(self.local(name)),
                     _ => None,
                 };
                 if let Some(i) = loop_var_cell {
@@ -2453,7 +2474,12 @@ impl Lower {
                     self.code[c] = ByteInst::Jump(cont_target as u32);
                 }
             }
-            StmtKind::ForIn { name, coll, body } => {
+            StmtKind::ForIn {
+                name,
+                is_var,
+                coll,
+                body,
+            } => {
                 // Desugar: $coll = coll; $idx = 0;
                 // for (; $idx < $coll.length; $idx++) { const name = String($idx); body }
                 // (keys are strings in JS; IntToStr materializes them)
@@ -2484,7 +2510,9 @@ impl Lower {
                 self.emit(ByteInst::LoadLocal(ii));
                 self.emit(ByteInst::ForInKey);
                 let vi = self.local(name);
-                if self.cell_names.contains(name) {
+                // `let`/`const` heads get a fresh per-iteration binding;
+                // a `var` head is one shared function-scoped binding.
+                if !*is_var && self.cell_names.contains(name) {
                     self.emit(ByteInst::ReboxLocal(vi));
                 }
                 self.emit(ByteInst::StoreLocalDecl(vi));
@@ -3063,7 +3091,9 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 StmtKind::Labeled { body, .. } => {
                     walk_stmts(std::slice::from_ref(body.as_ref()), bound, free, fn_index)
                 }
-                StmtKind::ForIn { name, coll, body } => {
+                StmtKind::ForIn {
+                    name, coll, body, ..
+                } => {
                     walk_expr(coll, bound, free, fn_index);
                     bound.push(name.clone());
                     walk_stmts(body, bound, free, fn_index);
@@ -22828,6 +22858,53 @@ console.log(Math.log2(3), Math.log2(5));
                 "21 -0.3010299956639812 0.3010299956639812",
                 "1.584962500721156 2.321928094887362",
             ]
+        );
+    }
+
+    #[test]
+    fn d0_for_loop_var_shared_let_per_iteration() {
+        // `var` in a for-init is one function-scoped binding: closures
+        // see the final value (3,3,3). `let` keeps per-iteration
+        // bindings (0,1,2). Body-declared `var` is likewise shared
+        // (2,2,2) while a body `let` stays per-iteration. Expectations
+        // verified with Node.
+        let (_v, out) = run(
+            r#"function f() { var fs = []; for (var i = 0; i < 3; i++) fs.push(() => i); return fs.map(g => g()).join(','); }
+console.log(f());
+function g() { var fs = []; for (let j = 0; j < 3; j++) fs.push(() => j); return fs.map(h => h()).join(','); }
+console.log(g());
+function h() { var fs = []; for (var i = 0; i < 3; i++) { var x = i; fs.push(() => x); } return fs.map(q => q()).join(','); }
+console.log(h());
+function k() { var fs = []; var i = 0; while (i < 3) { let w = i; fs.push(() => w); i++; } return fs.map(q => q()).join(','); }
+console.log(k());
+"#,
+        );
+        assert_eq!(out, vec!["3,3,3", "0,1,2", "2,2,2", "0,1,2"]);
+    }
+
+    #[test]
+    fn d0_for_in_var_pre_read_and_capture() {
+        // A `var` for-in head is hoisted: a read before the loop is
+        // undefined, and closures share the one binding (b,b). `let`
+        // keeps per-iteration capture (a,b) and TDZ before the loop
+        // (ReferenceError). An assignment-target head (`for (k in o)`)
+        // writes the existing binding (b,b|b). Expectations from Node.
+        let (_v, out) = run(
+            r#"function f(o) { var x = k; for (var k in o) {} return String(x); }
+console.log(f({ a: 1 }));
+function g(o) { var fs = []; for (var k in o) fs.push(() => k); return fs.map(h => h()).join(','); }
+console.log(g({ a: 1, b: 2 }));
+function h(o) { var fs = []; for (let k in o) fs.push(() => k); return fs.map(q => q()).join(','); }
+console.log(h({ a: 1, b: 2 }));
+function i(o) { try { var y = k; } catch (e) { return 'E:' + e.name; } for (let k in o) {} return String(y); }
+console.log(i({ a: 1 }));
+function j(o) { var k = 'z'; var fs = []; for (k in o) fs.push(() => k); return fs.map(q => q()).join(',') + '|' + k; }
+console.log(j({ a: 1, b: 2 }));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec!["undefined", "b,b", "a,b", "E:ReferenceError", "b,b|b"]
         );
     }
 
