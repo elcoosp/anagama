@@ -1646,8 +1646,9 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// Batch OT byte-indexed search helpers (mirror RefVm arms;
-    /// position is f64 from TIR, clamped like the LIR host fns).
+    /// D9: UTF-16 code-unit search helpers (the same canonical
+    /// helpers the LIR host fns use; position is f64 from TIR,
+    /// clamped like the LIR host fns).
     fn str_clamp_pos(pos: f64, len: usize) -> usize {
         if pos.is_nan() || pos <= 0.0 {
             0
@@ -1659,56 +1660,33 @@ impl<'m> Vm<'m> {
     }
 
     fn str_index_of(s: &str, needle: &str, pos: f64) -> i64 {
-        let hay = s.as_bytes();
-        let ndl = needle.as_bytes();
-        let p = Self::str_clamp_pos(pos, hay.len());
-        if ndl.is_empty() {
-            return p as i64;
-        }
-        if hay.len() < ndl.len() || p > hay.len() - ndl.len() {
-            return -1;
-        }
-        hay[p..]
-            .windows(ndl.len())
-            .position(|w| w == ndl)
-            .map(|i| (p + i) as i64)
-            .unwrap_or(-1)
+        let len = utf16_len(s);
+        let p = Self::str_clamp_pos(pos, len);
+        utf16_index_of(s, needle, p)
     }
 
     fn str_last_index_of(s: &str, needle: &str, pos: f64) -> i64 {
-        let hay = s.as_bytes();
-        let ndl = needle.as_bytes();
+        let len = utf16_len(s);
         // Batch PAH3 (sealed sweep D10): NaN position means +inf
         // (search from the end), unlike indexOf where it means 0.
         let p = if pos.is_nan() {
-            hay.len()
+            len
         } else {
-            Self::str_clamp_pos(pos, hay.len())
+            Self::str_clamp_pos(pos, len)
         };
-        if ndl.is_empty() {
-            return p as i64;
-        }
-        if hay.len() < ndl.len() {
-            return -1;
-        }
-        let max_start = p.min(hay.len() - ndl.len());
-        (0..=max_start)
-            .rev()
-            .find(|&i| &hay[i..i + ndl.len()] == ndl)
-            .map(|i| i as i64)
-            .unwrap_or(-1)
+        utf16_last_index_of(s, needle, p)
     }
 
     fn str_starts_with(s: &str, needle: &str, pos: f64) -> bool {
-        let hay = s.as_bytes();
-        let p = Self::str_clamp_pos(pos, hay.len());
-        hay[p..].starts_with(needle.as_bytes())
+        let len = utf16_len(s);
+        let p = Self::str_clamp_pos(pos, len);
+        utf16_starts_with(s, needle, p)
     }
 
     fn str_ends_with(s: &str, needle: &str, pos: f64) -> bool {
-        let hay = s.as_bytes();
-        let p = Self::str_clamp_pos(pos, hay.len());
-        hay[..p].ends_with(needle.as_bytes())
+        let len = utf16_len(s);
+        let p = Self::str_clamp_pos(pos, len);
+        utf16_ends_with(s, needle, p)
     }
 
     fn exec_inst(
@@ -2234,7 +2212,16 @@ impl<'m> Vm<'m> {
             Op::StrAt { src, idx } => {
                 let s = vals[*src as usize].to_display();
                 let i = vals[*idx as usize].as_num()? as i64;
-                set(Value::Str(str_at(&s, i)), vals);
+                // D9: at() is a UTF-16 code-unit index (negative from
+                // the end); OOB keeps the recorded "undefined" text.
+                let len = utf16_len(&s) as i64;
+                let i = if i < 0 { len + i } else { i };
+                let out = if i < 0 || i >= len {
+                    "undefined".to_string()
+                } else {
+                    utf16_char_at(&s, i as usize).unwrap_or("").to_string()
+                };
+                set(Value::Str(out), vals);
             }
             Op::StrUpper(src) => {
                 let s = vals[*src as usize].to_display();
@@ -2260,16 +2247,15 @@ impl<'m> Vm<'m> {
                 };
                 set(
                     Value::Str({
-                        // D9: positions are UTF-16 code units and a slice
-                        // never splits a scalar (see `utf16_slice`).
-                        let len = utf16_len(&s) as i64;
+                        // D9: slice positions and result are UTF-16 code units.
+                        let total = utf16_len(&s) as i64;
                         let norm = |v: i64| -> usize {
-                            let v = if v < 0 { len + v } else { v };
-                            v.clamp(0, len) as usize
+                            let v = if v < 0 { total + v } else { v };
+                            v.clamp(0, total) as usize
                         };
                         let lo = norm(st);
                         let hi = if en == i64::MAX {
-                            len as usize
+                            total as usize
                         } else {
                             norm(en)
                         };
@@ -2313,7 +2299,7 @@ impl<'m> Vm<'m> {
                     Some(id) => vals[*id as usize].to_display(),
                     None => " ".to_string(),
                 };
-                set(Value::Str(pad_str(&s, n, &p, *start)), vals);
+                set(Value::Str(utf16_pad(&s, n, &p, *start)), vals);
             }
             Op::StrCharCode { src, idx, mode } => {
                 let s = vals[*src as usize].to_display();
@@ -2348,7 +2334,7 @@ impl<'m> Vm<'m> {
                         let pos = vals[*f as usize].as_num()?;
                         Self::str_index_of(&s, &n, pos) >= 0
                     }
-                    None => s.contains(&n),
+                    None => utf16_includes(&s, &n, 0),
                 };
                 set(Value::Bool(hit), vals);
             }
@@ -3058,6 +3044,49 @@ mod tests {
         assert_eq!(marked, 0);
         assert!(freed >= 2, "unrooted rt objects collected: freed={freed}");
         assert_eq!(vm.rt_live_count(), 0);
+    }
+    #[test]
+    fn utf16_astral_string_ops() {
+        // Astral scalars occupy two UTF-16 code units. indexOf,
+        // charCodeAt, codePointAt, indexing, charAt, slice/substring/
+        // substr and pad must address code units, agreeing with D0 and
+        // Node. Recorded subsets: a lone surrogate half is
+        // unrepresentable in the UTF-8-backed value, so a trailing-half
+        // read yields "" (Node yields a one-unit lone surrogate) and a
+        // leading-half read yields the whole scalar (length 2, Node 1).
+        let (_, lines) = run_src(
+            "const s = \"a\\u{1F600}b\";\n\
+             console.log(s.length);\n\
+             console.log(s.indexOf(\"b\"));\n\
+             console.log(s.indexOf(\"\\u{1F600}\"));\n\
+             console.log(s.lastIndexOf(\"a\"));\n\
+             console.log(s.includes(\"b\"));\n\
+             console.log(s.startsWith(\"\\u{1F600}\", 1));\n\
+             console.log(s.endsWith(\"b\"));\n\
+             console.log(s.charCodeAt(0));\n\
+             console.log(s.charCodeAt(1));\n\
+             console.log(s.charCodeAt(2));\n\
+             console.log(s.charCodeAt(3));\n\
+             console.log(s.codePointAt(0));\n\
+             console.log(s.codePointAt(1));\n\
+             console.log(s.codePointAt(2));\n\
+             console.log(s.codePointAt(3));\n\
+             console.log(s.slice(1, 3));\n\
+             console.log(s.substring(0, 3));\n\
+             console.log(s.substr(1, 2));\n\
+             console.log(s.charAt(3));\n\
+             console.log(s.charAt(1).length);\n\
+             console.log(s.charAt(2).length);\n\
+             console.log(s.at(-1));\n\
+             console.log(s.padEnd(6, \"\\u{1F600}\").length);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "4", "3", "1", "0", "true", "true", "true", "97", "55357", "56832", "98", "97",
+                "128512", "56832", "98", "😀", "a😀", "😀", "b", "2", "0", "b", "6",
+            ]
+        );
     }
     #[test]
     fn utf16_string_length_and_forof() {

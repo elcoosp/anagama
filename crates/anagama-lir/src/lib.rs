@@ -1294,6 +1294,7 @@ fn lower_inst(
                 }
             };
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            tir_ty.insert(d, anagama_tir::Ty::Str);
             em.emit(Inst::new(
                 op::STR_PAD,
                 LTy::Ptr,
@@ -1346,6 +1347,7 @@ fn lower_inst(
                 None => em.const_int(i64::MAX).plain().0,
             };
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            tir_ty.insert(d, anagama_tir::Ty::Str);
             em.emit(Inst::new(
                 op::STR_SUBSTRING,
                 LTy::Ptr,
@@ -1363,6 +1365,7 @@ fn lower_inst(
             let ti = em.alloc_id();
             em.emit(Inst::new(op::TO_INT_F, LTy::I64, ti, li, 0, 0, 0, 0));
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            tir_ty.insert(d, anagama_tir::Ty::Str);
             em.emit(Inst::new(op::STR_AT, LTy::Ptr, d, ls, ti, 0, 0, 0));
         }
         T::StrReplace {
@@ -1417,6 +1420,7 @@ fn lower_inst(
                 None => em.const_int(i64::MAX).plain().0,
             };
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            tir_ty.insert(d, anagama_tir::Ty::Str);
             em.emit(Inst::new(op::STR_SLICE, LTy::Ptr, d, ls, lt, le, 0, 0));
         }
         T::StrTrimStart(src) => {
@@ -1443,6 +1447,7 @@ fn lower_inst(
                 t
             };
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            tir_ty.insert(d, anagama_tir::Ty::Str);
             em.emit(Inst::new(op::STR_CHAR, LTy::Ptr, d, ls, ti, 0, 0, 0));
         }
         T::StrCharCode { src, idx, mode } => {

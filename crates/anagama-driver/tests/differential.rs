@@ -1471,6 +1471,68 @@ fn t0_d0_object_integrity_parity() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn t0_clif_astral_string_parity() {
+    // Astral string operations: T0, D0, Clif and Node must agree on
+    // UTF-16 code-unit indexing/search wherever the result is a
+    // representable value (a lone surrogate half is not: the UTF-8-backed
+    // value yields "" for a trailing half and the whole scalar for a
+    // leading half, recorded in the interp's utf16_astral_string_ops).
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-astral-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const s = \"a\\u{1F600}b\";\n\
+         console.log(s.length);\n\
+         console.log(s.indexOf(\"b\"));\n\
+         console.log(s.indexOf(\"\\u{1F600}\"));\n\
+         console.log(s.lastIndexOf(\"a\"));\n\
+         console.log(s.includes(\"b\"));\n\
+         console.log(s.startsWith(\"\\u{1F600}\", 1));\n\
+         console.log(s.endsWith(\"b\"));\n\
+         console.log(s.charCodeAt(0));\n\
+         console.log(s.charCodeAt(1));\n\
+         console.log(s.charCodeAt(2));\n\
+         console.log(s.codePointAt(0));\n\
+         console.log(s.codePointAt(1));\n\
+         console.log(s.codePointAt(2));\n\
+         console.log(s.slice(1, 3));\n\
+         console.log(s.substring(0, 3));\n\
+         console.log(s.substr(1, 2));\n\
+         console.log(s.padEnd(6, \"\\u{1F600}\").length);\n\
+         console.log(s.slice(1, 3).length);\n\
+         console.log(s.substring(0, 3).length);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_build_concat_executes_under_wasmtime() {
