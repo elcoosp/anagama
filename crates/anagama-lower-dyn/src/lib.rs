@@ -5739,22 +5739,53 @@ fn is_str_method_name(n: &str) -> bool {
     )
 }
 
-fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, String> {
+/// lastIndex of a RegExp value (an Arr); 0 when absent.
+fn regex_last_index(v: Option<&Value>) -> usize {
+    match v {
+        Some(Value::Arr(a)) => match a.borrow().prop("lastIndex") {
+            Some(Value::Num(n)) => n.max(0.0) as usize,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn set_regex_last_index(v: Option<&Value>, n: usize) {
+    if let Some(Value::Arr(a)) = v {
+        a.borrow_mut().set_prop("lastIndex", Value::Num(n as f64));
+    }
+}
+
+fn str_method_value(
+    vm: &mut DynVm,
+    s: &str,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, String> {
     // Batch FT: String.match(regex) + explicit Err for regex
     // replace/search patterns (no silent display coercion).
     if method == "match" {
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
             return Err("TypeError: String.match arg must be a RegExp (subset)".into());
         };
-        return anagama_interp::regex::exec_value(
-            &pattern,
-            &flags,
-            s,
-            flags.contains('g'),
-            0,
-            false,
-        )
-        .map(|(v, _)| v);
+        // Global match scans from 0 and resets lastIndex; a sticky
+        // non-global match starts at lastIndex and advances it
+        // (Node: "baa".match(/a/y) with lastIndex 1 -> ["a"], 2).
+        if flags.contains('g') {
+            let (v, _) = vm.regex_exec_value(&pattern, &flags, s, true, 0, false)?;
+            set_regex_last_index(args.first(), 0);
+            return Ok(v);
+        }
+        let start = if flags.contains('y') {
+            regex_last_index(args.first())
+        } else {
+            0
+        };
+        let (v, next) = vm.regex_exec_value(&pattern, &flags, s, false, start, true)?;
+        if flags.contains('y') {
+            set_regex_last_index(args.first(), next);
+        }
+        return Ok(v);
     }
     // Batch JA: String.matchAll(regex) -> Arr of match-result
     // Arrs (iterator-object subset, like Map keys): global flag
@@ -5770,13 +5801,14 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             );
         }
         let mut out: Vec<Value> = Vec::new();
-        let mut start = 0usize;
+        // matchAll clones the regex: it starts at lastIndex and leaves
+        // the original untouched (Node: lastIndex stays put).
+        let mut start = regex_last_index(args.first());
         loop {
             if start > s.len() {
                 break;
             }
-            let (m, next) =
-                anagama_interp::regex::exec_value(&pattern, &flags, s, true, start, true)?;
+            let (m, next) = vm.regex_exec_value(&pattern, &flags, s, true, start, true)?;
             if matches!(m, Value::Null) {
                 break;
             }
@@ -5803,7 +5835,13 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             },
             None => (String::new(), String::new()),
         };
-        let (m, _) = anagama_interp::regex::exec_value(&pattern, &flags, s, false, 0, true)?;
+        // search(undefined) is /(?:)/: it matches at 0 (Node).
+        let (pattern, flags) = if matches!(args.first(), None | Some(Value::Void)) {
+            (String::new(), String::new())
+        } else {
+            (pattern, flags)
+        };
+        let (m, _) = vm.regex_exec_value(&pattern, &flags, s, false, 0, true)?;
         return Ok(match &m {
             Value::Null => Value::Num(-1.0),
             Value::Arr(a) => a.borrow().prop("index").unwrap_or(Value::Num(0.0)),
@@ -9757,6 +9795,77 @@ impl<'m> DynVm<'m> {
         Some((pat, flags))
     }
 
+    /// Build the `groups` object of a match result from named captures:
+    /// one own field per name (undefined for a non-participating group).
+    fn make_groups_obj(&mut self, named: Vec<(String, Option<String>)>) -> Value {
+        let names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
+        let shape_id = {
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.iter().position(|s| *s == names) {
+                Some(i) => i as u32,
+                None => {
+                    shapes.push(names);
+                    (shapes.len() - 1) as u32
+                }
+            }
+        };
+        let fields: Vec<Value> = named
+            .into_iter()
+            .map(|(_, v)| match v {
+                Some(s) => Value::Str(s),
+                None => Value::Void,
+            })
+            .collect();
+        Value::Obj {
+            shape: Rc::new(Cell::new(shape_id)),
+            fields: Rc::new(RefCell::new(fields)),
+        }
+    }
+
+    /// Feed a String-method result into the stack. A JS error message
+    /// ("TypeError: ...") unwinds to the nearest catch handler rather
+    /// than aborting the D0 run; subset errors stay fatal.
+    fn push_str_result(
+        &mut self,
+        stack: &mut Vec<Value>,
+        handlers: &mut HandlerStack,
+        pc: &mut usize,
+        r: Result<Value, String>,
+    ) -> Result<(), DynFlow> {
+        match r {
+            Ok(v) => {
+                stack.push(v);
+                Ok(())
+            }
+            Err(msg) => match self.throw_class_str(&msg) {
+                DynFlow::Throw(tv) => unwind(handlers, stack, pc, tv),
+                e => Err(e),
+            },
+        }
+    }
+
+    /// Regex exec/match wrapper: the shared engine builds the match
+    /// array, then named captures become the `groups` object (which
+    /// needs this VM's shape table).
+    fn regex_exec_value(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+        subject: &str,
+        global: bool,
+        start_at: usize,
+        exec_mode: bool,
+    ) -> Result<(Value, usize), String> {
+        let (v, next, named) = anagama_interp::regex::exec_value_with_groups(
+            pattern, flags, subject, global, start_at, exec_mode,
+        )?;
+        if let (Value::Arr(a), Some(named)) = (&v, named) {
+            let groups = self.make_groups_obj(named);
+            a.borrow_mut().set_prop("groups", groups);
+        }
+        Ok((v, next))
+    }
+
     /// Dispatch a sentinel builtin call, with VM-aware cases
     /// (url.parse needs the shape table; Batch FY).
     /// Sentinel dispatch with resolve/reject capture handling
@@ -9854,7 +9963,7 @@ impl<'m> DynVm<'m> {
                 )
                 .into());
             };
-            return Ok(str_method_value(&s, &name, &argv[1..])?);
+            return Ok(str_method_value(self, &s, &name, &argv[1..])?);
         }
         if cl.func == 0xFFFF_FF4E {
             // Bound-function call (Batch HF): captures =
@@ -21551,7 +21660,7 @@ impl<'m> DynVm<'m> {
                             },
                             _ => 0,
                         };
-                        let (r, next) = anagama_interp::regex::exec_value(
+                        let (r, next) = self.regex_exec_value(
                             &pattern,
                             &flags,
                             &subject,
@@ -23553,6 +23662,12 @@ impl<'m> DynVm<'m> {
                                 }
                                 cargs.push(Value::Num(m.start() as f64));
                                 cargs.push(Value::Str(s.clone()));
+                                // Named groups are passed as a trailing
+                                // object, only when the pattern has them.
+                                if let Some(named) = anagama_interp::regex::named_groups(&re, caps)
+                                {
+                                    cargs.push(self.make_groups_obj(named));
+                                }
                                 let rv = self.call_fn_value(&repl, &cargs)?;
                                 out.push_str(&rv.to_display());
                                 last = m.end();
@@ -23569,6 +23684,7 @@ impl<'m> DynVm<'m> {
                                 let m = caps.get(0).unwrap();
                                 out.push_str(&s[last..m.start()]);
                                 out.push_str(&anagama_interp::regex::expand_replacement(
+                                    &re,
                                     tmpl,
                                     caps,
                                     &s,
@@ -23645,7 +23761,8 @@ impl<'m> DynVm<'m> {
                     }
                     match &recv {
                         Value::Str(s) => {
-                            stack.push(str_method_value(s, &method, &argv)?);
+                            let r = str_method_value(self, s, &method, &argv);
+                            self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
                         }
                         Value::Arr(a)
                             if method == "includes"
@@ -23777,6 +23894,12 @@ impl<'m> DynVm<'m> {
                                 }
                                 cargs.push(Value::Num(m.start() as f64));
                                 cargs.push(Value::Str(s.clone()));
+                                // Named groups are passed as a trailing
+                                // object, only when the pattern has them.
+                                if let Some(named) = anagama_interp::regex::named_groups(&re, caps)
+                                {
+                                    cargs.push(self.make_groups_obj(named));
+                                }
                                 let rv = self.call_fn_value(&repl, &cargs)?;
                                 out.push_str(&rv.to_display());
                                 last = m.end();
@@ -23793,6 +23916,7 @@ impl<'m> DynVm<'m> {
                                 let m = caps.get(0).unwrap();
                                 out.push_str(&s[last..m.start()]);
                                 out.push_str(&anagama_interp::regex::expand_replacement(
+                                    &re,
                                     tmpl,
                                     caps,
                                     &s,
@@ -23869,7 +23993,8 @@ impl<'m> DynVm<'m> {
                     }
                     match &recv {
                         Value::Str(s) => {
-                            stack.push(str_method_value(s, &method, &argv)?);
+                            let r = str_method_value(self, s, &method, &argv);
+                            self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
                         }
                         Value::Arr(a)
                             if method == "includes"
@@ -24453,7 +24578,8 @@ impl<'m> DynVm<'m> {
                             Err(e) => return Err(e),
                         },
                         Value::Str(s) if method == "includes" => {
-                            stack.push(str_method_value(s, &method, &argv)?);
+                            let r = str_method_value(self, s, &method, &argv);
+                            self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
                         }
                         Value::Str(s) if method == "indexOf" => {
                             if !(1..=2).contains(&argv.len()) {
@@ -27703,6 +27829,65 @@ show("a1b2c".split(/(\d)/g));
                 r#"["a"]"#,
                 r#"["","1",""]"#,
                 r#"["a","1","b","2","c"]"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_string_replace_match_breadth() {
+        // RegExp replace/matchAll/match/search breadth: function
+        // replacer arguments (captures, offset, whole string, and the
+        // trailing groups object only when named groups exist),
+        // $-expansion ($&, $`, $', $$, $n, $<name>; $0/$00 literal),
+        // replaceAll requiring g, matchAll match arrays carrying
+        // index/input/groups, global match (strings only) vs
+        // non-global (exec-like), search (undefined is /(?:)/), and
+        // String.raw over regex results. Expected output verified with
+        // Node 26. Recorded subset: the regex-crate engine has no
+        // lookaround/backreferences, and matchAll yields an array
+        // (iterator-object subset) rather than a live iterator.
+        let (_v, out) = run(
+            r#"const show = (l, v) => console.log(l + "=" + JSON.stringify(v));
+const t = (l, f) => { try { show(l, f()); } catch (e) { console.log(l + "!" + e.name); } };
+t("fn", () => "a1b2".replace(/([a-z])(\d)/g, (m, p1, p2, off, s) => "<" + p1 + p2 + off + ">"));
+t("fn-named", () => "a1".replace(/(?<d>\d)/, (...a) => a.length + ":" + a[a.length - 1].d));
+t("fn-nocap", () => "ab".replace(/(x)?b/, (m, p1, off) => m + "|" + String(p1) + "|" + off));
+t("dollar", () => "abc".replace(/b/, "[$&][$`][$'][$$]"));
+t("dollar-num", () => "a1b2".replace(/(\d)/, "[$0][$00][$01][$2]"));
+t("dollar-named", () => "a1".replace(/(?<x>a)(?<y>\d)/, "$<y>$<x>[$<z>]"));
+t("dollar-named-none", () => "ab".replace(/b/, "[$<d>]"));
+t("ra-nonglobal", () => "aaa".replaceAll(/a/, "b"));
+t("ra-global", () => "a1b2".replaceAll(/(\d)/g, "<$1>"));
+t("ma", () => { const out = []; for (const m of "a1b2".matchAll(/([a-z])(\d)/g)) out.push([m[0], m[1], m[2], m.index, m.input]); return out; });
+t("ma-groups", () => { const out = []; for (const m of "a1".matchAll(/(?<l>[a-z])(?<d>\d)/g)) out.push([m.groups.l, m.groups.d, JSON.stringify(m.groups)]); return out; });
+t("ma-nonglobal", () => "a1".matchAll(/\d/));
+t("m-global", () => "a1b2".match(/([a-z])(\d)/g));
+t("m-nonglobal", () => { const m = "a1b2".match(/([a-z])(\d)/); return [m[0], m[1], m[2], m.index, m.input, m.groups === undefined]; });
+t("m-groups", () => { const m = "a1".match(/(?<l>[a-z])(?<d>\d)/); return [m.groups.l, m.groups.d]; });
+t("s", () => ["abc".search(/b/), "abc".search("z"), "abc".search(undefined)]);
+t("raw", () => String.raw`${"a.b".replace(/\./, "\\")}|${"a\\b".match(/\\/)[0]}`);
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                r#"fn="<a10><b22>""#,
+                r#"fn-named="a5:1""#,
+                r#"fn-nocap="ab|undefined|1""#,
+                r#"dollar="a[b][a][c][$]c""#,
+                r#"dollar-num="a[$0][$00][1][$2]b2""#,
+                r#"dollar-named="1a[]""#,
+                r#"dollar-named-none="a[$<d>]""#,
+                "ra-nonglobal!TypeError",
+                r#"ra-global="a<1>b<2>""#,
+                r#"ma=[["a1","a","1",0,"a1b2"],["b2","b","2",2,"a1b2"]]"#,
+                r#"ma-groups=[["a","1","{\"l\":\"a\",\"d\":\"1\"}"]]"#,
+                "ma-nonglobal!TypeError",
+                r#"m-global=["a1","b2"]"#,
+                r#"m-nonglobal=["a1","a","1",0,"a1b2",true]"#,
+                r#"m-groups=["a","1"]"#,
+                "s=[1,-1,0]",
+                r#"raw="a\\b|\\""#,
             ]
         );
     }

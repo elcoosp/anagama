@@ -138,6 +138,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<regex::Regex, String> {
 /// (Batch NP): $$, $&, $n/$nn, $`, $', $<name>.
 /// Unknown $-sequences stay literal, as in JS.
 pub fn expand_replacement(
+    re: &regex::Regex,
     tmpl: &str,
     caps: &regex::Captures<'_>,
     s: &str,
@@ -172,7 +173,10 @@ pub fn expand_replacement(
                     }
                 }
                 if idx == 0 {
-                    out.push_str(caps.get(0).map(|m| m.as_str()).unwrap_or(""));
+                    // JS has no $0: a leading zero stays literal (but
+                    // $01 still selects group 1 via the two-digit path).
+                    out.push('$');
+                    out.push(d);
                 } else if idx <= ngroups {
                     out.push_str(caps.get(idx).map(|g| g.as_str()).unwrap_or(""));
                 } else {
@@ -191,9 +195,16 @@ pub fn expand_replacement(
                     name.push(c2);
                 }
                 if closed {
-                    match caps.name(&name) {
-                        Some(g) => out.push_str(g.as_str()),
-                        None => return Err("D0 string replace: unsupported $-pattern".into()),
+                    // The groups object exists whenever the pattern has
+                    // any named group: a name that is unknown or did not
+                    // participate then substitutes empty. With no named
+                    // groups at all, $<name> stays literal (Node).
+                    if re.capture_names().flatten().next().is_some() {
+                        out.push_str(caps.name(&name).map(|g| g.as_str()).unwrap_or(""));
+                    } else {
+                        out.push_str("$<");
+                        out.push_str(&name);
+                        out.push('>');
                     }
                 } else {
                     out.push_str("$<");
@@ -264,6 +275,40 @@ pub fn exec_value(
     start_at: usize,
     exec_mode: bool,
 ) -> Result<(Value, usize), String> {
+    exec_value_with_groups(pattern, flags, subject, global, start_at, exec_mode)
+        .map(|(v, next, _)| (v, next))
+}
+
+/// Named captures of a match: (group name, matched text or None), or
+/// none when the pattern declares no named groups.
+pub type NamedGroups = Option<Vec<(String, Option<String>)>>;
+
+/// Named captures of the match result in `capture_names` order, or
+/// none when the pattern has no named groups (JS `groups` is then
+/// undefined).
+pub fn named_groups(
+    re: &regex::Regex,
+    caps: &regex::Captures<'_>,
+) -> NamedGroups {
+    let named: Vec<(String, Option<String>)> = re
+        .capture_names()
+        .skip(1)
+        .flatten()
+        .map(|n| (n.to_string(), caps.name(n).map(|g| g.as_str().to_string())))
+        .collect();
+    if named.is_empty() { None } else { Some(named) }
+}
+
+/// Like `exec_value`, but also reports the named capture groups so a
+/// VM can build the `groups` object (it needs the VM's shape table).
+pub fn exec_value_with_groups(
+    pattern: &str,
+    flags: &str,
+    subject: &str,
+    global: bool,
+    start_at: usize,
+    exec_mode: bool,
+) -> Result<(Value, usize, NamedGroups), String> {
     let re = compile(pattern, flags)?;
     // lastIndex only participates for global/sticky regexes;
     // a plain /a/ starts at 0 no matter what lastIndex holds.
@@ -300,9 +345,9 @@ pub fn exec_value(
                 .collect();
         }
         if all.is_empty() {
-            return Ok((Value::Null, 0));
+            return Ok((Value::Null, 0, None));
         }
-        return Ok((Value::Arr(Rc::new(RefCell::new(ArrVal::new(all)))), 0));
+        return Ok((Value::Arr(Rc::new(RefCell::new(ArrVal::new(all)))), 0, None));
     }
     let start_at = if start_at <= subject.len() && subject.is_char_boundary(start_at) {
         start_at
@@ -316,13 +361,13 @@ pub fn exec_value(
         subject.len()
     };
     match re.captures_at(subject, start_at) {
-        None => Ok((Value::Null, 0)),
+        None => Ok((Value::Null, 0, None)),
         Some(caps) => {
             let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
             // Sticky is an anchored match: a hit later in the
             // subject means failure at this lastIndex.
             if flags.contains('y') && start != start_at {
-                return Ok((Value::Null, 0));
+                return Ok((Value::Null, 0, None));
             }
             let mut elems: Vec<Value> = Vec::new();
             for i in 0..caps.len() {
@@ -335,8 +380,9 @@ pub fn exec_value(
             let mut av = ArrVal::new(elems);
             av.set_prop("index", Value::Num(start as f64));
             av.set_prop("input", Value::Str(subject.to_string()));
+            let groups = named_groups(&re, &caps);
             let next = if anchored { end } else { start_at };
-            Ok((Value::Arr(Rc::new(RefCell::new(av))), next))
+            Ok((Value::Arr(Rc::new(RefCell::new(av))), next, groups))
         }
     }
 }
@@ -496,6 +542,7 @@ pub fn host_replace(
         let m = c.get(0).unwrap();
         out.push_str(&subject[last..m.start()]);
         out.push_str(&expand_replacement(
+            &re,
             replacement,
             &c,
             subject,
