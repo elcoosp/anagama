@@ -24,6 +24,12 @@
 //! numeric call arguments via the elem-or-NaN bridge (Batch Y). Any
 //! other use (arithmetic, store, return) is an explicit Err.
 //! Whole-array prints use PRINT_ARR (kind-coded).
+//! Void|Num array elements (PAH55) keep one slot per element: a
+//! reserved quiet-NaN marker for undefined, and NaN-normalized numbers
+//! otherwise, so a real NaN can never be mistaken for undefined. Gets
+//! decode the marker to the same flag 0 as an out-of-range read, which
+//! lets every checked-get consumer stay exact; whole-array consumers
+//! (print/join/search) reject the VoidNum leaf explicitly.
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 //!
@@ -70,6 +76,11 @@ pub(crate) enum Leaf {
     /// the whole array is uniform (PRINT_ARR/ARR_JOIN code 5 reads
     /// pattern+flags from the runtime payload), `None` a runtime one.
     Regex(Option<u32>),
+    /// Void|Num elements (PAH55): each slot holds either the reserved
+    /// undefined marker `VN_UNDEF_BITS` or a NaN-normalized number.
+    /// Element access decodes it into an ArrIdx{VoidNum} pair; whole-
+    /// array consumers (PRINT_ARR/join/search) reject this leaf.
+    VoidNum,
 }
 
 impl Leaf {
@@ -80,6 +91,10 @@ impl Leaf {
             Leaf::Str => 2,
             Leaf::Obj { .. } => 3,
             Leaf::Regex(_) => 5,
+            // Never reaches a backend: every whole-array consumer
+            // rejects a VoidNum leaf explicitly (there is no chain code
+            // for "undefined").
+            Leaf::VoidNum => 6,
         }
     }
     fn kind(self) -> Kind {
@@ -89,6 +104,7 @@ impl Leaf {
             Leaf::Str => Kind::Str,
             Leaf::Obj { shape } => Kind::Obj { shape },
             Leaf::Regex(idx) => Kind::Regex(idx),
+            Leaf::VoidNum => Kind::VoidNum,
         }
     }
 }
@@ -183,6 +199,16 @@ impl Kind {
 }
 
 const TEMP_RESERVE: u32 = 1024;
+
+/// Reserved quiet-NaN payload marking JS `undefined` in a VoidNum
+/// array element slot. Every number stored in such an array is
+/// NaN-normalized (`norm_nan_bits`), so this exact pattern can only
+/// come from an undefined marker: a real NaN is canonicalized to
+/// `CANON_NAN_BITS` and can never be mistaken for undefined.
+const VN_UNDEF_BITS: u64 = 0x7ff8_0000_0000_0001;
+/// Canonical quiet NaN every numeric store into a VoidNum array is
+/// normalized to (distinct from `VN_UNDEF_BITS`).
+const CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
 /// Phi materialization slot for one operand-stack position at a leader
 /// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx
@@ -935,6 +961,51 @@ impl FnLower {
         Ok(self.load_local_typed(tmp, LTy::Ptr))
     }
 
+    /// PAH55: String() of an ArrIdx{VoidNum} pair via split-block into a
+    /// tmp slot: flag 0 is the literal "undefined", else NUM_TO_STR of
+    /// the payload (non-destructive).
+    fn arridx_str_value(&mut self, v: u32) -> Result<u32, String> {
+        let (fs, es, ek) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: ArrIdx without slots")?;
+        if ek != Kind::VoidNum {
+            return Err(format!(
+                "D1 v0: arridx_str_value on elem kind {ek:?} unsupported"
+            ));
+        }
+        let flag = self.load_local_typed(fs, LTy::I64);
+        let zero = self.const_i(0);
+        let is_undef = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (undef_b, num_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: is_undef,
+            then_block: undef_b,
+            then_args: vec![],
+            else_block: num_b,
+            else_args: vec![],
+        };
+        self.cur_block = undef_b;
+        let und = self.const_str("undefined");
+        self.store_local(tmp, und);
+        self.blocks[undef_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = num_b;
+        let elem = self.load_local_typed(es, LTy::F64);
+        let s = self.fresh(op::NUM_TO_STR, LTy::Ptr, elem, 0, 0, 0, 0);
+        self.store_local(tmp, s);
+        self.blocks[num_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+
     /// Batch PV2: SameValue for two numeric SSA values (eq &&
     /// (!both_zero || signs equal) || both NaN). Extracted from
     /// the Object.is Num-Num arm; reused by the NumStr case.
@@ -969,6 +1040,91 @@ impl FnLower {
         let base = self.tmp_base + self.tmp_used;
         self.tmp_used += n;
         Ok(base)
+    }
+    /// Reinterpret an SSA value's bits through a temp slot. D1 slots are
+    /// untyped memory (the NumStr pair already loads an F64 payload as
+    /// I64); only the per-instruction SSA type differs.
+    fn bitcast(&mut self, v: u32, to: LTy) -> Result<u32, String> {
+        let tmp = self.alloc_tmp_n(1)?;
+        self.store_local(tmp, v);
+        Ok(self.load_local_typed(tmp, to))
+    }
+    /// NaN-normalize an I64 bit pattern: every NaN becomes the canonical
+    /// quiet NaN, everything else is unchanged. Keeps `VN_UNDEF_BITS`
+    /// unreachable as a stored number, so the undefined marker is exact.
+    fn norm_nan_bits(&mut self, bits: u32) -> Result<u32, String> {
+        let f = self.bitcast(bits, LTy::F64)?;
+        // Ne self is true exactly for NaN.
+        let isnan = self.fresh(op::CMP_F, LTy::I64, f, f, 0, 0, 1);
+        let zero = self.const_i(0);
+        let mask = self.fresh(op::SUB_I, LTy::I64, zero, isnan, 0, 0, 0);
+        let m1 = self.const_i(-1);
+        let notmask = self.fresh(op::XOR_I, LTy::I64, mask, m1, 0, 0, 0);
+        let canon = self.const_i(CANON_NAN_BITS as i64);
+        let kept = self.fresh(op::AND_I, LTy::I64, bits, notmask, 0, 0, 0);
+        let repl = self.fresh(op::AND_I, LTy::I64, mask, canon, 0, 0, 0);
+        Ok(self.fresh(op::OR_I, LTy::I64, kept, repl, 0, 0, 0))
+    }
+    /// Encode a value of kind `k` into a VoidNum array slot: the
+    /// undefined marker for undefined, else the NaN-normalized bits.
+    /// `flag == 0` means undefined for both scalar VoidNum pairs and
+    /// ArrIdx{VoidNum} results (the get collapses OOB and in-range
+    /// undefined onto flag 0).
+    fn vn_encode_elem(&mut self, v: u32, k: Kind) -> Result<u32, String> {
+        let (flag, payload) = match k {
+            Kind::Num => {
+                let bits = self.bitcast(v, LTy::I64)?;
+                return self.norm_nan_bits(bits);
+            }
+            Kind::Void => return Ok(self.const_i(VN_UNDEF_BITS as i64)),
+            Kind::VoidNum => self.voidnum_parts(v)?,
+            Kind::ArrIdx => {
+                let (fs, es, ek) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: ArrIdx without slots")?;
+                if ek != Kind::VoidNum {
+                    return Err(format!(
+                        "D1 v0: VoidNum array store of ArrIdx elem kind {ek:?} unsupported"
+                    ));
+                }
+                (
+                    self.load_local_typed(fs, LTy::I64),
+                    self.load_local_typed(es, LTy::F64),
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "D1 v0: {k:?} element in a Void|Num array unsupported"
+                ));
+            }
+        };
+        let bits = self.bitcast(payload, LTy::I64)?;
+        let norm = self.norm_nan_bits(bits)?;
+        let zero = self.const_i(0);
+        let is_undef = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0);
+        let m1 = self.const_i(-1);
+        let notundef = self.fresh(op::XOR_I, LTy::I64, is_undef, m1, 0, 0, 0);
+        let sent = self.const_i(VN_UNDEF_BITS as i64);
+        let a = self.fresh(op::AND_I, LTy::I64, is_undef, sent, 0, 0, 0);
+        let b = self.fresh(op::AND_I, LTy::I64, notundef, norm, 0, 0, 0);
+        Ok(self.fresh(op::OR_I, LTy::I64, a, b, 0, 0, 0))
+    }
+    /// Decode a raw VoidNum array slot into (flag, element bits): flag 1
+    /// for a number, 0 for the undefined marker, and the element is the
+    /// canonical NaN for undefined (never the marker itself).
+    fn vn_decode_elem(&mut self, raw: u32) -> (u32, u32) {
+        let sent = self.const_i(VN_UNDEF_BITS as i64);
+        let is_sent = self.fresh(op::CMP_I, LTy::I64, raw, sent, 0, 0, 0);
+        let one = self.const_i(1);
+        let flag = self.fresh(op::SUB_I, LTy::I64, one, is_sent, 0, 0, 0);
+        let canon = self.const_i(CANON_NAN_BITS as i64);
+        let m1 = self.const_i(-1);
+        let notsent = self.fresh(op::XOR_I, LTy::I64, is_sent, m1, 0, 0, 0);
+        let a = self.fresh(op::AND_I, LTy::I64, is_sent, canon, 0, 0, 0);
+        let b = self.fresh(op::AND_I, LTy::I64, notsent, raw, 0, 0, 0);
+        let elem = self.fresh(op::OR_I, LTy::I64, a, b, 0, 0, 0);
+        (flag, elem)
     }
     /// Hidden host-slot index for cross-frame Void|Num pair transfer.
     /// Slots live after the per-global hidden pair slots (N+2i) and
@@ -3505,8 +3661,12 @@ fn lower_fn_full(
                             match k {
                                 Kind::Num => Ok(lo.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0)),
                                 Kind::ArrIdx => {
-                                    let m = lo.materialize_arridx(v, &f.name)?;
-                                    Ok(lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0))
+                                    if lo.idx_results[&v].2 == Kind::VoidNum {
+                                        Ok(lo.arridx_str_value(v)?)
+                                    } else {
+                                        let m = lo.materialize_arridx(v, &f.name)?;
+                                        Ok(lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0))
+                                    }
                                 }
                                 Kind::Bool => {
                                     let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
@@ -4273,6 +4433,16 @@ fn lower_fn_full(
                             lo.push_k(r, Kind::Bool);
                             continue;
                         }
+                        if ek == Kind::VoidNum {
+                            // PAH55: flag 0 is undefined (OOB or marker),
+                            // flag 1 a number; Object.is(_, undefined).
+                            let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                            let zero = lo.const_i(0);
+                            let bits = lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0);
+                            let r = lo.fresh(op::TO_NUM_I, LTy::F64, bits, 0, 0, 0, 0);
+                            lo.push_k(r, Kind::Bool);
+                            continue;
+                        }
                     }
                     // ArrIdx operands materialize to elem-or-NaN first
                     // (numeric elems only; Batch CX).
@@ -4282,7 +4452,7 @@ fn lower_fn_full(
                             .idx_results
                             .get(&a)
                             .ok_or("D1 internal: ArrIdx without slots")?;
-                        if ek != Kind::Num || kb != Kind::Num {
+                        if !matches!(ek, Kind::Num | Kind::VoidNum) || kb != Kind::Num {
                             return Err(format!(
                                 "D1 v0: Object.is ArrIdx elem kind {ek:?} vs {kb:?} unsupported in {}",
                                 f.name
@@ -4299,7 +4469,7 @@ fn lower_fn_full(
                             .idx_results
                             .get(&b)
                             .ok_or("D1 internal: ArrIdx without slots")?;
-                        if ek != Kind::Num || ka != Kind::Num {
+                        if !matches!(ek, Kind::Num | Kind::VoidNum) || ka != Kind::Num {
                             return Err(format!(
                                 "D1 v0: Object.is ArrIdx elem kind {ek:?} vs {ka:?} unsupported in {}",
                                 f.name
@@ -4391,7 +4561,9 @@ fn lower_fn_full(
                             .get(&v)
                             .ok_or("D1 internal: ArrIdx without slots")?;
                         let code: i64 = match ek {
-                            Kind::Num => 0,
+                            // PAH55: VoidNum uses flag 0 for undefined, so
+                            // the numeric code is exact.
+                            Kind::Num | Kind::VoidNum => 0,
                             Kind::Bool => 1,
                             Kind::Str | Kind::IdxStr => 2,
                             Kind::Arr { .. } | Kind::Obj { .. } => 3,
@@ -4874,10 +5046,24 @@ fn lower_fn_full(
                     let mut argv = Vec::new();
                     for (pos, (a, ka)) in argvk.into_iter().enumerate() {
                         if ka == Kind::ArrIdx {
-                            let (_, elem_slot, ek) = *lo
+                            let (flag_slot, elem_slot, ek) = *lo
                                 .idx_results
                                 .get(&a)
                                 .ok_or("D1 internal: ArrIdx without slots")?;
+                            if lo.callee_param_kinds.get(func).and_then(|ks| ks.get(pos))
+                                == Some(&Kind::VoidNum)
+                            {
+                                // PAH55: pass the checked-get flag to the
+                                // callee's VoidNum transfer slot and the
+                                // payload (NaN for undefined) in the arg
+                                // slot. materialize keeps the flag intact.
+                                let payload = lo.materialize_arridx(a, &f.name)?;
+                                let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                                let idx = lo.transfer_slot(1 + pos)?;
+                                lo.store_transfer(idx, flag);
+                                argv.push(payload);
+                                continue;
+                            }
                             if matches!(ek, Kind::Obj { .. }) {
                                 // Obj call-arg bridge: pass the elem
                                 // pointer when the callee param
@@ -5583,6 +5769,54 @@ fn lower_fn_full(
                         elems.push(lo.pop_k()?);
                     }
                     elems.reverse();
+                    // PAH55: a Void|Num element (or any Num/Void sibling)
+                    // makes the whole array VoidNum-typed; every slot is
+                    // encoded with vn_encode_elem (marker / normalized bits).
+                    let vnish = |lo: &FnLower, (v, k): &(u32, Kind)| -> bool {
+                        match k {
+                            Kind::VoidNum | Kind::Void | Kind::Num => true,
+                            Kind::ArrIdx => lo
+                                .idx_results
+                                .get(v)
+                                .map(|p| p.2 == Kind::VoidNum)
+                                .unwrap_or(false),
+                            _ => false,
+                        }
+                    };
+                    let has_vn = elems.iter().any(|e| match e.1 {
+                        Kind::VoidNum => true,
+                        Kind::ArrIdx => lo
+                            .idx_results
+                            .get(&e.0)
+                            .map(|p| p.2 == Kind::VoidNum)
+                            .unwrap_or(false),
+                        _ => false,
+                    });
+                    if has_vn && !elems.is_empty() && elems.iter().all(|e| vnish(&lo, e)) {
+                        let arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, *len);
+                        for (i, (v, k)) in elems.iter().enumerate() {
+                            let bits = lo.vn_encode_elem(*v, *k)?;
+                            let ia = lo.const_i(i as i64);
+                            lo.emit(LInst::new(
+                                op::STORE_ARR,
+                                LTy::I64,
+                                u32::MAX,
+                                arr,
+                                ia,
+                                bits,
+                                0,
+                                0,
+                            ));
+                        }
+                        lo.push_k(
+                            arr,
+                            Kind::Arr {
+                                depth: 1,
+                                leaf: Leaf::VoidNum,
+                            },
+                        );
+                        continue;
+                    }
                     let elem_kind = elems.first().map(|(_, k)| *k).unwrap_or(Kind::Num);
                     let all_same = elems.iter().all(|(_, k)| *k == elem_kind);
                     let all_str = elems
@@ -5723,8 +5957,13 @@ fn lower_fn_full(
                             lo.push_k(s, Kind::Str);
                         }
                         Kind::ArrIdx => {
-                            let m = lo.materialize_arridx(v, &f.name)?;
-                            let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0);
+                            let ek = lo.idx_results[&v].2;
+                            let s = if ek == Kind::VoidNum {
+                                lo.arridx_str_value(v)?
+                            } else {
+                                let m = lo.materialize_arridx(v, &f.name)?;
+                                lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0)
+                            };
                             lo.push_k(s, Kind::Str);
                         }
                         // Batch PV/PV2: String(NumStr) via the shared
@@ -6948,8 +7187,10 @@ fn lower_fn_full(
                         ));
                     }
                     let elem_kind = kbase.elem_kind();
-                    let val_id = if kval == elem_kind
-                        || (elem_kind == Kind::Str && kval == Kind::IdxStr)
+                    let val_id = if elem_kind == Kind::VoidNum {
+                        // PAH55: encode the value as marker/normalized bits.
+                        lo.vn_encode_elem(val, kval)?
+                    } else if kval == elem_kind || (elem_kind == Kind::Str && kval == Kind::IdxStr)
                     {
                         val
                     } else if elem_kind == Kind::Num && kval == Kind::ArrIdx {
@@ -6985,7 +7226,7 @@ fn lower_fn_full(
                     lo.cur_block = in_b;
                     let store_ty = match elem_kind {
                         Kind::Num => LTy::F64,
-                        Kind::Bool => LTy::I64,
+                        Kind::Bool | Kind::VoidNum => LTy::I64,
                         _ => LTy::Ptr,
                     };
                     lo.emit(LInst::new(
@@ -7010,12 +7251,16 @@ fn lower_fn_full(
                     if keep_old {
                         lo.push_k(old_v, kold);
                     } else if dup_val {
-                        let vk = if kval == Kind::ArrIdx {
-                            Kind::Num
+                        // val_id is encoded bits for a VoidNum slot; the
+                        // expression value is the original value, not bits.
+                        let (dv, dk) = if elem_kind == Kind::VoidNum {
+                            (val, kval)
+                        } else if kval == Kind::ArrIdx {
+                            (val_id, Kind::Num)
                         } else {
-                            kval
+                            (val_id, kval)
                         };
-                        lo.push_k(val_id, vk);
+                        lo.push_k(dv, dk);
                     }
                 }
                 ByteInst::ArrayGet => {
@@ -7069,25 +7314,38 @@ fn lower_fn_full(
                             else_args: vec![],
                         };
                         lo.cur_block = in_b;
-                        let elem = lo.fresh(
-                            op::LOAD_ARR,
-                            if matches!(
-                                elem_kind,
-                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
-                            ) {
-                                LTy::Ptr
-                            } else {
-                                LTy::F64
-                            },
-                            base,
-                            idx_i,
-                            0,
-                            0,
-                            0,
-                        );
-                        lo.store_local(elem_slot, elem);
-                        let one = lo.const_i(1);
-                        lo.store_local(flag_slot, one);
+                        if elem_kind == Kind::VoidNum {
+                            // PAH55: the slot is a marker or a number; a
+                            // marker decodes to flag 0 (same as OOB), so
+                            // every existing flag-gated consumer is right.
+                            let raw = lo.fresh(op::LOAD_ARR, LTy::I64, base, idx_i, 0, 0, 0);
+                            let (flag, elem) = lo.vn_decode_elem(raw);
+                            lo.store_local(flag_slot, flag);
+                            lo.store_local(elem_slot, elem);
+                        } else {
+                            let elem = lo.fresh(
+                                op::LOAD_ARR,
+                                if matches!(
+                                    elem_kind,
+                                    Kind::Str
+                                        | Kind::Arr { .. }
+                                        | Kind::Obj { .. }
+                                        | Kind::Regex(_)
+                                ) {
+                                    LTy::Ptr
+                                } else {
+                                    LTy::F64
+                                },
+                                base,
+                                idx_i,
+                                0,
+                                0,
+                                0,
+                            );
+                            lo.store_local(elem_slot, elem);
+                            let one = lo.const_i(1);
+                            lo.store_local(flag_slot, one);
+                        }
                         lo.blocks[in_b].term = LTerm::Branch {
                             block: join_b,
                             args: vec![],
@@ -7181,25 +7439,36 @@ fn lower_fn_full(
                         };
                         // Inner in-range: load element, flag=1.
                         lo.cur_block = d_b;
-                        let elem = lo.fresh(
-                            op::LOAD_ARR,
-                            if matches!(
-                                inner_elem_kind,
-                                Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
-                            ) {
-                                LTy::Ptr
-                            } else {
-                                LTy::F64
-                            },
-                            base2,
-                            idx_i,
-                            0,
-                            0,
-                            0,
-                        );
-                        lo.store_local(elem_r, elem);
-                        let one = lo.const_i(1);
-                        lo.store_local(flag_r, one);
+                        if inner_elem_kind == Kind::VoidNum {
+                            // PAH55: decode the marker like the flat get.
+                            let raw = lo.fresh(op::LOAD_ARR, LTy::I64, base2, idx_i, 0, 0, 0);
+                            let (fl, eb) = lo.vn_decode_elem(raw);
+                            lo.store_local(flag_r, fl);
+                            lo.store_local(elem_r, eb);
+                        } else {
+                            let elem = lo.fresh(
+                                op::LOAD_ARR,
+                                if matches!(
+                                    inner_elem_kind,
+                                    Kind::Str
+                                        | Kind::Arr { .. }
+                                        | Kind::Obj { .. }
+                                        | Kind::Regex(_)
+                                ) {
+                                    LTy::Ptr
+                                } else {
+                                    LTy::F64
+                                },
+                                base2,
+                                idx_i,
+                                0,
+                                0,
+                                0,
+                            );
+                            lo.store_local(elem_r, elem);
+                            let one = lo.const_i(1);
+                            lo.store_local(flag_r, one);
+                        }
                         lo.blocks[d_b].term = LTerm::Branch {
                             block: f_b,
                             args: vec![],
@@ -7332,6 +7601,18 @@ fn lower_fn_full(
                                 }
 
                                 Kind::Arr { .. } => {
+                                    if matches!(
+                                        k,
+                                        Kind::Arr {
+                                            leaf: Leaf::VoidNum,
+                                            ..
+                                        }
+                                    ) {
+                                        return Err(format!(
+                                            "D1 v0: printing a Void|Num array unsupported in {}",
+                                            f.name
+                                        ));
+                                    }
                                     let aux = k.arr_aux();
                                     if lo.exec_sites.contains(&v) {
                                         // PAH54: a no-match exec result is
@@ -7710,6 +7991,18 @@ fn lower_fn_full(
                                         },
                                     );
                                     if matches!(ek, Kind::Arr { .. }) {
+                                        if matches!(
+                                            ek,
+                                            Kind::Arr {
+                                                leaf: Leaf::VoidNum,
+                                                ..
+                                            }
+                                        ) {
+                                            return Err(format!(
+                                                "D1 v0: printing a Void|Num array element unsupported in {}",
+                                                f.name
+                                            ));
+                                        }
                                         // Inner array element: PRINT_ARR with
                                         // the kind-chain code of ek.
                                         let aux = ek.arr_aux();
@@ -10677,23 +10970,96 @@ f1(false); f2(false); f3(false); f4(false);
     }
 
     #[test]
-    fn d1_code_point_at_void_num_array_no_go() {
-        // NO-GO: D1 arrays hold one untyped slot per element; a Void|Num
-        // pair needs a flag word too, and there is no per-element tag
-        // (a NaN payload would conflate `undefined` with the number
-        // NaN). Both the literal and the store are explicit Errs.
-        // Repro: `const a = ["a".codePointAt(9)];` / `a[0] = "a".codePointAt(0);`
+    fn d1_code_point_at_void_num_array() {
+        // Node-verified (PAH55): a Void|Num array element is stored as a
+        // reserved NaN marker or a NaN-normalized number; get decodes the
+        // marker back to ArrIdx flag 0 (the same flag as OOB undefined),
+        // so print/typeof/===/truthiness/ToString/concat/arithmetic all
+        // reuse the checked-get pair model. Covers mixed literals
+        // (VoidNum x Num), in-place numeric and undefined stores,
+        // nested arrays and length.
+        // Split across small functions: the Patch backend's stencil
+        // frame limit is 4095 bytes, so one huge function cannot run
+        // there even though RefVm/Clif could.
+        let src = r#"function f1() {
+  const a = ["a".codePointAt(9), 0];
+  console.log(a[0]);
+  console.log(a[1]);
+  console.log(typeof a[0]);
+  console.log(typeof a[1]);
+  console.log(a[0] === undefined);
+  console.log(a[1] === 0);
+}
+function f2() {
+  const a = ["a".codePointAt(9), 0];
+  a[1] = 5;
+  console.log(a[1]);
+  console.log(a[0] === undefined);
+  console.log("x" + a[0]);
+  console.log("x" + a[1]);
+}
+function f3() {
+  const a = ["a".codePointAt(9), 6];
+  console.log(String(a[0]));
+  console.log(a[0] + 1);
+  console.log(a[1] + 1);
+}
+function f4() {
+  const b = ["a".codePointAt(0), "a".codePointAt(9)];
+  console.log(b[0]);
+  console.log(b[1]);
+  const a = ["a".codePointAt(9), 5];
+  console.log(!a[0]);
+  console.log(!a[1]);
+}
+function f5() {
+  const a = ["a".codePointAt(9), 5];
+  if (a[0]) { console.log("t0"); } else { console.log("f0"); }
+  if (a[1]) { console.log("t1"); } else { console.log("f1"); }
+  console.log(a.length);
+}
+function f6() {
+  const m = [["a".codePointAt(9), 7]];
+  console.log(m[0][0]);
+  console.log(m[0][1]);
+}
+function f7() {
+  const a = ["a".codePointAt(9)];
+  a[0] = undefined;
+  console.log(a[0]);
+  a[0] = 0/0;
+  console.log(a[0]);
+  console.log(a[0] === undefined);
+  console.log(Object.is(a[0], NaN));
+}
+f1(); f2(); f3(); f4(); f5(); f6(); f7();
+"#;
+        let expect = "undefined\n0\nundefined\nnumber\ntrue\ntrue\n5\ntrue\nxundefined\nx5\nundefined\nNaN\n7\n97\nundefined\ntrue\nfalse\nf0\nt1\n2\nundefined\n7\nundefined\nNaN\nfalse\ntrue\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_void_num_into_num_array_still_errs() {
+        // Remaining NO-GO: a homogeneous numeric array is already typed
+        // Arr{Num}; there is no per-element tag to retype it, so storing a
+        // Void|Num element (even a plain number payload) stays an explicit
+        // Err rather than silently losing the undefined arm.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        let e = err_of("function f() { const a = [\"a\".codePointAt(9)]; console.log(a[0]); }\n");
-        assert!(e.contains("VoidNum"), "got: {e}");
         let e = err_of("function f() { const a = [1]; a[0] = \"a\".codePointAt(9); }\n");
-        assert!(e.contains("VoidNum"), "got: {e}");
+        assert!(e.contains("array store kind mismatch"), "got: {e}");
         let e = err_of("function f() { const a = [1]; a[0] = \"a\".codePointAt(0); }\n");
-        assert!(e.contains("VoidNum"), "got: {e}");
+        assert!(e.contains("array store kind mismatch"), "got: {e}");
+        // Whole-array consumers reject the VoidNum leaf (no chain code).
+        let e = err_of("function f() { const a = [\"a\".codePointAt(9)]; console.log(a); }\n");
+        assert!(e.contains("Void"), "got: {e}");
+        let e = err_of(
+            "function f() { const a = [\"a\".codePointAt(9)]; console.log(a.join(\",\")); }\n",
+        );
+        assert!(e.contains("Void"), "got: {e}");
     }
 
     #[test]
