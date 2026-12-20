@@ -3522,6 +3522,10 @@ pub struct DynVm<'m> {
     /// D0 sweep-v3: explicit property attributes ((allocation key,
     /// property name) -> attrs); absent means the all-true default.
     prop_attrs: std::collections::HashMap<(usize, String), PropAttrs>,
+    /// Batch PAH46: objects made non-extensible by preventExtensions/
+    /// freeze/seal, keyed by allocation identity. Absent means the
+    /// ordinary extensible default.
+    non_extensible: std::collections::HashSet<usize>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -5756,6 +5760,7 @@ impl<'m> DynVm<'m> {
             sentinel_singletons: std::collections::HashMap::new(),
             object_proto: None,
             prop_attrs: std::collections::HashMap::new(),
+            non_extensible: std::collections::HashSet::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -6660,6 +6665,20 @@ impl<'m> DynVm<'m> {
         if let Some(k) = symbol_key(idx) {
             return self.dyn_array_set(arr, &Value::Str(k), val);
         }
+        // Batch PAH46: no new properties on a non-extensible object
+        // (sloppy mode; strictness is not tracked, recorded).
+        if !self.is_extensible(arr) {
+            let name = match idx {
+                Value::Str(s) => Some(s.clone()),
+                Value::Num(n) => Some(num_to_string_radix(*n, 10)),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !self.own_prop_exists(arr, &name)
+            {
+                return Ok(());
+            }
+        }
         // Batch NT: typed-array stores coerce via ToUint8 and
         // ignore out-of-range writes (never auto-extend);
         // "length" writes are ignored; other keys fall through.
@@ -6831,6 +6850,151 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Batch PAH46: extensibility state. Only object-like values are
+    /// tracked; primitives keep the ordinary extensible default here
+    /// (their Object.isExtensible result is false, handled at the
+    /// builtin arm).
+    fn is_extensible(&self, obj: &Value) -> bool {
+        match Self::obj_key(obj) {
+            Some(k) => !self.non_extensible.contains(&k),
+            None => true,
+        }
+    }
+
+    fn prevent_extensions(&mut self, obj: &Value) {
+        if let Some(k) = Self::obj_key(obj) {
+            self.non_extensible.insert(k);
+        }
+    }
+
+    /// Own-property presence (no proto walk, no getter invocation).
+    fn own_prop_exists(&self, obj: &Value, name: &str) -> bool {
+        match obj {
+            Value::Obj { shape, .. } => self.shape_names(shape.get()).iter().any(|n| n == name),
+            Value::Arr(a) => {
+                if let Some(i) = anagama_interp::array_index_of(&Value::Str(name.to_string())) {
+                    a.borrow().elems.get(i).is_some()
+                } else if name == "length" {
+                    true
+                } else {
+                    a.borrow().prop(name).is_some()
+                }
+            }
+            Value::Fn(cl) => {
+                matches!(name, "prototype" | "length" | "name")
+                    || cl.props.borrow().iter().any(|(n, _)| n == name)
+            }
+            Value::Str(s) => {
+                name == "length"
+                    || name
+                        .parse::<usize>()
+                        .map(|i| i < s.chars().count())
+                        .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Batch PAH46: own string property names, shared by
+    /// Object.getOwnPropertyNames and the integrity operations.
+    /// Internal marker fields and wrapper tags are not JS keys.
+    fn own_string_names(&mut self, target: &Value) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        match target {
+            Value::Obj { shape, .. } => {
+                for (i, n) in self.shape_names(shape.get()).iter().enumerate() {
+                    if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool") {
+                        continue;
+                    }
+                    names.push(n.clone());
+                }
+            }
+            Value::Arr(a) => {
+                let b = a.borrow();
+                // Batch PAF: holes are not own properties.
+                for (i, v) in b.elems.iter().enumerate() {
+                    if !matches!(v, Value::Hole) {
+                        names.push(i.to_string());
+                    }
+                }
+                for (n, _) in &b.props {
+                    if !n.starts_with("__sym_") {
+                        names.push(n.clone());
+                    }
+                }
+                names.push("length".to_string());
+            }
+            // Batch PAH26: string primitives expose their indices
+            // and length.
+            Value::Str(s) => {
+                for i in 0..s.chars().count() {
+                    names.push(i.to_string());
+                }
+                names.push("length".to_string());
+            }
+            Value::Fn(cl) => {
+                for (n, _) in cl.props.borrow().iter() {
+                    names.push(n.clone());
+                }
+                names.push("length".to_string());
+                names.push("name".to_string());
+                names.push("prototype".to_string());
+            }
+            _ => {}
+        }
+        names
+    }
+
+    /// Batch PAH46: apply an integrity level to every own property.
+    /// Freeze also clears [[Writable]] on data properties; accessor
+    /// properties keep the internal writable marker so their setter
+    /// path still runs.
+    fn set_integrity(&mut self, target: &Value, freeze: bool) {
+        for n in self.own_string_names(target) {
+            let accessor = self
+                .own_prop_value(target, &n)
+                .map(|v| accessor_parts(&v).is_some())
+                .unwrap_or(false);
+            let mut attrs = self.prop_attrs_of(target, &n);
+            attrs.configurable = false;
+            if freeze && !accessor {
+                attrs.writable = false;
+            }
+            self.set_prop_attrs(target, &n, attrs);
+        }
+        self.prevent_extensions(target);
+    }
+
+    /// Batch PAH46: Object.isFrozen/isSealed. Primitives are both
+    /// frozen and sealed (spec 20.1.2.13/20.1.2.15).
+    fn integrity_status(&mut self, target: &Value, frozen: bool) -> bool {
+        if Self::obj_key(target).is_none() {
+            return true;
+        }
+        if self.is_extensible(target) {
+            return false;
+        }
+        for n in self.own_string_names(target) {
+            let attrs = self.prop_attrs_of(target, &n);
+            if attrs.configurable {
+                return false;
+            }
+            if frozen {
+                let accessor = self
+                    .own_prop_value(target, &n)
+                    .map(|v| accessor_parts(&v).is_some())
+                    .unwrap_or(false);
+                if !accessor && attrs.writable {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Own property value (no proto walk) for descriptor/define logic.
     fn own_prop_value(&mut self, target: &Value, k: &str) -> Option<Value> {
         match target {
@@ -6950,6 +7114,10 @@ impl<'m> DynVm<'m> {
                 Ok(false)
             }
         };
+        // Batch PAH46: a non-extensible object rejects new properties.
+        if !exists && !self.is_extensible(target) {
+            return reject(self);
+        }
         if exists && !cur.configurable {
             if (has_configurable && flag(self, "configurable"))
                 || (has_enumerable && flag(self, "enumerable") != cur.enumerable)
@@ -7058,6 +7226,15 @@ impl<'m> DynVm<'m> {
         // D0 sweep-v3: a non-writable own descriptor ignores writes
         // (sloppy mode; strictness is not tracked, recorded).
         if !self.prop_attrs_of(obj, name).writable {
+            return Ok(());
+        }
+        // Batch PAH46: adding a new property to a non-extensible
+        // object is ignored (sloppy mode; strictness is not tracked,
+        // recorded).
+        if matches!(obj, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))
+            && !self.is_extensible(obj)
+            && !self.own_prop_exists(obj, name)
+        {
             return Ok(());
         }
         if let Value::Arr(a) = obj {
@@ -9941,57 +10118,14 @@ impl<'m> DynVm<'m> {
                 return Ok(self.make_regex_value(&pattern, &flags));
             }
             0xFFFF_FF88 => {
-                // Object.getOwnPropertyNames subset.
+                // Object.getOwnPropertyNames subset (own-key
+                // enumeration shared with the PAH46 integrity ops).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
-                let mut names: Vec<Value> = Vec::new();
-                match &target {
-                    Value::Obj { shape, .. } => {
-                        // Batch PAH26: synthesized symbol keys are
-                        // not string keys. PAH27: wrapper tags neither.
-                        for (i, n) in self.shape_names(shape.get()).iter().enumerate() {
-                            if n.starts_with("__sym_") {
-                                continue;
-                            }
-                            if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool")
-                            {
-                                continue;
-                            }
-                            names.push(Value::Str(n.clone()));
-                        }
-                    }
-                    Value::Arr(a) => {
-                        let b = a.borrow();
-                        // Batch PAF: holes are not own properties.
-                        for (i, v) in b.elems.iter().enumerate() {
-                            if !matches!(v, Value::Hole) {
-                                names.push(Value::Str(i.to_string()));
-                            }
-                        }
-                        for (n, _) in &b.props {
-                            if !n.starts_with("__sym_") {
-                                names.push(Value::Str(n.clone()));
-                            }
-                        }
-                        names.push(Value::Str("length".to_string()));
-                    }
-                    // Batch PAH26: string primitives expose their
-                    // indices and length.
-                    Value::Str(s) => {
-                        for i in 0..s.chars().count() {
-                            names.push(Value::Str(i.to_string()));
-                        }
-                        names.push(Value::Str("length".to_string()));
-                    }
-                    Value::Fn(cl) => {
-                        for (n, _) in cl.props.borrow().iter() {
-                            names.push(Value::Str(n.clone()));
-                        }
-                        names.push(Value::Str("length".to_string()));
-                        names.push(Value::Str("name".to_string()));
-                        names.push(Value::Str("prototype".to_string()));
-                    }
-                    _ => {}
-                }
+                let names: Vec<Value> = self
+                    .own_string_names(&target)
+                    .into_iter()
+                    .map(Value::Str)
+                    .collect();
                 return Ok(Value::Arr(Rc::new(RefCell::new(
                     anagama_interp::ArrVal::new(names),
                 ))));
@@ -10626,6 +10760,76 @@ impl<'m> DynVm<'m> {
                 let desc = argv.get(2).cloned().unwrap_or(Value::Void);
                 self.define_own_property(&target, &name, &desc, true)?;
                 return Ok(target);
+            }
+            0xFFFF_FE04 => {
+                // Object.defineProperties(target, props): collect all
+                // own enumerable descriptors first (spec 20.1.2.3.1),
+                // then define them, so a rejected descriptor leaves
+                // none applied.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(target, Value::Null | Value::Void) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Object.defineProperties called on null or undefined",
+                    ));
+                }
+                let props = argv.get(1).cloned().unwrap_or(Value::Void);
+                let mut pending: Vec<(String, Value)> = Vec::new();
+                for n in self.own_string_names(&props) {
+                    if !self.prop_attrs_of(&props, &n).enumerable {
+                        continue;
+                    }
+                    let desc = self.field_get_value(&props, &n);
+                    pending.push((n, desc));
+                }
+                for (n, desc) in pending {
+                    self.define_own_property(&target, &n, &desc, true)?;
+                }
+                return Ok(target);
+            }
+            0xFFFF_FE05 => {
+                // Object.freeze(target): non-extensible + every own
+                // property non-configurable/non-writable.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::obj_key(&target).is_some() {
+                    self.set_integrity(&target, true);
+                }
+                return Ok(target);
+            }
+            0xFFFF_FE06 => {
+                // Object.isFrozen(target).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let frozen = self.integrity_status(&target, true);
+                return Ok(Value::Bool(frozen));
+            }
+            0xFFFF_FE07 => {
+                // Object.seal(target): non-extensible + every own
+                // property non-configurable.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::obj_key(&target).is_some() {
+                    self.set_integrity(&target, false);
+                }
+                return Ok(target);
+            }
+            0xFFFF_FE08 => {
+                // Object.isSealed(target).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let sealed = self.integrity_status(&target, false);
+                return Ok(Value::Bool(sealed));
+            }
+            0xFFFF_FE09 => {
+                // Object.preventExtensions(target): primitives are
+                // returned unchanged (ES2015+).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::obj_key(&target).is_some() {
+                    self.prevent_extensions(&target);
+                }
+                return Ok(target);
+            }
+            0xFFFF_FE0A => {
+                // Object.isExtensible(target): false for primitives.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let ext = Self::obj_key(&target).is_some() && self.is_extensible(&target);
+                return Ok(Value::Bool(ext));
             }
             0xFFFF_FF80..=0xFFFF_FF82 => {
                 // Batch PW: delegate to the shared helper.
@@ -21111,6 +21315,13 @@ impl<'m> DynVm<'m> {
                                 | "hasOwn"
                                 | "fromEntries"
                                 | "groupBy"
+                                | "defineProperties"
+                                | "freeze"
+                                | "isFrozen"
+                                | "seal"
+                                | "isSealed"
+                                | "preventExtensions"
+                                | "isExtensible"
                         ) {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
@@ -21125,6 +21336,14 @@ impl<'m> DynVm<'m> {
                                 "hasOwn" => 0xFFFF_FFBA,
                                 "fromEntries" => 0xFFFF_FFC4,
                                 "groupBy" => 0xFFFF_FFA5,
+                                // Batch PAH46 integrity statics.
+                                "defineProperties" => 0xFFFF_FE04,
+                                "freeze" => 0xFFFF_FE05,
+                                "isFrozen" => 0xFFFF_FE06,
+                                "seal" => 0xFFFF_FE07,
+                                "isSealed" => 0xFFFF_FE08,
+                                "preventExtensions" => 0xFFFF_FE09,
+                                "isExtensible" => 0xFFFF_FE0A,
                                 _ => 0xFFFF_FF84,
                             };
                             stack.push(Self::sentinel_fn(code));
@@ -22744,6 +22963,80 @@ console.log('assign-target-only:' + typeof Object.assign(7) + ':' + String(Objec
                 "assign-null:CAUGHT:TypeError",
                 "assign-undef:CAUGHT:TypeError",
                 "assign-target-only:object:7",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_object_integrity_statics_matrix() {
+        // Batch PAH46: Object.defineProperties and the integrity ops
+        // (freeze/seal/preventExtensions + their queries) over the
+        // shared prop_attrs side table. Expected output verified
+        // against Node 26.
+        let (_v, out) = run(r#"const o = {};
+Object.defineProperties(o, {x:{value:1,enumerable:true}, y:{value:2}});
+console.log(Object.keys(o).join(','));
+console.log(o.x, o.y);
+
+const f = {a:1};
+console.log(Object.freeze(f) === f);
+f.a = 2;
+f.b = 3;
+console.log(f.a, f.b);
+console.log(Object.isFrozen(f), Object.isFrozen({}), Object.isFrozen(Object.freeze({})));
+
+const s = {a:1};
+console.log(Object.seal(s) === s);
+console.log(delete s.a);
+s.a = 2;
+s.b = 3;
+console.log(s.a, s.b);
+console.log(Object.isSealed(s), Object.isSealed({}), Object.isSealed(Object.seal({})));
+
+const p = {a:1};
+console.log(Object.preventExtensions(p) === p);
+p.b = 2;
+console.log(p.a, p.b);
+console.log(Object.isExtensible(p), Object.isExtensible({}));
+console.log(Object.isExtensible(1), Object.isFrozen(1), Object.isSealed(1));
+
+const arr = [1,2];
+Object.freeze(arr);
+arr[0] = 9;
+console.log(arr.length, arr[0], Object.isFrozen(arr));
+
+const fn = function q(){};
+Object.freeze(fn);
+console.log(Object.isFrozen(fn));
+
+const d = {};
+Object.defineProperties(d, {a:{value:1,enumerable:false}, b:{value:2,enumerable:true,writable:true}});
+console.log(Object.keys(d).join(','), d.a, d.b);
+
+let caught = 'none';
+try { Object.defineProperties(null, {}); } catch(e) { caught = e.name; }
+console.log(caught);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "x",
+                "1 2",
+                "true",
+                "1 undefined",
+                "true false true",
+                "true",
+                "false",
+                "2 undefined",
+                "true false true",
+                "true",
+                "1 undefined",
+                "false true",
+                "false true true",
+                "2 1 true",
+                "true",
+                "b 1 2",
+                "TypeError",
             ]
         );
     }
