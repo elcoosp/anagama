@@ -6307,6 +6307,16 @@ std::thread_local! {
     static SYMBOL_VALUES: RefCell<HashMap<u64, Value>> = RefCell::new(HashMap::new());
 }
 
+/// Map/Set keys are normalized on insertion: -0 becomes +0
+/// (SameValueZero), so keys/values iteration, get/has/delete,
+/// constructors and set/add all agree (Object.is(key, 0) holds).
+fn normalize_map_key(v: Value) -> Value {
+    match v {
+        Value::Num(n) if n == 0.0 => Value::Num(0.0),
+        other => other,
+    }
+}
+
 /// Symbol value constructor (Batch LB): tagged Arr with
 /// [description, unique-id] elems; identity via Rc.
 /// Symbol value with optional description (Batch LE): None
@@ -11698,7 +11708,7 @@ impl<'m> DynVm<'m> {
                     return Err(self
                         .throw_class_str("TypeError: Map.prototype.set on incompatible receiver"));
                 };
-                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let key = normalize_map_key(argv.get(1).cloned().unwrap_or(Value::Void));
                 let val = argv.get(2).cloned().unwrap_or(Value::Void);
                 if let Some(entries) = self.map_states.get_mut(&id) {
                     if let Some(e) = entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
@@ -11820,7 +11830,7 @@ impl<'m> DynVm<'m> {
                     return Err(self
                         .throw_class_str("TypeError: Set.prototype.add on incompatible receiver"));
                 };
-                let val = argv.get(1).cloned().unwrap_or(Value::Void);
+                let val = normalize_map_key(argv.get(1).cloned().unwrap_or(Value::Void));
                 if let Some(st) = self.set_states.get_mut(&id)
                     && !st.iter().any(|e| same_value_zero(e, &val))
                 {
@@ -12850,11 +12860,9 @@ impl<'m> DynVm<'m> {
                 };
                 for (i, item) in items.into_iter().enumerate() {
                     // Map keys normalize -0 to +0.
-                    let key =
-                        match self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])? {
-                            Value::Num(n) => Value::Num(if n == 0.0 { 0.0 } else { n }),
-                            k => k,
-                        };
+                    let key = normalize_map_key(
+                        self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?,
+                    );
                     let entries = self.map_states.get_mut(&id).unwrap();
                     match entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
                         Some((_, v)) => {
@@ -19354,6 +19362,7 @@ impl<'m> DynVm<'m> {
         };
         if let Some(entries) = self.map_states.get_mut(&id) {
             for (k, v) in pairs {
+                let k = normalize_map_key(k);
                 if let Some(e) = entries.iter_mut().find(|(ek, _)| same_value_zero(ek, &k)) {
                     e.1 = v;
                 } else {
@@ -19398,6 +19407,7 @@ impl<'m> DynVm<'m> {
         };
         if let Some(st) = self.set_states.get_mut(&id) {
             for v in vals {
+                let v = normalize_map_key(v);
                 if !st.iter().any(|e| same_value_zero(e, &v)) {
                     st.push(v);
                 }
@@ -28587,6 +28597,53 @@ sc shared true 1
 sc sym prop 1 1
 sc fn THROW DataCloneError
 sc sym THROW DataCloneError"#
+        );
+    }
+
+    #[test]
+    fn d0_map_set_normalize_negative_zero() {
+        // Map/Set normalize -0 to +0 on insertion (SameValueZero), so
+        // iteration, get/has/delete, constructor/set/add and JSON all
+        // agree. Node-verified output.
+        let (_v, out) = run(r#"const m = new Map([[-0, 'a']]);
+console.log(Object.is([...m.keys()][0], 0));
+console.log(Object.is([...m.keys()][0], -0));
+console.log(JSON.stringify([...m.keys()]));
+m.set(-0, 1);
+console.log(m.get(0), m.has(0));
+console.log(m.size);
+console.log(m.delete(0), m.size);
+const m2 = new Map();
+m2.set(-0, 1);
+console.log(JSON.stringify([...m2.entries()]));
+console.log(JSON.stringify([...m2.keys()]));
+const s = new Set();
+s.add(-0);
+console.log(s.has(0), Object.is([...s][0], 0), 1 / [...s][0]);
+s.add(0);
+console.log(s.size);
+console.log(JSON.stringify([...s]));
+const s2 = new Set([-0, 0]);
+console.log(s2.size, Object.is([...s2][0], 0));
+const m3 = new Map([[0, 'x'], [-0, 'y']]);
+console.log(m3.size, m3.get(0), JSON.stringify([...m3.keys()]));"#);
+        assert_eq!(
+            out,
+            vec![
+                "true",
+                "false",
+                "[0]",
+                "1 true",
+                "1",
+                "true 0",
+                "[[0,1]]",
+                "[0]",
+                "true true Infinity",
+                "1",
+                "[0]",
+                "1 true",
+                "1 y [0]",
+            ]
         );
     }
 
