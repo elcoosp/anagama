@@ -26841,6 +26841,54 @@ mod tests {
     }
 
     #[test]
+    fn d0_async_function_declaration_returns_promise() {
+        // Async function declarations desugar like async arrows: the
+        // body becomes a promise chain, so `.then` sees the return
+        // value. Node-verified on the same source (types stripped):
+        //   async function f(x){ return x + 1; } f(1).then(v=>console.log(v));
+        // prints 2.
+        let (_v, out) = run(
+            "async function f(x: number): Promise<number> { return x + 1; }\nf(1).then(v => console.log(v));\n",
+        );
+        assert_eq!(out, vec!["2"]);
+    }
+
+    #[test]
+    fn d0_async_nested_function_declaration() {
+        // A nested async declaration goes through the FnDecl statement
+        // path (not the module-level convert_function path) and must
+        // desugar the same way. Node prints 2 for the same source.
+        let (_v, out) = run(
+            "function outer(): void { async function inner(x: number): Promise<number> { return x + 1; } inner(1).then(v => console.log(v)); }\nouter();\n",
+        );
+        assert_eq!(out, vec!["2"]);
+    }
+
+    #[test]
+    fn d0_async_class_method() {
+        // Async class methods are no longer rejected; the method body
+        // is desugared and awaiting still sequences. Node prints 2.
+        let (_v, out) = run(
+            "class A { async m(): Promise<number> { const y = await 1; return y + 1; } }\nnew A().m().then(v => console.log(v));\n",
+        );
+        assert_eq!(out, vec!["2"]);
+    }
+
+    #[test]
+    fn d0_async_try_finally_await() {
+        // try/finally with an awaited body: the finalizer runs before
+        // the promise settles. Node prints "fin" then 1.
+        // Recorded subset: a `return` inside the awaited try body is
+        // still rejected by async_desugar (the finalizer chain cannot
+        // carry the return value), identically for async arrows and
+        // expressions; generators remain unsupported.
+        let (_v, out) = run(
+            "async function g(): Promise<number> { try { await 0; } finally { console.log(\"fin\"); } return 1; }\ng().then(v => console.log(v));\n",
+        );
+        assert_eq!(out, vec!["fin", "1"]);
+    }
+
+    #[test]
     fn d0_symbol_gaps_computed_keys_and_native_to_string() {
         // Batch PAH53: computed object-literal keys (and numeric keys)
         // preserve key/value evaluation order and insertion order, and

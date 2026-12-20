@@ -3599,15 +3599,11 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
         ctx.err("generator class methods unsupported in subset");
         return None;
     }
-    if f.r#async {
-        ctx.err("async class methods unsupported in subset");
-        return None;
-    }
     let outer_strict = ctx.strict;
     ctx.strict = true;
     ctx.push_scope();
     let (params, rest, defaults) = fn_param_names(ctx, &f.params);
-    let body = match &f.body {
+    let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
             b.statements
@@ -3617,6 +3613,9 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
         }
         None => Vec::new(),
     };
+    if f.r#async {
+        body = async_desugar(ctx, "<method>", body)?;
+    }
     ctx.pop_scope();
     ctx.strict = outer_strict;
     let source = ctx.span_text(span);
@@ -5258,8 +5257,8 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     return None;
                 }
             };
-            if f.generator || f.r#async {
-                ctx.err("generator/async function declarations unsupported in subset");
+            if f.generator {
+                ctx.err("generator function declarations unsupported in subset");
                 return None;
             }
             let name = ctx.declare(&name);
@@ -5272,7 +5271,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             ctx.strict = strict;
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
-            let body = match &f.body {
+            let mut body = match &f.body {
                 Some(b) => b
                     .statements
                     .iter()
@@ -5280,6 +5279,9 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .collect(),
                 None => Vec::new(),
             };
+            if f.r#async {
+                body = async_desugar(ctx, &name, body)?;
+            }
             ctx.pop_scope();
             ctx.strict = outer_strict;
             let source = ctx.span_text(f.span);
@@ -7401,6 +7403,35 @@ mod tests {
         assert!(
             format!("{:?}", f.body).contains("iterator"),
             "async for-of must keep the iterator protocol: {:?}",
+            f.body
+        );
+    }
+
+    #[test]
+    fn async_declarations_and_class_methods_convert() {
+        // Async function declarations (module-level and nested) and
+        // async class methods reuse the same segment desugar as async
+        // arrows/expressions: the converted body ends in a promise.
+        for src in [
+            "async function f(x: number): Promise<number> { return x + 1; }\n",
+            "function outer(): void { async function inner(x: number): Promise<number> { return x + 1; } }\n",
+            "class A { async m(): Promise<number> { return 2; } }\n",
+            "class A { async m(x: number): Promise<number> { const y = await x; return y + 1; } }\n",
+        ] {
+            let out = parse_source(src);
+            assert!(
+                out.errors
+                    .iter()
+                    .all(|e| e.contains("ADR-30") || e.is_empty()),
+                "{src:?} -> {:?}",
+                out.errors
+            );
+        }
+        let out = parse_source("async function f(x: number): Promise<number> { return x + 1; }\n");
+        let f = out.module.function("f").unwrap();
+        assert!(
+            format!("{:?}", f.body).contains("Promise"),
+            "async declaration body must be a promise chain: {:?}",
             f.body
         );
     }
