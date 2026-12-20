@@ -6396,6 +6396,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "globalThis",
                         "Symbol",
                         "ArrayBuffer",
+                        "Proxy",
                         "setTimeout",
                         "setImmediate",
                         "clearImmediate",

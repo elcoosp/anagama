@@ -904,6 +904,7 @@ impl Lower {
                     || n == "globalThis"
                     || n == "Symbol"
                     || n == "ArrayBuffer"
+                    || n == "Proxy"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -957,6 +958,7 @@ impl Lower {
                             "clearInterval" => 39,
                             "Boolean" => 21,
                             "BigInt" => 49,
+                            "Proxy" => 50,
                             _ => 4,
                         },
                     });
@@ -1924,6 +1926,7 @@ impl Lower {
                             | "RegExp"
                             | "Symbol"
                             | "ArrayBuffer"
+                            | "Proxy"
                     ) || name.starts_with("__anagama_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -2896,6 +2899,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "clearTimeout",
             "setInterval",
             "clearInterval",
+            "Proxy",
             "exports",
         ];
         if FORCED.contains(&f.name.as_str()) {
@@ -3698,6 +3702,29 @@ impl PropAttrs {
     };
 }
 
+/// Proxy exotic object state (Batch PAH55): the target and handler are
+/// kept in a side table keyed by the proxy holder's allocation identity
+/// (the holder itself is an empty-shaped `Value::Obj`, so every ordinary
+/// path that is not proxy-aware sees an empty object). Traps are looked
+/// up on the handler at call time, per spec.
+#[derive(Debug, Clone)]
+struct ProxyState {
+    target: Value,
+    handler: Value,
+}
+
+/// Own-property descriptor view used by the Proxy invariant checks.
+#[derive(Debug, Clone)]
+struct OwnDesc {
+    enumerable: bool,
+    configurable: bool,
+    writable: bool,
+    is_accessor: bool,
+    value: Value,
+    getter: Value,
+    setter: Value,
+}
+
 /// EventEmitter listener table value: validated identity token plus
 /// (type, original fn, callback fn, once) entries (Batch PAH48).
 type EmitterListeners =
@@ -3880,6 +3907,10 @@ pub struct DynVm<'m> {
     /// site per realm). Slots are reserved when a module is loaded
     /// so ids from separate modules never alias.
     template_objects: Vec<Option<Value>>,
+    /// Batch PAH55: Proxy exotic objects keyed by the holder's
+    /// allocation identity. The weak identity token mirrors the other
+    /// side tables so a recycled key cannot inherit a dead proxy.
+    proxy_states: std::collections::HashMap<usize, (WeakKey, ProxyState)>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -7301,6 +7332,7 @@ impl<'m> DynVm<'m> {
             prop_attrs: std::collections::HashMap::new(),
             non_extensible: std::collections::HashMap::new(),
             template_objects: Vec::new(),
+            proxy_states: std::collections::HashMap::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -7485,7 +7517,12 @@ impl<'m> DynVm<'m> {
         // Batch NK: toJSON hook first (spec order), then the
         // function replacer, then serialize.
         let mut val = val.clone();
-        if matches!(val, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+        if self.proxy_state_of(&val).is_some() {
+            let tj = self.proxy_get(&val, &Value::Str("toJSON".to_string()))?;
+            if matches!(tj, Value::Fn(_)) {
+                val = self.call_json_hook(&tj, &val, vec![Value::Str(key.to_string())])?;
+            }
+        } else if matches!(val, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
             let tj = self.field_get_value(&val, "toJSON");
             if matches!(tj, Value::Fn(_)) {
                 val = self.call_json_hook(&tj, &val, vec![Value::Str(key.to_string())])?;
@@ -7585,6 +7622,12 @@ impl<'m> DynVm<'m> {
                 0xFFFF_FF92,
                 &[Value::Str("Maximum call stack size exceeded".to_string())],
             )));
+        }
+        // Batch PAH55: Proxy serializes through ownKeys + descriptors +
+        // get (a proxy whose target is callable is omitted, like a
+        // function).
+        if self.proxy_state_of(v).is_some() {
+            return self.json_ser_proxy(v, replacer, depth, indent, ancestors);
         }
         Ok(match v {
             Value::Null => Some("null".to_string()),
@@ -7764,6 +7807,90 @@ impl<'m> DynVm<'m> {
             Value::Iter(_) => None,
         })
     }
+    /// Proxy arm of `json_ser` (Batch PAH55): the proxy is treated as an
+    /// object whose enumerable own string keys come from the traps, and
+    /// each value is read with [[Get]].
+    fn json_ser_proxy(
+        &mut self,
+        v: &Value,
+        replacer: &Value,
+        depth: usize,
+        indent: &str,
+        ancestors: &mut Vec<usize>,
+    ) -> Result<Option<String>, DynFlow> {
+        if let Some(st) = self.proxy_state_of(v)
+            && matches!(st.target, Value::Fn(_))
+        {
+            return Ok(None);
+        }
+        let id = json_value_identity(v);
+        if let Some(id) = id {
+            if ancestors.contains(&id) {
+                return Err(self.circular_json_err());
+            }
+            ancestors.push(id);
+        }
+        let names = match self.proxy_enumerable_keys(v) {
+            Ok(n) => n,
+            Err(e) => {
+                if id.is_some() {
+                    ancestors.pop();
+                }
+                return Err(e);
+            }
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let mut ser_err: Option<DynFlow> = None;
+        for name in &names {
+            if let Value::Arr(wl) = replacer {
+                let allowed = wl
+                    .borrow()
+                    .elems
+                    .iter()
+                    .any(|e| matches!(e, Value::Str(s) if s == name));
+                if !allowed {
+                    continue;
+                }
+            }
+            let fv = match self.proxy_get(v, &Value::Str(name.clone())) {
+                Ok(fv) => fv,
+                Err(e) => {
+                    ser_err = Some(e);
+                    break;
+                }
+            };
+            match self.json_ser_prop(v, name, &fv, replacer, depth + 1, indent, ancestors) {
+                Ok(Some(sv)) => {
+                    let sep = if indent.is_empty() { ":" } else { ": " };
+                    parts.push(format!("{}{}{}", json_quote(name), sep, sv));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    ser_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if id.is_some() {
+            ancestors.pop();
+        }
+        if let Some(e) = ser_err {
+            return Err(e);
+        }
+        Ok(Some(if indent.is_empty() || parts.is_empty() {
+            format!("{{{}}}", parts.join(","))
+        } else {
+            let inner = indent.repeat(depth + 1);
+            let outer = indent.repeat(depth);
+            format!(
+                "{{\n{}{}\n{}}}",
+                inner,
+                parts.join(&format!(",\n{inner}")),
+                outer
+            )
+        }))
+    }
+
     fn dyn_json_to_value(&self, j: &anagama_interp::Json) -> Value {
         use anagama_interp::Json;
         match j {
@@ -7811,6 +7938,14 @@ impl<'m> DynVm<'m> {
     }
 
     fn dyn_delete_field(&mut self, obj: &Value, name: &str) -> Result<bool, DynFlow> {
+        // Batch PAH55: Proxy [[Delete]].
+        if self.proxy_state_of(obj).is_some() {
+            let ok = self.proxy_delete(obj, &Value::Str(name.to_string()))?;
+            if !ok {
+                self.reject_mutation(format!("Cannot delete property '{name}'"))?;
+            }
+            return Ok(ok);
+        }
         // D0 sweep-v3: non-configurable properties are not deletable
         // (sloppy delete returns false; strict code throws).
         if !self.prop_attrs_of(obj, name).configurable {
@@ -7856,6 +7991,14 @@ impl<'m> DynVm<'m> {
         Ok(result)
     }
     fn dyn_delete_index(&mut self, obj: &Value, idx: &Value) -> Result<bool, DynFlow> {
+        if self.proxy_state_of(obj).is_some() {
+            let ok = self.proxy_delete(obj, idx)?;
+            if !ok {
+                let name = self.property_key_name(idx)?;
+                self.reject_mutation(format!("Cannot delete property '{name}'"))?;
+            }
+            return Ok(ok);
+        }
         match (obj, idx) {
             (Value::Arr(a), Value::Num(n)) => {
                 let i = *n as usize;
@@ -8248,6 +8391,15 @@ impl<'m> DynVm<'m> {
     }
 
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        // Batch PAH55: Proxy [[Set]] (trap or ordinary target write).
+        if self.proxy_state_of(arr).is_some() {
+            let ok = self.proxy_set(arr, idx, val)?;
+            if !ok {
+                let name = self.property_key_name(idx)?;
+                self.reject_mutation(format!("Cannot assign to read only property '{name}'"))?;
+            }
+            return Ok(());
+        }
         // Batch PAE (G7): writes to a symbol receiver are ignored.
         if symbol_desc(arr).is_some() {
             return Ok(());
@@ -10329,6 +10481,27 @@ impl<'m> DynVm<'m> {
         // Batch PAE (G7): symbol receivers enumerate nothing.
         if symbol_desc(target).is_some() {
             return Ok(Self::arr_value(vec![]));
+        }
+        // Batch PAH55: Proxy ownKeys + getOwnPropertyDescriptor + get.
+        if self.proxy_state_of(target).is_some() {
+            let names = self.proxy_enumerable_keys(target)?;
+            let mut keys: Vec<Value> = Vec::new();
+            let mut vals: Vec<Value> = Vec::new();
+            for n in names {
+                keys.push(Value::Str(n.clone()));
+                vals.push(self.proxy_get(target, &Value::Str(n))?);
+            }
+            return Ok(match mode {
+                0 => Self::arr_value(keys),
+                1 => Self::arr_value(vals),
+                _ => Self::arr_value(
+                    keys.iter()
+                        .cloned()
+                        .zip(vals)
+                        .map(|(k, v)| Self::arr_value(vec![k, v]))
+                        .collect(),
+                ),
+            });
         }
         let mut keys: Vec<Value> = Vec::new();
         let mut vals: Vec<Value> = Vec::new();
@@ -12874,6 +13047,10 @@ impl<'m> DynVm<'m> {
                 } else {
                     argv.first().cloned().unwrap_or(Value::Void)
                 };
+                // Batch PAH55: Proxy [[GetPrototypeOf]].
+                if self.proxy_state_of(&target).is_some() {
+                    return self.proxy_get_prototype_of(&target);
+                }
                 // Batch D0-missing: Object.getPrototypeOf(null or
                 // undefined) is a catchable TypeError, not Null.
                 if matches!(target, Value::Null | Value::Void) {
@@ -14468,6 +14645,14 @@ impl<'m> DynVm<'m> {
                     proto: Rc::new(RefCell::new(None)),
                     props: Rc::new(RefCell::new(Vec::new())),
                 })));
+            }
+            0xFFFF_FD01 => {
+                // Proxy is not callable without `new` (spec); its
+                // `.revocable` static is a recorded subset gap.
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str("Constructor Proxy requires 'new'".to_string())],
+                )));
             }
             _ => argv,
         };
@@ -18409,7 +18594,480 @@ impl<'m> DynVm<'m> {
         })
     }
 
+    // ---------------- Proxy exotic objects (Batch PAH55) ----------------
+
+    /// Proxy constructor sentinel (memoized). `new Proxy(...)` is
+    /// intercepted in NewCallValue; a plain call is a TypeError.
+    fn proxy_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FD01) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FD01);
+        self.closure_cache0.insert(0xFFFF_FD01, v.clone());
+        v
+    }
+
+    /// Validated proxy state for `v` (allocation identity + weak token).
+    fn proxy_state_of(&self, v: &Value) -> Option<ProxyState> {
+        let k = Self::obj_key(v)?;
+        match self.proxy_states.get(&k) {
+            Some((token, st)) if Self::weak_key_matches(token, v) => Some(st.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_proxy_state(&mut self, holder: &Value, target: Value, handler: Value) {
+        let Some(k) = Self::obj_key(holder) else {
+            return;
+        };
+        if let Some(token) = Self::weak_key_of(holder) {
+            self.proxy_states
+                .insert(k, (token, ProxyState { target, handler }));
+        }
+    }
+
+    /// `new Proxy(target, handler)`: both arguments must be objects.
+    /// The holder is an empty ordinary object; all behavior comes from
+    /// the side-table entry and the trap dispatch in the property paths.
+    fn new_proxy(&mut self, target: Value, handler: Value) -> Result<Value, DynFlow> {
+        if !Self::is_object_value(&target) || !Self::is_object_value(&handler) {
+            return Err(self.throw_class_str(
+                "TypeError: Cannot create proxy with a non-object as target or handler",
+            ));
+        }
+        let holder = self.empty_obj();
+        self.set_proxy_state(&holder, target, handler);
+        Ok(holder)
+    }
+
+    /// Trap lookup: Get(handler, name). Returns undefined when absent.
+    fn proxy_trap(&mut self, handler: &Value, name: &str) -> Result<Value, DynFlow> {
+        self.reflect_get_value(handler, &Value::Str(name.to_string()), None)
+    }
+
+    fn call_trap(
+        &mut self,
+        trap: &Value,
+        handler: &Value,
+        args: Vec<Value>,
+    ) -> Result<Value, DynFlow> {
+        self.call_fn_value_this(trap, handler, &args)
+    }
+
+    fn proxy_type_error(&mut self, msg: &str) -> DynFlow {
+        self.throw_class_str(&format!("TypeError: {msg}"))
+    }
+
+    /// Descriptor view of an own property of a (non-proxy) target,
+    /// reusing the descriptor builder's special cases (Fn prototype/
+    /// length/name, array length, string wrappers).
+    fn proxy_target_desc(&mut self, target: &Value, name: &str) -> Option<OwnDesc> {
+        if self.proxy_state_of(target).is_some() {
+            return None;
+        }
+        let d = self
+            .own_desc_value(target, &Value::Str(name.to_string()))
+            .ok()?;
+        if matches!(d, Value::Void) {
+            return None;
+        }
+        let is_accessor = self.own_prop_exists(&d, "get") || self.own_prop_exists(&d, "set");
+        let enumerable = truthy(&self.field_get_value(&d, "enumerable"));
+        let configurable = truthy(&self.field_get_value(&d, "configurable"));
+        Some(OwnDesc {
+            enumerable,
+            configurable,
+            writable: truthy(&self.field_get_value(&d, "writable")),
+            is_accessor,
+            value: self.field_get_value(&d, "value"),
+            getter: self.field_get_value(&d, "get"),
+            setter: self.field_get_value(&d, "set"),
+        })
+    }
+
+    /// Own key names of a target, symbol keys included under their
+    /// synthesized `__sym_N` names.
+    fn proxy_target_own_keys(&mut self, target: &Value) -> Vec<String> {
+        if let Some(st) = self.proxy_state_of(target) {
+            return self
+                .proxy_own_keys_raw(&st)
+                .map(|keys| keys.iter().map(|k| self.proxy_key_name(k)).collect())
+                .unwrap_or_default();
+        }
+        let mut names = self.own_string_names(target);
+        match target {
+            Value::Obj { shape, .. } => {
+                for n in self.shape_names(shape.get()) {
+                    if n.starts_with("__sym_") && !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+            }
+            Value::Arr(a) => {
+                for (n, _) in &a.borrow().props {
+                    if n.starts_with("__sym_") && !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        names
+    }
+
+    /// Key name for a proxy trap result element: strings verbatim,
+    /// symbols through the shared `__sym_N` convention.
+    fn proxy_key_name(&self, key: &Value) -> String {
+        match key {
+            Value::Str(s) => s.clone(),
+            other => symbol_key(other).unwrap_or_default(),
+        }
+    }
+
+    /// Raw own-key list through the ownKeys trap (or the target's own
+    /// keys when the trap is absent), with the spec invariants enforced.
+    fn proxy_own_keys_raw(&mut self, st: &ProxyState) -> Result<Vec<Value>, DynFlow> {
+        let trap = self.proxy_trap(&st.handler, "ownKeys")?;
+        if !matches!(trap, Value::Fn(_)) {
+            return Ok(self
+                .proxy_target_own_keys(&st.target)
+                .into_iter()
+                .map(Value::Str)
+                .collect());
+        }
+        let res = self.call_trap(&trap, &st.handler, vec![st.target.clone()])?;
+        let Value::Arr(a) = &res else {
+            return Err(self.proxy_type_error("ownKeys trap result must be an array"));
+        };
+        let elems = a.borrow().elems.clone();
+        let mut out: Vec<Value> = Vec::new();
+        for e in elems {
+            if !matches!(e, Value::Str(_)) && symbol_desc(&e).is_none() {
+                return Err(self
+                    .proxy_type_error("ownKeys trap result must contain only strings or symbols"));
+            }
+            out.push(e);
+        }
+        let trap_names: Vec<String> = out.iter().map(|k| self.proxy_key_name(k)).collect();
+        let target_names = self.proxy_target_own_keys(&st.target);
+        for n in &target_names {
+            if let Some(d) = self.proxy_target_desc(&st.target, n)
+                && !d.configurable
+                && !trap_names.iter().any(|m| m == n)
+            {
+                return Err(self.proxy_type_error(
+                    "ownKeys trap omitted a non-configurable property of the target",
+                ));
+            }
+        }
+        if !self.is_extensible(&st.target) {
+            if target_names.len() != trap_names.len()
+                || trap_names
+                    .iter()
+                    .any(|n| !target_names.iter().any(|m| m == n))
+            {
+                return Err(self.proxy_type_error(
+                    "ownKeys trap result differs from the keys of a non-extensible target",
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// [[GetOwnProperty]] view through the proxy (descriptor trap when
+    /// present, otherwise the target's descriptor).
+    fn proxy_own_desc(&mut self, p: &Value, name: &str) -> Result<Option<OwnDesc>, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return Ok(None);
+        };
+        let trap = self.proxy_trap(&st.handler, "getOwnPropertyDescriptor")?;
+        if !matches!(trap, Value::Fn(_)) {
+            if self.proxy_state_of(&st.target).is_some() {
+                return Ok(Some(OwnDesc {
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                    is_accessor: false,
+                    value: Value::Void,
+                    getter: Value::Void,
+                    setter: Value::Void,
+                }));
+            }
+            return Ok(self.proxy_target_desc(&st.target, name));
+        }
+        let res = self.call_trap(
+            &trap,
+            &st.handler,
+            vec![st.target.clone(), Value::Str(name.to_string())],
+        )?;
+        if matches!(res, Value::Void | Value::Tdz) {
+            if let Some(d) = self.proxy_target_desc(&st.target, name)
+                && !d.configurable
+            {
+                return Err(self.proxy_type_error(
+                    "getOwnPropertyDescriptor trap reported a non-configurable target property as absent",
+                ));
+            }
+            return Ok(None);
+        }
+        if !Self::is_object_value(&res) {
+            return Err(
+                self.proxy_type_error("getOwnPropertyDescriptor trap result must be an object")
+            );
+        }
+        let is_accessor = self.own_prop_exists(&res, "get") || self.own_prop_exists(&res, "set");
+        let d = OwnDesc {
+            enumerable: truthy(&self.field_get_value(&res, "enumerable")),
+            configurable: truthy(&self.field_get_value(&res, "configurable")),
+            writable: truthy(&self.field_get_value(&res, "writable")),
+            is_accessor,
+            value: self.field_get_value(&res, "value"),
+            getter: self.field_get_value(&res, "get"),
+            setter: self.field_get_value(&res, "set"),
+        };
+        if let Some(td) = self.proxy_target_desc(&st.target, name) {
+            if !td.configurable {
+                if d.configurable {
+                    return Err(self.proxy_type_error(
+                        "getOwnPropertyDescriptor trap cannot report a non-configurable target property as configurable",
+                    ));
+                }
+                if td.enumerable != d.enumerable {
+                    return Err(self.proxy_type_error(
+                        "getOwnPropertyDescriptor trap changed the enumerability of a non-configurable target property",
+                    ));
+                }
+                if !td.is_accessor
+                    && !td.writable
+                    && !d.is_accessor
+                    && !same_value(&d.value, &td.value)
+                {
+                    return Err(self.proxy_type_error(
+                        "getOwnPropertyDescriptor trap changed the value of a non-configurable non-writable target property",
+                    ));
+                }
+            }
+        } else if !self.is_extensible(&st.target) {
+            return Err(self.proxy_type_error(
+                "getOwnPropertyDescriptor trap reported a new property on a non-extensible target",
+            ));
+        }
+        Ok(Some(d))
+    }
+
+    /// Enumerable own string keys of a proxy (Object.keys / JSON order).
+    fn proxy_enumerable_keys(&mut self, p: &Value) -> Result<Vec<String>, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return Ok(Vec::new());
+        };
+        let raw = self.proxy_own_keys_raw(&st)?;
+        let mut out: Vec<String> = Vec::new();
+        for k in raw {
+            if symbol_desc(&k).is_some() {
+                continue;
+            }
+            let name = self.proxy_key_name(&k);
+            if let Some(d) = self.proxy_own_desc(p, &name)?
+                && d.enumerable
+                && !out.iter().any(|n| *n == name)
+            {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [[Get]] through a proxy: `get` trap when present, otherwise the
+    /// ordinary target lookup with the proxy as receiver.
+    fn proxy_get(&mut self, p: &Value, key: &Value) -> Result<Value, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return self.reflect_get_value(p, key, None);
+        };
+        let trap = self.proxy_trap(&st.handler, "get")?;
+        if !matches!(trap, Value::Fn(_)) {
+            return self.reflect_get_value(&st.target, key, Some(p.clone()));
+        }
+        let res = self.call_trap(
+            &trap,
+            &st.handler,
+            vec![st.target.clone(), key.clone(), p.clone()],
+        )?;
+        let name = self.property_key_name(key)?;
+        if let Some(d) = self.proxy_target_desc(&st.target, &name)
+            && !d.configurable
+        {
+            if d.is_accessor {
+                if matches!(d.getter, Value::Void) && !matches!(res, Value::Void) {
+                    return Err(self.proxy_type_error(
+                        "get trap returned a value for a non-configurable accessor without a getter",
+                    ));
+                }
+            } else if !d.writable && !same_value(&res, &d.value) {
+                return Err(self.proxy_type_error(
+                    "get trap returned a different value for a non-configurable non-writable target property",
+                ));
+            }
+        }
+        Ok(res)
+    }
+
+    /// [[Set]] through a proxy: `set` trap when present, otherwise the
+    /// ordinary target write with the proxy as receiver.
+    fn proxy_set(&mut self, p: &Value, key: &Value, val: Value) -> Result<bool, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return self.reflect_set_value(p, key, &val, None);
+        };
+        let trap = self.proxy_trap(&st.handler, "set")?;
+        if !matches!(trap, Value::Fn(_)) {
+            // Ordinary [[Set]] on the target. The receiver is the target
+            // (not the proxy) so data writes land on the target;
+            // accessor `this` is a recorded subset divergence.
+            return self.reflect_set_value(&st.target, key, &val, None);
+        }
+        let res = self.call_trap(
+            &trap,
+            &st.handler,
+            vec![st.target.clone(), key.clone(), val.clone(), p.clone()],
+        )?;
+        let ok = truthy(&res);
+        if ok {
+            let name = self.property_key_name(key)?;
+            if let Some(d) = self.proxy_target_desc(&st.target, &name)
+                && !d.configurable
+            {
+                if d.is_accessor {
+                    if matches!(d.setter, Value::Void) {
+                        return Err(self.proxy_type_error(
+                            "set trap succeeded for a non-configurable accessor without a setter",
+                        ));
+                    }
+                } else if !d.writable && !same_value(&val, &d.value) {
+                    return Err(self.proxy_type_error(
+                        "set trap changed a non-configurable non-writable target property",
+                    ));
+                }
+            }
+        }
+        Ok(ok)
+    }
+
+    /// [[HasProperty]] through a proxy: `has` trap when present.
+    fn proxy_has(&mut self, p: &Value, key: &Value) -> Result<bool, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return self.in_op(key, p);
+        };
+        let trap = self.proxy_trap(&st.handler, "has")?;
+        if !matches!(trap, Value::Fn(_)) {
+            return self.in_op(key, &st.target);
+        }
+        let res =
+            truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone(), key.clone()])?);
+        if !res {
+            let name = self.property_key_name(key)?;
+            if let Some(d) = self.proxy_target_desc(&st.target, &name) {
+                if !d.configurable {
+                    return Err(self.proxy_type_error(
+                        "has trap reported a non-configurable target property as absent",
+                    ));
+                }
+                if !self.is_extensible(&st.target) {
+                    return Err(self.proxy_type_error(
+                        "has trap reported a target property as absent on a non-extensible target",
+                    ));
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    /// [[Delete]] through a proxy: `deleteProperty` trap when present.
+    fn proxy_delete(&mut self, p: &Value, key: &Value) -> Result<bool, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            let name = self.property_key_name(key)?;
+            return if matches!(p, Value::Arr(_)) {
+                self.dyn_delete_index(p, &Value::Str(name))
+            } else {
+                self.dyn_delete_field(p, &name)
+            };
+        };
+        let trap = self.proxy_trap(&st.handler, "deleteProperty")?;
+        if !matches!(trap, Value::Fn(_)) {
+            let name = self.property_key_name(key)?;
+            return if matches!(st.target, Value::Arr(_)) {
+                self.dyn_delete_index(&st.target, &Value::Str(name))
+            } else {
+                self.dyn_delete_field(&st.target, &name)
+            };
+        }
+        let res =
+            truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone(), key.clone()])?);
+        if res {
+            let name = self.property_key_name(key)?;
+            if let Some(d) = self.proxy_target_desc(&st.target, &name)
+                && !d.configurable
+            {
+                return Err(self.proxy_type_error(
+                    "deleteProperty trap deleted a non-configurable target property",
+                ));
+            }
+        }
+        Ok(res)
+    }
+
+    /// [[GetPrototypeOf]] through a proxy: `getPrototypeOf` trap when
+    /// present, otherwise the target's ordinary prototype.
+    fn proxy_get_prototype_of(&mut self, p: &Value) -> Result<Value, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(p));
+        };
+        let trap = self.proxy_trap(&st.handler, "getPrototypeOf")?;
+        let res = if matches!(trap, Value::Fn(_)) {
+            self.call_trap(&trap, &st.handler, vec![st.target.clone()])?
+        } else {
+            self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&st.target))?
+        };
+        if !Self::is_object_value(&res) && !matches!(res, Value::Null) {
+            return Err(
+                self.proxy_type_error("getPrototypeOf trap result must be an object or null")
+            );
+        }
+        if !self.is_extensible(&st.target) {
+            let actual = self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&st.target))?;
+            if !dyn_eq(&res, &actual) {
+                return Err(self.proxy_type_error(
+                    "getPrototypeOf trap result differs from a non-extensible target's prototype",
+                ));
+            }
+        }
+        Ok(res)
+    }
+
+    /// [[Call]] through a proxy: `apply` trap when present.
+    fn proxy_apply(
+        &mut self,
+        p: &Value,
+        this_arg: Value,
+        args: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let Some(st) = self.proxy_state_of(p) else {
+            return self.call_fn_value_this(p, &this_arg, args);
+        };
+        let trap = self.proxy_trap(&st.handler, "apply")?;
+        if !matches!(trap, Value::Fn(_)) {
+            return self.call_fn_value_this(&st.target, &this_arg, args);
+        }
+        let arg_array = Self::arr_value(args.to_vec());
+        self.call_trap(
+            &trap,
+            &st.handler,
+            vec![st.target.clone(), this_arg, arg_array],
+        )
+    }
+
     fn in_op(&mut self, key: &Value, obj: &Value) -> Result<bool, DynFlow> {
+        if self.proxy_state_of(obj).is_some() {
+            return self.proxy_has(obj, key);
+        }
         // Batch LB/PAD: symbol keys synthesize __sym_N names;
         // other keys ToString-coerce like JS (`0 in arr`).
         let sym_owned: String;
@@ -18500,6 +19158,17 @@ impl<'m> DynVm<'m> {
     /// walks lhs's prototype-link chain for rhs's prototype
     /// object. Non-object lhs reads false (JS semantics).
     fn instance_of(&mut self, lhs: &Value, rhs: &Value) -> Result<bool, DynFlow> {
+        // Batch PAH55: a proxy RHS resolves to its target for the
+        // ordinary @@hasInstance walk (the get trap on `prototype` is a
+        // recorded subset divergence). A proxy LHS goes through
+        // [[GetPrototypeOf]] in the loop below.
+        let rhs_unwrapped;
+        let rhs = if let Some(st) = self.proxy_state_of(rhs) {
+            rhs_unwrapped = st.target;
+            &rhs_unwrapped
+        } else {
+            rhs
+        };
         let Value::Fn(cl) = rhs else {
             return Err(self.throw_class_str("TypeError: RHS of instanceof is not callable"));
         };
@@ -18519,12 +19188,16 @@ impl<'m> DynVm<'m> {
         }
         let mut cur = lhs.clone();
         for _ in 0..16 {
-            let next = match self.proto_link_of(&cur) {
-                Some(p) => p,
-                None => match self.implicit_proto(&cur) {
+            let next = if self.proxy_state_of(&cur).is_some() {
+                self.proxy_get_prototype_of(&cur)?
+            } else {
+                match self.proto_link_of(&cur) {
                     Some(p) => p,
-                    None => return Ok(false),
-                },
+                    None => match self.implicit_proto(&cur) {
+                        Some(p) => p,
+                        None => return Ok(false),
+                    },
+                }
             };
             if dyn_eq(&next, &target) {
                 return Ok(true);
@@ -18612,6 +19285,9 @@ impl<'m> DynVm<'m> {
         this_arg: &Value,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if self.proxy_state_of(fv).is_some() {
+            return self.proxy_apply(fv, this_arg.clone(), argv);
+        }
         let (target, this_v, args) =
             Self::unwrap_bound(fv.clone(), this_arg.clone(), argv.to_vec());
         let Value::Fn(cl) = &target else {
@@ -18669,6 +19345,9 @@ impl<'m> DynVm<'m> {
     }
 
     fn call_fn_value(&mut self, fv: &Value, argv: &[Value]) -> Result<Value, DynFlow> {
+        if self.proxy_state_of(fv).is_some() {
+            return self.proxy_apply(fv, Value::Void, argv);
+        }
         let Value::Fn(cl) = fv else {
             return Err(DynFlow::Throw(self.make_error(
                 0xFFFF_FF91,
@@ -19201,6 +19880,8 @@ impl<'m> DynVm<'m> {
         let u8_ctor_v = self.uint8_ctor();
         let _ = self.dyn_field_set(&o, "Uint8Array", u8_ctor_v);
         let _ = self.dyn_field_set(&o, "ArrayBuffer", Self::sentinel_fn(0xFFFF_FF0A));
+        let proxy_v = self.proxy_ctor();
+        let _ = self.dyn_field_set(&o, "Proxy", proxy_v);
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
@@ -22813,6 +23494,19 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::Typeof => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Some(st) = self.proxy_state_of(&v) {
+                        // typeof a proxy follows the target: callable
+                        // target -> "function", otherwise "object".
+                        stack.push(Value::Str(
+                            if matches!(st.target, Value::Fn(_)) {
+                                "function"
+                            } else {
+                                "object"
+                            }
+                            .to_string(),
+                        ));
+                        continue;
+                    }
                     let s = match &v {
                         Value::Cell(c) => match &*c.borrow() {
                             Value::Num(_) => "number",
@@ -23797,6 +24491,7 @@ impl<'m> DynVm<'m> {
                         34 => self.symbol_ctor(),
                         35 => self.arraybuffer_ctor(),
                         49 => self.bigint_ctor(),
+                        50 => self.proxy_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -24003,10 +24698,63 @@ impl<'m> DynVm<'m> {
                         argv.push(stack.pop().ok_or("D0 stack underflow")?);
                     }
                     argv.reverse();
-                    let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    let mut fv = stack.pop().ok_or("D0 stack underflow")?;
                     // Batch PAH21: `new (P.bind(...))()` unwraps to the
                     // target with preset args (bound this discarded).
-                    let (fv, _bound_this, argv) = Self::unwrap_bound(fv, Value::Void, argv);
+                    let (fv0, _bound_this, argv) = Self::unwrap_bound(fv, Value::Void, argv);
+                    fv = fv0;
+                    // Batch PAH55: `new Proxy(target, handler)`.
+                    if dyn_eq(&fv, &self.proxy_ctor()) {
+                        let target = argv.first().cloned().unwrap_or(Value::Void);
+                        let handler = argv.get(1).cloned().unwrap_or(Value::Void);
+                        match self.new_proxy(target, handler) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
+                    // Batch PAH55: Proxy [[Construct]]: the construct trap
+                    // when present, otherwise construct the target.
+                    if let Some(st) = self.proxy_state_of(&fv) {
+                        let trap = self.proxy_trap(&st.handler, "construct")?;
+                        if matches!(trap, Value::Fn(_)) {
+                            let arg_array = Self::arr_value(argv.clone());
+                            let res = self.call_trap(
+                                &trap,
+                                &st.handler,
+                                vec![st.target.clone(), arg_array, fv.clone()],
+                            );
+                            match res {
+                                Ok(v) => {
+                                    if !Self::is_object_value(&v) {
+                                        unwind(
+                                            &mut handlers,
+                                            &mut stack,
+                                            &mut pc,
+                                            self.make_error(
+                                                0xFFFF_FF91,
+                                                &[Value::Str(
+                                                    "construct trap result must be an object"
+                                                        .to_string(),
+                                                )],
+                                            ),
+                                        )?;
+                                        continue;
+                                    }
+                                    stack.push(v);
+                                }
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            continue;
+                        }
+                        fv = st.target;
+                    }
                     // Batch GB: `new Array(n)` on the Array builtin.
                     if let Some(arr_obj) = self.closure_cache0.get(&0xFFFF_FF11).cloned()
                         && dyn_eq(&fv, &arr_obj)
@@ -24517,6 +25265,16 @@ impl<'m> DynVm<'m> {
                     argv.reverse();
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&fv).is_some() {
+                        match self.proxy_apply(&fv, recv, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     let Value::Fn(cl) = &fv else {
                         // Batch PAH2: catchable TypeError.
                         let msg = format!("{} is not a function", fv.to_display());
@@ -24791,6 +25549,16 @@ impl<'m> DynVm<'m> {
                 ByteInst::CallValueSpread { counts } => {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&fv).is_some() {
+                        match self.proxy_apply(&fv, Value::Void, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     let Value::Fn(cl) = &fv else {
                         // Batch PAH2: catchable TypeError.
                         let msg = format!("{} is not a function", fv.to_display());
@@ -24849,6 +25617,16 @@ impl<'m> DynVm<'m> {
                     }
                     argv.reverse();
                     let fv = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&fv).is_some() {
+                        match self.proxy_apply(&fv, Value::Void, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     let Value::Fn(cl) = &fv else {
                         // Batch PAH2: catchable TypeError.
                         let msg = format!("{} is not a function", fv.to_display());
@@ -24983,6 +25761,16 @@ impl<'m> DynVm<'m> {
                 ByteInst::ArrayGet => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&arr).is_some() {
+                        match self.proxy_get(&arr, &idx) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     // Mapped arguments: an active index reads its
                     // parameter (the authoritative side after a
                     // captured-cell write).
@@ -25140,6 +25928,19 @@ impl<'m> DynVm<'m> {
                         };
                         let v = if name == "prototype" {
                             self.ensure_proto(cl)
+                        } else if name == "length" {
+                            // Mirror own_prop_value: parameter count.
+                            Value::Num(
+                                self.tmpl_by_idx(cl.func)
+                                    .map(|t| t.params.len().saturating_sub(t.this_offset))
+                                    .unwrap_or(0) as f64,
+                            )
+                        } else if name == "name" {
+                            Value::Str(
+                                self.tmpl_by_idx(cl.func)
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_default(),
+                            )
                         } else {
                             cl.props
                                 .borrow()
@@ -25391,6 +26192,16 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::MemberLength => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&v).is_some() {
+                        match self.proxy_get(&v, &Value::Str("length".to_string())) {
+                            Ok(r) => stack.push(r),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     match &v {
                         // Batch PAE (G4): symbol .length is undefined.
                         Value::Arr(a) if symbol_desc(&v).is_some() => {
@@ -26131,6 +26942,16 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::FieldGet(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&obj).is_some() {
+                        match self.proxy_get(&obj, &Value::Str(name.clone())) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if matches!(obj, Value::Arr(_) | Value::Str(_)) {
                         // JS: missing property on array/string reads
                         // arguments.callee: strict code carries the
@@ -26684,6 +27505,22 @@ impl<'m> DynVm<'m> {
                 ByteInst::FieldSetDup(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&obj).is_some() {
+                        match self.proxy_set(&obj, &Value::Str(name.clone()), val.clone()) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.reject_mutation(format!(
+                                    "Cannot assign to read only property '{name}'"
+                                ))?;
+                            }
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        stack.push(val);
+                        continue;
+                    }
                     // Batch IB: handler-aware accessor setter.
                     match self.find_accessor_setter(&obj, &name) {
                         Some(Value::Fn(_)) => {
@@ -26725,6 +27562,21 @@ impl<'m> DynVm<'m> {
                 ByteInst::FieldSet(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&obj).is_some() {
+                        match self.proxy_set(&obj, &Value::Str(name.clone()), val) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.reject_mutation(format!(
+                                    "Cannot assign to read only property '{name}'"
+                                ))?;
+                            }
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     // Batch IB: handler-aware accessor setter.
                     match self.find_accessor_setter(&obj, &name) {
                         Some(Value::Fn(_)) => {
@@ -26775,6 +27627,22 @@ impl<'m> DynVm<'m> {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
                     let old = stack.pop().ok_or("D0 stack underflow")?;
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&obj).is_some() {
+                        match self.proxy_set(&obj, &Value::Str(name.clone()), val) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.reject_mutation(format!(
+                                    "Cannot assign to read only property '{name}'"
+                                ))?;
+                            }
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        stack.push(old);
+                        continue;
+                    }
                     // Batch IB: handler-aware accessor setter.
                     match self.find_accessor_setter(&obj, &name) {
                         Some(Value::Fn(_)) => {
@@ -31750,6 +32618,84 @@ console.log('merge64: ' + seq(a));
                 "TypeError Class constructor C cannot be invoked without 'new'",
                 "TypeError",
                 "true true true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_proxy_trap_matrix() {
+        // Batch PAH55. Every expected line is Node-verified (Node 26):
+        //   $ node -e '...the same source...'
+        //   42 undefined
+        //   6 {"a":42,"c":6}
+        //   true [ 'a', 'c' ]
+        //   20
+        //   false true {"b":2} [ 'b' ] true
+        //   6
+        //   object function true true
+        // (D0 prints arrays joined without brackets/space, hence
+        // "a,c" and "b".)
+        let (_v, out) = run(
+            "var p = new Proxy({a:1}, {get(t,k){ return k==='a'? 42: t[k] }, set(t,k,v){ t[k]=v*2; return true }});\n\
+             console.log(p.a, p.b);\n\
+             p.c = 3;\n\
+             console.log(p.c, JSON.stringify(p));\n\
+             console.log('a' in p, Object.keys(p).join(','));\n\
+             var f = new Proxy(function(x){return x+1}, {apply(t,th,args){return t(...args)*10}});\n\
+             console.log(f(1));\n\
+             var t = {a:1,b:2};\n\
+             var q = new Proxy(t, {has(t,k){ return k==='b' ? false : k in t; }, deleteProperty(t,k){ delete t[k]; return true; }, ownKeys(t){ return ['x','a','b']; }, getPrototypeOf(t){ return Array.prototype; }});\n\
+             console.log('b' in q, delete q.a, JSON.stringify(t), Object.keys(q).join(','), Object.getPrototypeOf(q) === Array.prototype);\n\
+             function C(x){ this.x = x; }\n\
+             var P2 = new Proxy(C, {construct(t,args,nt){ return {y: args[0]*2}; }});\n\
+             console.log(new P2(3).y);\n\
+             console.log(typeof p, typeof f, p instanceof Object, f instanceof Function);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "42 undefined",
+                "6 {\"a\":42,\"c\":6}",
+                "true a,c",
+                "20",
+                "false true {\"b\":2} b true",
+                "6",
+                "object function true true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_proxy_invariants() {
+        // Batch PAH55. Each probe line matches Node 26 exactly:
+        //   get TypeError / get-ok no-throw / set TypeError /
+        //   has TypeError / del TypeError / keys TypeError /
+        //   gpo TypeError / ctor TypeError / 0 1
+        let (_v, out) = run(
+            "function probe(name, f) { try { f(); console.log(name, 'no-throw'); } catch (e) { console.log(name, e instanceof TypeError ? 'TypeError' : 'other'); } }\n\
+             probe('get', function(){ var q = new Proxy(Object.defineProperty({}, 'a', {value:1, writable:false, configurable:false}), {get:function(){return 2;}}); q.a; });\n\
+             probe('get-ok', function(){ var q = new Proxy(Object.defineProperty({}, 'a', {value:1, writable:false, configurable:false}), {get:function(){return 1;}}); if (q.a !== 1) throw new Error('bad'); });\n\
+             probe('set', function(){ var q = new Proxy(Object.defineProperty({}, 'a', {value:1, writable:false, configurable:false}), {set:function(){return true;}}); q.a = 2; });\n\
+             probe('has', function(){ var q = new Proxy(Object.freeze({a:1}), {has:function(){return false;}}); 'a' in q; });\n\
+             probe('del', function(){ var q = new Proxy(Object.defineProperty({}, 'a', {value:1, configurable:false}), {deleteProperty:function(){return true;}}); delete q.a; });\n\
+             probe('keys', function(){ var q = new Proxy(Object.freeze({a:1}), {ownKeys:function(){return [];}}); Object.keys(q); });\n\
+             probe('gpo', function(){ var q = new Proxy(Object.preventExtensions({a:1}), {getPrototypeOf:function(){return Array.prototype;}}); Object.getPrototypeOf(q); });\n\
+             probe('ctor', function(){ var q = new Proxy(function(){}, {construct:function(){return 1;}}); new q(); });\n\
+             var d = new Proxy({x:1}, {getOwnPropertyDescriptor(t,k){ return {value: t[k], enumerable: k !== 'x', configurable: true, writable: true}; }});\n\
+             console.log(Object.keys(d).length, d.x);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "get TypeError",
+                "get-ok no-throw",
+                "set TypeError",
+                "has TypeError",
+                "del TypeError",
+                "keys TypeError",
+                "gpo TypeError",
+                "ctor TypeError",
+                "0 1",
             ]
         );
     }
