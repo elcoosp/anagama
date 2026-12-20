@@ -5367,6 +5367,71 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
     Some(acc)
 }
 
+/// Object-literal key as a value expression (Batch PAH53): static keys
+/// become their JS property-key string (numeric keys stay numeric and
+/// coerce at the index write), computed keys convert their expression.
+fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(Expr::Str(id.name.to_string())),
+        PropertyKey::StaticStringLiteral(s) => {
+            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
+        }
+        PropertyKey::StaticNumericLiteral(n) => Some(Expr::Num(n.value)),
+        _ => match key.as_expression() {
+            Some(e) => convert_expr(ctx, e),
+            None => {
+                ctx.err("unsupported object literal key");
+                None
+            }
+        },
+    }
+}
+
+/// Convert an object-literal method/get/set function to a function
+/// expression (Batch HT/PAH53). Non-arrow so `this` binds at call sites.
+fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
+    if f.generator {
+        ctx.err("generator method in object literal unsupported");
+        return None;
+    }
+    let outer_strict = ctx.strict;
+    let strict = outer_strict
+        || f.body
+            .as_ref()
+            .map(|b| has_use_strict(&b.directives))
+            .unwrap_or(false);
+    ctx.strict = strict;
+    ctx.push_scope();
+    let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+    let prev_async = ctx.async_body;
+    ctx.async_body = f.r#async;
+    let mut body = match &f.body {
+        Some(b) => {
+            predeclare_fn_decls(ctx, &b.statements);
+            b.statements
+                .iter()
+                .filter_map(|s| convert_stmt(ctx, s))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    ctx.async_body = prev_async;
+    if f.r#async {
+        body = async_desugar(ctx, "<method>", body)?;
+    }
+    ctx.pop_scope();
+    ctx.strict = outer_strict;
+    Some(Expr::FnExpr {
+        params,
+        body,
+        rest,
+        defaults,
+        arrow: false,
+        strict,
+        source: ctx.span_text(f.span),
+    })
+}
+
 pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     if ctx.depth >= MAX_NESTING_DEPTH {
         ctx.err("expression nested too deeply (max 512)");
@@ -5800,23 +5865,37 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(private_has(ctx, obj, &key))
         }
         Expression::ObjectExpression(o) => {
-            // Batch PAH13: object spread desugars (D0 only) to
-            //   ((t) => (t = {}, Object.assign(t, ...), t.k = v, t))({})
-            // which keeps evaluation order, duplicate-key last-wins,
-            // and getter invocation on spread sources. Methods or
-            // accessors mixed with spread Err; sealed/D1 tiers reject
-            // the FnExpr/AssignVal desugar cleanly.
-            if o.properties
-                .iter()
-                .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
-            {
+            // Batch PAH13/PAH53: object literals with spread, computed
+            // keys or numeric keys desugar (D0) to
+            //   ((t) => (t = {}, Object.assign(t, ...), t[k] = v, t))({})
+            // which keeps key/value evaluation order, duplicate-key
+            // last-wins and property insertion order. Static data
+            // properties, methods and get/set pairs are all supported;
+            // get/set pairs merge only for static keys (a computed key's
+            // value is not known at conversion time - recorded subset).
+            // Sealed/D1 tiers reject the FnExpr/AssignVal desugar cleanly.
+            let needs_desugar = o.properties.iter().any(|p| match p {
+                ObjectPropertyKind::SpreadProperty(_) => true,
+                ObjectPropertyKind::ObjectProperty(prop) => !matches!(
+                    prop.key,
+                    PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                ),
+                ObjectPropertyKind::MethodProperty(prop) => !matches!(
+                    prop.key,
+                    PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                ),
+            });
+            if needs_desugar {
                 ctx.push_scope();
-                let raw = format!("__spread_{}", ctx.id());
+                let raw = format!("__obj_{}", ctx.id());
                 let tmp = ctx.declare(&raw);
                 let mut steps: Vec<Expr> = vec![Expr::AssignVal(
                     Box::new(Expr::Ident(tmp.clone())),
                     Box::new(Expr::ObjectLit(Vec::new())),
                 )];
+                // Static accessor steps by key, for get+set merging.
+                let mut accessor_steps: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
                 for p in &o.properties {
                     match p {
                         ObjectPropertyKind::SpreadProperty(sp) => {
@@ -5830,27 +5909,64 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             ));
                         }
                         ObjectPropertyKind::ObjectProperty(prop) => {
-                            let key = match &prop.key {
-                                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                                PropertyKey::StaticStringLiteral(s) => {
-                                    s.value.as_str().unwrap_or("").to_string()
-                                }
-                                _ => {
-                                    ctx.err("unsupported object literal key");
-                                    ctx.pop_scope();
-                                    return None;
-                                }
-                            };
+                            let key = object_key_expr(ctx, &prop.key)?;
                             let v = convert_expr(ctx, &prop.value)?;
                             steps.push(Expr::AssignVal(
-                                Box::new(Expr::Member(Box::new(Expr::Ident(tmp.clone())), key)),
+                                Box::new(Expr::Index(
+                                    Box::new(Expr::Ident(tmp.clone())),
+                                    Box::new(key),
+                                )),
                                 Box::new(v),
                             ));
                         }
-                        _ => {
-                            ctx.err("method/accessor in object literal with spread unsupported");
-                            ctx.pop_scope();
-                            return None;
+                        ObjectPropertyKind::MethodProperty(prop) => {
+                            let key = object_key_expr(ctx, &prop.key)?;
+                            let static_key = match &prop.key {
+                                PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+                                PropertyKey::StaticStringLiteral(s) => {
+                                    Some(s.value.as_str().unwrap_or("").to_string())
+                                }
+                                _ => None,
+                            };
+                            let Some(fn_expr) = convert_method_fn(ctx, &prop.value) else {
+                                ctx.pop_scope();
+                                return None;
+                            };
+                            let is_get = prop.kind == oxc_ast::ast::ObjectMethodKind::Get;
+                            let is_accessor =
+                                is_get || prop.kind == oxc_ast::ast::ObjectMethodKind::Set;
+                            // Merge a get/set pair sharing a static key.
+                            if is_accessor
+                                && let Some(k) = &static_key
+                                && let Some(&i) = accessor_steps.get(k)
+                                && let Expr::AssignVal(_, val) = &mut steps[i]
+                                && let Expr::Call(_, args) = &mut **val
+                            {
+                                args[if is_get { 0 } else { 1 }] = fn_expr;
+                                continue;
+                            }
+                            let val = if is_accessor {
+                                let undef = Expr::Ident("undefined".to_string());
+                                let (g, s) = if is_get {
+                                    (fn_expr, undef)
+                                } else {
+                                    (undef, fn_expr)
+                                };
+                                if let Some(k) = &static_key {
+                                    accessor_steps.insert(k.clone(), steps.len());
+                                }
+                                let tag = format!("__anagama_accessor_{}", ctx.id());
+                                Expr::Call(Box::new(Expr::Ident(tag)), vec![g, s])
+                            } else {
+                                fn_expr
+                            };
+                            steps.push(Expr::AssignVal(
+                                Box::new(Expr::Index(
+                                    Box::new(Expr::Ident(tmp.clone())),
+                                    Box::new(key),
+                                )),
+                                Box::new(val),
+                            ));
                         }
                     }
                 }
@@ -5919,47 +6035,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                                 return None;
                             }
                         };
-                        let f = &prop.value;
-                        if f.generator {
-                            ctx.err("generator method in object literal unsupported");
+                        let Some(fn_expr) = convert_method_fn(ctx, &prop.value) else {
                             return None;
-                        }
-                        let outer_strict = ctx.strict;
-                        let strict = outer_strict
-                            || f.body
-                                .as_ref()
-                                .map(|b| has_use_strict(&b.directives))
-                                .unwrap_or(false);
-                        ctx.strict = strict;
-                        ctx.push_scope();
-                        let (params, rest, defaults) = fn_param_names(ctx, &f.params);
-                        let prev_async = ctx.async_body;
-                        ctx.async_body = f.r#async;
-                        let mut body = match &f.body {
-                            Some(b) => {
-                                predeclare_fn_decls(ctx, &b.statements);
-                                b.statements
-                                    .iter()
-                                    .filter_map(|s| convert_stmt(ctx, s))
-                                    .collect()
-                            }
-                            None => Vec::new(),
-                        };
-                        ctx.async_body = prev_async;
-                        if f.r#async {
-                            body = async_desugar(ctx, "<method>", body)?;
-                        }
-                        ctx.pop_scope();
-                        ctx.strict = outer_strict;
-                        let source = ctx.span_text(prop.span);
-                        let fn_expr = Expr::FnExpr {
-                            params,
-                            body,
-                            rest,
-                            defaults,
-                            arrow: false,
-                            strict,
-                            source,
                         };
                         match acc_kind {
                             oxc_ast::ast::ObjectMethodKind::Method => {

@@ -10559,10 +10559,15 @@ impl<'m> DynVm<'m> {
                 // class constructors (branded `__sym_class` by the
                 // class desugar) render as `class Name {}`; ordinary
                 // user functions print their exact source slice from
-                // the syntax layer. Builtins, bound functions and
-                // runtime-compiled functions keep Node's native shape.
-                // A non-callable receiver throws TypeError (Node).
+                // the syntax layer, else their native name shape.
+                // Builtins, bound functions and runtime-compiled
+                // functions keep Node's native shape. A non-callable
+                // receiver throws TypeError (Node).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let recv = match &recv {
+                    Value::Cell(c) => c.borrow().clone(),
+                    other => other.clone(),
+                };
                 let Value::Fn(cl) = &recv else {
                     return Err(self.throw_class_str(
                         "TypeError: Function.prototype.toString requires that 'this' be a Function",
@@ -10590,8 +10595,12 @@ impl<'m> DynVm<'m> {
                             .get(idx.wrapping_sub(self.module.functions.len()))
                             .and_then(|f| f.source.clone())
                     });
+                if let Some(src) = source {
+                    return Ok(Value::Str(src));
+                }
                 return Ok(Value::Str(
-                    source.unwrap_or_else(|| "function () { [native code] }".to_string()),
+                    self.fn_source_string(&recv)
+                        .unwrap_or_else(|| "function () { [native code] }".to_string()),
                 ));
             }
             0xFFFF_FF1D => {
@@ -16436,7 +16445,8 @@ impl<'m> DynVm<'m> {
         dyn_eq(v, &wk)
     }
 
-    /// Declared name of a sentinel builtin (Batch PAH22).
+    /// Declared name of a sentinel builtin (Batch PAH22): the `name`
+    /// property surface. Native `toString` uses the broader table below.
     fn sentinel_fn_name(code: u32) -> Option<&'static str> {
         Some(match code {
             0xFFFF_FF90 => "Error",
@@ -16456,6 +16466,254 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFE => "WeakSet",
             0xFFFF_FF4F => "Date",
             0xFFFF_FFA9 => "Uint8Array",
+            _ => return None,
+        })
+    }
+
+    /// Declared name of a sentinel builtin (Batch PAH22/PAH53): covers the
+    /// name/code pairs installed by the builtin tables below so native
+    /// `Function.prototype.toString` agrees with Node.
+    fn sentinel_source_name(code: u32) -> Option<&'static str> {
+        Some(match code {
+            0xFFFFFFFF => "Object",
+            0xFFFF_FE05 => "freeze",
+            0xFFFF_FE06 => "isFrozen",
+            0xFFFF_FE07 => "seal",
+            0xFFFF_FE08 => "isSealed",
+            0xFFFF_FE09 => "preventExtensions",
+            0xFFFF_FE0A => "isExtensible",
+            0xFFFF_FE0B => "getOwnPropertySymbols",
+            0xFFFF_FE0C => "toString",
+            0xFFFF_FE10 => "WeakRef",
+            0xFFFF_FE12 => "FinalizationRegistry",
+            0xFFFF_FE21 => "toPrecision",
+            0xFFFF_FE22 => "log10",
+            0xFFFF_FE23 => "log2",
+            0xFFFF_FE24 => "atan2",
+            0xFFFF_FE25 => "atan",
+            0xFFFF_FE26 => "asin",
+            0xFFFF_FE27 => "acos",
+            0xFFFF_FE28 => "cbrt",
+            0xFFFF_FE29 => "log1p",
+            0xFFFF_FE2A => "expm1",
+            0xFFFF_FE2B => "fround",
+            0xFFFF_FE2C => "clz32",
+            0xFFFF_FE2D => "sinh",
+            0xFFFF_FE2E => "cosh",
+            0xFFFF_FE2F => "tanh",
+            0xFFFF_FE32 => "asinh",
+            0xFFFF_FE33 => "acosh",
+            0xFFFF_FE34 => "atanh",
+            0xFFFF_FE35 => "imul",
+            0xFFFF_FE48 => "toDateString",
+            0xFFFF_FE49 => "toTimeString",
+            0xFFFF_FE4A => "toUTCString",
+            0xFFFF_FE4B => "write",
+            0xFFFF_FE4C => "compare",
+            0xFFFF_FE4D => "fill",
+            0xFFFF_FE4E => "copyWithin",
+            0xFFFF_FE4F => "keys",
+            0xFFFF_FE50 => "values",
+            0xFFFF_FE51 => "entries",
+            0xFFFF_FE52 => "allSettled",
+            0xFFFF_FE53 => "any",
+            0xFFFF_FE54 => "AggregateError",
+            0xFFFF_FE57 => "get",
+            0xFFFF_FE58 => "set",
+            0xFFFF_FE59 => "has",
+            0xFFFF_FE5A => "deleteProperty",
+            0xFFFF_FE5B => "getOwnPropertyDescriptor",
+            0xFFFF_FE5C => "getPrototypeOf",
+            0xFFFF_FE5D => "setPrototypeOf",
+            0xFFFF_FE5E => "apply",
+            0xFFFF_FE5F => "construct",
+            0xFFFF_FF00 => "Number",
+            0xFFFF_FF04 => "ownKeys",
+            0xFFFF_FF05 => "getOwnPropertyDescriptor",
+            0xFFFF_FF06 => "defineProperty",
+            0xFFFF_FF09 => "exp",
+            0xFFFF_FF0B => "UTC",
+            0xFFFF_FF0D => "isPrototypeOf",
+            0xFFFF_FF0F => "propertyIsEnumerable",
+            0xFFFF_FF10 => "Symbol",
+            0xFFFF_FF11 => "Array",
+            0xFFFF_FF20 => "abs",
+            0xFFFF_FF21 => "floor",
+            0xFFFF_FF22 => "ceil",
+            0xFFFF_FF23 => "round",
+            0xFFFF_FF24 => "max",
+            0xFFFF_FF25 => "min",
+            0xFFFF_FF26 => "pow",
+            0xFFFF_FF27 => "sqrt",
+            0xFFFF_FF28 => "sign",
+            0xFFFF_FF29 => "log",
+            0xFFFF_FF2A => "get",
+            0xFFFF_FF2B => "set",
+            0xFFFF_FF2C => "has",
+            0xFFFF_FF2D => "delete",
+            0xFFFF_FF2E => "add",
+            0xFFFF_FF31 => "getTime",
+            0xFFFF_FF32 => "valueOf",
+            0xFFFF_FF33 => "toISOString",
+            0xFFFF_FF34 => "getUTCFullYear",
+            0xFFFF_FF35 => "getUTCMonth",
+            0xFFFF_FF36 => "getUTCDate",
+            0xFFFF_FF37 => "getUTCDay",
+            0xFFFF_FF38 => "getUTCHours",
+            0xFFFF_FF39 => "getUTCMinutes",
+            0xFFFF_FF3A => "getUTCSeconds",
+            0xFFFF_FF3B => "getUTCMilliseconds",
+            0xFFFF_FF3C => "toString",
+            0xFFFF_FF3D => "toJSON",
+            0xFFFF_FF3E => "now",
+            0xFFFF_FF3F => "parse",
+            0xFFFF_FF40 => "isFinite",
+            0xFFFF_FF41 => "isNaN",
+            0xFFFF_FF42 => "parseFloat",
+            0xFFFF_FF43 => "parseInt",
+            0xFFFF_FF44 => "encodeURIComponent",
+            0xFFFF_FF45 => "decodeURIComponent",
+            0xFFFF_FF46 => "encodeURI",
+            0xFFFF_FF47 => "decodeURI",
+            0xFFFF_FF48 => "String",
+            0xFFFF_FF49 => "slice",
+            0xFFFF_FF4A => "shift",
+            0xFFFF_FF4B => "unshift",
+            0xFFFF_FF4C => "reverse",
+            0xFFFF_FF4D => "Function",
+            0xFFFF_FF4E => "bind",
+            0xFFFF_FF4F => "Date",
+            0xFFFF_FF52 => "join",
+            0xFFFF_FF53 => "dirname",
+            0xFFFF_FF54 => "basename",
+            0xFFFF_FF55 => "extname",
+            0xFFFF_FF56 => "isAbsolute",
+            0xFFFF_FF57 => "resolve",
+            0xFFFF_FF58 => "normalize",
+            0xFFFF_FF59 => "parse",
+            0xFFFF_FF5A => "format",
+            0xFFFF_FF5B => "relative",
+            0xFFFF_FF5C => "random",
+            0xFFFF_FF62 => "addListener",
+            0xFFFF_FF63 => "once",
+            0xFFFF_FF64 => "emit",
+            0xFFFF_FF65 => "removeListener",
+            0xFFFF_FF66 => "removeAllListeners",
+            0xFFFF_FF67 => "listenerCount",
+            0xFFFF_FF68 => "listeners",
+            0xFFFF_FF69 => "setTime",
+            0xFFFF_FF6A => "setUTCFullYear",
+            0xFFFF_FF6B => "setUTCMonth",
+            0xFFFF_FF6C => "setUTCDate",
+            0xFFFF_FF6D => "setUTCHours",
+            0xFFFF_FF6E => "setUTCMinutes",
+            0xFFFF_FF6F => "setUTCSeconds",
+            0xFFFF_FF70 => "apply",
+            0xFFFF_FF71 => "call",
+            0xFFFF_FF72 => "setUTCMilliseconds",
+            0xFFFF_FF73 => "getTimezoneOffset",
+            0xFFFF_FF74 => "getFullYear",
+            0xFFFF_FF75 => "getMonth",
+            0xFFFF_FF76 => "getDate",
+            0xFFFF_FF77 => "getDay",
+            0xFFFF_FF78 => "getHours",
+            0xFFFF_FF79 => "getMinutes",
+            0xFFFF_FF7A => "getSeconds",
+            0xFFFF_FF7B => "getMilliseconds",
+            0xFFFF_FF7C => "setFullYear",
+            0xFFFF_FF7D => "setMonth",
+            0xFFFF_FF7E => "setDate",
+            0xFFFF_FF7F => "setHours",
+            0xFFFF_FF80 => "keys",
+            0xFFFF_FF81 => "values",
+            0xFFFF_FF82 => "entries",
+            0xFFFF_FF83 => "assign",
+            0xFFFF_FF85 => "defineProperty",
+            0xFFFF_FF86 => "splice",
+            0xFFFF_FF87 => "RegExp",
+            0xFFFF_FF88 => "getOwnPropertyNames",
+            0xFFFF_FF89 => "getPrototypeOf",
+            0xFFFF_FF8A => "setPrototypeOf",
+            0xFFFF_FF8C => "hasOwnProperty",
+            0xFFFF_FF8D => "setMinutes",
+            0xFFFF_FF8E => "setSeconds",
+            0xFFFF_FF8F => "setMilliseconds",
+            0xFFFF_FF90 => "Error",
+            0xFFFF_FF91 => "TypeError",
+            0xFFFF_FF92 => "RangeError",
+            0xFFFF_FF93 => "SyntaxError",
+            0xFFFF_FF94 => "ReferenceError",
+            0xFFFF_FF95 => "URIError",
+            0xFFFF_FF98 => "alloc",
+            0xFFFF_FF99 => "from",
+            0xFFFF_FF9A => "concat",
+            0xFFFF_FF9B => "byteLength",
+            0xFFFF_FF9C => "isBuffer",
+            0xFFFF_FF9D => "isEncoding",
+            0xFFFF_FFA0 => "toString",
+            0xFFFF_FFA1 => "slice",
+            0xFFFF_FFA2 => "equals",
+            0xFFFF_FFA5 => "groupBy",
+            0xFFFF_FFA9 => "Uint8Array",
+            0xFFFF_FFAA => "set",
+            0xFFFF_FFAB => "subarray",
+            0xFFFF_FFAC => "slice",
+            0xFFFF_FFAD => "fill",
+            0xFFFF_FFAE => "sin",
+            0xFFFF_FFAF => "Buffer",
+            0xFFFF_FFB3 => "cos",
+            0xFFFF_FFBA => "hasOwn",
+            0xFFFF_FFBB => "from",
+            0xFFFF_FFBC => "hypot",
+            0xFFFF_FFC3 => "toString",
+            0xFFFF_FFC4 => "fromEntries",
+            0xFFFF_FFC5 => "toString",
+            0xFFFF_FFC6 => "Boolean",
+            0xFFFF_FFC7 => "toFixed",
+            0xFFFF_FFC8 => "Promise",
+            0xFFFF_FFCB => "then",
+            0xFFFF_FFCC => "catch",
+            0xFFFF_FFCD => "finally",
+            0xFFFF_FFCE => "withResolvers",
+            0xFFFF_FFCF => "try",
+            0xFFFF_FFD5 => "resolve",
+            0xFFFF_FFD6 => "reject",
+            0xFFFF_FFD7 => "all",
+            0xFFFF_FFD8 => "race",
+            0xFFFF_FFDC => "toString",
+            0xFFFF_FFDA => "from",
+            0xFFFF_FFDB => "of",
+            0xFFFF_FFDE => "tan",
+            0xFFFF_FFE0 => "Readable",
+            0xFFFF_FFE1 => "Writable",
+            0xFFFF_FFE2 => "Transform",
+            0xFFFF_FFE3 => "PassThrough",
+            0xFFFF_FFE4 => "trunc",
+            0xFFFF_FFE5 => "Duplex",
+            0xFFFF_FFE7 => "read",
+            0xFFFF_FFE8 => "pipe",
+            0xFFFF_FFE9 => "write",
+            0xFFFF_FFEA => "end",
+            0xFFFF_FFEB => "Map",
+            0xFFFF_FFEC => "Set",
+            0xFFFF_FFED => "get",
+            0xFFFF_FFEE => "set",
+            0xFFFF_FFEF => "has",
+            0xFFFF_FFF0 => "delete",
+            0xFFFF_FFF1 => "clear",
+            0xFFFF_FFF2 => "keys",
+            0xFFFF_FFF3 => "values",
+            0xFFFF_FFF4 => "entries",
+            0xFFFF_FFF5 => "forEach",
+            0xFFFF_FFF6 => "add",
+            0xFFFF_FFF7 => "has",
+            0xFFFF_FFF8 => "delete",
+            0xFFFF_FFF9 => "clear",
+            0xFFFF_FFFA => "keys",
+            0xFFFF_FFFB => "entries",
+            0xFFFF_FFFC => "forEach",
+            0xFFFF_FFFD => "WeakMap",
+            0xFFFF_FFFE => "WeakSet",
             _ => return None,
         })
     }
@@ -16492,6 +16750,35 @@ impl<'m> DynVm<'m> {
             return Some(t.name.clone());
         }
         Self::sentinel_fn_name(cl.func).map(|s| s.to_string())
+    }
+
+    /// Function source form (Batch PAH53) where the runtime can know it:
+    /// class constructors render `class Name {}`, native/builtin
+    /// sentinels render `function name() { [native code] }` (anonymous
+    /// when no name is declared, e.g. bound functions), and
+    /// template-compiled user functions return None (no source kept).
+    fn fn_source_string(&self, f: &Value) -> Option<String> {
+        let Value::Fn(cl) = f else { return None };
+        if let Some(n) = cl
+            .props
+            .borrow()
+            .iter()
+            .find_map(|(n, v)| match (n.as_str(), v) {
+                ("__sym_class", Value::Str(s)) => Some(s.clone()),
+                _ => None,
+            })
+        {
+            return Some(format!("class {n} {{}}"));
+        }
+        if cl.func == 0xFFFF_FF4E {
+            // Bound functions are anonymous native wrappers.
+            return Some("function () { [native code] }".to_string());
+        }
+        if self.tmpl_by_idx(cl.func).is_some() {
+            return None;
+        }
+        let name = Self::sentinel_source_name(cl.func).unwrap_or("");
+        Some(format!("function {name}() {{ [native code] }}"))
     }
 
     fn sentinel_cached(&mut self, code: u32) -> Value {
@@ -16647,6 +16934,13 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "LOG10E", Value::Num(std::f64::consts::LOG10_E));
         let _ = self.dyn_field_set(&m, "SQRT1_2", Value::Num(std::f64::consts::FRAC_1_SQRT_2));
         let _ = self.dyn_field_set(&m, "SQRT2", Value::Num(std::f64::consts::SQRT_2));
+        // Batch PAH53: Math[@@toStringTag] = "Math" (Node
+        // Object.prototype.toString.call(Math) === "[object Math]").
+        let ctor = self.symbol_ctor();
+        let tt = self.field_get_value(&ctor, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&m, &tk, Value::Str("Math".to_string()));
+        }
         self.closure_cache0.insert(0xFFFF_FF10, m.clone());
         m
     }
@@ -17376,7 +17670,9 @@ impl<'m> DynVm<'m> {
             "valueOf" => Some(v.clone()),
             _ => match v {
                 Value::Arr(a) => Some(Value::Str(arr_join_js(a))),
-                Value::Fn(_) => Some(Value::Str(v.to_display())),
+                Value::Fn(_) => Some(Value::Str(
+                    self.fn_source_string(v).unwrap_or_else(|| v.to_display()),
+                )),
                 Value::Obj { .. } | Value::ObjRt { .. } => {
                     if self.chain_reaches_null_proto(v) {
                         None
@@ -22616,6 +22912,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || cl.func == 0xFFFF_FE0C
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF1D
@@ -22752,6 +23049,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC3
                             || cl.func == 0xFFFF_FFC5
+                            || cl.func == 0xFFFF_FE0C
                             || cl.func == 0xFFFF_FF8C
                             || cl.func == 0xFFFF_FF0D
                             || cl.func == 0xFFFF_FF1D
@@ -25062,6 +25360,15 @@ impl<'m> DynVm<'m> {
                             stack.push(v);
                             continue;
                         }
+                        // Function.prototype.toString (Batch PAH53):
+                        // reachable from every function unless shadowed
+                        // by an own property, as in Node.
+                        if name == "toString" && !cl.props.borrow().iter().any(|(n, _)| n == &name)
+                        {
+                            let v = self.sentinel_cached(0xFFFF_FE0C);
+                            stack.push(v);
+                            continue;
+                        }
                         if name == "name"
                             && let Some(nm) = self.fn_display_name(&obj)
                         {
@@ -25463,6 +25770,54 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_symbol_gaps_computed_keys_and_native_to_string() {
+        // Batch PAH53: computed object-literal keys (and numeric keys)
+        // preserve key/value evaluation order and insertion order, and
+        // native/builtin functions render Node's
+        // `function name() { [native code] }` form (`.name` comes from
+        // the same sentinel table); Math carries @@toStringTag. Expected
+        // output verified against Node on the same source:
+        //   2,a,b 1 2 3 4 / x,v1,v2,z,v3 x,y,z / g,m 1 2 /
+        //   function max()... / function values()... /
+        //   function toString()... / function parseInt()... /
+        //   function ()... / [object Math] / Math / Map
+        let (_v, out) = run("const s = Symbol('k');\n\
+             const o = { [s]: 1, a: 2, ['b']: 3, [1 + 1]: 4 };\n\
+             console.log(Object.keys(o).join(','), o[s], o.a, o.b, o[2]);\n\
+             const order: string[] = [];\n\
+             const k = (x: string) => { order.push(x); return x; };\n\
+             const v = (x: number) => { order.push('v' + x); return x; };\n\
+             const o2 = { [k('x')]: v(1), y: v(2), [k('z')]: v(3) };\n\
+             console.log(order.join(','), Object.keys(o2).join(','));\n\
+             const o3 = { get [k('g')]() { return 1; }, [k('m')]() { return 2; } };\n\
+             console.log(Object.keys(o3).join(','), o3.g, o3.m());\n\
+             console.log(Math.max.toString());\n\
+             console.log(Array.prototype.values.toString());\n\
+             console.log(Object.prototype.toString.toString());\n\
+             console.log(parseInt.toString());\n\
+             console.log(Math.max.bind(null).toString());\n\
+             console.log(Object.prototype.toString.call(Math));\n\
+             console.log(Math[Symbol.toStringTag]);\n\
+             console.log(Map.name);\n");
+        assert_eq!(
+            out,
+            vec![
+                "2,a,b 1 2 3 4",
+                "x,v1,v2,z,v3 x,y,z",
+                "g,m 1 2",
+                "function max() { [native code] }",
+                "function values() { [native code] }",
+                "function toString() { [native code] }",
+                "function parseInt() { [native code] }",
+                "function () { [native code] }",
+                "[object Math]",
+                "Math",
+                "Map"
+            ]
         );
     }
 
