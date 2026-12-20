@@ -16030,8 +16030,9 @@ impl<'m> DynVm<'m> {
     }
 
     /// Legacy date-string subset (Batch KY): slash dates,
-    /// month-name forms, optional weekday prefix and GMT/UTC
-    /// suffix. Local-zone readings use UTC (recorded subset).
+    /// month-name forms, optional weekday prefix and GMT/UTC or
+    /// numeric offset suffix. Zone-less forms read as LOCAL time
+    /// (Node); a trailing zone pins the offset (Batch PAH49).
     fn parse_date_legacy(s: &str) -> f64 {
         fn month_num(tok: &str) -> Option<i64> {
             let t = tok.trim_end_matches(',');
@@ -16059,6 +16060,35 @@ impl<'m> DynVm<'m> {
                 Some(y)
             }
         }
+        // Trailing zone token (Batch PAH49): "GMT"/"UTC" (offset 0)
+        // or a numeric offset, optionally prefixed by GMT/UTC, e.g.
+        // "+0100", "-05:00", "GMT+0100". Returns the east-positive
+        // offset in ms, or None when the token is not a zone.
+        fn zone_offset(tok: &str) -> Option<f64> {
+            let t = tok.trim_end_matches(',');
+            if t.eq_ignore_ascii_case("GMT") || t.eq_ignore_ascii_case("UTC") {
+                return Some(0.0);
+            }
+            let body = t
+                .strip_prefix("GMT")
+                .or_else(|| t.strip_prefix("UTC"))
+                .unwrap_or(t);
+            let (sign, rest) = match body.as_bytes().first() {
+                Some(b'+') => (1.0, &body[1..]),
+                Some(b'-') => (-1.0, &body[1..]),
+                _ => return None,
+            };
+            let digits: String = rest.chars().filter(|c| *c != ':').collect();
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hh: i64 = digits[..2].parse().ok()?;
+            let mm: i64 = digits[2..].parse().ok()?;
+            if hh > 23 || mm > 59 {
+                return None;
+            }
+            Some(sign * ((hh * 60 + mm) * 60_000) as f64)
+        }
         let mut rest = s.trim();
         // Optional weekday prefix "Wed, ".
         if let Some(pos) = rest.find(", ") {
@@ -16068,10 +16098,13 @@ impl<'m> DynVm<'m> {
                 rest = rest[pos + 2..].trim();
             }
         }
-        // Optional trailing GMT/UTC zone token.
-        for z in [" GMT", " UTC"] {
-            if let Some(stripped) = rest.strip_suffix(z) {
-                rest = stripped.trim_end();
+        // Optional trailing zone token, stripped before the time so
+        // "13:30:00 GMT" keeps its clock intact.
+        let mut zone_ms: Option<f64> = None;
+        if let Some(pos) = rest.rfind(char::is_whitespace) {
+            if let Some(off) = zone_offset(&rest[pos + 1..]) {
+                zone_ms = Some(off);
+                rest = rest[..pos].trim_end();
             }
         }
         let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -16168,7 +16201,11 @@ impl<'m> DynVm<'m> {
         if ry != year || rm as i64 != month || rd as i64 != day {
             return f64::NAN;
         }
-        days as f64 * 86_400_000.0 + tod_ms
+        let wall_ms = days as f64 * 86_400_000.0 + tod_ms;
+        match zone_ms {
+            Some(off) => wall_ms - off,
+            None => Self::local_ms_to_utc(wall_ms),
+        }
     }
 
     /// Date-string entry (Batch KY): ISO subset first, legacy
@@ -22730,6 +22767,42 @@ mod tests {
                 "dst-fall-parse=1603585800000",
                 "set-hours-gap=1585445400000",
                 "set-hours-overlap=1603585800000"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_date_legacy_forms() {
+        // Batch PAH49: Node-vs-D0 table for legacy non-ISO date
+        // strings (Node verified on TZ=Europe/Paris). Zone-less
+        // forms are LOCAL; GMT and numeric offsets pin the instant;
+        // date-only ISO stays UTC; garbage is Invalid Date.
+        //   new Date('12/25/1995')                    local midnight
+        //   new Date('December 25, 1995 13:30:00')    local 13:30
+        //   new Date('Mon, 25 Dec 1995 13:30:00 GMT') 819898200000
+        //   new Date('Mon, 25 Dec 1995 13:30:00 +0100') 819894600000
+        //   new Date('1995-12-25T13:30:00+01:00')     819894600000
+        //   new Date('1995-12-25')                   819849600000
+        //   new Date('not a date')                   NaN
+        // Component/equality assertions hold in any host zone; the
+        // fixed-offset rows are exact.
+        let (_v, out) = run(
+            "function p(l, v) { console.log(l + '=' + v); }\nconst a = new Date('12/25/1995');\np('slash', a.getFullYear() + '-' + (a.getMonth() + 1) + '-' + a.getDate() + ' ' + a.getHours() + ':' + a.getMinutes());\nconst b = new Date('December 25, 1995 13:30:00');\np('named', b.getFullYear() + '-' + (b.getMonth() + 1) + '-' + b.getDate() + ' ' + b.getHours() + ':' + b.getMinutes() + ':' + b.getSeconds());\np('slash-local-eq', a.getTime() === new Date('1995-12-25T00:00:00').getTime());\np('named-local-eq', b.getTime() === new Date('1995-12-25T13:30:00').getTime());\nconst g = new Date('Mon, 25 Dec 1995 13:30:00 GMT');\np('gmt', g.getTime());\np('gmt-utc-h', g.getUTCHours());\nconst n = new Date('Mon, 25 Dec 1995 13:30:00 +0100');\np('numeric', n.getTime());\np('iso-offset', new Date('1995-12-25T13:30:00+01:00').getTime());\nconst d = new Date('1995-12-25');\np('date-only', d.getTime());\np('date-only-utc', d.getUTCFullYear() + '-' + (d.getUTCMonth() + 1) + '-' + d.getUTCDate() + ' ' + d.getUTCHours());\np('invalid', isNaN(new Date('not a date').getTime()));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "slash=1995-12-25 0:0",
+                "named=1995-12-25 13:30:0",
+                "slash-local-eq=true",
+                "named-local-eq=true",
+                "gmt=819898200000",
+                "gmt-utc-h=13",
+                "numeric=819894600000",
+                "iso-offset=819894600000",
+                "date-only=819849600000",
+                "date-only-utc=1995-12-25 0",
+                "invalid=true"
             ]
         );
     }
