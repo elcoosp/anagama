@@ -1445,7 +1445,7 @@ fn lower_inst(
             let d = dst_lid(em, idmap, tymap, LTy::Ptr);
             em.emit(Inst::new(op::STR_CHAR, LTy::Ptr, d, ls, ti, 0, 0, 0));
         }
-        T::StrCharCode { src, idx } => {
+        T::StrCharCode { src, idx, mode } => {
             let ls = a(idmap, *src);
             let li = a(idmap, *idx);
             let ti = if tymap.get(&li) == Some(&LTy::I64) {
@@ -1456,7 +1456,16 @@ fn lower_inst(
                 t
             };
             let d = dst_lid(em, idmap, tymap, LTy::F64);
-            em.emit(Inst::new(op::STR_CHAR_CODE, LTy::F64, d, ls, ti, 0, 0, 0));
+            em.emit(Inst::new(
+                op::STR_CHAR_CODE,
+                LTy::F64,
+                d,
+                ls,
+                ti,
+                0,
+                0,
+                *mode as u32,
+            ));
         }
         T::StrRepeat { src, count } => {
             let ls = a(idmap, *src);

@@ -25721,6 +25721,38 @@ console.log("slice-parent:" + v3.join(",") + ":" + JSON.stringify(v3));
     }
 
     #[test]
+    fn d0_lone_surrogate_unit_reads() {
+        // Representation limit: UTF-8-backed scalars cannot store a
+        // lone surrogate half. A pair's leading unit reads the whole
+        // scalar and its trailing unit reads ""; charCodeAt/
+        // codePointAt remain exact for both units because the scalar is
+        // whole. This pins D0 to the same table as T0/Clif.
+        let (_v, out) = run(r#"const s = "\u{1F600}";
+console.log(s[0]);
+console.log(s[1] === "");
+console.log(s.charCodeAt(0));
+console.log(s.charCodeAt(1));
+console.log(s.charCodeAt(2));
+console.log(s.codePointAt(0));
+console.log(s.codePointAt(1));
+console.log(s.slice(0, 1));
+console.log(s.substring(1) === "");
+const t = "a\u{1F600}b";
+console.log(t[1]);
+console.log(t[2] === "");
+console.log(t.charCodeAt(2));
+console.log(t.codePointAt(1));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "😀", "true", "55357", "56832", "NaN", "128512", "56832", "😀", "true", "😀",
+                "true", "56832", "128512",
+            ]
+        );
+    }
+
+    #[test]
     fn d0_utf16_index_length_split_indexof_slice() {
         // D9 remainder in D0: `.length`, `s[i]`, `split("")`,
         // `indexOf` and `slice` address UTF-16 code units. Lone

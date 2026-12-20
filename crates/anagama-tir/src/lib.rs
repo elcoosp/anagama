@@ -149,10 +149,16 @@ pub enum Op {
         src: u32,
         radix: Option<u32>,
     },
-    /// Batch OW: char code at index (Num result).
+    /// Batch OW: char code at index (Num result). mode 0 is the legacy
+    /// char-indexed code point (relational compare), 1 is charCodeAt
+    /// (UTF-16 code unit), 2 is codePointAt (code-unit index, pair
+    /// combined). A trailing surrogate unit is derived from the whole
+    /// scalar: the value type stores scalars, so both halves of a pair
+    /// are computable but a lone half is not storable.
     StrCharCode {
         src: u32,
         idx: u32,
+        mode: u8,
     },
     /// Batch OW: string repeat (Str result).
     StrRepeat {
@@ -564,7 +570,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
                 out.push(*r);
             }
         }
-        Op::StrCharCode { src, idx }
+        Op::StrCharCode { src, idx, .. }
         | Op::StrRepeat { src, count: idx }
         | Op::StrChar { src, idx } => {
             out.push(*src);

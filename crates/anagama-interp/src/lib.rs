@@ -492,7 +492,9 @@ pub fn str_char_code_at(s: &str, idx: i64) -> f64 {
 
 /// Batch PV4: JS `charCodeAt` in UTF-16 code-unit space (OOB NaN).
 /// Unlike `str_char_code_at`, a non-BMP scalar yields its surrogate
-/// half, matching D0/Node.
+/// half, matching D0/Node. Both units of a pair are exact: the value
+/// stores the whole scalar, so the trailing unit is derivable even
+/// though a lone half could not be stored on its own.
 pub fn utf16_char_code_at(s: &str, idx: i64) -> f64 {
     if idx < 0 {
         return f64::NAN;
@@ -505,7 +507,9 @@ pub fn utf16_char_code_at(s: &str, idx: i64) -> f64 {
 
 /// Batch PV4: JS `codePointAt` in UTF-16 code-unit space, combining
 /// a surrogate pair when `idx` lands on its high half. OOB is NaN on
-/// this F64 op (D0 returns undefined).
+/// this F64 op (D0 returns undefined). A trailing unit returns the low
+/// surrogate exactly: the whole scalar is stored, only a lone half
+/// would be unrepresentable.
 pub fn utf16_code_point_at(s: &str, idx: i64) -> f64 {
     if idx < 0 {
         return f64::NAN;
@@ -2221,9 +2225,9 @@ impl<'m> Vm<'m> {
                     None => i64::MAX,
                 };
                 let out = if *substr {
-                    str_substr(&s, x, y)
+                    utf16_substr(&s, x, y)
                 } else {
-                    str_substring(&s, x, y)
+                    utf16_substring(&s, x, y)
                 };
                 set(Value::Str(out), vals);
             }
@@ -2256,9 +2260,9 @@ impl<'m> Vm<'m> {
                 };
                 set(
                     Value::Str({
-                        // Mirror the STR_SLICE host semantics.
-                        let chars: Vec<char> = s.chars().collect();
-                        let len = chars.len() as i64;
+                        // D9: positions are UTF-16 code units and a slice
+                        // never splits a scalar (see `utf16_slice`).
+                        let len = utf16_len(&s) as i64;
                         let norm = |v: i64| -> usize {
                             let v = if v < 0 { len + v } else { v };
                             v.clamp(0, len) as usize
@@ -2269,11 +2273,7 @@ impl<'m> Vm<'m> {
                         } else {
                             norm(en)
                         };
-                        if lo >= hi {
-                            String::new()
-                        } else {
-                            chars[lo..hi].iter().collect()
-                        }
+                        utf16_slice(&s, lo, hi).to_string()
                     }),
                     vals,
                 );
@@ -2289,7 +2289,15 @@ impl<'m> Vm<'m> {
             Op::StrChar { src, idx } => {
                 let s = vals[*src as usize].to_display();
                 let i = vals[*idx as usize].as_num()? as i64;
-                set(Value::Str(str_char_at(&s, i)), vals);
+                // D9: UTF-16 code-unit index; the leading unit of a pair
+                // reads the whole scalar and its trailing unit reads ""
+                // (a lone surrogate is unrepresentable).
+                let out = if i < 0 {
+                    ""
+                } else {
+                    utf16_char_at(&s, i as usize).unwrap_or("")
+                };
+                set(Value::Str(out.to_string()), vals);
             }
             Op::StrPad {
                 src,
@@ -2307,10 +2315,15 @@ impl<'m> Vm<'m> {
                 };
                 set(Value::Str(pad_str(&s, n, &p, *start)), vals);
             }
-            Op::StrCharCode { src, idx } => {
+            Op::StrCharCode { src, idx, mode } => {
                 let s = vals[*src as usize].to_display();
                 let i = vals[*idx as usize].as_num()? as i64;
-                set(Value::Num(str_char_code_at(&s, i)), vals);
+                let n = match mode {
+                    1 => utf16_char_code_at(&s, i),
+                    2 => utf16_code_point_at(&s, i),
+                    _ => str_char_code_at(&s, i),
+                };
+                set(Value::Num(n), vals);
             }
             Op::StrRepeat { src, count } => {
                 let s = vals[*src as usize].to_display();
@@ -3054,6 +3067,40 @@ mod tests {
             "console.log(\"é\".length);\nconsole.log(\"🙂\".length);\nconsole.log(\"a🙂b\".length);\nfunction f(): void { let n: number = 0; for (const c of \"a🙂b\") { n = n + 1; } console.log(n); }\nf();\n",
         );
         assert_eq!(lines, vec!["1", "2", "4", "3"]);
+    }
+    #[test]
+    fn lone_surrogate_unit_reads() {
+        // Representation limit: a string value is a UTF-8-backed
+        // scalar sequence, so a lone surrogate half cannot be stored.
+        // Indexing/slicing the trailing unit of a pair therefore reads
+        // "" while its leading unit reads the whole scalar;
+        // charCodeAt/codePointAt still return both exact UTF-16 units
+        // because the whole scalar is present to derive them from.
+        let (_, lines) = run_src(
+            r#"const s: string = "\u{1F600}";
+console.log(s[0]);
+console.log(s[1] === "");
+console.log(s.charCodeAt(0));
+console.log(s.charCodeAt(1));
+console.log(s.charCodeAt(2));
+console.log(s.codePointAt(0));
+console.log(s.codePointAt(1));
+console.log(s.slice(0, 1));
+console.log(s.substring(1) === "");
+const t: string = "a\u{1F600}b";
+console.log(t[1]);
+console.log(t[2] === "");
+console.log(t.charCodeAt(2));
+console.log(t.codePointAt(1));
+"#,
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "😀", "true", "55357", "56832", "NaN", "128512", "56832", "😀", "true", "😀",
+                "true", "56832", "128512",
+            ]
+        );
     }
     #[test]
     fn object_integrity_statics_matrix() {

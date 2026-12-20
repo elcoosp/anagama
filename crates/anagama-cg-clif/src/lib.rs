@@ -1405,6 +1405,34 @@ mod tests {
     }
 
     #[test]
+    fn lone_surrogate_unit_reads_jit() {
+        // Representation limit: UTF-8-backed scalars cannot store a
+        // lone surrogate half. Indexing/slicing a pair's leading unit
+        // yields the whole scalar and its trailing unit yields "";
+        // charCodeAt/codePointAt return both exact UTF-16 units since
+        // the scalar is whole. Must agree with T0/D0.
+        let lir = pipeline(
+            r#"export function calc(): number {
+  const s: string = "\u{1F600}";
+  let r: number = 0;
+  if (s[0] === "\u{1F600}") { r = r + 1; }
+  if (s[1] === "") { r = r + 10; }
+  if (s.charCodeAt(0) === 55357) { r = r + 100; }
+  if (s.charCodeAt(1) === 56832) { r = r + 1000; }
+  if (s.codePointAt(0) === 128512) { r = r + 10000; }
+  if (s.codePointAt(1) === 56832) { r = r + 100000; }
+  if (s.slice(0, 1) === "\u{1F600}") { r = r + 1000000; }
+  if (s.substring(1) === "") { r = r + 10000000; }
+  return r;
+}
+"#,
+        );
+        anagama_lir::validate(&lir).unwrap();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        assert_eq!(compiled.call("calc", &[]).unwrap(), Scalar::F64(11111111.0));
+    }
+
+    #[test]
     fn hello_and_objects_jit() {
         let lir = pipeline(
             "export type P = {x: number, y: number};\nexport function sum(p: P): number { return p.x + p.y; }\nconsole.log(sum({x: 20, y: 22}));\n",

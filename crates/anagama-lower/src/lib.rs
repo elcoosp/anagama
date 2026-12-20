@@ -1967,7 +1967,11 @@ impl<'a> FnLower<'a> {
                     if m == "at" {
                         Op::StrAt { src: rv, idx: nv }
                     } else {
-                        Op::StrCharCode { src: rv, idx: nv }
+                        Op::StrCharCode {
+                            src: rv,
+                            idx: nv,
+                            mode: 2,
+                        }
                     },
                     true,
                 ));
@@ -1987,7 +1991,11 @@ impl<'a> FnLower<'a> {
                 let nv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
                 return Ok(self.emit(
                     match m.as_str() {
-                        "charCodeAt" => Op::StrCharCode { src: rv, idx: nv },
+                        "charCodeAt" => Op::StrCharCode {
+                            src: rv,
+                            idx: nv,
+                            mode: 1,
+                        },
                         "repeat" => Op::StrRepeat { src: rv, count: nv },
                         _ => Op::StrChar { src: rv, idx: nv },
                     },

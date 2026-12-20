@@ -294,6 +294,15 @@ const CASES: &[Case] = &[
         name: "utf16-split-count-typed",
         ts: "export function calc(): number { const s: string = \"a🙂b🙂c\"; const p = s.split(\"🙂\"); return s.length * 100 + p.length; }\nconsole.log(calc());\n",
     },
+    // Lone-surrogate halves: charCodeAt/codePointAt stay exact on both
+    // UTF-16 units of a stored scalar. The value type keeps whole
+    // scalars only, so a lone half is never materialized; T0/Clif/D0
+    // must agree on the numeric reads (string-returning reads inside a
+    // pair are pinned by the per-tier unit tests instead).
+    Case {
+        name: "utf16-lone-surrogate-numeric-typed",
+        ts: "export function calc(): number { const s: string = \"\\u{1F600}\"; const a = s.charCodeAt(0) === 55357 ? 1 : 0; const b = s.charCodeAt(1) === 56832 ? 1 : 0; const c = s.codePointAt(0) === 128512 ? 1 : 0; const d = s.codePointAt(1) === 56832 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {
@@ -1493,6 +1502,13 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-codepoint",
         "console.log(\"A\".codePointAt(0));\nconsole.log(\"\\u{1F600}\".codePointAt(0));\nconsole.log(\"\\u{1F600}\".codePointAt(1));\nconsole.log(\"\\u{1F600}\".codePointAt(2));\nconsole.log(String.fromCodePoint(65));\nconsole.log(String.fromCodePoint(0x1F600));\nconsole.log(String.fromCodePoint(72, 105));\n",
+    ),
+    (
+        // Lone halves are unrepresentable (UTF-8-backed scalars), but
+        // charCodeAt/codePointAt are exact on both units of a stored
+        // pair; pinned numerically against Node so all tiers agree.
+        "d0-utf16-lone-surrogate-numeric",
+        "const s = \"\\u{1F600}\";\nconsole.log(s.charCodeAt(0) === 55357 ? 1 : 0);\nconsole.log(s.charCodeAt(1) === 56832 ? 1 : 0);\nconsole.log(s.codePointAt(0) === 128512 ? 1 : 0);\nconsole.log(s.codePointAt(1) === 56832 ? 1 : 0);\n",
     ),
     (
         "d0-accessors",
