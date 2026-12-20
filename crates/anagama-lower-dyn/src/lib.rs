@@ -5734,12 +5734,39 @@ fn symbol_direct(v: &Value) -> bool {
 
 /// Batch PAE: contains a symbol anywhere (direct or nested in
 /// Arr/Cell) — used by the coercion throw guards.
+///
+/// Batch PAH51: cycle-safe. Aggregates are walked with an
+/// identity-based visited set (Rc pointer + kind), so a
+/// self-referential array/cell is entered once instead of
+/// recursing forever. `a === a` on `var a = []; a.push(a)` used to
+/// overflow here even though strict equality itself is just
+/// reference identity: this scan runs for every binop operand.
 fn symbol_contains(v: &Value) -> bool {
-    match v {
-        Value::Cell(c) => symbol_contains(&c.borrow().clone()),
-        Value::Arr(a) => symbol_desc(v).is_some() || a.borrow().elems.iter().any(symbol_contains),
-        _ => false,
+    fn walk(v: &Value, seen: &mut Vec<(u8, usize)>) -> bool {
+        match v {
+            Value::Cell(c) => {
+                let key = (1u8, Rc::as_ptr(c) as usize);
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                walk(&c.borrow(), seen)
+            }
+            Value::Arr(a) => {
+                if symbol_desc(v).is_some() {
+                    return true;
+                }
+                let key = (0u8, Rc::as_ptr(a) as usize);
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                a.borrow().elems.iter().any(|e| walk(e, seen))
+            }
+            _ => false,
+        }
     }
+    walk(v, &mut Vec::new())
 }
 
 /// Batch PAE: nested (non-direct) symbol presence.
@@ -28059,5 +28086,25 @@ show('9007199254740993n > 9007199254740992', () => 9007199254740993n > 900719925
                 "50 6",
             ]
         );
+    }
+
+    #[test]
+    fn d0_strict_eq_cyclic_structures() {
+        // Batch PAH51: `===` on self-referential values must not
+        // overflow the stack. Strict equality is reference identity
+        // for aggregates, so the cycle-sensitive part is the
+        // symbol-containment pre-scan that runs for every binop
+        // operand (it recursed into array elements forever).
+        // Expected output verified against Node 26: distinct objects
+        // are never strictly equal, even when structurally equal
+        // cycles would compare equal under deep equality.
+        let (_v, out) = run(r#"
+var a=[]; a.push(a); console.log(a===a);
+var b=[]; b.push(b); console.log(a===b);
+var o1={}; o1.self=o1; var o2={}; o2.self=o2; console.log(o1===o2);
+var c=[1]; c.push(c); var d=[1]; d.push(d); console.log(c===d);
+var e={x:1}; e.y=e; var f={x:1}; f.y=f; console.log(e===f);
+"#);
+        assert_eq!(out, vec!["true", "false", "false", "false", "false"]);
     }
 }
