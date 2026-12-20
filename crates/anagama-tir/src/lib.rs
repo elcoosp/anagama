@@ -239,6 +239,21 @@ pub enum Op {
         shape: u32,
         mode: u8,
     },
+    /// Batch PAH48: Object integrity statics on a value. `mode` is one of
+    /// the OBJECT_INTEGRITY_* codes; mutation modes return `obj`, query
+    /// modes return Bool. Sealed-tier only (LIR conversion rejects it).
+    ObjectIntegrity {
+        mode: u8,
+        obj: u32,
+    },
+    /// Batch PAH48: Object.defineProperties(target, props). `props` is the
+    /// descriptor container with static shape `shape`; descriptor objects
+    /// are read by name at run time. Sealed-tier only.
+    ObjectDefineProperties {
+        target: u32,
+        props: u32,
+        shape: u32,
+    },
     /// Batch OQ: numeric predicate (NUMPRED_* code) -> Bool.
     /// Decomposed to CMP_F/TO_INT_F at LIR conversion + in D1.
     NumPred(u32, u8),
@@ -276,6 +291,14 @@ pub enum Op {
         args: Vec<u32>,
     },
 }
+
+/// Batch PAH48: `Op::ObjectIntegrity` mode codes.
+pub const OBJECT_INTEGRITY_FREEZE: u8 = 0;
+pub const OBJECT_INTEGRITY_IS_FROZEN: u8 = 1;
+pub const OBJECT_INTEGRITY_SEAL: u8 = 2;
+pub const OBJECT_INTEGRITY_IS_SEALED: u8 = 3;
+pub const OBJECT_INTEGRITY_PREVENT_EXTENSIONS: u8 = 4;
+pub const OBJECT_INTEGRITY_IS_EXTENSIBLE: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Inst {
@@ -439,6 +462,14 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                         f.name
                     ));
                 }
+                if let Op::ObjectDefineProperties { shape, .. } = &inst.op
+                    && m.shapes.get(*shape as usize).is_none()
+                {
+                    errs.push(format!(
+                        "{} bb{bi}: bad object-define-properties shape{shape}",
+                        f.name
+                    ));
+                }
                 if let Op::ObjectNew { shape, values } = &inst.op {
                     match m.shapes.get(*shape as usize) {
                         Some(sh) if sh.fields.len() == values.len() => {}
@@ -511,6 +542,11 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*b);
         }
         Op::ObjectKeys { obj, .. } => out.push(*obj),
+        Op::ObjectIntegrity { obj, .. } => out.push(*obj),
+        Op::ObjectDefineProperties { target, props, .. } => {
+            out.push(*target);
+            out.push(*props);
+        }
         Op::StrIncludes { recv, needle, from }
         | Op::StrIndexOf { recv, needle, from }
         | Op::StrLastIndexOf { recv, needle, from }

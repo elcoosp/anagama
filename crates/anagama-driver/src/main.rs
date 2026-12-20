@@ -127,6 +127,36 @@ fn real_main() -> ExitCode {
             }
         };
     }
+    // T0 is the semantic oracle over TIR: run it without requiring LIR
+    // support (Batch PAH48 integrity statics are T0-only).
+    if cmd == "run" && matches!(flag("--tier").as_deref(), Some("t0") | None) {
+        let tir = match anagama_driver::compile_tir_source(&source) {
+            Ok(m) => m,
+            Err(errs) => {
+                for e in &errs {
+                    eprintln!("anagama: {e}");
+                }
+                return ExitCode::from(1);
+            }
+        };
+        return match anagama_driver::run_t0_module(
+            &tir,
+            "main",
+            &[],
+            Some(Box::new(anagama_host::RealHost::allow_all())),
+        ) {
+            Ok((_, lines)) => {
+                for l in lines {
+                    println!("{l}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("anagama run (t0): {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let started = std::time::Instant::now();
     let pipeline = match compile_source(&source) {
         Ok(p) => p,

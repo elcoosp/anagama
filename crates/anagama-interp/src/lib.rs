@@ -847,6 +847,44 @@ impl Value {
     }
 }
 
+/// Property attributes tracked by the T0 integrity side table
+/// (Batch PAH48). Absent means the ordinary all-true data default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PropAttrs {
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+}
+
+impl PropAttrs {
+    const DATA: PropAttrs = PropAttrs {
+        writable: true,
+        enumerable: true,
+        configurable: true,
+    };
+    /// Defaults for a property created through [[DefineOwnProperty]].
+    const NEW: PropAttrs = PropAttrs {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    };
+}
+
+/// Non-owning identity token for an object-like Value, so a recycled
+/// allocation can never inherit a dead object's attributes.
+#[derive(Debug, Clone)]
+enum ObjToken {
+    Obj {
+        fields: std::rc::Weak<RefCell<Vec<Value>>>,
+    },
+    ObjRt {
+        heap: std::rc::Weak<RefCell<anagama_rt::RtHeap>>,
+        rref: anagama_rt::CageRef,
+    },
+    Arr(std::rc::Weak<RefCell<ArrVal>>),
+    Fn(std::rc::Weak<ClosureVal>),
+}
+
 pub struct Vm<'m> {
     module: &'m Module,
     pub output: Vec<String>,
@@ -855,6 +893,10 @@ pub struct Vm<'m> {
     rt: Option<Rc<RefCell<anagama_rt::RtHeap>>>,
     rt_layouts: HashMap<u32, u32>,
     rt_side: HashMap<(u32, u32), Value>,
+    /// Batch PAH48: Object integrity attributes keyed by object id.
+    prop_attrs: HashMap<(usize, String), (ObjToken, PropAttrs)>,
+    /// Objects made non-extensible by preventExtensions/freeze/seal.
+    non_extensible: HashMap<usize, ObjToken>,
 }
 
 impl<'m> Vm<'m> {
@@ -869,6 +911,8 @@ impl<'m> Vm<'m> {
             rt: None,
             rt_layouts: HashMap::new(),
             rt_side: HashMap::new(),
+            prop_attrs: HashMap::new(),
+            non_extensible: HashMap::new(),
         }
         .with_rt()
     }
@@ -915,6 +959,433 @@ impl<'m> Vm<'m> {
         self.rt = Some(heap);
         self.rt_layouts = layouts;
         self
+    }
+
+    // ---- Batch PAH48: Object integrity statics -------------------
+
+    /// Stable id for an object-like value (primitives have none).
+    fn obj_key(v: &Value) -> Option<usize> {
+        match v {
+            Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
+            Value::ObjRt { rref, .. } => Some(*rref as usize),
+            Value::Arr(a) => Some(a.borrow().id as usize),
+            Value::Fn(cl) => Some(Rc::as_ptr(cl) as usize),
+            Value::Cell(c) => Self::obj_key(&c.borrow()),
+            _ => None,
+        }
+    }
+
+    fn obj_token(v: &Value) -> Option<ObjToken> {
+        match v {
+            Value::Obj { fields, .. } => Some(ObjToken::Obj {
+                fields: Rc::downgrade(fields),
+            }),
+            Value::ObjRt { heap, rref, .. } => Some(ObjToken::ObjRt {
+                heap: Rc::downgrade(heap),
+                rref: *rref,
+            }),
+            Value::Arr(a) => Some(ObjToken::Arr(Rc::downgrade(a))),
+            Value::Fn(cl) => Some(ObjToken::Fn(Rc::downgrade(cl))),
+            Value::Cell(c) => Self::obj_token(&c.borrow()),
+            _ => None,
+        }
+    }
+
+    fn token_matches(t: &ObjToken, v: &Value) -> bool {
+        match (t, v) {
+            (ObjToken::Obj { fields: w }, Value::Obj { fields, .. }) => w
+                .upgrade()
+                .map(|rc| Rc::ptr_eq(&rc, fields))
+                .unwrap_or(false),
+            (
+                ObjToken::ObjRt { heap, rref },
+                Value::ObjRt {
+                    heap: h2, rref: r2, ..
+                },
+            ) => {
+                *rref == *r2
+                    && heap
+                        .upgrade()
+                        .map(|h| Rc::ptr_eq(&h, h2) && !h.borrow().is_dead(*rref))
+                        .unwrap_or(false)
+            }
+            (ObjToken::Arr(w), Value::Arr(a)) => {
+                w.upgrade().map(|rc| Rc::ptr_eq(&rc, a)).unwrap_or(false)
+            }
+            (ObjToken::Fn(w), Value::Fn(cl)) => {
+                w.upgrade().map(|rc| Rc::ptr_eq(&rc, cl)).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    fn prop_attrs_of(&self, obj: &Value, name: &str) -> PropAttrs {
+        let Some(k) = Self::obj_key(obj) else {
+            return PropAttrs::DATA;
+        };
+        match self.prop_attrs.get(&(k, name.to_string())) {
+            Some((token, attrs)) if Self::token_matches(token, obj) => *attrs,
+            _ => PropAttrs::DATA,
+        }
+    }
+
+    fn set_prop_attrs(&mut self, obj: &Value, name: &str, attrs: PropAttrs) {
+        let Some(k) = Self::obj_key(obj) else {
+            return;
+        };
+        let key = (k, name.to_string());
+        if attrs == PropAttrs::DATA {
+            self.prop_attrs.remove(&key);
+        } else if let Some(token) = Self::obj_token(obj) {
+            self.prop_attrs.insert(key, (token, attrs));
+        }
+    }
+
+    fn is_extensible(&self, obj: &Value) -> bool {
+        let Some(k) = Self::obj_key(obj) else {
+            return true;
+        };
+        match self.non_extensible.get(&k) {
+            Some(token) => !Self::token_matches(token, obj),
+            None => true,
+        }
+    }
+
+    fn prevent_extensions(&mut self, obj: &Value) {
+        let Some(k) = Self::obj_key(obj) else {
+            return;
+        };
+        if let Some(token) = Self::obj_token(obj) {
+            self.non_extensible.insert(k, token);
+        }
+    }
+
+    /// Own string key names in [[OwnPropertyKeys]] order for the static
+    /// shape subset (internal `__sym_` marker fields are not JS keys).
+    fn own_names(&self, target: &Value) -> Vec<String> {
+        let mut names = Vec::new();
+        match target {
+            Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => {
+                if let Some(sh) = self.module.shapes.get(shape.get() as usize) {
+                    for (i, (n, _)) in sh.fields.iter().enumerate() {
+                        if n.starts_with("__sym_") {
+                            continue;
+                        }
+                        if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool") {
+                            continue;
+                        }
+                        names.push(n.clone());
+                    }
+                }
+            }
+            Value::Arr(a) => {
+                let b = a.borrow();
+                for (i, v) in b.elems.iter().enumerate() {
+                    if !matches!(v, Value::Hole) {
+                        names.push(i.to_string());
+                    }
+                }
+                for (n, _) in &b.props {
+                    if !n.starts_with("__sym_") {
+                        names.push(n.clone());
+                    }
+                }
+                names.push("length".to_string());
+            }
+            Value::Fn(cl) => {
+                for (n, _) in cl.props.borrow().iter() {
+                    names.push(n.clone());
+                }
+                names.extend(["length".to_string(), "name".to_string()]);
+                names.push("prototype".to_string());
+            }
+            Value::Str(s) => {
+                for i in 0..s.chars().count() {
+                    names.push(i.to_string());
+                }
+                names.push("length".to_string());
+            }
+            _ => {}
+        }
+        names
+    }
+
+    fn own_prop_exists(&self, target: &Value, name: &str) -> bool {
+        match target {
+            Value::Obj { shape, fields } => self
+                .module
+                .shapes
+                .get(shape.get() as usize)
+                .and_then(|s| s.fields.iter().position(|(n, _)| n == name))
+                .is_some_and(|i| i < fields.borrow().len()),
+            Value::ObjRt { shape, .. } => self
+                .module
+                .shapes
+                .get(shape.get() as usize)
+                .is_some_and(|s| s.fields.iter().any(|(n, _)| n == name)),
+            Value::Arr(a) => {
+                if let Some(i) = array_index_of(&Value::Str(name.to_string())) {
+                    a.borrow()
+                        .elems
+                        .get(i)
+                        .is_some_and(|v| !matches!(v, Value::Hole))
+                } else if name == "length" {
+                    true
+                } else {
+                    a.borrow().prop(name).is_some()
+                }
+            }
+            Value::Fn(cl) => {
+                matches!(name, "prototype" | "length" | "name")
+                    || cl.props.borrow().iter().any(|(n, _)| n == name)
+            }
+            Value::Str(s) => {
+                name == "length"
+                    || name
+                        .parse::<usize>()
+                        .map(|i| i < s.chars().count())
+                        .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Own property value (no prototype walk).
+    fn own_get(&mut self, target: &Value, name: &str) -> Option<Value> {
+        match target {
+            Value::Obj { shape, fields } => {
+                let i = self
+                    .module
+                    .shapes
+                    .get(shape.get() as usize)?
+                    .fields
+                    .iter()
+                    .position(|(n, _)| n == name)?;
+                fields.borrow().get(i).cloned()
+            }
+            Value::ObjRt { shape, rref, .. } => {
+                let (i, ty) = self
+                    .module
+                    .shapes
+                    .get(shape.get() as usize)?
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == name)
+                    .map(|(i, (_, t))| (i, t.clone()))?;
+                Some(self.rt_decode(*rref, i as u32, &ty))
+            }
+            Value::Arr(a) => {
+                if let Some(i) = array_index_of(&Value::Str(name.to_string())) {
+                    a.borrow().elems.get(i).cloned()
+                } else if name == "length" {
+                    Some(Value::Num(a.borrow().elems.len() as f64))
+                } else {
+                    a.borrow().prop(name)
+                }
+            }
+            Value::Fn(cl) => {
+                if name == "length" {
+                    Some(Value::Num(0.0))
+                } else if name == "name" {
+                    Some(Value::Str(String::new()))
+                } else {
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v.clone())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Write an own property ignoring attribute checks ([[DefineOwnProperty]]
+    /// has already validated the change).
+    fn own_set_force(&mut self, target: &Value, name: &str, val: Value) -> Result<(), String> {
+        match target {
+            Value::Obj { shape, fields } => {
+                let i = self
+                    .module
+                    .shapes
+                    .get(shape.get() as usize)
+                    .and_then(|s| s.fields.iter().position(|(n, _)| n == name))
+                    .ok_or_else(|| format!("cannot add property {name} in sealed T0"))?;
+                if let Some(slot) = fields.borrow_mut().get_mut(i) {
+                    *slot = val;
+                }
+            }
+            Value::ObjRt { shape, rref, .. } => {
+                let i = self
+                    .module
+                    .shapes
+                    .get(shape.get() as usize)
+                    .and_then(|s| s.fields.iter().position(|(n, _)| n == name))
+                    .ok_or_else(|| format!("cannot add property {name} in sealed T0"))?;
+                self.rt_encode(*rref, i as u32, &val);
+            }
+            Value::Arr(a) => {
+                if let Some(i) = array_index_of(&Value::Str(name.to_string())) {
+                    let mut b = a.borrow_mut();
+                    if i >= b.elems.len() {
+                        b.elems.resize(i + 1, Value::Hole);
+                    }
+                    b.elems[i] = val;
+                } else if name == "length" {
+                    let n = val.as_num()?;
+                    a.borrow_mut().elems.resize(n as usize, Value::Hole);
+                } else {
+                    a.borrow_mut().set_prop(name, val);
+                }
+            }
+            Value::Fn(cl) => {
+                let mut props = cl.props.borrow_mut();
+                if let Some(slot) = props.iter_mut().find(|(n, _)| n == name) {
+                    slot.1 = val;
+                } else {
+                    props.push((name.to_string(), val));
+                }
+            }
+            _ => return Err("TypeError: defineProperty on non-object".into()),
+        }
+        Ok(())
+    }
+
+    fn set_integrity(&mut self, target: &Value, freeze: bool) {
+        for n in self.own_names(target) {
+            let mut attrs = self.prop_attrs_of(target, &n);
+            attrs.configurable = false;
+            if freeze {
+                attrs.writable = false;
+            }
+            self.set_prop_attrs(target, &n, attrs);
+        }
+        self.prevent_extensions(target);
+    }
+
+    fn integrity_status(&mut self, target: &Value, frozen: bool) -> bool {
+        if Self::obj_key(target).is_none() {
+            return true;
+        }
+        if self.is_extensible(target) {
+            return false;
+        }
+        for n in self.own_names(target) {
+            let attrs = self.prop_attrs_of(target, &n);
+            if attrs.configurable {
+                return false;
+            }
+            if frozen && attrs.writable {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn truthy_value(v: &Value) -> bool {
+        match v {
+            Value::Bool(b) => *b,
+            Value::Num(n) => *n != 0.0 && !n.is_nan(),
+            Value::Str(s) => !s.is_empty(),
+            Value::Void | Value::Null | Value::Hole | Value::Tdz => false,
+            _ => true,
+        }
+    }
+
+    fn same_value(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Num(x), Value::Num(y)) => {
+                (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+            }
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::Str(x), Value::Str(y)) => x == y,
+            (Value::Null, Value::Null) => true,
+            (Value::Void | Value::Hole, Value::Void | Value::Hole) => true,
+            (Value::Obj { fields: x, .. }, Value::Obj { fields: y, .. }) => Rc::ptr_eq(x, y),
+            (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
+            (Value::Fn(x), Value::Fn(y)) => Rc::ptr_eq(x, y),
+            (Value::ObjRt { rref: x, .. }, Value::ObjRt { rref: y, .. }) => x == y,
+            _ => false,
+        }
+    }
+
+    /// [[DefineOwnProperty]] subset for the sealed tier: data descriptors
+    /// on existing shape fields / array slots (accessors rejected).
+    fn define_own_property(
+        &mut self,
+        target: &Value,
+        name: &str,
+        desc: &Value,
+    ) -> Result<(), String> {
+        if !matches!(
+            target,
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+        ) {
+            return Err("TypeError: Object.defineProperty called on non-object".into());
+        }
+        let dnames = self.own_names(desc);
+        let has = |n: &str| dnames.iter().any(|x| x == n);
+        if has("get") || has("set") {
+            return Err("accessor descriptors unsupported in sealed T0 (use --tier d0)".into());
+        }
+        let flag = |vm: &mut Self, n: &str| {
+            vm.own_get(desc, n)
+                .map(|v| Self::truthy_value(&v))
+                .unwrap_or(false)
+        };
+        let old = self.own_get(target, name);
+        let exists = old.is_some();
+        let old = old.unwrap_or(Value::Void);
+        let cur = if exists {
+            self.prop_attrs_of(target, name)
+        } else {
+            PropAttrs::NEW
+        };
+        let reject = || -> Result<(), String> { Err("TypeError: Cannot redefine property".into()) };
+        if !exists && !self.is_extensible(target) {
+            return reject();
+        }
+        if exists && !cur.configurable {
+            if (has("configurable") && flag(self, "configurable"))
+                || (has("enumerable") && flag(self, "enumerable") != cur.enumerable)
+            {
+                return reject();
+            }
+            if !cur.writable {
+                if has("writable") && flag(self, "writable") {
+                    return reject();
+                }
+                if has("value") {
+                    let nv = self.own_get(desc, "value").unwrap_or(Value::Void);
+                    if !Self::same_value(&nv, &old) {
+                        return reject();
+                    }
+                }
+            }
+        }
+        let mut attrs = cur;
+        if has("writable") {
+            attrs.writable = flag(self, "writable");
+        }
+        if has("enumerable") {
+            attrs.enumerable = flag(self, "enumerable");
+        }
+        if has("configurable") {
+            attrs.configurable = flag(self, "configurable");
+        }
+        let new_val = if has("value") {
+            Some(self.own_get(desc, "value").unwrap_or(Value::Void))
+        } else if !exists {
+            Some(Value::Void)
+        } else {
+            None
+        };
+        if let Some(val) = new_val {
+            self.own_set_force(target, name, val)?;
+        }
+        self.set_prop_attrs(target, name, attrs);
+        Ok(())
     }
 
     pub fn collect_rt(&self, roots: &[Value]) -> (usize, usize) {
@@ -1267,6 +1738,11 @@ impl<'m> Vm<'m> {
                     if name.starts_with("__sym_") {
                         continue;
                     }
+                    // Batch PAH48: non-enumerable own properties are not
+                    // keys/values/entries.
+                    if !self.prop_attrs_of(&ov, name).enumerable {
+                        continue;
+                    }
                     let v = match &ov {
                         Value::ObjRt { rref, .. } => self.rt_decode(*rref, i as u32, fty),
                         Value::Obj { fields: fl, .. } => {
@@ -1287,6 +1763,76 @@ impl<'m> Vm<'m> {
                         .collect(),
                 };
                 set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(out)))), vals);
+            }
+            Op::ObjectIntegrity { mode, obj } => {
+                let target = vals[*obj as usize].clone();
+                let is_obj = Self::obj_key(&target).is_some();
+                let result = match *mode {
+                    anagama_tir::OBJECT_INTEGRITY_FREEZE => {
+                        if is_obj {
+                            self.set_integrity(&target, true);
+                        }
+                        target.clone()
+                    }
+                    anagama_tir::OBJECT_INTEGRITY_IS_FROZEN => {
+                        Value::Bool(self.integrity_status(&target, true))
+                    }
+                    anagama_tir::OBJECT_INTEGRITY_SEAL => {
+                        if is_obj {
+                            self.set_integrity(&target, false);
+                        }
+                        target.clone()
+                    }
+                    anagama_tir::OBJECT_INTEGRITY_IS_SEALED => {
+                        Value::Bool(self.integrity_status(&target, false))
+                    }
+                    anagama_tir::OBJECT_INTEGRITY_PREVENT_EXTENSIONS => {
+                        if is_obj {
+                            self.prevent_extensions(&target);
+                        }
+                        target.clone()
+                    }
+                    anagama_tir::OBJECT_INTEGRITY_IS_EXTENSIBLE => {
+                        Value::Bool(is_obj && self.is_extensible(&target))
+                    }
+                    _ => return Err("bad object integrity mode".into()),
+                };
+                set(result, vals);
+            }
+            Op::ObjectDefineProperties {
+                target,
+                props,
+                shape,
+            } => {
+                let t = vals[*target as usize].clone();
+                if matches!(t, Value::Null | Value::Void) {
+                    return Err(
+                        "TypeError: Object.defineProperties called on null or undefined".into(),
+                    );
+                }
+                let p = vals[*props as usize].clone();
+                let names: Vec<String> = self
+                    .module
+                    .shapes
+                    .get(*shape as usize)
+                    .map(|s| s.fields.iter().map(|(n, _)| n.clone()).collect())
+                    .unwrap_or_default();
+                for n in names {
+                    if n.starts_with("__sym_") || !self.prop_attrs_of(&p, &n).enumerable {
+                        continue;
+                    }
+                    let Some(desc) = self.own_get(&p, &n) else {
+                        continue;
+                    };
+                    if !matches!(
+                        desc,
+                        Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                    ) {
+                        return Err("TypeError: property descriptor is not an object".into());
+                    }
+                    self.define_own_property(&t, &n, &desc)?;
+                }
+                set(t, vals);
             }
             Op::FieldGet { obj, shape, offset } => {
                 let ov = vals[*obj as usize].clone();
@@ -1311,9 +1857,24 @@ impl<'m> Vm<'m> {
                 set(v, vals);
             }
             Op::FieldSet {
-                obj, offset, val, ..
+                obj,
+                shape,
+                offset,
+                val,
             } => {
                 let ov = vals[*obj as usize].clone();
+                // Batch PAH48: a non-writable own property ignores the
+                // write (sloppy mode; strictness is not tracked).
+                if let Some(name) = self
+                    .module
+                    .shapes
+                    .get(*shape as usize)
+                    .and_then(|s| s.fields.get(*offset as usize))
+                    .map(|(n, _)| n.as_str())
+                    && !self.prop_attrs_of(&ov, name).writable
+                {
+                    return Ok(());
+                }
                 match &ov {
                     Value::ObjRt { rref, .. } => {
                         let v = vals[*val as usize].clone();
@@ -1395,9 +1956,23 @@ impl<'m> Vm<'m> {
                 // (T0 keeps its explicit OOB Err); other keys
                 // write the named property.
                 let idxv = vals[*idx as usize].clone();
-                let Value::Arr(a) = &vals[*arr as usize] else {
+                let arrv = vals[*arr as usize].clone();
+                let Value::Arr(a) = &arrv else {
                     return Err("index set on non-array".into());
                 };
+                // Batch PAH48: frozen/sealed elements and non-extensible
+                // additions are ignored (sloppy mode).
+                let name = match &idxv {
+                    Value::Str(s) => s.clone(),
+                    Value::Num(n) => js_num_to_string(*n),
+                    other => other.to_display(),
+                };
+                if !self.prop_attrs_of(&arrv, &name).writable {
+                    return Ok(());
+                }
+                if !self.is_extensible(&arrv) && !self.own_prop_exists(&arrv, &name) {
+                    return Ok(());
+                }
                 match array_index_of(&idxv) {
                     Some(i) => {
                         let mut b = a.borrow_mut();
@@ -2267,11 +2842,14 @@ pub fn run_entry(module: &Module, entry: &str) -> Result<(Value, Vec<String>), S
 mod tests {
     use super::*;
     fn run_src(src: &str) -> (Value, Vec<String>) {
+        try_run_src(src).unwrap_or_else(|e| panic!("run: {e}"))
+    }
+    fn try_run_src(src: &str) -> Result<(Value, Vec<String>), String> {
         let out = anagama_syntax::parse_source(src);
         let resolved = anagama_types::from_syntax(&out.module, "test");
         let m =
             anagama_lower::lower_module(&out.module, &resolved).unwrap_or_else(|e| panic!("{e:?}"));
-        run_entry(&m, "main").unwrap_or_else(|e| panic!("run: {e}"))
+        run_entry(&m, "main")
     }
     #[test]
     fn hello_and_fib() {
@@ -2378,6 +2956,70 @@ mod tests {
         );
         assert_eq!(lines, vec!["1", "2", "4", "3"]);
     }
+    #[test]
+    fn object_integrity_statics_matrix() {
+        // Batch PAH48: T0 counterpart of the D0 integrity matrix over the
+        // sealed static-shape subset (existing fields only). Expected
+        // output verified against Node 26.
+        let (_, lines) = run_src(
+            "const o = {a: 1, b: 2};\n\
+             Object.freeze(o);\n\
+             o.a = 9;\n\
+             console.log(o.a);\n\
+             console.log(Object.isFrozen(o));\n\
+             console.log(Object.isFrozen({}));\n\
+             console.log(Object.isFrozen(Object.freeze({})));\n\
+             const s = {a: 1};\n\
+             Object.seal(s);\n\
+             s.a = 5;\n\
+             console.log(s.a);\n\
+             console.log(Object.isSealed(s));\n\
+             console.log(Object.isSealed({}));\n\
+             const p = {a: 1};\n\
+             Object.preventExtensions(p);\n\
+             console.log(Object.isExtensible(p));\n\
+             console.log(Object.isExtensible({}));\n\
+             console.log(Object.isExtensible(1));\n\
+             console.log(Object.isFrozen(1));\n\
+             console.log(Object.isSealed(1));\n\
+             const arr = [1, 2];\n\
+             Object.freeze(arr);\n\
+             arr[0] = 9;\n\
+             console.log(arr.length);\n\
+             console.log(arr[0]);\n\
+             console.log(Object.isFrozen(arr));\n\
+             const d = {a: 1, b: 2};\n\
+             Object.defineProperties(d, {a: {value: 10, enumerable: false}, b: {value: 20, writable: false}});\n\
+             console.log(Object.keys(d).join(','));\n\
+             console.log(d.a);\n\
+             console.log(d.b);\n\
+             d.b = 99;\n\
+             console.log(d.b);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "1", "true", "false", "true", "5", "true", "false", "false", "true", "false",
+                "true", "true", "2", "1", "true", "b", "10", "20", "20",
+            ]
+        );
+    }
+
+    #[test]
+    fn object_define_properties_null_is_type_error() {
+        let err = try_run_src("Object.defineProperties(null, {});").unwrap_err();
+        assert!(err.contains("TypeError"), "{err}");
+    }
+
+    #[test]
+    fn object_define_properties_rejects_frozen_redefinition() {
+        let err = try_run_src(
+            "const o = {a: 1};\nObject.freeze(o);\nObject.defineProperties(o, {a: {configurable: true}});\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("Cannot redefine property"), "{err}");
+    }
+
     #[test]
     fn json_guard() {
         let (_, lines) = run_src(

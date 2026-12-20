@@ -424,6 +424,37 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Bool
                 }
+                // Batch PAH48: Object integrity statics. freeze/seal/
+                // preventExtensions return their operand; the queries
+                // are Bool; defineProperties returns the target.
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Object")
+                        && matches!(
+                            m.as_str(),
+                            "freeze"
+                                | "isFrozen"
+                                | "seal"
+                                | "isSealed"
+                                | "preventExtensions"
+                                | "isExtensible"
+                        ) =>
+                {
+                    if matches!(m.as_str(), "isFrozen" | "isSealed" | "isExtensible") {
+                        Ty::Bool
+                    } else {
+                        args.first()
+                            .map(|a0| self.infer(env, a0))
+                            .unwrap_or(Ty::Any)
+                    }
+                }
+                Expr::Member(obj, m)
+                    if matches!(&**obj, Expr::Ident(x) if x == "Object")
+                        && m == "defineProperties" =>
+                {
+                    args.first()
+                        .map(|a0| self.infer(env, a0))
+                        .unwrap_or(Ty::Any)
+                }
                 // Batch PW: Object.keys/values/entries result types
                 // from the operand shape (uniformity gates in
                 // lower_call keep Arr(elem) honest).
@@ -1584,6 +1615,52 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::ConstBool(false), true));
                 }
                 return Err("Object.is on union/any operands unsupported in sealed tier".into());
+            }
+            // Batch PAH48: Object integrity statics (T0 runtime
+            // attribute side table; primitives follow the spec
+            // query results at run time).
+            if matches!(
+                m.as_str(),
+                "freeze" | "seal" | "preventExtensions" | "isFrozen" | "isSealed" | "isExtensible"
+            ) && matches!(&**obj, Expr::Ident(n) if n == "Object")
+            {
+                if args.len() != 1 {
+                    return Err(format!("Object.{m} expects 1 arg in sealed tier"));
+                }
+                let mode = match m.as_str() {
+                    "freeze" => anagama_tir::OBJECT_INTEGRITY_FREEZE,
+                    "isFrozen" => anagama_tir::OBJECT_INTEGRITY_IS_FROZEN,
+                    "seal" => anagama_tir::OBJECT_INTEGRITY_SEAL,
+                    "isSealed" => anagama_tir::OBJECT_INTEGRITY_IS_SEALED,
+                    "preventExtensions" => anagama_tir::OBJECT_INTEGRITY_PREVENT_EXTENSIONS,
+                    _ => anagama_tir::OBJECT_INTEGRITY_IS_EXTENSIBLE,
+                };
+                let v = self.lower_expr(env, &args[0], None)?;
+                return Ok(self.emit(Op::ObjectIntegrity { mode, obj: v }, true));
+            }
+            // Batch PAH48: Object.defineProperties over a static
+            // descriptor container; descriptors are interpreted at
+            // run time by field name.
+            if m == "defineProperties" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
+                if args.len() != 2 {
+                    return Err("Object.defineProperties expects 2 args in sealed tier".into());
+                }
+                let Ty::Obj(sid) = self.infer(env, &args[1]) else {
+                    return Err(
+                        "Object.defineProperties descriptors must be an object with a static shape in sealed tier"
+                            .into(),
+                    );
+                };
+                let target = self.lower_expr(env, &args[0], None)?;
+                let props = self.lower_expr(env, &args[1], None)?;
+                return Ok(self.emit(
+                    Op::ObjectDefineProperties {
+                        target,
+                        props,
+                        shape: sid,
+                    },
+                    true,
+                ));
             }
             // Batch PW: Object.keys/values/entries on a static
             // shape. Uniformity gates are load-bearing (sealed

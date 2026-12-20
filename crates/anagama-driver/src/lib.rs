@@ -55,6 +55,29 @@ pub fn compile_source(source: &str) -> Result<Pipeline, Vec<String>> {
     }
 }
 
+/// Parse/type/lower to TIR only. The T0 oracle executes TIR, so it must
+/// not inherit LIR-representation limits (Batch PAH48).
+pub fn compile_tir_source(source: &str) -> Result<anagama_tir::Module, Vec<String>> {
+    let outcome = anagama_syntax::parse_source(source);
+    let mut errors: Vec<String> = outcome.errors.clone();
+    let resolved = anagama_types::best_effort(source, &outcome.module);
+    let tir = match anagama_lower::lower_module(&outcome.module, &resolved) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.extend(e);
+            return Err(errors);
+        }
+    };
+    if let Err(e) = anagama_tir::validate(&tir) {
+        errors.extend(e);
+    }
+    if errors.is_empty() {
+        Ok(tir)
+    } else {
+        Err(errors)
+    }
+}
+
 pub fn run_t0(
     p: &Pipeline,
     entry: &str,
@@ -69,7 +92,16 @@ pub fn run_t0_with_host(
     args: &[anagama_interp::Value],
     host: Option<Box<dyn anagama_host::Host>>,
 ) -> Result<(anagama_interp::Value, Vec<String>), String> {
-    let vm = anagama_interp::Vm::new(&p.tir);
+    run_t0_module(&p.tir, entry, args, host)
+}
+
+pub fn run_t0_module(
+    module: &anagama_tir::Module,
+    entry: &str,
+    args: &[anagama_interp::Value],
+    host: Option<Box<dyn anagama_host::Host>>,
+) -> Result<(anagama_interp::Value, Vec<String>), String> {
+    let vm = anagama_interp::Vm::new(module);
     let mut vm = match host {
         Some(h) => vm.with_host(h),
         None => vm,

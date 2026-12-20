@@ -1399,6 +1399,78 @@ fn d1_tier_matches_d0() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn t0_d0_object_integrity_parity() {
+    // Batch PAH48: Object integrity statics over the sealed static-shape
+    // subset. T0 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-integrity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const o = {a: 1, b: 2};\n\
+         Object.freeze(o);\n\
+         o.a = 9;\n\
+         console.log(o.a);\n\
+         console.log(Object.isFrozen(o));\n\
+         console.log(Object.isFrozen({}));\n\
+         console.log(Object.isFrozen(Object.freeze({})));\n\
+         const s = {a: 1};\n\
+         Object.seal(s);\n\
+         s.a = 5;\n\
+         console.log(s.a);\n\
+         console.log(Object.isSealed(s));\n\
+         console.log(Object.isSealed({}));\n\
+         const p = {a: 1};\n\
+         Object.preventExtensions(p);\n\
+         console.log(Object.isExtensible(p));\n\
+         console.log(Object.isExtensible({}));\n\
+         console.log(Object.isExtensible(1));\n\
+         console.log(Object.isFrozen(1));\n\
+         console.log(Object.isSealed(1));\n\
+         const arr = [1, 2];\n\
+         Object.freeze(arr);\n\
+         arr[0] = 9;\n\
+         console.log(arr.length);\n\
+         console.log(arr[0]);\n\
+         console.log(Object.isFrozen(arr));\n\
+         const d = {a: 1, b: 2};\n\
+         Object.defineProperties(d, {a: {value: 10, enumerable: false}, b: {value: 20, writable: false}});\n\
+         console.log(Object.keys(d).join(','));\n\
+         console.log(d.a);\n\
+         console.log(d.b);\n\
+         d.b = 99;\n\
+         console.log(d.b);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0);
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_build_concat_executes_under_wasmtime() {

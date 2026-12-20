@@ -1047,6 +1047,14 @@ fn lower_inst(
                 ));
             }
         }
+        T::ObjectIntegrity { .. } | T::ObjectDefineProperties { .. } => {
+            // Batch PAH48: the integrity statics own a runtime attribute
+            // side table that only the T0 interpreter has; the dynamic
+            // tier implements them in anagama-lower-dyn.
+            return Err(
+                "Object integrity statics are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
+            );
+        }
         T::FieldGet { obj, shape, offset } => {
             let lo = a(idmap, *obj);
             let field_ty = m
