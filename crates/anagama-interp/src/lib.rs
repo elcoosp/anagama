@@ -722,20 +722,20 @@ pub fn str_at(s: &str, idx: i64) -> String {
 /// `trim`/`trimStart`/`trimEnd` strip. Rust's `char::is_whitespace`
 /// differs at U+FEFF (JS strips it) and U+0085 (JS keeps it).
 pub fn js_is_trim_ws(c: char) -> bool {
-    match c {
+    matches!(
+        c,
         '\u{0009}'..='\u{000D}'
-        | '\u{0020}'
-        | '\u{00A0}'
-        | '\u{1680}'
-        | '\u{2000}'..='\u{200A}'
-        | '\u{2028}'
-        | '\u{2029}'
-        | '\u{202F}'
-        | '\u{205F}'
-        | '\u{3000}'
-        | '\u{FEFF}' => true,
-        _ => false,
-    }
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Batch PH: JS trimStart/trimEnd helpers (canonical).
