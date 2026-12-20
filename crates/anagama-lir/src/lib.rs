@@ -166,6 +166,18 @@ pub mod op {
     /// Batch PAA: sealed array join. a=arr, b=sep ptr,
     /// c=unused 0, aux = PRINT_ARR chain code.
     pub const ARR_JOIN: u8 = 128;
+    /// RegExp subset host call (PAH52): imm = arg_pool start,
+    /// c = arg count, aux selects the operation (0 test, 1 exec,
+    /// 2 match, 3 search, 4 split, 5 replace, 6 replaceAll).
+    /// Pool args are [pattern, flags, subject(, replacement|limit)].
+    pub const REGEX_OP: u8 = 129;
+}
+
+/// The shared JS-regex engine (canonical in `anagama-interp`) so the
+/// LIR reference VM and the compiled-tier hosts run identical
+/// pattern translation and matching.
+pub mod regex_engine {
+    pub use anagama_interp::regex::*;
 }
 
 /// RefVm global store (Batch FI): (module_id, index) -> bits.
@@ -2617,6 +2629,66 @@ impl<'m> RefVm<'m> {
                 }
                 let id = self.alloc(HeapObj::Arr(v));
                 set(vals, inst, id);
+            }
+            op::REGEX_OP => {
+                use crate::regex_engine as rx;
+                let start = inst.imm as usize;
+                let arg = |i: usize| vals[f.arg_pool[start + i] as usize];
+                let pat = self.str_of(arg(0));
+                let flags = self.str_of(arg(1));
+                let subject = self.str_of(arg(2));
+                let out = match inst.aux {
+                    0 => {
+                        let b = rx::host_test(&pat, &flags, &subject)?;
+                        fbits(if b { 1.0 } else { 0.0 })
+                    }
+                    1 => {
+                        let m = rx::host_exec(&pat, &flags, &subject)?;
+                        let elems: Vec<i64> = match m {
+                            None => Vec::new(),
+                            Some(m) => {
+                                let full = m.groups.first().cloned().flatten().unwrap_or_default();
+                                vec![
+                                    self.alloc(HeapObj::Str(full)),
+                                    self.alloc(HeapObj::Str(m.index.to_string())),
+                                    self.alloc(HeapObj::Str(subject.clone())),
+                                ]
+                            }
+                        };
+                        let mut v = vec![elems.len() as i64];
+                        v.extend(elems);
+                        self.alloc(HeapObj::Arr(v))
+                    }
+                    2 => {
+                        let all = rx::host_match(&pat, &flags, &subject)?;
+                        let mut v = vec![all.len() as i64];
+                        for s in all {
+                            v.push(self.alloc(HeapObj::Str(s)));
+                        }
+                        self.alloc(HeapObj::Arr(v))
+                    }
+                    3 => fbits(rx::host_search(&pat, &flags, &subject)? as f64),
+                    4 => {
+                        let limit = get(vals, f.arg_pool[start + 3]);
+                        let parts = rx::host_split(&pat, &flags, &subject, limit)?;
+                        let mut v = vec![parts.len() as i64];
+                        for p in parts {
+                            let s = p.unwrap_or_else(|| "undefined".to_string());
+                            v.push(self.alloc(HeapObj::Str(s)));
+                        }
+                        self.alloc(HeapObj::Arr(v))
+                    }
+                    5 | 6 => {
+                        let repl = self.str_of(arg(3));
+                        let global = inst.aux == 6 || flags.contains('g');
+                        let s = rx::host_replace(&pat, &flags, &subject, &repl, global)?;
+                        self.alloc(HeapObj::Str(s))
+                    }
+                    other => {
+                        return Err(format!("RefVm REGEX_OP bad aux {other} in {}", f.name));
+                    }
+                };
+                set(vals, inst, out);
             }
             // Batch PAA: sealed array search/join on raw slot bits.
             op::ARR_INDEX_OF | op::ARR_INCLUDES => {

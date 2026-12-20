@@ -204,6 +204,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::STR_AT => 7 + 7 + 10 + 3 + 2 + 7,
         op::STR_SPLIT => 7 + 7 + 7 + 10 + 3 + 2 + 7,
         op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => 7 + 7 + 7 + 4 + 10 + 3 + 2 + 7,
+        op::REGEX_OP => inst.c as usize * 7 + 10 + 3 + 2 + 7,
         op::ALLOC_ARR | op::ALLOC_OBJ => 5 + 10 + 3 + 2 + 7,
         // (ARR_LEN sized at its arm below; a stray emit fragment
         // here broke the x86_64 build — removed Batch OK.)
@@ -347,6 +348,13 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
         "anagama_arr_index_of",
         "anagama_arr_includes",
         "anagama_arr_join",
+        "anagama_regex_test",
+        "anagama_regex_exec",
+        "anagama_regex_match",
+        "anagama_regex_search",
+        "anagama_regex_split",
+        "anagama_regex_replace",
+        "anagama_regex_replace_all",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -526,6 +534,9 @@ fn compile_inner(module: &LirModule) -> Result<X86Compiled, String> {
             }
             op::STR_SPLIT => {
                 needed.insert("anagama_str_split");
+            }
+            op::REGEX_OP => {
+                needed.insert(crate::regex_host_name(inst.aux)?);
             }
             op::ARR_INDEX_OF => {
                 needed.insert("anagama_arr_index_of");
@@ -889,6 +900,23 @@ fn emit_inst(
             put!(&load_reg(2, inst.c)); // rdx = limit (SysV)
             host_call!("anagama_str_split");
             put!(&store_reg(0, dst));
+        }
+        op::REGEX_OP => {
+            let start = inst.imm as usize;
+            // SysV integer arg registers: rdi, rsi, rdx, rcx.
+            const REGS: [u8; 4] = [7, 6, 2, 1];
+            for (i, a) in f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .enumerate()
+            {
+                put!(&load_reg(REGS[i], *a));
+            }
+            let name = crate::regex_host_name(inst.aux)?;
+            host_call!(name);
+            match inst.ty() {
+                LTy::F64 => put!(&store_xmm(0, dst)),
+                _ => put!(&store_reg(0, dst)),
+            }
         }
         // Batch PAA: rcx = aux chain code (SysV 4th arg).
         op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => {

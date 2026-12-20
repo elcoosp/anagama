@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-regex = "=1.13.2"
 anagama-lir = { path = "../anagama-lir" }
 anagama-host = { path = "../anagama-host" }
 anagama-std = { path = "../anagama-std" }

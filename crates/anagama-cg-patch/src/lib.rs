@@ -41,6 +41,20 @@ pub(crate) fn host_addr(name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("no host fn registered: {name}"))
 }
 
+/// LIR `REGEX_OP` aux code -> host symbol name (PAH52).
+pub(crate) fn regex_host_name(aux: u32) -> Result<&'static str, String> {
+    Ok(match aux {
+        0 => "anagama_regex_test",
+        1 => "anagama_regex_exec",
+        2 => "anagama_regex_match",
+        3 => "anagama_regex_search",
+        4 => "anagama_regex_split",
+        5 => "anagama_regex_replace",
+        6 => "anagama_regex_replace_all",
+        other => return Err(format!("bad REGEX_OP aux {other}")),
+    })
+}
+
 pub mod wasm;
 
 pub use wasm::compile_wasm;

@@ -226,6 +226,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::STR_AT => 7,
         op::STR_SPLIT => 8,
         op::ARR_INDEX_OF | op::ARR_INCLUDES | op::ARR_JOIN => 9,
+        op::REGEX_OP => inst.c as usize + 4 + if inst.dst == u32::MAX { 0 } else { 1 },
         op::STR_CHAR => 7,
         op::HOST_CALL => {
             let kind = anagama_std::IntrinsicKind::from_code(inst.aux as u8)
@@ -393,6 +394,13 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
         "anagama_arr_index_of",
         "anagama_arr_includes",
         "anagama_arr_join",
+        "anagama_regex_test",
+        "anagama_regex_exec",
+        "anagama_regex_match",
+        "anagama_regex_search",
+        "anagama_regex_split",
+        "anagama_regex_replace",
+        "anagama_regex_replace_all",
         "anagama_int_to_str",
         "anagama_num_to_str",
         "anagama_bool_to_str",
@@ -576,6 +584,9 @@ pub fn compile(module: &LirModule) -> Result<Box<dyn CompiledFn>, String> {
             }
             op::ARR_JOIN => {
                 needed.insert("anagama_arr_join");
+            }
+            op::REGEX_OP => {
+                needed.insert(crate::regex_host_name(inst.aux)?);
             }
             op::INT_TO_STR => {
                 needed.insert("anagama_int_to_str");
@@ -1259,6 +1270,26 @@ fn emit_inst(
             push(words, cur, ldr_x(16, 16, 0));
             push(words, cur, blr_xn(16));
             push(words, cur, str_x(0, X19, slot(dst)));
+        }
+        op::REGEX_OP => {
+            let start = inst.imm as usize;
+            for (i, a) in f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .enumerate()
+            {
+                load_val(words, cur, LTy::I64, i as u32, *a);
+            }
+            let name = crate::regex_host_name(inst.aux)?;
+            let addr = base + host_pool_off + host_offsets[name];
+            let pc = at(cur);
+            push(words, cur, adrp(16, pc, addr));
+            push(words, cur, add_imm(16, 16, (addr & 0xFFF) as u32));
+            push(words, cur, ldr_x(16, 16, 0));
+            push(words, cur, blr_xn(16));
+            match inst.ty() {
+                LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
+                _ => push(words, cur, str_x(0, X19, slot(dst))),
+            }
         }
         // Batch PAA: aux chain code in x3 (movz); raw slot bits
         // pass through x1 unchanged (no bitcast needed on slots).

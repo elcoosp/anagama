@@ -26,6 +26,16 @@
 //! Whole-array prints use PRINT_ARR (kind-coded).
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
+//!
+//! RegExp slice (PAH52): literals are a static `Kind::Regex` carrying an
+//! index into the fn's literal table; `test`/`exec` (and `match`,
+//! `search`, `split`, `replace`/`replaceAll` with a regex argument) lower
+//! to LIR `REGEX_OP` host calls backed by the same engine as D0
+//! (`anagama-interp::regex`). Recorded gaps: no `new RegExp`, no
+//! `lastIndex` (every op starts at 0), exec's array is
+//! `[match, index-as-string, input]` (index/input are properties in JS),
+//! no-match returns an empty array instead of null, non-participating
+//! captures become the string "undefined", and no function replacements.
 
 use crate::{ByteInst, DynFn, DynModule};
 use anagama_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
@@ -117,6 +127,11 @@ pub(crate) enum Kind {
     /// flag/elem pair, Batch AK). Usable ONLY at JumpIfFalse; printing,
     /// storing, returning or operating on it is an explicit Err.
     PhiBool,
+    /// RegExp literal (PAH52): index into `FnLower::regex_lits`
+    /// (pattern, flags). The slot holds the pattern string pointer;
+    /// pattern/flags are re-materialized as constants at each use so
+    /// no SSA value has to dominate a later block.
+    Regex(u32),
 }
 
 impl Kind {
@@ -291,6 +306,9 @@ struct FnLower {
     n_globals: usize,
     /// Batch PS: seeded elem kinds by global index.
     global_elem_seed: Vec<Kind>,
+    /// RegExp literals in this fn (pattern, flags), indexed by
+    /// `Kind::Regex` (PAH52).
+    regex_lits: Vec<(String, String)>,
 }
 
 impl FnLower {
@@ -354,6 +372,43 @@ impl FnLower {
         let idx = self.strings.len() as u32;
         self.strings.push(s.to_string());
         self.fresh(op::CONST_STR, LTy::Ptr, 0, 0, 0, 0, idx)
+    }
+    /// Emit a `REGEX_OP` host call (PAH52): the pattern/flags of the
+    /// regex literal at `idx` are re-materialized as constants here, so
+    /// the operands always dominate the use site regardless of block.
+    fn emit_regex(
+        &mut self,
+        aux: u32,
+        idx: u32,
+        subject: u32,
+        extra: Option<u32>,
+        rty: LTy,
+    ) -> Result<u32, String> {
+        let (pat, flags) = self.regex_lit(idx).ok_or_else(|| {
+            "D1 v0: RegExp kind crosses a function boundary unsupported".to_string()
+        })?;
+        let p = self.const_str(&pat);
+        let fl = self.const_str(&flags);
+        let start = self.pool.len() as i64;
+        self.pool.extend([p, fl, subject]);
+        if let Some(v) = extra {
+            self.pool.push(v);
+        }
+        let n = if extra.is_some() { 4 } else { 3 };
+        Ok(self.fresh(op::REGEX_OP, rty, 0, 0, n, start, aux))
+    }
+    /// (pattern, flags) of a regex literal kind. `None` means the kind
+    /// crossed a function boundary (the table is per-fn), which callers
+    /// must reject rather than index.
+    fn regex_lit(&self, idx: u32) -> Option<(String, String)> {
+        self.regex_lits.get(idx as usize).cloned()
+    }
+    /// Flags of a regex literal kind (empty for non-regex).
+    fn regex_flags(&self, k: Kind) -> Option<String> {
+        match k {
+            Kind::Regex(i) => self.regex_lit(i).map(|(_, f)| f),
+            _ => None,
+        }
     }
     fn store_local(&mut self, idx: u32, val: u32) {
         let ia = self.const_i(idx as i64);
@@ -1022,6 +1077,7 @@ impl FnLower {
                 | Kind::ObjNull { .. }
                 | Kind::NumStr
                 | Kind::VoidNum
+                | Kind::Regex(_)
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -2262,6 +2318,7 @@ fn lower_fn_full(
         exc_kind: seeds.exc_kind,
         throw_kinds: Vec::new(),
         phi_slots: HashMap::new(),
+        regex_lits: Vec::new(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -3946,6 +4003,7 @@ fn lower_fn_full(
                         Kind::Void => "undefined",
                         Kind::Null => "object",
                         Kind::Obj { .. } | Kind::ObjNull { .. } => "object",
+                        Kind::Regex(_) => "object",
                         _ => {
                             return Err(format!(
                                 "D1 v0: typeof of kind {k:?} unsupported in {}",
@@ -4289,6 +4347,10 @@ fn lower_fn_full(
                         // Objects are always truthy in JS.
                         let z = lo.const_i(0);
                         (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
+                    } else if matches!(kc, Kind::Regex(_)) {
+                        // RegExp values are objects: always truthy.
+                        let z = lo.const_i(0);
+                        (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
                     } else if kc == Kind::Str {
                         // String truthiness: non-empty. (IdxStr stays Err:
                         // its OOB "undefined" string is indistinguishable
@@ -4349,6 +4411,12 @@ fn lower_fn_full(
                     lo.call_sites.push((*func, site_kinds));
                     let mut argv = Vec::new();
                     for (pos, (a, ka)) in argvk.into_iter().enumerate() {
+                        if matches!(ka, Kind::Regex(_)) {
+                            return Err(format!(
+                                "D1 v0: RegExp call argument unsupported in {}",
+                                f.name
+                            ));
+                        }
                         if ka == Kind::ArrIdx {
                             let (_, elem_slot, ek) = *lo
                                 .idx_results
@@ -4588,6 +4656,81 @@ fn lower_fn_full(
                         ));
                     }
                     match method.as_str() {
+                        // PAH52: String methods with a RegExp argument.
+                        // The regex literal kind carries pattern+flags.
+                        "match" if *argc == 1 && matches!(argvk[0].1, Kind::Regex(_)) => {
+                            let Kind::Regex(idx) = argvk[0].1 else {
+                                unreachable!()
+                            };
+                            // Global match yields all full matches; the
+                            // non-global result is exec-shaped.
+                            let global = lo
+                                .regex_flags(Kind::Regex(idx))
+                                .ok_or(
+                                    "D1 v0: RegExp kind crosses a function boundary unsupported",
+                                )?
+                                .contains('g');
+                            let v = lo.emit_regex(
+                                if global { 2 } else { 1 },
+                                idx,
+                                recv,
+                                None,
+                                LTy::Ptr,
+                            )?;
+                            lo.push_k(
+                                v,
+                                Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
+                            );
+                        }
+                        "search" if *argc == 1 && matches!(argvk[0].1, Kind::Regex(_)) => {
+                            let Kind::Regex(idx) = argvk[0].1 else {
+                                unreachable!()
+                            };
+                            let v = lo.emit_regex(3, idx, recv, None, LTy::F64)?;
+                            lo.push_k(v, Kind::Num);
+                        }
+                        "split"
+                            if (1..=2).contains(argc) && matches!(argvk[0].1, Kind::Regex(_)) =>
+                        {
+                            let Kind::Regex(idx) = argvk[0].1 else {
+                                unreachable!()
+                            };
+                            let lim = if *argc == 2 {
+                                let (larg, lk) = argvk[1];
+                                lo.no_str("split limit", lk)?;
+                                lo.fresh(op::TO_INT_F, LTy::I64, larg, 0, 0, 0, 0)
+                            } else {
+                                lo.const_i(i64::MAX)
+                            };
+                            let v = lo.emit_regex(4, idx, recv, Some(lim), LTy::Ptr)?;
+                            lo.push_k(
+                                v,
+                                Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
+                            );
+                        }
+                        "replace" | "replaceAll"
+                            if *argc == 2 && matches!(argvk[0].1, Kind::Regex(_)) =>
+                        {
+                            let Kind::Regex(idx) = argvk[0].1 else {
+                                unreachable!()
+                            };
+                            let (rarg, rk) = argvk[1];
+                            if !matches!(rk, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: {method} replacement kind {rk:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let aux = if method == "replaceAll" { 6 } else { 5 };
+                            let v = lo.emit_regex(aux, idx, recv, Some(rarg), LTy::Ptr)?;
+                            lo.push_k(v, Kind::Str);
+                        }
                         "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
                             if *argc == 0 =>
                         {
@@ -5242,6 +5385,14 @@ fn lower_fn_full(
                         _ => unreachable!(),
                     };
                     let (val, kval) = lo.pop_k()?;
+                    // A RegExp kind indexes this fn's literal table and
+                    // cannot live in a static-shape field slot.
+                    if matches!(kval, Kind::Regex(_)) {
+                        return Err(format!(
+                            "D1 v0: RegExp as object field unsupported in {}",
+                            f.name
+                        ));
+                    }
                     let (old_v, kold) = if keep_old {
                         let p = lo.pop_k()?;
                         (p.0, p.1)
@@ -6849,6 +7000,22 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+                                Kind::Regex(idx) => {
+                                    let (pat, flags) = lo.regex_lit(idx).ok_or(
+                                        "D1 v0: RegExp kind crosses a function boundary unsupported",
+                                    )?;
+                                    let s = lo.const_str(&format!("/{pat}/{flags}"));
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        s,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
                                 Kind::Bool => {
                                     let iv = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
                                     lo.emit(LInst::new(
@@ -7109,6 +7276,14 @@ fn lower_fn_full(
                 }
                 ByteInst::StoreGlobal(i) => {
                     let (v, k) = lo.pop_k()?;
+                    // A RegExp kind indexes this fn's literal table, so
+                    // it cannot cross the module-global boundary.
+                    if matches!(k, Kind::Regex(_)) {
+                        return Err(format!(
+                            "D1 v0: RegExp in a module global unsupported in {}",
+                            f.name
+                        ));
+                    }
                     if *i > 0xFFFF {
                         return Err(format!("D1 v0: global index {i} too large in {}", f.name));
                     }
@@ -7406,6 +7581,9 @@ fn lower_fn_full(
                                 f.name
                             ));
                         }
+                        Ok((_v, Kind::Regex(_))) => {
+                            return Err(format!("D1 v0: RegExp return unsupported in {}", f.name));
+                        }
                         // Str returned from a fn whose return slot is
                         // not Str (mixed returns): keep the clean Err.
                         // (The probe pass is handled by the guarded arm.)
@@ -7563,6 +7741,67 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
+                }
+                ByteInst::MakeRegExp { pattern, flags } => {
+                    // Validate now (a bad literal is a compile-time
+                    // SyntaxError in JS), then carry only the literal
+                    // index as a static kind.
+                    let flags = anagama_lir::regex_engine::normalize_flags(flags)?;
+                    anagama_lir::regex_engine::compile(pattern, &flags)?;
+                    let idx = lo.regex_lits.len() as u32;
+                    lo.regex_lits.push((pattern.clone(), flags));
+                    let v = lo.const_str(pattern);
+                    lo.push_k(v, Kind::Regex(idx));
+                }
+                ByteInst::BuiltinMethod { method, argc } => {
+                    let mut argvk = Vec::new();
+                    for _ in 0..*argc {
+                        argvk.push(lo.pop_k()?);
+                    }
+                    argvk.reverse();
+                    let (recv, rk) = lo.pop_k()?;
+                    let Kind::Regex(idx) = rk else {
+                        return Err(format!(
+                            "D1 v0: builtin method {method} on non-regex kind {rk:?} unsupported in {}",
+                            f.name
+                        ));
+                    };
+                    if *argc != 1 {
+                        return Err(format!(
+                            "D1 v0: regex {method} arity {argc} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let (subject, sk) = argvk[0];
+                    if !matches!(sk, Kind::Str | Kind::IdxStr) {
+                        return Err(format!(
+                            "D1 v0: regex {method} subject kind {sk:?} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    match method.as_str() {
+                        "test" => {
+                            let v = lo.emit_regex(0, idx, subject, None, LTy::F64)?;
+                            lo.push_k(v, Kind::Bool);
+                        }
+                        "exec" => {
+                            let v = lo.emit_regex(1, idx, subject, None, LTy::Ptr)?;
+                            lo.push_k(
+                                v,
+                                Kind::Arr {
+                                    depth: 1,
+                                    leaf: Leaf::Str,
+                                },
+                            );
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: regex method {method} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    }
+                    let _ = recv;
                 }
                 other => {
                     return Err(format!(
@@ -8907,6 +9146,76 @@ console.log(\"a\\u{1F600}b\".split(\"\").join(\"\") === \"a\\u{1F600}b\");
     }
 
     #[test]
+    fn d1_regexp_slice() {
+        // PAH52 RegExp slice: literal construction, test, exec,
+        // match (global), search, split with captures and
+        // replace/replaceAll with a string replacement.
+        //
+        // Node-verified output. Exec is the D1 array shape
+        // [match, index, input]: Node exposes index/input as
+        // properties, so m[1]/m[2] here correspond to m.index/m.input
+        // there (the element-vs-property and null-vs-empty
+        // differences are recorded subset gaps).
+        let src = r#"const s = "a,b;c";
+console.log(s.split(/[,;]/).join("|"));
+console.log("a1b2c".split(/(\d)/).join("|"));
+console.log("a-b".replace(/-/g, "+"));
+console.log("a-b-c".replace(/-/, "+"));
+console.log("a-b-c".replaceAll(/-/g, "+"));
+console.log(/b/.test("ab"));
+console.log(/z/.test("ab"));
+console.log("ab".search(/b/));
+console.log("ab".search(/z/));
+const m = /b/.exec("ab");
+console.log(m[0]);
+console.log(m[1]);
+console.log(m[2]);
+console.log("a1b2".match(/\d/g).join(","));
+console.log("ab".replace(/(a)(b)/, "$2$1"));
+console.log(/b/i);
+"#;
+        d1_string_backends(
+            src,
+            "a|b|c\na|1|b|2|c\na+b\na+b-c\na+b+c\ntrue\nfalse\n1\n-1\nb\n1\nab\n1,2\nba\n/b/i\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_recorded_gaps_err() {
+        // PAH52 recorded gaps: each unsupported RegExp surface is an
+        // explicit Err, never a silent reinterpretation.
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        for (src, needle) in [
+            (
+                "function f(r) { console.log(r); }\nf(/b/);\n",
+                "RegExp call argument",
+            ),
+            ("function g() { return /b/; }\n", "RegExp return"),
+            (
+                "let r = /b/;\nconsole.log(r);\n",
+                "RegExp in a module global",
+            ),
+            (
+                "console.log(\"ab\".matchAll(/b/g));\n",
+                "string method matchAll",
+            ),
+            ("console.log(new RegExp(\"b\"));\n", "LoadBuiltin"),
+            (
+                "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
+                "MakeClosure",
+            ),
+            ("const a = [/b/];\n", "array elements"),
+        ] {
+            let e = err_of(src);
+            assert!(e.contains(needle), "{src}: got {e}");
+        }
+    }
+
+    #[test]
     fn d1_utf16_char_code_and_code_point() {
         use anagama_cg::Backend as _;
         // Batch PV4: charCodeAt/codePointAt address UTF-16 code
@@ -9261,6 +9570,34 @@ f(true); f(false);
             (
                 "anagama_str_split",
                 h::anagama_str_split as *const () as usize,
+            ),
+            (
+                "anagama_regex_test",
+                h::anagama_regex_test as *const () as usize,
+            ),
+            (
+                "anagama_regex_exec",
+                h::anagama_regex_exec as *const () as usize,
+            ),
+            (
+                "anagama_regex_match",
+                h::anagama_regex_match as *const () as usize,
+            ),
+            (
+                "anagama_regex_search",
+                h::anagama_regex_search as *const () as usize,
+            ),
+            (
+                "anagama_regex_split",
+                h::anagama_regex_split as *const () as usize,
+            ),
+            (
+                "anagama_regex_replace",
+                h::anagama_regex_replace as *const () as usize,
+            ),
+            (
+                "anagama_regex_replace_all",
+                h::anagama_regex_replace_all as *const () as usize,
             ),
             (
                 "anagama_str_char",

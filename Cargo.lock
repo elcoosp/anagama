@@ -181,6 +181,7 @@ dependencies = [
  "anagama-syntax",
  "anagama-tir",
  "anagama-types",
+ "regex",
 ]
 
 [[package]]
@@ -236,7 +237,6 @@ dependencies = [
  "anagama-rt",
  "anagama-std",
  "anagama-syntax",
- "regex",
  "serde",
 ]
 

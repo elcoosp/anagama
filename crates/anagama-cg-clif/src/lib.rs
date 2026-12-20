@@ -122,6 +122,41 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
         &[LTy::Ptr, LTy::Ptr, LTy::I64, LTy::I64],
         LTy::Ptr,
     ),
+    (
+        "anagama_regex_test",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        LTy::F64,
+    ),
+    (
+        "anagama_regex_exec",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        LTy::Ptr,
+    ),
+    (
+        "anagama_regex_match",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        LTy::Ptr,
+    ),
+    (
+        "anagama_regex_search",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        LTy::F64,
+    ),
+    (
+        "anagama_regex_split",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::I64],
+        LTy::Ptr,
+    ),
+    (
+        "anagama_regex_replace",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        LTy::Ptr,
+    ),
+    (
+        "anagama_regex_replace_all",
+        &[LTy::Ptr, LTy::Ptr, LTy::Ptr, LTy::Ptr],
+        LTy::Ptr,
+    ),
     ("anagama_str_repeat", &[LTy::Ptr, LTy::I64], LTy::Ptr),
     ("anagama_int_to_str", &[LTy::I64], LTy::Ptr),
     ("anagama_num_to_str", &[LTy::F64], LTy::Ptr),
@@ -219,6 +254,13 @@ fn host_ptr(name: &str) -> usize {
         "anagama_arr_index_of" => host::anagama_arr_index_of as *const () as usize,
         "anagama_arr_includes" => host::anagama_arr_includes as *const () as usize,
         "anagama_arr_join" => host::anagama_arr_join as *const () as usize,
+        "anagama_regex_test" => host::anagama_regex_test as *const () as usize,
+        "anagama_regex_exec" => host::anagama_regex_exec as *const () as usize,
+        "anagama_regex_match" => host::anagama_regex_match as *const () as usize,
+        "anagama_regex_search" => host::anagama_regex_search as *const () as usize,
+        "anagama_regex_split" => host::anagama_regex_split as *const () as usize,
+        "anagama_regex_replace" => host::anagama_regex_replace as *const () as usize,
+        "anagama_regex_replace_all" => host::anagama_regex_replace_all as *const () as usize,
         "anagama_str_repeat" => host::anagama_str_repeat as *const () as usize,
         "anagama_int_to_str" => host::anagama_int_to_str as *const () as usize,
         "anagama_num_to_str" => host::anagama_num_to_str as *const () as usize,
@@ -859,6 +901,26 @@ fn emit_inst<M: ClifModule>(
             );
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
+        }
+        op::REGEX_OP => {
+            let start = inst.imm as usize;
+            let args: Vec<V> = f.arg_pool[start..start + inst.c as usize]
+                .iter()
+                .map(|id| builder.use_var(varmap[id]))
+                .collect();
+            let name = match inst.aux {
+                0 => "anagama_regex_test",
+                1 => "anagama_regex_exec",
+                2 => "anagama_regex_match",
+                3 => "anagama_regex_search",
+                4 => "anagama_regex_split",
+                5 => "anagama_regex_replace",
+                6 => "anagama_regex_replace_all",
+                other => return Err(format!("bad REGEX_OP aux {other}")),
+            };
+            let r = host_call!(name, &args);
+            let v = builder.inst_results(r)[0];
+            def!(v, ());
         }
         // Batch PAA: sealed array search — Num needles arrive as
         // F64 Cranelift vars and must bitcast to i64 slot bits.

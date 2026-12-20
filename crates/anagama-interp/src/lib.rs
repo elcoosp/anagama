@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 mod bigint;
 pub use bigint::BigIntVal;
+pub mod regex;
 
 /// A closure value (D0 dynamic tier; the sealed T0 never produces these).
 /// `func` indexes the DynModule function table (template body);

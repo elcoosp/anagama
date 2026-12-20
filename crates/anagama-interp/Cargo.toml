@@ -9,6 +9,7 @@ anagama-repr = { path = "../anagama-repr" }
 anagama-host = { path = "../anagama-host" }
 anagama-std = { path = "../anagama-std" }
 anagama-tir = { path = "../anagama-tir" }
+regex = "=1.13.2"
 
 [dev-dependencies]
 anagama-syntax = { path = "../anagama-syntax" }

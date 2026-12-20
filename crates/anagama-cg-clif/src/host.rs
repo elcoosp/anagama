@@ -1043,3 +1043,93 @@ pub extern "C" fn anagama_read_file(ptr: i64) -> i64 {
         }
     }
 }
+
+// ---------- RegExp subset hosts (PAH52) ----------
+// The engine is canonical in `anagama-interp::regex`, re-exported by
+// `anagama-lir`; these wrappers adapt it to the raw slot ABI. Compiled
+// backends call them through LIR `REGEX_OP`.
+
+fn str_string(ptr: i64) -> String {
+    String::from_utf8_lossy(&unsafe { str_bytes(ptr) }).into_owned()
+}
+
+/// Build a header-first string array ([len, elems...]).
+fn alloc_str_array(items: &[Option<String>]) -> i64 {
+    let ptr = anagama_alloc_arr(items.len() as i64);
+    for (i, item) in items.iter().enumerate() {
+        let slot = item
+            .as_deref()
+            .map(make_string)
+            .unwrap_or_else(|| make_string("undefined"));
+        unsafe {
+            *(ptr as *mut i64).add(i + 1) = slot;
+        }
+    }
+    ptr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_test(pat: i64, flags: i64, subject: i64) -> f64 {
+    let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
+    match anagama_lir::regex_engine::host_test(&p, &fl, &s) {
+        Ok(true) => 1.0,
+        _ => 0.0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_exec(pat: i64, flags: i64, subject: i64) -> i64 {
+    let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
+    let items: Vec<Option<String>> = match anagama_lir::regex_engine::host_exec(&p, &fl, &s) {
+        Ok(Some(m)) => vec![
+            m.groups.first().cloned().flatten(),
+            Some(m.index.to_string()),
+            Some(s.clone()),
+        ],
+        _ => Vec::new(),
+    };
+    alloc_str_array(&items)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_match(pat: i64, flags: i64, subject: i64) -> i64 {
+    let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
+    let items: Vec<Option<String>> = anagama_lir::regex_engine::host_match(&p, &fl, &s)
+        .unwrap_or_default()
+        .into_iter()
+        .map(Some)
+        .collect();
+    alloc_str_array(&items)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_search(pat: i64, flags: i64, subject: i64) -> f64 {
+    let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
+    anagama_lir::regex_engine::host_search(&p, &fl, &s).unwrap_or(-1) as f64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_split(pat: i64, flags: i64, subject: i64, limit: i64) -> i64 {
+    let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
+    let items = anagama_lir::regex_engine::host_split(&p, &fl, &s, limit).unwrap_or_default();
+    alloc_str_array(&items)
+}
+
+fn regex_replace(pat: i64, flags: i64, subject: i64, repl: i64, global: bool) -> i64 {
+    let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
+    let r = str_string(repl);
+    match anagama_lir::regex_engine::host_replace(&p, &fl, &s, &r, global) {
+        Ok(out) => alloc_str_bytes(out.as_bytes()),
+        Err(_) => alloc_str_bytes(b""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_replace(pat: i64, flags: i64, subject: i64, repl: i64) -> i64 {
+    regex_replace(pat, flags, subject, repl, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_regex_replace_all(pat: i64, flags: i64, subject: i64, repl: i64) -> i64 {
+    regex_replace(pat, flags, subject, repl, true)
+}
