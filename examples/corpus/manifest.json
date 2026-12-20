@@ -8405,6 +8405,119 @@
       "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Multi-file (requires ./vendors.json). Probe asserts environment-independent export types only; isCI/name/id values depend on the runner environment."
+    },
+    {
+      "name": "dayjs",
+      "version": "1.11.23",
+      "integrity_sha512": "sha512-QDTCU0M0MxR3hQfnlDJfwekQiaanm1ubOD231u73WBckQ/fsamwRLiE2GBz6D3a/xF1NgfiDLJjXBa1hYOYTtQ==",
+      "entry": "vendor/dayjs/dayjs.min.js",
+      "entry_bytes": 7161,
+      "entry_sha256": "0198dd0b1f760cded169c7e7ff7eaf56bc36c4c22c7c9b7c683e59437ed8700e",
+      "node_ext": "cjs",
+      "probe_suffix": "const dayjs = module.exports;\nconsole.log(dayjs(\"2020-02-29\").format(\"YYYY-MM-DD\"));\nconsole.log(dayjs(\"2020-01-31\").add(1, \"day\").format(\"YYYY-MM-DD\"));\nconsole.log(dayjs(\"2020-01-02\").format(\"dddd\"));\nconsole.log(dayjs(\"2020-01-02\").day());\n",
+      "expected_node_output": [
+        "2020-02-29",
+        "2020-02-01",
+        "Thursday",
+        "4"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs core parse/format/add/day on dayjs.min.js (UMD CJS). Remaining limits: isBefore/isAfter hit D0 object index with non-string key; month arithmetic errors D0 index on non-array."
+    },
+    {
+      "name": "lines-and-columns",
+      "version": "2.0.4",
+      "integrity_sha512": "sha512-wM1+Z03eypVAVUCE7QdSqpVIvelbOakn1M0bPDoA4SGWPx3sNDVUiMo3L6To6WWGClB7VyXnhQ4Sn7gxiJbE6A==",
+      "entry": "vendor/lines-and-columns/build/index.cjs",
+      "entry_bytes": 1980,
+      "entry_sha256": "939cdb413861c4d207d09eca582d9a22eda6c27f33dee3a8234e453a91143433",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst L = module.exports.LinesAndColumns;\nconst l = new L(\"ab\\ncd\");\nconsole.log(JSON.stringify(l.locationForIndex(1)));\nconsole.log(JSON.stringify(l.locationForIndex(4)));\n",
+      "expected_node_output": [
+        "{\"line\":0,\"column\":1}",
+        "{\"line\":1,\"column\":1}"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs LinesAndColumns.locationForIndex on a two-line string."
+    },
+    {
+      "name": "dotenv",
+      "version": "18.0.10",
+      "integrity_sha512": "sha512-89FAA1xchzK2mxVWdr5F/0rldwiueXs6zJM86rO66EzekR1iBdiXRthyG+m5GvkJaFH3C2LESzamTkgndmLT2A==",
+      "entry": "vendor/dotenv/dist/index.cjs",
+      "entry_bytes": 5336,
+      "entry_sha256": "81290c73fe225183572f520535dab54b929e6b4cc8432c24664f01f30e2c7c80",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst d = module.exports;\nconsole.log(JSON.stringify(d.parse(\"A=1\\nB=two\\n# c\\nC=\\\"three\\\" # tail\")));\nconsole.log(d.parse(\"X=hello world\").X);\n",
+      "expected_node_output": [
+        "{\"A\":\"1\",\"B\":\"two\",\"C\":\"three\"}",
+        "hello world"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported binding pattern in variable declarator"
+      ],
+      "losses": "Converter rejects destructuring variable declarators in the bundled dist/index.cjs."
+    },
+    {
+      "name": "fastest-levenshtein",
+      "version": "1.0.16",
+      "integrity_sha512": "sha512-eRnCtTTtGZFpQCwhJiUOuxPQWRXVKYDn0b2PeHfXL6/Zi53SLAzAHfVhVWK2AryC/WH05kGfxhFIPvTF0SXQzg==",
+      "entry": "vendor/fastest-levenshtein/mod.js",
+      "entry_bytes": 3778,
+      "entry_sha256": "c35592ffede92667e7b645a42d2cabe0158e5f616ca91e3afd34e515f32ae49a",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst fl = module.exports;\nconsole.log(fl.distance(\"kitten\", \"sitting\"));\nconsole.log(fl.closest(\"book\", [\"back\", \"books\", \"book\"]));\n",
+      "expected_node_output": [
+        "3",
+        "book"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "cannot access before initialization (local TDZ)"
+      ],
+      "losses": "D0 TDZ error during module init (exports.distance = exports.closest = void 0 before assignment)."
+    },
+    {
+      "name": "kleur",
+      "version": "4.1.5",
+      "integrity_sha512": "sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ==",
+      "entry": "vendor/kleur/index.js",
+      "entry_bytes": 2745,
+      "entry_sha256": "220005f775ef157abe0725480e7cd8c90918e71bdabeb584000608dd9ed63a0d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst kleur = module.exports;\nkleur.enabled = true;\nconsole.log(kleur.red(\"x\") === \"\\u001b[31mx\\u001b[39m\");\nconsole.log(JSON.stringify(kleur.bold().blue(\"hi\")));\n",
+      "expected_node_output": [
+        "true",
+        "\"\\u001b[1m\\u001b[34mhi\\u001b[22m\\u001b[39m\""
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported assignment target"
+      ],
+      "losses": "Converter rejects object destructuring assignment target in index.js."
+    },
+    {
+      "name": "min-indent",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-I9jwMn07Sy/IwOj3zVkVik2JTvgpaykDZEigL6Rx6N9LbMywwUSMtxET+7lVoDLLd3O3IXwJwvuuns8UB/HeAg==",
+      "entry": "vendor/min-indent/index.js",
+      "entry_bytes": 191,
+      "entry_sha256": "0bded6bcd55a369fe64b1e69e02ed9e4550f584b1373ff6085f360e24880b3a9",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"  a\\n  b\"));\nconsole.log(module.exports(\"\\t\\tx\"));\nconsole.log(module.exports(\"none\"));\n",
+      "expected_node_output": [
+        "2",
+        "2",
+        "0"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "look-around, including look-ahead and look-behind, is not supported"
+      ],
+      "losses": "Regex look-ahead /^[ \\t]*(?=\\S)/gm is unsupported by the D0 regex engine."
     }
   ]
 }
