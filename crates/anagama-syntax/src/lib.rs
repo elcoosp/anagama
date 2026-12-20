@@ -2685,6 +2685,32 @@ fn build_class_constructor(
     } else if !derived {
         stmts.splice(0..0, field_inits);
     }
+    // Class constructors throw when [[Call]]ed without `new` (there is
+    // no new.target in D0; an instance check rejects every ordinary
+    // call while `new`, `Reflect.construct` and `super(...)` pass).
+    let not_instance = Expr::UnaryNot(Box::new(Expr::BinOp(
+        BinOpKind::Instanceof,
+        Box::new(Expr::Ident("this".to_string())),
+        Box::new(Expr::Ident(class_name.to_string())),
+    )));
+    let throw = synth_stmt(
+        ctx,
+        StmtKind::Throw(Expr::New(
+            Box::new(Expr::Ident("TypeError".to_string())),
+            vec![Expr::Str(format!(
+                "Class constructor {class_name} cannot be invoked without 'new'"
+            ))],
+        )),
+    );
+    let guard = synth_stmt(
+        ctx,
+        StmtKind::If {
+            cond: not_instance,
+            then: vec![throw],
+            els: Vec::new(),
+        },
+    );
+    stmts.insert(0, guard);
     Some(synth_stmt(
         ctx,
         StmtKind::FnDecl {
@@ -2897,6 +2923,20 @@ fn convert_class_inner(
         ctx.class_stack.pop();
         body.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
     }
+    // Hidden class-constructor brand (symbol-namespace field, never a
+    // JS string key): Function.prototype.toString renders it as
+    // `class Name {}`, mirroring Node's source text for classes. Set
+    // last so the inherited-static copy loop cannot overwrite it.
+    body.push(synth_stmt(
+        ctx,
+        StmtKind::Assign {
+            target: Expr::Member(
+                Box::new(Expr::Ident(inner.clone())),
+                "__sym_class".to_string(),
+            ),
+            value: Expr::Str(inner.clone()),
+        },
+    ));
     body.push(synth_stmt(
         ctx,
         StmtKind::Return(Some(Expr::Ident(inner.clone()))),

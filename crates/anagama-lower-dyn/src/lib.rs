@@ -8020,6 +8020,11 @@ impl<'m> DynVm<'m> {
             }
             Value::Fn(cl) => {
                 for (n, _) in cl.props.borrow().iter() {
+                    // Batch PAH51: the class-constructor brand is
+                    // internal, never a JS string key.
+                    if n == "__sym_class" {
+                        continue;
+                    }
                     if !self.prop_attrs_of(v, n).enumerable {
                         continue;
                     }
@@ -8801,6 +8806,12 @@ impl<'m> DynVm<'m> {
                 names.push("length".to_string());
             }
             Value::Fn(cl) => {
+                for (n, _) in cl.props.borrow().iter() {
+                    if n == "__sym_class" {
+                        continue;
+                    }
+                    names.push(n.clone());
+                }
                 names.push("length".to_string());
                 names.push("name".to_string());
                 names.push("prototype".to_string());
@@ -10249,6 +10260,9 @@ impl<'m> DynVm<'m> {
         match target {
             Value::Fn(cl) => {
                 for (n, v) in cl.props.borrow().iter() {
+                    if n == "__sym_class" {
+                        continue;
+                    }
                     if !self.prop_attrs_of(target, n).enumerable {
                         continue;
                     }
@@ -10719,6 +10733,32 @@ impl<'m> DynVm<'m> {
                 }
                 #[allow(unreachable_code)]
                 return Ok(Value::Num(0.0));
+            }
+            0xFFFF_FE0B => {
+                // Function.prototype.toString (Batch PAH51): the
+                // runtime keeps no source text, so ordinary functions
+                // keep the historical "[object Function]" while class
+                // constructors (branded `__sym_class` by the class
+                // desugar) render as `class Name {}` like Node. A
+                // non-callable receiver throws TypeError (Node).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Fn(cl) = &recv else {
+                    return Err(self.throw_class_str(
+                        "TypeError: Function.prototype.toString requires that 'this' be a Function",
+                    ));
+                };
+                let class_name =
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .find_map(|(n, v)| match (n.as_str(), v) {
+                            ("__sym_class", Value::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        });
+                return Ok(Value::Str(match class_name {
+                    Some(n) => format!("class {n} {{}}"),
+                    None => "[object Function]".to_string(),
+                }));
             }
             0xFFFF_FF1D => {
                 // Symbol.prototype.toString (Batch LE).
@@ -13577,7 +13617,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
+                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -13625,7 +13665,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
+                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -19205,6 +19245,7 @@ impl<'m> DynVm<'m> {
             ("call", 0xFFFF_FF71u32),
             ("apply", 0xFFFF_FF70),
             ("bind", 0xFFFF_FF4E),
+            ("toString", 0xFFFF_FE0B),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
@@ -28956,6 +28997,51 @@ console.log('merge64: ' + seq(a));
                 "holes: 1,3;2,3;2,1",
                 "merge64: 1,0;2,1;3,2;4,3;5,4;6,5;7,6;15,7;14,15;14,4;14,7;14,15;13,5;13,14;13,7;12,5;12,13;12,7;11,6;11,13;11,12;11,7;10,6;10,13;10,11;10,7;9,7;9,13;9,11;9,10;8,7;8,12;8,10;8,9;16,8;16,12;16,14;16,15;17,8;17,13;17,15;17,16;18,9;18,14;18,16;18,17;19,9;19,14;19,17;19,18;20,10;20,15;20,18;20,19;21,10;21,16;21,19;21,20;22,11;22,17;22,20;22,21;23,11;23,17;23,20;23,22;31,12;31,18;31,21;31,23;30,12;30,19;30,22;30,31;30,23;29,13;29,20;29,23;29,31;29,30;28,13;28,20;28,29;28,22;28,23;27,14;27,21;27,29;27,23;27,28;26,14;26,22;26,29;26,27;26,23;25,15;25,23;25,29;25,27;25,26;24,15;24,23;24,28;24,26;24,25;33,32;34,33;35,34;36,35;37,36;38,37;39,38;47,39;46,47;46,36;46,39;46,47;45,37;45,46;45,39;44,37;44,45;44,39;43,38;43,45;43,44;43,39;42,38;42,45;42,43;42,39;41,39;41,45;41,43;41,42;40,39;40,44;40,42;40,41;48,40;48,44;48,46;48,47;49,40;49,45;49,47;49,48;50,41;50,46;50,48;50,49;51,41;51,46;51,49;51,50;52,42;52,47;52,50;52,51;53,42;53,48;53,51;53,52;54,43;54,49;54,52;54,53;55,43;55,49;55,52;55,54;63,44;63,50;63,53;63,55;62,44;62,51;62,54;62,63;62,55;61,45;61,52;61,55;61,63;61,62;60,45;60,52;60,61;60,54;60,55;59,46;59,53;59,61;59,55;59,60;58,46;58,54;58,61;58,59;58,55;57,47;57,55;57,61;57,59;57,58;56,47;56,55;56,60;56,58;56,57;32,0;32,1;32,3;32,7;32,15;32,31",
             ]
+        );
+    }
+
+    #[test]
+    fn d0_class_constructor_call_guard() {
+        // Batch PAH51 follow-up: a class constructor throws a
+        // catchable TypeError on [[Call]] without `new` (Node:
+        // "Class constructor A cannot be invoked without 'new'").
+        // new / Reflect.construct / super() still work and ordinary
+        // functions stay callable. Expected output Node-verified:
+        //   TypeError / TypeError / TypeError / true function / 1 1
+        let (_v, out) = run("class A {}\n\
+             try { A() } catch (e) { console.log(e.name) }\n\
+             try { A.call({}) } catch (e) { console.log(e.name) }\n\
+             try { A.apply(null) } catch (e) { console.log(e.name) }\n\
+             console.log(new A() instanceof A, typeof A)\n\
+             function ordinary() { return 1 }\n\
+             console.log(ordinary(), ordinary.call({}))\n");
+        assert_eq!(
+            out,
+            vec![
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "true function",
+                "1 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_class_function_to_string() {
+        // Batch PAH51 follow-up: Function.prototype.toString renders a
+        // class constructor as class source (is-callable's ES6-class
+        // detection) while Object.prototype.toString stays
+        // "[object Function]"; non-functions throw like Node.
+        // Node-verified: class C {} / true / [object Function] / TypeError
+        let (_v, out) = run("class C {}\n\
+             console.log(Function.prototype.toString.call(C));\n\
+             console.log(/^\\s*class\\b/.test(Function.prototype.toString.call(C)));\n\
+             console.log(Object.prototype.toString.call(C));\n\
+             try { Function.prototype.toString.call({}) } catch (e) { console.log(e.name) }\n");
+        assert_eq!(
+            out,
+            vec!["class C {}", "true", "[object Function]", "TypeError"]
         );
     }
 }
