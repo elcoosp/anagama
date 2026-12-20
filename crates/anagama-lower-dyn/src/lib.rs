@@ -3459,9 +3459,26 @@ pub const MAX_SYNC_EXECUTOR_NESTING: usize = 32;
 /// Near the hard depth cliff, defer earlier (margin in frames).
 pub const EXECUTOR_DEPTH_MARGIN: usize = 16;
 
-/// Map/Set iterator-object state (A3). The iterator itself is an
-/// empty-shaped `Value::Obj` (so `Object.keys` is `[]` and
-/// `JSON.stringify` is `"{}"`); its cursor lives here, keyed by
+/// Array iterator kind (PAH48): what each step yields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayIterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+/// Live array source of an iterator object (PAH48). While set,
+/// `IterState::items` is empty and every step re-reads the array's
+/// current length, so pushes/truncations between `next()` calls are
+/// observed (holes read as undefined).
+struct ArrayIterSource {
+    target: Value,
+    kind: ArrayIterKind,
+}
+
+/// Map/Set/Array iterator-object state (A3/PAH48). The iterator
+/// itself is an empty-shaped `Value::Obj` (so `Object.keys` is `[]`
+/// and `JSON.stringify` is `"{}"`); its cursor lives here, keyed by
 /// allocation identity (`obj_key`).
 struct IterState {
     /// Strong reference to the iterator object. It pins the fields
@@ -3470,6 +3487,9 @@ struct IterState {
     owner: Value,
     items: Vec<Value>,
     index: usize,
+    /// PAH48: live array source; `None` for snapshot iterators and
+    /// once an array iterator has reported done.
+    array: Option<ArrayIterSource>,
 }
 
 /// D0 sweep-v3: property attributes recorded by Object.defineProperty
@@ -9577,7 +9597,22 @@ impl<'m> DynVm<'m> {
                 }
                 let (value, done) = {
                     let st = self.iter_states.get_mut(&key).expect("identity checked");
-                    if st.index < st.items.len() {
+                    let array_src = st.array.as_ref().map(|s| (s.target.clone(), s.kind));
+                    if let Some((target, kind)) = array_src {
+                        let len = Self::array_iter_len(&target);
+                        if st.index < len {
+                            let src = ArrayIterSource { target, kind };
+                            let v = Self::array_iter_step(&src, st.index);
+                            st.index += 1;
+                            (v, false)
+                        } else {
+                            // Spec: an exhausted array iterator drops
+                            // its target and stays done even if the
+                            // array grows later.
+                            st.array = None;
+                            (Value::Void, true)
+                        }
+                    } else if st.index < st.items.len() {
                         let v = st.items[st.index].clone();
                         st.index += 1;
                         (v, false)
@@ -9851,8 +9886,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE4D..=0xFFFF_FE51 => {
                 // Array.prototype.fill/copyWithin/keys/values/entries
                 // (Batch D0-missing). Subset: Arr receivers only;
-                // keys/values/entries return the snapshot iterator
-                // object (new_iter), not a live array iterator.
+                // keys/values/entries return live array iterator
+                // objects (PAH48).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Arr(a) = &recv else {
                     return Err(self
@@ -9921,29 +9956,15 @@ impl<'m> DynVm<'m> {
                     }
                     return Ok(recv);
                 }
-                // holes read as undefined in all three snapshots.
-                let elems: Vec<Value> = a
-                    .borrow()
-                    .elems
-                    .iter()
-                    .map(|v| {
-                        if matches!(v, Value::Hole) {
-                            Value::Void
-                        } else {
-                            v.clone()
-                        }
-                    })
-                    .collect();
-                let items: Vec<Value> = match code {
-                    0xFFFF_FE4F => (0..elems.len()).map(|i| Value::Num(i as f64)).collect(),
-                    0xFFFF_FE50 => elems,
-                    _ => elems
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| Self::arr_value(vec![Value::Num(i as f64), v]))
-                        .collect(),
+                // PAH48: keys/values/entries return live array
+                // iterator objects (shared iterator proto, next reads
+                // the array's current length; holes read undefined).
+                let kind = match code {
+                    0xFFFF_FE4F => ArrayIterKind::Keys,
+                    0xFFFF_FE50 => ArrayIterKind::Values,
+                    _ => ArrayIterKind::Entries,
                 };
-                return Ok(self.new_iter(items));
+                return Ok(self.new_array_iter(recv, kind));
             }
             0xFFFF_FFE6 => {
                 // Readable.from(iterable subset: arrays)
@@ -15483,14 +15504,20 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// Cursor position of a Map/Set iterator object (A3):
-    /// `(index, remaining)`. The identity check against the pinned
-    /// owner rejects a recycled allocation (ABA).
+    /// Cursor position of an iterator object (A3/PAH48):
+    /// `(index, remaining)`. For a live array iterator the remaining
+    /// count is derived from the array's current length. The identity
+    /// check against the pinned owner rejects a recycled allocation
+    /// (ABA).
     fn iter_state_pos(&self, v: &Value) -> Option<(usize, usize)> {
         let key = Self::obj_key(v)?;
         let st = self.iter_states.get(&key)?;
         if !dyn_eq(&st.owner, v) {
             return None;
+        }
+        if let Some(src) = &st.array {
+            let remaining = Self::array_iter_len(&src.target).saturating_sub(st.index);
+            return Some((st.index, remaining));
         }
         Some((st.index, st.items.len().saturating_sub(st.index)))
     }
@@ -15499,10 +15526,64 @@ impl<'m> DynVm<'m> {
     /// (read-only helper used by spread/from/constructor paths;
     /// consuming them twice is a recorded divergence).
     fn iter_remaining(&self, v: &Value) -> Option<Vec<Value>> {
-        let (start, _) = self.iter_state_pos(v)?;
         let key = Self::obj_key(v)?;
         let st = self.iter_states.get(&key)?;
-        Some(st.items[start..].to_vec())
+        if !dyn_eq(&st.owner, v) {
+            return None;
+        }
+        if let Some(src) = &st.array {
+            let len = Self::array_iter_len(&src.target);
+            return Some(
+                (st.index..len)
+                    .map(|i| Self::array_iter_step(src, i))
+                    .collect(),
+            );
+        }
+        Some(st.items[st.index..].to_vec())
+    }
+
+    /// Item `n` past an iterator object's cursor without advancing it
+    /// (for-of index-loop shim; see the `MemberGet` numeric-index path).
+    fn iter_peek(&self, v: &Value, n: usize) -> Option<Value> {
+        let key = Self::obj_key(v)?;
+        let st = self.iter_states.get(&key)?;
+        if !dyn_eq(&st.owner, v) {
+            return None;
+        }
+        if let Some(src) = &st.array {
+            return Some(Self::array_iter_step(src, st.index + n));
+        }
+        st.items.get(st.index + n).cloned()
+    }
+
+    /// Current length of a live array-iterator target (holes count).
+    fn array_iter_len(target: &Value) -> usize {
+        match target {
+            Value::Arr(a) => a.borrow().elems.len(),
+            _ => 0,
+        }
+    }
+
+    /// Element `i` of a live array-iterator target: holes and
+    /// out-of-range indices read as undefined.
+    fn array_iter_elem(target: &Value, i: usize) -> Value {
+        match target {
+            Value::Arr(a) => match a.borrow().elems.get(i) {
+                Some(Value::Hole) | None => Value::Void,
+                Some(v) => v.clone(),
+            },
+            _ => Value::Void,
+        }
+    }
+
+    /// One step of a live array iterator at index `i`.
+    fn array_iter_step(src: &ArrayIterSource, i: usize) -> Value {
+        let elem = Self::array_iter_elem(&src.target, i);
+        match src.kind {
+            ArrayIterKind::Keys => Value::Num(i as f64),
+            ArrayIterKind::Values => elem,
+            ArrayIterKind::Entries => Self::arr_value(vec![Value::Num(i as f64), elem]),
+        }
     }
 
     /// Shared prototype for Map/Set iterator objects: `next` and
@@ -15530,6 +15611,28 @@ impl<'m> DynVm<'m> {
                     owner: obj.clone(),
                     items,
                     index: 0,
+                    array: None,
+                },
+            );
+        }
+        let proto = self.iter_proto();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.proto_links.insert(key, proto);
+        }
+        obj
+    }
+
+    /// Allocate a live array iterator object (PAH48) over `target`.
+    fn new_array_iter(&mut self, target: Value, kind: ArrayIterKind) -> Value {
+        let obj = self.empty_obj();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.iter_states.insert(
+                key,
+                IterState {
+                    owner: obj.clone(),
+                    items: Vec::new(),
+                    index: 0,
+                    array: Some(ArrayIterSource { target, kind }),
                 },
             );
         }
@@ -20124,22 +20227,24 @@ impl<'m> DynVm<'m> {
                     // A3: numeric index on an iterator object peeks
                     // the remaining items (for-of index-loop shim;
                     // recorded divergence: it[i] is undefined in JS).
-                    if let Some((start, remaining)) = self.iter_state_pos(&arr) {
+                    if let Some((_, remaining)) = self.iter_state_pos(&arr) {
+                        // Only length/numeric indices use the for-of
+                        // index-loop shim; other keys (e.g. the
+                        // @@iterator symbol) fall through to normal
+                        // object property lookup below.
                         let v = match &idx {
-                            Value::Str(s) if s == "length" => Value::Num(remaining as f64),
+                            Value::Str(s) if s == "length" => Some(Value::Num(remaining as f64)),
                             Value::Num(n)
                                 if *n >= 0.0 && *n == n.trunc() && (*n as usize) < remaining =>
                             {
-                                Self::obj_key(&arr)
-                                    .and_then(|k| self.iter_states.get(&k))
-                                    .and_then(|st| st.items.get(start + *n as usize))
-                                    .cloned()
-                                    .unwrap_or(Value::Void)
+                                Some(self.iter_peek(&arr, *n as usize).unwrap_or(Value::Void))
                             }
-                            _ => Value::Void,
+                            _ => None,
                         };
-                        stack.push(v);
-                        continue;
+                        if let Some(v) = v {
+                            stack.push(v);
+                            continue;
+                        }
                     }
                     // Batch HE: numeric index on Map/Set reads the
                     // i-th entry/value (for-of desugar support;
@@ -22660,6 +22765,43 @@ mod tests {
                 "{\"a\":1,\"b\":2}",
                 "[[\"a\",1],[\"b\",2]]",
                 "[1,2]",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_iterator_objects() {
+        // PAH48: array keys()/values()/entries() return live iterator
+        // objects on the shared iterator prototype. `next()` re-reads
+        // the array's current length (pushes/truncations between calls
+        // are observed, holes read undefined) and an exhausted iterator
+        // stays done even if the array grows again. Spread, Array.from
+        // and the for-of index shim consume the same objects.
+        // Expected output verified against Node.
+        let (_v, out) = run(
+            "const a = [10, 20, 30];\nconst it = a.values();\nconsole.log(JSON.stringify(it.next()));\na.push(40);\nconsole.log(JSON.stringify(it.next()));\na.length = 1;\nconsole.log(JSON.stringify(it.next()));\na.push(50, 60, 70);\nconsole.log(JSON.stringify(it.next()));\nconst k = [7, 8].keys();\nconsole.log(JSON.stringify(k.next()));\nconsole.log(JSON.stringify(k.next()));\nconsole.log(JSON.stringify(k.next()));\nconst e = [1, , 3].entries();\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(typeof it.next, it[Symbol.iterator]() === it, JSON.stringify(it), JSON.stringify(Object.keys(it)));\nconsole.log(JSON.stringify([...[4, 5].values()]));\nconsole.log(JSON.stringify(Array.from([6, 7].keys())));\nfor (const x of [8, 9].entries()) { console.log(JSON.stringify(x)); }\nfor (const x of [8, 9].values()) { console.log(x); }\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "{\"value\":10,\"done\":false}",
+                "{\"value\":20,\"done\":false}",
+                "{\"done\":true}",
+                "{\"done\":true}",
+                "{\"value\":0,\"done\":false}",
+                "{\"value\":1,\"done\":false}",
+                "{\"done\":true}",
+                "{\"value\":[0,1],\"done\":false}",
+                "{\"value\":[1,null],\"done\":false}",
+                "{\"value\":[2,3],\"done\":false}",
+                "{\"done\":true}",
+                "function true {} []",
+                "[4,5]",
+                "[0,1]",
+                "[0,8]",
+                "[1,9]",
+                "8",
+                "9",
             ]
         );
     }
