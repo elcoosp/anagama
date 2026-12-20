@@ -186,6 +186,9 @@ pub enum Expr {
         /// from an enclosing strict function/module): `this` is not
         /// coerced to the global object.
         strict: bool,
+        /// Original source slice (Function.prototype.toString), None
+        /// for synthetic functions produced by desugaring.
+        source: Option<String>,
     },
 }
 
@@ -254,6 +257,8 @@ pub enum StmtKind {
         defaults: Vec<Option<Expr>>,
         /// Strict-mode code (see [`Expr::FnExpr`]).
         strict: bool,
+        /// Original source slice (`function name(...) {...}`).
+        source: Option<String>,
     },
     LabeledContinue(String),
     Throw(Expr),
@@ -292,6 +297,8 @@ pub struct FunctionDecl {
     /// Strict-mode function code (`'use strict'` prologue or an
     /// enclosing strict context).
     pub strict: bool,
+    /// Original source slice (Function.prototype.toString).
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -416,6 +423,8 @@ struct Ctx {
     /// hidden property name that stores it; nested classes can read an
     /// enclosing class's private members, and inner names shadow outer.
     private_stack: Vec<Vec<(String, String)>>,
+    /// Original source text, for Function.prototype.toString slices.
+    source: String,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -431,6 +440,16 @@ impl Ctx {
         let i = self.next_id;
         self.next_id += 1;
         i
+    }
+    /// Source text covered by an oxc span, for
+    /// Function.prototype.toString. None when the span is empty or not
+    /// on UTF-8 boundaries.
+    fn span_text(&self, span: oxc_span::Span) -> Option<String> {
+        let s = self
+            .source
+            .get(span.start as usize..span.end as usize)?
+            .to_string();
+        if s.is_empty() { None } else { Some(s) }
     }
     fn err(&mut self, msg: impl Into<String>) {
         self.errors.push(msg.into());
@@ -721,6 +740,7 @@ fn parse_source_with_type(
         class_stack: Vec::new(),
         super_calls: 0,
         private_stack: Vec::new(),
+        source: source.to_string(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -1522,6 +1542,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
         defaults: Vec::new(),
         arrow: true,
         strict: ctx.strict,
+        source: None,
     };
     let executor = Expr::FnExpr {
         params: vec![res_name.clone(), rej_name.clone()],
@@ -1549,6 +1570,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
         defaults: vec![None, None],
         arrow: true,
         strict: ctx.strict,
+        source: None,
     };
     let mut acc = Expr::New(Box::new(Expr::Ident("Promise".to_string())), vec![executor]);
     for (i, seg) in iter.enumerate() {
@@ -1559,6 +1581,7 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
             defaults: vec![None],
             arrow: true,
             strict: ctx.strict,
+            source: None,
         };
         acc = Expr::Call(
             Box::new(Expr::Member(Box::new(acc), "then".to_string())),
@@ -1702,6 +1725,7 @@ fn build_segments(
                     defaults: Vec::new(),
                     arrow: true,
                     strict: ctx.strict,
+                    source: None,
                 };
                 let mut arrow_body = vec![
                     flag_init_stmt(ctx, &brk_name),
@@ -1732,6 +1756,7 @@ fn build_segments(
                     defaults: Vec::new(),
                     arrow: true,
                     strict: ctx.strict,
+                    source: None,
                 };
                 segments.last_mut().unwrap().push(Stmt {
                     id: ctx.id(),
@@ -1820,6 +1845,7 @@ fn build_segments(
                     defaults: Vec::new(),
                     arrow: true,
                     strict: ctx.strict,
+                    source: None,
                 };
                 let mut arrow_body = vec![
                     flag_init_stmt(ctx, &brk_name),
@@ -1850,6 +1876,7 @@ fn build_segments(
                     defaults: Vec::new(),
                     arrow: true,
                     strict: ctx.strict,
+                    source: None,
                 };
                 segments.last_mut().unwrap().push((**init).clone());
                 segments.last_mut().unwrap().push(Stmt {
@@ -1979,6 +2006,7 @@ fn build_segments(
                     defaults: vec![None],
                     arrow: true,
                     strict: ctx.strict,
+                    source: None,
                 };
                 Some((
                     Expr::Call(
@@ -2212,6 +2240,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     }
     ctx.pop_scope();
     ctx.strict = outer_strict;
+    let source = ctx.span_text(f.span);
     Some(FunctionDecl {
         node_id,
         name,
@@ -2222,6 +2251,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         body,
         exported: false,
         strict,
+        source,
     })
 }
 
@@ -2628,6 +2658,7 @@ fn iife_arrow(_ctx: &mut Ctx, params: Vec<String>, body: Vec<Stmt>, args: Vec<Ex
             defaults: Vec::new(),
             arrow: true,
             strict: true,
+            source: None,
         }),
         args,
     )
@@ -2820,6 +2851,7 @@ fn convert_class_accessor(
     base: Expr,
     key: &PropertyKey<'_>,
     f: &Function<'_>,
+    span: oxc_span::Span,
     is_get: bool,
 ) -> Option<Vec<Stmt>> {
     let mut out = Vec::new();
@@ -2855,7 +2887,7 @@ fn convert_class_accessor(
             Expr::Ident(tmp)
         }
     };
-    let value = convert_class_method(ctx, f)?;
+    let value = convert_class_method(ctx, f, span)?;
     let seq = ctx.id();
     let desc = ctx.declare(&format!("__anagama_desc_{seq}"));
     // let d = Object.getOwnPropertyDescriptor(base, key) || {};
@@ -2952,6 +2984,7 @@ fn convert_static_block(
         defaults: Vec::new(),
         arrow: false,
         strict: true,
+        source: None,
     };
     Some(vec![synth_stmt(
         ctx,
@@ -2973,6 +3006,7 @@ fn static_this_wrap(ctx: &mut Ctx, class_name: &str, value: Expr) -> Expr {
         defaults: Vec::new(),
         arrow: false,
         strict: true,
+        source: None,
     };
     Expr::Call(
         Box::new(Expr::Member(Box::new(f), "call".to_string())),
@@ -3056,7 +3090,7 @@ fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
 
 /// Convert one class method body into a function expression (Batch
 /// PAH51). Class bodies are always strict code.
-fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
+fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> Option<Expr> {
     if f.generator {
         ctx.err("generator class methods unsupported in subset");
         return None;
@@ -3081,6 +3115,7 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
     };
     ctx.pop_scope();
     ctx.strict = outer_strict;
+    let source = ctx.span_text(span);
     Some(Expr::FnExpr {
         params,
         body,
@@ -3088,6 +3123,7 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
         defaults,
         arrow: false,
         strict: true,
+        source,
     })
 }
 
@@ -3150,7 +3186,7 @@ fn private_method_inits(ctx: &mut Ctx, methods: &[&MethodDefinition<'_>]) -> Opt
             }
         }
         let key = private_key_or_err(ctx, id.name.as_str())?;
-        let value = convert_class_method(ctx, &m.value)?;
+        let value = convert_class_method(ctx, &m.value, m.span)?;
         out.push(define_hidden(
             ctx,
             Expr::Ident("this".to_string()),
@@ -3277,6 +3313,7 @@ fn build_class_constructor(
             rest,
             defaults,
             strict: true,
+            source: None,
         },
     ))
 }
@@ -3501,7 +3538,7 @@ fn convert_class_inner(
                     match m.kind {
                         MethodDefinitionKind::Method => private_key_or_err(ctx, id.name.as_str())
                             .and_then(|key| {
-                                convert_class_method(ctx, &m.value).map(|v| {
+                                convert_class_method(ctx, &m.value, m.span).map(|v| {
                                     vec![define_hidden(ctx, Expr::Ident(inner.clone()), &key, v)]
                                 })
                             }),
@@ -3521,10 +3558,11 @@ fn convert_class_inner(
                     base,
                     key,
                     &m.value,
+                    m.span,
                     m.kind == MethodDefinitionKind::Get,
                 ),
                 _ => class_key_expr(ctx, base, key).and_then(|target| {
-                    convert_class_method(ctx, &m.value)
+                    convert_class_method(ctx, &m.value, m.span)
                         .map(|value| vec![synth_stmt(ctx, StmtKind::Assign { target, value })])
                 }),
             },
@@ -3588,6 +3626,7 @@ fn convert_class_inner(
             defaults: Vec::new(),
             arrow: true,
             strict: ctx.strict,
+            source: None,
         }),
         Vec::new(),
     );
@@ -4543,6 +4582,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             };
             ctx.pop_scope();
             ctx.strict = outer_strict;
+            let source = ctx.span_text(f.span);
             StmtKind::FnDecl {
                 name,
                 params,
@@ -4550,6 +4590,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 rest,
                 defaults,
                 strict,
+                source,
             }
         }
         Statement::LabeledStatement(l) => StmtKind::Labeled {
@@ -5425,6 +5466,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         defaults: Vec::new(),
                         arrow: true,
                         strict: ctx.strict,
+                        source: None,
                     }),
                     vec![Expr::ObjectLit(Vec::new())],
                 ));
@@ -5506,6 +5548,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         }
                         ctx.pop_scope();
                         ctx.strict = outer_strict;
+                        let source = ctx.span_text(prop.span);
                         let fn_expr = Expr::FnExpr {
                             params,
                             body,
@@ -5513,6 +5556,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             defaults,
                             arrow: false,
                             strict,
+                            source,
                         };
                         match acc_kind {
                             oxc_ast::ast::ObjectMethodKind::Method => {
@@ -5646,6 +5690,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
             ctx.pop_scope();
             ctx.strict = outer_strict;
+            let source = ctx.span_text(f.span);
             let fn_expr = Expr::FnExpr {
                 params,
                 body,
@@ -5653,6 +5698,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 defaults,
                 arrow: false,
                 strict,
+                source,
             };
             // Bind the self name: (() => { let n = <fn>; return n; })()
             // The arrow's local is cell-captured by the function, so
@@ -5680,6 +5726,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         defaults: Vec::new(),
                         arrow: true,
                         strict: ctx.strict,
+                        source: None,
                     }),
                     Vec::new(),
                 ),
@@ -5720,6 +5767,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
             ctx.pop_scope();
             ctx.strict = outer_strict;
+            let source = ctx.span_text(a.span);
             Some(Expr::FnExpr {
                 params,
                 body,
@@ -5727,6 +5775,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 defaults,
                 arrow: true,
                 strict,
+                source,
             })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),

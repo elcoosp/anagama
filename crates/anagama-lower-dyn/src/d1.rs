@@ -13004,6 +13004,7 @@ f(true); f(false);
             non_constructible: false,
             strict: false,
             home_exports: None,
+            source: None,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),

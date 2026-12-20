@@ -326,6 +326,9 @@ pub struct DynFn {
     /// of required modules so `exports`/`module.exports`
     /// resolve against the defining module, not the caller.
     pub home_exports: Option<usize>,
+    /// Original source slice (Function.prototype.toString); None for
+    /// synthetic templates and runtime-compiled functions.
+    pub source: Option<String>,
     pub code: Vec<ByteInst>,
 }
 
@@ -649,6 +652,7 @@ impl Lower {
         arrow: bool,
         strict: bool,
         self_name: Option<&str>,
+        source: Option<String>,
     ) -> Vec<String> {
         let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
         let _ = self_name;
@@ -760,6 +764,7 @@ impl Lower {
             non_constructible: arrow,
             strict,
             home_exports: None,
+            source,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -2140,8 +2145,18 @@ impl Lower {
                 defaults,
                 arrow,
                 strict,
+                source,
             } => {
-                self.closure_expr(params, body, *rest, defaults, *arrow, *strict, None);
+                self.closure_expr(
+                    params,
+                    body,
+                    *rest,
+                    defaults,
+                    *arrow,
+                    *strict,
+                    None,
+                    source.clone(),
+                );
             }
             Expr::TypeCast(inner, ty) => {
                 // Schema'd JSON.parse (Batch FD): `JSON.parse(s) as
@@ -2326,10 +2341,19 @@ impl Lower {
                 rest,
                 defaults,
                 strict,
+                source,
             } = &s.kind
             {
-                let captures =
-                    self.closure_expr(params, body, *rest, defaults, false, *strict, Some(name));
+                let captures = self.closure_expr(
+                    params,
+                    body,
+                    *rest,
+                    defaults,
+                    false,
+                    *strict,
+                    Some(name),
+                    source.clone(),
+                );
                 let i = self.local(name);
                 // Batch PO fix: a block-scoped FnDecl at toplevel is
                 // global-backed (collect_globals recurses into blocks);
@@ -2400,6 +2424,7 @@ impl Lower {
                     rest,
                     defaults,
                     strict,
+                    source,
                 } = &s.kind
                 {
                     let captures = self.closure_expr(
@@ -2410,6 +2435,7 @@ impl Lower {
                         false,
                         *strict,
                         Some(name),
+                        source.clone(),
                     );
                     let i = self.local(name);
                     if let Some(gi) = self.global_slot(name) {
@@ -2933,6 +2959,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                          defaults: Vec<Option<Expr>>,
                          body: &[Stmt],
                          strict: bool,
+                         source: Option<String>,
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
         let has_this = fn_free_vars(body, &params, &defaults, fn_index)
@@ -2998,6 +3025,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             non_constructible: false,
             strict,
             home_exports: None,
+            source,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -3016,6 +3044,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             f.defaults.clone(),
             &f.body,
             f.strict,
+            f.source.clone(),
             &fn_index,
         ));
     }
@@ -3027,6 +3056,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             vec![],
             &module.toplevel,
             module.strict,
+            None,
             &fn_index,
         ));
     }
@@ -10469,12 +10499,13 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Num(0.0));
             }
             0xFFFF_FE0C => {
-                // Function.prototype.toString (Batch PAH51): the
-                // runtime keeps no source text, so ordinary functions
-                // keep the historical "[object Function]" while class
-                // constructors (branded `__sym_class` by the class
-                // desugar) render as `class Name {}` like Node. A
-                // non-callable receiver throws TypeError (Node).
+                // Function.prototype.toString (Batch PAH51/PAH53):
+                // class constructors (branded `__sym_class` by the
+                // class desugar) render as `class Name {}`; ordinary
+                // user functions print their exact source slice from
+                // the syntax layer. Builtins, bound functions and
+                // runtime-compiled functions keep Node's native shape.
+                // A non-callable receiver throws TypeError (Node).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Fn(cl) = &recv else {
                     return Err(self.throw_class_str(
@@ -10489,10 +10520,23 @@ impl<'m> DynVm<'m> {
                             ("__sym_class", Value::Str(s)) => Some(s.clone()),
                             _ => None,
                         });
-                return Ok(Value::Str(match class_name {
-                    Some(n) => format!("class {n} {{}}"),
-                    None => "[object Function]".to_string(),
-                }));
+                if let Some(n) = class_name {
+                    return Ok(Value::Str(format!("class {n} {{}}")));
+                }
+                let idx = cl.func as usize;
+                let source = self
+                    .module
+                    .functions
+                    .get(idx)
+                    .and_then(|f| f.source.clone())
+                    .or_else(|| {
+                        self.extra_fns
+                            .get(idx.wrapping_sub(self.module.functions.len()))
+                            .and_then(|f| f.source.clone())
+                    });
+                return Ok(Value::Str(
+                    source.unwrap_or_else(|| "function () { [native code] }".to_string()),
+                ));
             }
             0xFFFF_FF1D => {
                 // Symbol.prototype.toString (Batch LE).
@@ -27277,6 +27321,7 @@ console.log(r.w);
                 non_constructible: false,
                 strict: false,
                 home_exports: None,
+                source: None,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -27299,6 +27344,7 @@ console.log(r.w);
                 non_constructible: false,
                 strict: false,
                 home_exports: None,
+                source: None,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -27326,6 +27372,7 @@ console.log(r.w);
                 non_constructible: false,
                 strict: false,
                 home_exports: None,
+                source: None,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],
@@ -29390,6 +29437,42 @@ console.log('merge64: ' + seq(a));
         assert_eq!(
             out,
             vec!["class C {}", "true", "[object Function]", "TypeError"]
+        );
+    }
+
+    #[test]
+    fn d0_function_to_string_source_slices() {
+        // Batch PAH53: user functions print their exact source slice.
+        // Node-verified (node 22) on the same source: declarations,
+        // anonymous function expressions, arrows, object/class methods
+        // (key included, as written), nested declarations and bound
+        // functions (native shape). Class constructors keep the
+        // documented `class Name {}` brand form.
+        let (_v, out) = run("const ts = Function.prototype.toString;\n\
+             function f(a) { return a; }\n\
+             const g = function (b) { return b + 1; };\n\
+             const h = (c) => c * 2;\n\
+             const o = { m(d) { return d; } };\n\
+             class C { k(e) { return e; } }\n\
+             function outer() { function inner() { return 1; } return inner; }\n\
+             console.log(ts.call(f));\n\
+             console.log(ts.call(g));\n\
+             console.log(ts.call(h));\n\
+             console.log(ts.call(o.m));\n\
+             console.log(ts.call(C.prototype.k));\n\
+             console.log(ts.call(outer()));\n\
+             console.log(ts.call(f.bind(null)));\n");
+        assert_eq!(
+            out,
+            vec![
+                "function f(a) { return a; }",
+                "function (b) { return b + 1; }",
+                "(c) => c * 2",
+                "m(d) { return d; }",
+                "k(e) { return e; }",
+                "function inner() { return 1; }",
+                "function () { [native code] }",
+            ]
         );
     }
 
