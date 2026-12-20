@@ -1876,6 +1876,69 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-try-finally-nested-loop",
         "function f() {\n  let out = \"\";\n  outer: for (let i = 0; i < 3; i++) {\n    for (let j = 0; j < 3; j++) {\n      try {\n        if (j === 1) { continue outer; }\n        if (i === 2) { break outer; }\n        out += i + \"\" + j;\n      } finally {\n        out += \"f\" + i + j + \";\";\n      }\n    }\n  }\n  return out;\n}\nconsole.log(f());\n",
     ),
+    // Batch PAH54 breadth: features the sealed tier rejects or does not
+    // model are pinned on D0 against Node; typed cases are skipped in
+    // this worktree (tsgo absent), so nothing here claims a sealed shape.
+    (
+        "d0-regexp-no-match-null",
+        "const m = \"abc\".match(/x/);\nconsole.log(m);\nconsole.log(m === null);\nconst e = /z/.exec(\"abc\");\nconsole.log(e);\nconsole.log(e === null);\nconsole.log(\"abc\".match(/b/)[0]);\nconsole.log(\"abc\".search(/x/));\nconsole.log(\"abc\".match(/x/g));\n",
+    ),
+    (
+        "d0-regexp-undefined-captures",
+        "const m = /(a)?(b)/.exec(\"b\");\nconsole.log(m.length);\nconsole.log(m[0], m[1], m[2]);\nconsole.log(typeof m[1]);\nconsole.log(String(m[1]));\nconsole.log(JSON.stringify(m));\nconsole.log(m.index, m.input);\nconst n = /(?<x>a)?b/.exec(\"b\");\nconsole.log(n.groups.x);\nconsole.log(typeof n.groups.x);\nconsole.log(JSON.stringify(n.groups));\nconsole.log(\"x\" in n.groups);\n",
+    ),
+    (
+        "d0-regexp-array-elements",
+        "const m = /([0-9]+)-([a-z]+)/.exec(\"xx 42-ab yy\");\nconsole.log(m[0], m[1], m[2]);\nconsole.log(m.index, m.length);\nconsole.log(m.input);\nconsole.log(Array.isArray(m));\nconsole.log(m.groups);\nconst g = \"a1b2\".match(/[0-9]/g);\nconsole.log(g.length, g.join(\",\"));\nconst s = \"a1b2\".split(/([0-9])/);\nconsole.log(s.length, s.join(\"|\"));\n",
+    ),
+    (
+        "d0-regexp-runtime-construct",
+        "const re = new RegExp(\"a+\", \"g\");\nconsole.log(re.source, re.global, re.flags);\nconsole.log(re.test(\"baaac\"), re.lastIndex);\nre.lastIndex = 0;\nconst m = re.exec(\"baaac\");\nconsole.log(m[0], m.index, re.lastIndex);\nconst r2 = new RegExp(\"(\\\\d+)\", \"i\");\nconsole.log(r2.flags);\nconsole.log(\"A12\".match(r2)[1]);\nconsole.log(RegExp(\"b\").test(\"abc\"));\nconsole.log(new RegExp(/x/).source);\nconsole.log(new RegExp(\"a.c\", \"s\").test(\"a\\nc\"));\n",
+    ),
+    (
+        "d0-super-accessor-receiver",
+        "class Base {\n  constructor(v) { this._v = v; }\n  get val() { return this._v * 2; }\n  set val(x) { this._v = x + 1; }\n  static get kind() { return \"base:\" + this.tag; }\n}\nclass Derived extends Base {\n  constructor(v) { super(v); }\n  get val() { return super.val + 1; }\n  set val(x) { super.val = x; }\n  read() { return super.val; }\n  static get kind() { return super.kind + \"!\"; }\n}\nconst d = new Derived(10);\nconsole.log(d.val);\nd.val = 20;\nconsole.log(d.val);\nconsole.log(d.read());\nconsole.log(d._v);\nDerived.tag = \"D\";\nconsole.log(Derived.kind);\nconst desc = Object.getOwnPropertyDescriptor(Base.prototype, \"val\");\nconsole.log(desc.get.call({ _v: 5 }));\n",
+    ),
+    (
+        "d0-static-symbol-fields",
+        "const s = Symbol(\"k\");\nclass C {\n  static [s] = 41;\n  static count = 1;\n  static inc() { return this[s] + this.count; }\n  static [Symbol.toStringTag] = \"Cee\";\n}\nconsole.log(C[s]);\nconsole.log(C.inc());\nconsole.log(C[Symbol.toStringTag]);\nconsole.log(Object.prototype.toString.call(C));\nconsole.log(s in C);\nconsole.log(Object.getOwnPropertySymbols(C).length);\n",
+    ),
+    (
+        "d0-method-names",
+        "class C { m() {} static s() {} get g() { return 1; } }\nconsole.log(C.prototype.m.name, C.s.name, Object.getOwnPropertyDescriptor(C.prototype, \"g\").get.name);\nfunction f() {}\nconsole.log(f.name);\nclass Q { #p() {} f() { return this.#p.name; } }\nconsole.log(new Q().f());\n",
+    ),
+    (
+        "d0-computed-accessor-merge",
+        "const k = \"x\";\nconst o = {\n  _v: 5,\n  get [k]() { return this._v + 1; },\n  set [k](v) { this._v = v * 2; },\n  get [\"y\"]() { return 7; }\n};\nconsole.log(o.x);\no.x = 10;\nconsole.log(o.x, o._v);\nconst desc = Object.getOwnPropertyDescriptor(o, \"x\");\nconsole.log(typeof desc.get, typeof desc.set, desc.enumerable, desc.configurable);\nconst p = { [\"a\"]: 1, get [\"a\"]() { return 2; } };\nconsole.log(p.a);\nconst r = { get [\"c\"]() { return 1; }, set [\"c\"](v) { console.log(\"set\" + v); } };\nr.c = 9;\nconsole.log(r.c);\n",
+    ),
+    (
+        "d0-math-keys",
+        "console.log(Object.keys(Math).length);\nconsole.log(Math.floor(2.7), Math.floor.name, Math.max.name, Object.keys.name);\nlet n = 0;\nfor (const k in Math) { n = n + 1; }\nconsole.log(n);\nconsole.log(typeof Math.PI, Math.PI > 3.14 && Math.PI < 3.15);\nconsole.log(typeof Math.E, typeof Math.SQRT2, typeof Math.LN10);\nconsole.log(Object.prototype.hasOwnProperty.call(Math, \"random\"));\nconsole.log(Math[Symbol.toStringTag]);\n",
+    ),
+    (
+        "d0-duplicate-object-keys",
+        "const o = { a: 1, b: 2, a: 3 };\nconsole.log(o.a, o.b, Object.keys(o).join(\",\"));\nconst r = { [\"x\"]: 1, x: 2 };\nconsole.log(r.x);\nconst s = { a: 1, ...{ a: 2 }, a: 3 };\nconsole.log(s.a);\nconsole.log(JSON.stringify({ a: 1, a: 2 }));\nconst t = JSON.parse('{\"a\":1,\"a\":2}');\nconsole.log(t.a);\nconst order = [];\nconst f = (x, v) => { order.push(x); return v; };\nconst u = { a: f(\"a1\", 1), b: f(\"b\", 2), a: f(\"a2\", 3) };\nconsole.log(order.join(\",\"), Object.keys(u).join(\",\"), u.a, u.b);\n",
+    ),
+    (
+        "d0-async-forof-close-break-throw",
+        "async function f() {\n  let i = 0;\n  const log = [];\n  const it = {\n    next() { i = i + 1; return { value: i, done: i > 3 }; },\n    return() { log.push(\"ret\" + i); return { done: true }; },\n    [Symbol.iterator]() { return this; }\n  };\n  for (const v of it) { await 0; log.push(\"v\" + v); if (v === 2) { break; } }\n  let j = 0;\n  const it2 = {\n    next() { j = j + 1; return { value: j, done: j > 3 }; },\n    return() { log.push(\"ret2-\" + j); return { done: true }; },\n    [Symbol.iterator]() { return this; }\n  };\n  try { for (const w of it2) { await 0; if (w === 2) { throw new Error(\"boom\"); } } } catch (e) { log.push(\"caught:\" + e.message); }\n  return log.join(\"|\");\n}\nf().then((x) => console.log(x));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-async-try-finally-nested",
+        "const log = [];\nasync function g() {\n  let r = \"\";\n  try {\n    try { await 0; log.push(\"a\"); r = \"ret\"; }\n    finally { await 0; log.push(\"inner\"); }\n  } finally { await 0; log.push(\"outer\"); }\n  return r;\n}\nasync function h() {\n  try { await 0; throw new Error(\"e\"); }\n  finally { await 0; log.push(\"hfin\"); }\n}\nasync function k() {\n  for (const x of [1, 2]) {\n    try { await 0; if (x === 2) { continue; } log.push(\"body\" + x); }\n    finally { log.push(\"fin\" + x); await 0; }\n  }\n  return \"done\";\n}\nasync function seq() {\n  const r = await g();\n  log.push(\"got:\" + r);\n  try { await h(); } catch (e) { log.push(\"hcaught:\" + e.message); }\n  log.push(await k());\n  console.log(log.join(\"|\"));\n}\nseq();\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-buffer-legacy-forms",
+        "console.log(Buffer(\"abc\").toString());\nconsole.log(Buffer([1, 2, 300]).toString(\"hex\"));\nconsole.log(Buffer(3).length);\nconsole.log(Buffer(\"ab\", \"hex\").toString(\"hex\"));\nconsole.log(Buffer(Buffer.from([7, 8])).toString(\"hex\"));\nconsole.log(Buffer(new ArrayBuffer(4)).length);\nconsole.log(new Buffer([1, 2, 300]).toString(\"hex\"));\ntry { Buffer(null); } catch (e) { console.log(e.name); }\n",
+    ),
+    (
+        "d0-buffer-byteoffset-views",
+        "const b = Buffer.from([1, 2, 3, 4, 5]);\nconst v = b.subarray(1, 4).subarray(1);\nconsole.log(v.byteLength, v.buffer === b.buffer, v.byteOffset - b.byteOffset);\nconst ab = new ArrayBuffer(8);\nconst w1 = Buffer.from(ab, 2, 3);\nconst w2 = Buffer.from(ab);\nw1[0] = 77;\nconsole.log(w2[2], w1.byteOffset, w1.buffer === ab);\ntry { Buffer.from(ab, 9); } catch (e) { console.log(e.name); }\ntry { Buffer.from(ab, 2, 7); } catch (e) { console.log(e.name); }\nconst src = Buffer.from([1, 2, 3]);\nconst cp = Buffer.from(src);\nsrc[0] = 99;\nconsole.log(cp.toString(\"hex\"));\nconst u = new Uint8Array([1, 2, 3, 4, 5]);\nconst us = u.subarray(1, 3);\nconsole.log(us.byteOffset, us.byteLength, us.buffer === u.buffer);\n",
+    ),
+    (
+        "d0-buffer-concat",
+        "console.log(Buffer.concat([Buffer.from([1, 2]), Buffer.from([3])]).toString(\"hex\"));\nconsole.log(Buffer.concat([Buffer.from([1, 2]), Buffer.from([3])], 5).toString(\"hex\"));\nconsole.log(Buffer.concat([Buffer.from([1, 2]), Buffer.from([3])], 2).toString(\"hex\"));\nconsole.log(Buffer.concat([new Uint8Array([1, 2]), Buffer.from([3])]).toString(\"hex\"));\nconsole.log(Buffer.concat([], 3).length);\ntry { Buffer.concat([Buffer.from([1])], -1); } catch (e) { console.log(e.name); }\nconst parts = [Buffer.from(\"ab\"), Buffer.from(\"cd\")];\nconst joined = Buffer.concat(parts);\nparts[0][0] = 122;\nconsole.log(joined.toString(), parts[0].toString());\n",
+    ),
 ];
 
 #[test]
