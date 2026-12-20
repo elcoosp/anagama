@@ -14781,6 +14781,8 @@ console.log(typeof g);
             shapes: vec![],
             shape_kinds: Default::default(),
             has_default_export: false,
+            default_export_named: false,
+            is_module: false,
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);

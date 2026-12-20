@@ -326,6 +326,16 @@ pub struct SyntaxModule {
     /// the `{ default }` namespace).
     #[serde(default)]
     pub has_default_export: bool,
+    /// The default export coexists with named value exports, so it is
+    /// materialized as the `module.exports.default` property instead of
+    /// replacing the whole exports surface.
+    #[serde(default)]
+    pub default_export_named: bool,
+    /// oxc resolved this source as module code (ESM), as opposed to a
+    /// script/CommonJS source. Dynamic import uses it to choose between
+    /// the ESM namespace and the CJS `{ default, ...named }` synthesis.
+    #[serde(default)]
+    pub is_module: bool,
 }
 
 impl SyntaxModule {
@@ -614,12 +624,297 @@ fn exports_assign_stmt(ctx: &mut Ctx, exported: &str, local: Expr) -> Stmt {
     }
 }
 
+/// Does this module have named value exports (not just type-only ones)?
+/// `export default` uses it to decide whether the default must live as a
+/// `default` property beside the named exports or may replace the surface.
+fn has_named_value_exports(body: &[Statement<'_>]) -> bool {
+    body.iter().any(|s| match s {
+        Statement::ExportDeclaration(e) => matches!(
+            &e.declaration,
+            Declaration::FunctionDeclaration(_)
+                | Declaration::VariableDeclaration(_)
+                | Declaration::ClassDeclaration(_)
+        ),
+        Statement::ExportNamedDeclaration(d) => !d.specifiers.is_empty(),
+        Statement::ExportAllDeclaration(_) => true,
+        _ => false,
+    })
+}
+
+/// `export default value`: a plain `module.exports = value`, or the
+/// `module.exports.default = value` property when named exports also
+/// exist (so they survive on the exports surface).
+fn default_export_stmt(ctx: &mut Ctx, value: Expr, merged_with_named: bool) -> Stmt {
+    if merged_with_named {
+        return exports_assign_stmt(ctx, "default", value);
+    }
+    Stmt {
+        id: ctx.id(),
+        kind: StmtKind::ExprStmt(Expr::AssignVal(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("module".to_string())),
+                "exports".to_string(),
+            )),
+            Box::new(value),
+        )),
+    }
+}
+
 fn module_export_name(n: &ModuleExportName<'_>) -> String {
     match n {
         ModuleExportName::IdentifierName(id) => id.name.to_string(),
         ModuleExportName::IdentifierReference(r) => r.name.to_string(),
         ModuleExportName::StringLiteral(l) => l.value.as_str().unwrap_or("").to_string(),
     }
+}
+
+/// Tokens the CJS named-export scanner cares about. Numbers and other
+/// literals exist only to give the regex/division heuristic a context.
+#[derive(Debug, Clone, PartialEq)]
+enum CjsTok {
+    Ident(String),
+    Str(String),
+    Num,
+    Punct(char),
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c == '$' || (!c.is_ascii() && c.is_alphabetic())
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && c.is_alphanumeric())
+}
+
+/// Very small JS tokenizer for CJS export detection. It skips comments,
+/// strings, template literals and regex literals so patterns inside them
+/// never count as exports.
+fn cjs_tokens(src: &str) -> Vec<CjsTok> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out: Vec<CjsTok> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            i += 1;
+            let mut s = String::new();
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\\' {
+                    if let Some(&n) = chars.get(i + 1) {
+                        s.push(n);
+                    }
+                    i += 2;
+                } else if ch == quote {
+                    i += 1;
+                    break;
+                } else {
+                    s.push(ch);
+                    i += 1;
+                }
+            }
+            out.push(CjsTok::Str(s));
+            continue;
+        }
+        if c == '`' {
+            i += 1;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => i += 2,
+                    '`' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if c == '/' && regex_can_start(out.last()) {
+            i += 1;
+            let mut in_class = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => i += 2,
+                    '[' => {
+                        in_class = true;
+                        i += 1;
+                    }
+                    ']' => {
+                        in_class = false;
+                        i += 1;
+                    }
+                    '/' if !in_class => {
+                        i += 1;
+                        while i < chars.len() && is_ident_continue(chars[i]) {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    '\n' => break,
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_ident_continue(chars[i]) {
+                i += 1;
+            }
+            out.push(CjsTok::Ident(chars[start..i].iter().collect()));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            {
+                i += 1;
+            }
+            out.push(CjsTok::Num);
+            continue;
+        }
+        out.push(CjsTok::Punct(c));
+        i += 1;
+    }
+    out
+}
+
+/// `/` starts a regex literal (not division) after an operator, opening
+/// delimiter, keyword or at the start of the source.
+fn regex_can_start(prev: Option<&CjsTok>) -> bool {
+    match prev {
+        None => true,
+        Some(CjsTok::Punct(p)) => "=(:,[{;!&|?+-*%^~<>".contains(*p),
+        Some(CjsTok::Ident(id)) => matches!(
+            id.as_str(),
+            "return"
+                | "typeof"
+                | "case"
+                | "delete"
+                | "void"
+                | "new"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "do"
+                | "else"
+                | "yield"
+                | "await"
+        ),
+        _ => false,
+    }
+}
+
+fn tok_ident(t: Option<&CjsTok>, name: &str) -> bool {
+    matches!(t, Some(CjsTok::Ident(n)) if n == name)
+}
+
+fn tok_punct(t: Option<&CjsTok>, p: char) -> bool {
+    matches!(t, Some(CjsTok::Punct(c)) if *c == p)
+}
+
+fn push_cjs_name(names: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
+    }
+}
+
+/// `.<name> =` / `["<name>"] =` after an exports base. Returns the name.
+fn cjs_member_target(toks: &[CjsTok], j: usize) -> Option<String> {
+    if tok_punct(toks.get(j), '.')
+        && let Some(CjsTok::Ident(name)) = toks.get(j + 1)
+        && tok_punct(toks.get(j + 2), '=')
+        && !tok_punct(toks.get(j + 3), '=')
+        && !tok_punct(toks.get(j + 3), '>')
+    {
+        return Some(name.clone());
+    }
+    if tok_punct(toks.get(j), '[')
+        && let Some(CjsTok::Str(name)) = toks.get(j + 1)
+        && tok_punct(toks.get(j + 2), ']')
+        && tok_punct(toks.get(j + 3), '=')
+        && !tok_punct(toks.get(j + 4), '=')
+    {
+        return Some(name.clone());
+    }
+    None
+}
+
+/// Leading shorthand properties of `module.exports = { ... }`:
+/// `{ a, b, method() {} }` yields a, b, method; parsing stops at the
+/// first non-shorthand property, matching cjs-module-lexer.
+fn cjs_object_shorthand(toks: &[CjsTok], mut j: usize, names: &mut Vec<String>) {
+    loop {
+        let Some(CjsTok::Ident(name)) = toks.get(j) else {
+            return;
+        };
+        match toks.get(j + 1) {
+            Some(CjsTok::Punct(',')) => {
+                push_cjs_name(names, name);
+                j += 2;
+            }
+            Some(CjsTok::Punct('}')) => {
+                push_cjs_name(names, name);
+                return;
+            }
+            Some(CjsTok::Punct('(')) => {
+                push_cjs_name(names, name);
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Static named exports of a CommonJS module, in the spirit of Node's
+/// `cjs-module-lexer`: `exports.name =`, `module.exports.name =`,
+/// `exports["name"] =`, and the leading shorthand properties of
+/// `module.exports = { name, method() {} }`. The values are read from the
+/// final `module.exports` surface by the caller.
+pub fn cjs_named_exports(source: &str) -> Vec<String> {
+    let toks = cjs_tokens(source);
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if tok_ident(toks.get(i), "exports") {
+            if let Some(name) = cjs_member_target(&toks, i + 1) {
+                push_cjs_name(&mut names, &name);
+            }
+        } else if tok_ident(toks.get(i), "module")
+            && tok_punct(toks.get(i + 1), '.')
+            && tok_ident(toks.get(i + 2), "exports")
+        {
+            if tok_punct(toks.get(i + 3), '=') && tok_punct(toks.get(i + 4), '{') {
+                cjs_object_shorthand(&toks, i + 5, &mut names);
+            } else if let Some(name) = cjs_member_target(&toks, i + 3) {
+                push_cjs_name(&mut names, &name);
+            }
+        }
+        i += 1;
+    }
+    names
 }
 
 /// The directive prologue contains `'use strict'` (string identity,
@@ -759,7 +1054,11 @@ fn parse_source_with_type(
         .iter()
         .map(|e| format!("{e:?}"))
         .collect();
-    let mut module = SyntaxModule::default();
+    let mut module = SyntaxModule {
+        is_module: program.source_type.is_module(),
+        ..SyntaxModule::default()
+    };
+    let default_merged = has_named_value_exports(&program.body);
     predeclare_var_decls(&mut ctx, &program.body);
     for stmt in &program.body {
         match stmt {
@@ -966,21 +1265,14 @@ fn parse_source_with_type(
                 // interop surface); declarations also register
                 // the named function.
                 module.has_default_export = true;
+                module.default_export_named = default_merged;
                 match &d.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                         if let Some(fd) = convert_function(&mut ctx, f) {
                             let nm = fd.name.clone();
                             module.functions.push(fd);
-                            module.toplevel.push(Stmt {
-                                id: ctx.id(),
-                                kind: StmtKind::ExprStmt(Expr::AssignVal(
-                                    Box::new(Expr::Member(
-                                        Box::new(Expr::Ident("module".to_string())),
-                                        "exports".to_string(),
-                                    )),
-                                    Box::new(Expr::Ident(nm)),
-                                )),
-                            });
+                            let st = default_export_stmt(&mut ctx, Expr::Ident(nm), default_merged);
+                            module.toplevel.push(st);
                         }
                     }
                     ExportDefaultDeclarationKind::ClassDeclaration(c) => {
@@ -992,30 +1284,15 @@ fn parse_source_with_type(
                                 let nm = id.name.to_string();
                                 if let Some(st) = convert_class_decl(&mut ctx, c) {
                                     module.toplevel.push(st);
-                                    module.toplevel.push(Stmt {
-                                        id: ctx.id(),
-                                        kind: StmtKind::ExprStmt(Expr::AssignVal(
-                                            Box::new(Expr::Member(
-                                                Box::new(Expr::Ident("module".to_string())),
-                                                "exports".to_string(),
-                                            )),
-                                            Box::new(Expr::Ident(ctx.resolve(&nm))),
-                                        )),
-                                    });
+                                    let local = Expr::Ident(ctx.resolve(&nm));
+                                    let st = default_export_stmt(&mut ctx, local, default_merged);
+                                    module.toplevel.push(st);
                                 }
                             }
                             None => {
                                 if let Some(e) = convert_class(&mut ctx, c, "default", true) {
-                                    module.toplevel.push(Stmt {
-                                        id: ctx.id(),
-                                        kind: StmtKind::ExprStmt(Expr::AssignVal(
-                                            Box::new(Expr::Member(
-                                                Box::new(Expr::Ident("module".to_string())),
-                                                "exports".to_string(),
-                                            )),
-                                            Box::new(e),
-                                        )),
-                                    });
+                                    let st = default_export_stmt(&mut ctx, e, default_merged);
+                                    module.toplevel.push(st);
                                 }
                             }
                         }
@@ -1026,16 +1303,8 @@ fn parse_source_with_type(
                             ctx.err("unsupported export default declaration in M1 subset");
                         }
                         if let Some(e) = e.and_then(|e| convert_expr(&mut ctx, e)) {
-                            module.toplevel.push(Stmt {
-                                id: ctx.id(),
-                                kind: StmtKind::ExprStmt(Expr::AssignVal(
-                                    Box::new(Expr::Member(
-                                        Box::new(Expr::Ident("module".to_string())),
-                                        "exports".to_string(),
-                                    )),
-                                    Box::new(e),
-                                )),
-                            });
+                            let st = default_export_stmt(&mut ctx, e, default_merged);
+                            module.toplevel.push(st);
                         }
                     }
                 }
@@ -7317,6 +7586,54 @@ mod tests {
             "export function f(): number { const a: number[] = [1, 2]; let s = 0; for (const v of a) { s = s + v; } let i = 0; do { i = i + 1; } while (i < 2); return s + i; }\n",
         );
         assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+
+    #[test]
+    fn cjs_named_exports_detects_static_forms() {
+        assert_eq!(
+            cjs_named_exports("exports.a = 1; exports.b = 2;"),
+            vec!["a", "b"]
+        );
+        assert_eq!(cjs_named_exports("module.exports.c = 3;"), vec!["c"]);
+        assert_eq!(
+            cjs_named_exports("exports['str'] = 1; exports[42] = 2;"),
+            vec!["str"]
+        );
+        // Object shorthand at the start; a key: value property stops it.
+        assert_eq!(
+            cjs_named_exports("module.exports = { x, y, m() {}, z: 1, w };"),
+            vec!["x", "y", "m"]
+        );
+        assert!(cjs_named_exports("module.exports = { z: 1 };").is_empty());
+        // Patterns in strings, comments and regexes do not count.
+        assert!(
+            cjs_named_exports(
+                "const s = 'exports.fake = 1';\n// exports.nope = 2;\n/* module.exports = { no } */\nconst r = /exports.re = 1/;\n"
+            )
+            .is_empty()
+        );
+        // A later real assignment is still found after skipped literals.
+        assert_eq!(
+            cjs_named_exports("const s = 'exports.fake'; exports.real = 1;"),
+            vec!["real"]
+        );
+    }
+
+    #[test]
+    fn default_export_merges_with_named() {
+        // Both exports keep their identity: the default becomes the
+        // `default` property instead of replacing the surface.
+        let out = parse_source("export const x = 1;\nexport default 42;\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(out.module.has_default_export);
+        assert!(out.module.default_export_named);
+        // Default-only still replaces the surface (require sees the value).
+        let out = parse_source("export default 42;\n");
+        assert!(out.module.has_default_export);
+        assert!(!out.module.default_export_named);
+        // Type-only companions are erased, not value exports.
+        let out = parse_source("export type T = number;\nexport default 42;\n");
+        assert!(!out.module.default_export_named);
     }
 
     #[test]

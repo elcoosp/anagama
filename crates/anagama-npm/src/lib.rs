@@ -549,7 +549,12 @@ fn resolve_bare(
                     msg: "unparsable package.json".into(),
                 })?;
                 if let Some(exports) = v.get("exports") {
-                    return match apply_exports(exports, &subpath, conditions, &pkg_dir, pj)? {
+                    // The node_modules walk is lexical (Node finds the
+                    // package at the symlinked location), but the package
+                    // scope is its real path: join exports targets against
+                    // the same real directory package_type reports on.
+                    let real_pkg_dir = realpath(&pkg_dir);
+                    return match apply_exports(exports, &subpath, conditions, &real_pkg_dir, pj)? {
                         Some(p) if is_file(&p) => Ok(Resolved {
                             format: format_of_path(&p)?,
                             path: p,
@@ -950,6 +955,40 @@ mod tests {
                 ResolveError::PackageImportNotDefined { package: None, .. }
             ),
             "{e2:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_package_dir_uses_realpath_for_exports() {
+        // The node_modules walk finds the package lexically, but exports
+        // targets (and package.json) are joined against its real path,
+        // consistent with the realpath-based package scope.
+        let t = Tree::new("pkgreal");
+        t.w(
+            "real/pkg/package.json",
+            r#"{"name":"pkg","exports":{".":"./entry.js"}}"#,
+        );
+        t.w("real/pkg/entry.js", "module.exports = 1");
+        let nm = t.root.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        std::os::unix::fs::symlink("../real/pkg", nm.join("pkg")).unwrap();
+        let r = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
+        // The exports target is joined against the real package dir, not
+        // the node_modules symlink (canonicalize absorbs the host's own
+        // temp-dir symlinks, e.g. /var -> /private/var on macOS).
+        assert_eq!(
+            fs::canonicalize(&r.path).unwrap(),
+            fs::canonicalize(t.root.join("real/pkg/entry.js")).unwrap(),
+            "{r:?}"
+        );
+        assert!(!r.path.starts_with(t.root.join("node_modules")), "{r:?}");
+        assert!(r.path.to_string_lossy().contains("/real/pkg/"), "{r:?}");
+        // The package scope of the resolved file is the same real location.
+        assert_eq!(
+            package_type(&r.path).unwrap(),
+            None,
+            "nearest package.json has no type"
         );
     }
 

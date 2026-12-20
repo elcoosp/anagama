@@ -354,6 +354,12 @@ pub struct DynModule {
     /// The module has an `export default` (its exports surface is the
     /// default value; `import()` wraps it as `{ default }`).
     pub has_default_export: bool,
+    /// The default export lives as the `default` property beside named
+    /// exports (so `import()` copies the whole surface, not wraps it).
+    pub default_export_named: bool,
+    /// The source resolved as an ESM module (not a script/CommonJS
+    /// source); `import()` picks the ESM namespace shape for it.
+    pub is_module: bool,
 }
 
 impl DynModule {
@@ -3101,6 +3107,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             shapes: all_shapes,
             shape_kinds: all_shape_kinds,
             has_default_export: module.has_default_export,
+            default_export_named: module.default_export_named,
+            is_module: module.is_module,
         })
     } else {
         Err(errors)
@@ -3850,6 +3858,10 @@ pub struct DynVm<'m> {
     emitter_listeners: EmitterListeners,
     /// Resolved path -> exports memo (Batch FR).
     require_cache: std::collections::HashMap<String, Value>,
+    /// Resolved path -> `import()` namespace memo. Kept beside the raw
+    /// exports so a module required first still imports with Node's
+    /// namespace shape.
+    import_cache: std::collections::HashMap<String, Value>,
     /// Map/Set states by monotonic collection id (Batch HE;
     /// SameValueZero key equality, insertion order preserved).
     map_states: std::collections::HashMap<usize, Vec<(Value, Value)>>,
@@ -7364,6 +7376,7 @@ impl<'m> DynVm<'m> {
             active_exports: None,
             strict_code: false,
             require_cache: std::collections::HashMap::new(),
+            import_cache: std::collections::HashMap::new(),
             emitter_listeners: std::collections::HashMap::new(),
             dir_stack: Vec::new(),
             hash_states: std::collections::HashMap::new(),
@@ -16619,6 +16632,9 @@ impl<'m> DynVm<'m> {
         for v in self.require_cache.values() {
             work.push(v.clone());
         }
+        for v in self.import_cache.values() {
+            work.push(v.clone());
+        }
         for v in self.symbol_registry.values() {
             work.push(v.clone());
         }
@@ -22357,31 +22373,73 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// ESM namespace shape for dynamic import: a default export becomes
-    /// `{ default: value }` (never the raw value); otherwise named
-    /// exports are copied from the D0 exports surface.
-    fn esm_namespace(&mut self, surface: Value, has_default: bool) -> Result<Value, DynFlow> {
-        let ns = self.empty_obj();
-        if has_default {
-            let _ = self.dyn_field_set(&ns, "default", surface);
-            return Ok(ns);
-        }
+    /// Own enumerable `[key, value]` entries of an exports surface.
+    fn surface_entries(&mut self, surface: &Value) -> Result<Vec<(String, Value)>, DynFlow> {
+        let mut entries: Vec<(String, Value)> = Vec::new();
         if matches!(
             surface,
             Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) | Value::Arr(_)
         ) {
-            let entries = self.object_keys_values_entries(2, &surface)?;
-            if let Value::Arr(a) = entries {
+            let list = self.object_keys_values_entries(2, surface)?;
+            if let Value::Arr(a) = list {
                 for e in a.borrow().elems.iter() {
                     if let Value::Arr(kv) = e {
                         let kv = kv.borrow();
                         if let (Some(Value::Str(k)), Some(v)) = (kv.elems.first(), kv.elems.get(1))
                         {
-                            let _ = self.dyn_field_set(&ns, k, v.clone());
+                            entries.push((k.clone(), v.clone()));
                         }
                     }
                 }
             }
+        }
+        Ok(entries)
+    }
+
+    /// ESM namespace shape for dynamic import, in Node's sorted key
+    /// order. A lone default export is `{ default: value }` (never the raw
+    /// value); a default beside named exports is already the `default`
+    /// property of the surface, so the whole surface is copied.
+    fn esm_namespace(
+        &mut self,
+        surface: Value,
+        has_default: bool,
+        default_is_named: bool,
+    ) -> Result<Value, DynFlow> {
+        let ns = self.empty_obj();
+        if has_default && !default_is_named {
+            let _ = self.dyn_field_set(&ns, "default", surface);
+            return Ok(ns);
+        }
+        let mut entries = self.surface_entries(&surface)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in entries {
+            let _ = self.dyn_field_set(&ns, &k, v);
+        }
+        Ok(ns)
+    }
+
+    /// CJS namespace shape for dynamic import: `default` is the whole
+    /// `module.exports`, plus the statically detected named exports read
+    /// from that same surface. Node sorts namespace keys.
+    fn cjs_namespace(&mut self, surface: Value, named: &[String]) -> Result<Value, DynFlow> {
+        let ns = self.empty_obj();
+        let mut keys: Vec<String> = named.iter().filter(|k| *k != "default").cloned().collect();
+        // D0 pre-existing surface: every own key was reachable through
+        // import(); keep that superset so require-based fixtures stay
+        // green. Node's lexer is the (smaller) named set above.
+        keys.extend(self.surface_entries(&surface)?.into_iter().map(|(k, _)| k));
+        keys.retain(|k| k != "default");
+        keys.push("default".to_string());
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let v = if k == "default" {
+                surface.clone()
+            } else {
+                self.field_get_value(&surface, &k)
+            };
+            let _ = self.dyn_field_set(&ns, &k, v);
         }
         Ok(ns)
     }
@@ -22522,7 +22580,11 @@ impl<'m> DynVm<'m> {
                 }
             }
             let key = norm.to_string_lossy().to_string();
-            if let Some(v) = self.require_cache.get(&key) {
+            let cached = match mode {
+                SpecMode::Import => self.import_cache.get(&key),
+                SpecMode::Require => self.require_cache.get(&key),
+            };
+            if let Some(v) = cached {
                 return Ok(v.clone());
             }
             let host = self
@@ -22549,7 +22611,8 @@ impl<'m> DynVm<'m> {
                 DynFlow::Error(format!("SyntaxError in JSON module {resolved}: {e}"))
             })?;
             let v = self.dyn_json_to_value(&parsed);
-            self.require_cache.insert(resolved, v.clone());
+            self.require_cache.insert(resolved.clone(), v.clone());
+            self.import_cache.insert(resolved, v.clone());
             return Ok(v);
         }
         // Module kind follows the resolved file's own package scope:
@@ -22687,13 +22750,24 @@ impl<'m> DynVm<'m> {
             .unwrap_or(Value::Void);
         match r {
             Ok(_) => {
-                self.require_cache.insert(resolved, exports.clone());
-                // Dynamic import exposes an ESM namespace: a default
-                // export is `{ default: value }`, never the raw value.
-                if mode == SpecMode::Import && kind == anagama_syntax::PathModuleKind::Module {
-                    self.esm_namespace(exports, loaded.has_default_export)
+                // Build both surfaces once: require sees the raw exports,
+                // import sees Node's namespace shape (ESM: sorted exports
+                // with a lone default wrapped; CJS: `{ default, ...named }`).
+                let namespace = if loaded.is_module {
+                    self.esm_namespace(
+                        exports.clone(),
+                        loaded.has_default_export,
+                        loaded.default_export_named,
+                    )?
                 } else {
-                    Ok(exports)
+                    let named = anagama_syntax::cjs_named_exports(&text);
+                    self.cjs_namespace(exports.clone(), &named)?
+                };
+                self.require_cache.insert(resolved.clone(), exports.clone());
+                self.import_cache.insert(resolved, namespace.clone());
+                match mode {
+                    SpecMode::Import => Ok(namespace),
+                    SpecMode::Require => Ok(exports),
                 }
             }
             Err(e) => Err(e),
@@ -29558,6 +29632,74 @@ console.log([1].map(function(){ "use strict"; return tag(this) }, 5).join());
     }
 
     #[test]
+    fn d0_dynamic_import_esm_default_beside_named() {
+        // Node: the namespace always carries every named export and
+        // `default`; a default export never erases the named ones.
+        let out = anagama_syntax::parse_source(
+            "import(\"./both.mjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.default); console.log(ns.x); });\n\
+             import(\"./default-first.mjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.default); console.log(ns.y); });\n\
+             import(\"./default-object.mjs\").then(ns => { console.log(ns.default.default); });\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/both.mjs",
+                "export const x = 1;\nexport default 42;\n",
+            )
+            .with_file(
+                "/modtest/default-first.mjs",
+                "export default 7;\nexport const y = 2;\n",
+            )
+            .with_file(
+                "/modtest/default-object.mjs",
+                "export default { default: 5 };\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec!["default,x", "42", "1", "default,y", "7", "2", "5"]
+        );
+    }
+
+    #[test]
+    fn d0_dynamic_import_cjs_named_synthesis() {
+        // Node's CJS interop: `default` is module.exports plus the
+        // statically detected named exports, sorted.
+        let out = anagama_syntax::parse_source(
+            "import(\"./assign.cjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.default.a, ns.a, ns.b); });\n\
+             import(\"./shorthand.cjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.x, ns.y, ns.method()); });\n\
+             const raw = require(\"./cached.cjs\");\n\
+             import(\"./cached.cjs\").then(ns => { console.log(ns.default === raw); console.log(ns.k); });\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/assign.cjs", "exports.a = 1; exports.b = 2;\n")
+            .with_file(
+                "/modtest/shorthand.cjs",
+                "var x = 4, y = 5;\nmodule.exports = { x, y, method() { return 3; } };\n",
+            )
+            .with_file("/modtest/cached.cjs", "exports.k = 9;\n");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "a,b,default",
+                "1 1 2",
+                "default,method,x,y",
+                "4 5 3",
+                "true",
+                "9"
+            ]
+        );
+    }
+
+    #[test]
     fn d0_require_realpaths_symlinked_entry_for_package_scope() {
         // Node realpaths before scoping: a symlinked entry under
         // node_modules is governed by its real location's package.json
@@ -30563,6 +30705,8 @@ console.log(r.w);
             shapes: vec![],
             shape_kinds: Default::default(),
             has_default_export: false,
+            default_export_named: false,
+            is_module: false,
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[]).unwrap_err();
@@ -30591,6 +30735,8 @@ console.log(r.w);
             shapes: vec![],
             shape_kinds: Default::default(),
             has_default_export: false,
+            default_export_named: false,
+            is_module: false,
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
@@ -30616,6 +30762,8 @@ console.log(r.w);
             shapes: vec![],
             shape_kinds: Default::default(),
             has_default_export: false,
+            default_export_named: false,
+            is_module: false,
         };
         let mut vm = DynVm::new(&m);
         let v = vm
