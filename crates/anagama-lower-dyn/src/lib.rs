@@ -10008,13 +10008,7 @@ impl<'m> DynVm<'m> {
                 // Promise.all(iterable)
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems: Vec<Value> = match argv.first() {
-                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => {
-                        return Err(self
-                            .throw_class_str("TypeError: Promise.all expects an array (subset)"));
-                    }
-                };
+                let elems = self.promise_elems(argv.first(), "Promise.all")?;
                 if elems.is_empty() {
                     self.settle_promise(
                         dk,
@@ -10075,13 +10069,7 @@ impl<'m> DynVm<'m> {
                 // Promise.race(iterable)
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems: Vec<Value> = match argv.first() {
-                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => {
-                        return Err(self
-                            .throw_class_str("TypeError: Promise.race expects an array (subset)"));
-                    }
-                };
+                let elems = self.promise_elems(argv.first(), "Promise.race")?;
                 for el in elems.iter() {
                     match self.promise_key(el) {
                         Some(pk) if self.promises.contains_key(&pk) => {
@@ -10122,17 +10110,10 @@ impl<'m> DynVm<'m> {
                 return Ok(derived);
             }
             0xFFFF_FE52 => {
-                // Promise.allSettled(iterable) subset: array input.
+                // Promise.allSettled(iterable)
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems: Vec<Value> = match argv.first() {
-                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => {
-                        return Err(self.throw_class_str(
-                            "TypeError: Promise.allSettled expects an array (subset)",
-                        ));
-                    }
-                };
+                let elems = self.promise_elems(argv.first(), "Promise.allSettled")?;
                 if elems.is_empty() {
                     self.settle_promise(dk, true, Self::arr_value(Vec::new()));
                     return Ok(derived);
@@ -10184,18 +10165,12 @@ impl<'m> DynVm<'m> {
                 return Ok(derived);
             }
             0xFFFF_FE53 => {
-                // Promise.any(iterable) subset: array input; rejects
-                // with an AggregateError-like Error once every input
-                // rejects (Node message "All promises were rejected").
+                // Promise.any(iterable); rejects with an
+                // AggregateError-like Error once every input rejects
+                // (Node message "All promises were rejected").
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems: Vec<Value> = match argv.first() {
-                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => {
-                        return Err(self
-                            .throw_class_str("TypeError: Promise.any expects an array (subset)"));
-                    }
-                };
+                let elems = self.promise_elems(argv.first(), "Promise.any")?;
                 if elems.is_empty() {
                     let err = self.make_aggregate_error(Vec::new());
                     self.settle_promise(dk, false, err);
@@ -12723,6 +12698,44 @@ impl<'m> DynVm<'m> {
             }
         }
         obj
+    }
+
+    /// Drain a Promise combinator argument through the iteration
+    /// machinery: any iterable works (array, string, Map/Set,
+    /// iterator object); a non-iterable is a catchable TypeError.
+    /// Elements are then normalized like Promise.resolve: own
+    /// promises stay as-is, thenables are assimilated into a fresh
+    /// promise, plain values pass through.
+    fn promise_elems(&mut self, v: Option<&Value>, name: &str) -> Result<Vec<Value>, DynFlow> {
+        let elems = match self.iterable_elems(&v.cloned().unwrap_or(Value::Void)) {
+            Ok(elems) => elems,
+            Err(DynFlow::Error(_)) => {
+                return Err(self.throw_class_str(&format!("TypeError: {name} expects an iterable")));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(elems
+            .into_iter()
+            .map(|el| {
+                if self.promise_key(&el).is_some() {
+                    return el;
+                }
+                let then = match &el {
+                    Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) => {
+                        self.field_get_value(&el, "then")
+                    }
+                    _ => Value::Void,
+                };
+                if matches!(then, Value::Fn(_)) {
+                    let p = self.new_promise();
+                    if let Some(k) = self.promise_key(&p) {
+                        self.resolve_promise(k, el);
+                    }
+                    return p;
+                }
+                el
+            })
+            .collect())
     }
 
     /// Promise.any rejection value (Batch D0-missing): an
@@ -22662,6 +22675,38 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
             vec![
                 "TypeError:Chaining cycle detected for promise #<Promise>",
                 "a b adopted:inner"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_promise_combinators_accept_iterables() {
+        // Promise.all/race/allSettled/any drain any iterable through
+        // the iteration machinery (array, string, Set, iterator
+        // object), not just arrays. Resolution order, empty-iterable
+        // behavior (all -> [], race stays pending, any -> rejected
+        // AggregateError-like), thenable assimilation and the
+        // AggregateError shape are preserved. Expected output
+        // verified against Node.
+        let (_v, out) = run(
+            "const log = [];\nconst show = (tag) => (v) => log.push(tag + ':' + JSON.stringify(v));\nconst fail = (tag) => (e) => log.push(tag + '!' + e.name + ':' + e.message + (e.errors ? '(' + e.errors.join(',') + ')' : ''));\nPromise.all([1, 2]).then(show('all-arr'), fail('all-arr'));\nPromise.all('ab').then(show('all-str'), fail('all-str'));\nPromise.all(new Set([3, 4])).then(show('all-set'), fail('all-set'));\nPromise.all(new Set([5, 6]).values()).then(show('all-iter'), fail('all-iter'));\nPromise.all(new Set()).then(show('all-empty'), fail('all-empty'));\nPromise.race(new Set([7, 8])).then(show('race-set'), fail('race-set'));\nPromise.race(new Set()).then(show('race-empty'), fail('race-empty'));\nPromise.allSettled(new Set([9, Promise.reject(10)])).then(show('settled-set'), fail('settled-set'));\nPromise.allSettled(new Set()).then(show('settled-empty'), fail('settled-empty'));\nPromise.any(new Set([Promise.reject(11), 12])).then(show('any-set'), fail('any-set'));\nPromise.any(new Set()).then(show('any-empty'), fail('any-empty'));\nPromise.any(new Set([Promise.reject(13), Promise.reject(14)])).then(show('any-rej'), fail('any-rej'));\nPromise.all([{ then(r) { r(15); } }]).then(show('all-thenable'), fail('all-thenable'));\nsetTimeout(() => { log.push('race-empty-pending'); for (const line of log) console.log(line); }, 0);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "all-empty:[]",
+                "settled-empty:[]",
+                "any-empty!AggregateError:All promises were rejected()",
+                "all-arr:[1,2]",
+                "all-str:[\"a\",\"b\"]",
+                "all-set:[3,4]",
+                "all-iter:[5,6]",
+                "race-set:7",
+                "settled-set:[{\"status\":\"fulfilled\",\"value\":9},{\"status\":\"rejected\",\"reason\":10}]",
+                "any-set:12",
+                "any-rej!AggregateError:All promises were rejected(13,14)",
+                "all-thenable:[15]",
+                "race-empty-pending",
             ]
         );
     }
