@@ -379,8 +379,31 @@ fn arr_join_fmt(ptr: i64, sep: &[u8], aux: i64, top: bool) -> String {
                     "false".to_string()
                 }
             }
-            2 => String::from_utf8_lossy(&unsafe { str_bytes(v) }).into_owned(),
+            2 => {
+                // JS join renders a non-participating capture
+                // (undefined) as empty text.
+                if v == anagama_lir::UNDEF_STR {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&unsafe { str_bytes(v) }).into_owned()
+                }
+            }
             3 => "[object Object]".to_string(),
+            // PAH54: RegExp element -> /pattern/flags from its
+            // payload [len, lastIndex, pat, flags].
+            5 => {
+                if v == 0 {
+                    String::new()
+                } else {
+                    let p = v as *const i64;
+                    let (pat, flags) = unsafe { (*p.add(2), *p.add(3)) };
+                    format!(
+                        "/{}/{}",
+                        String::from_utf8_lossy(&unsafe { str_bytes(pat) }),
+                        String::from_utf8_lossy(&unsafe { str_bytes(flags) })
+                    )
+                }
+            }
             _ => anagama_lir::fmt_num(f64::from_bits(v as u64)),
         })
         .collect::<Vec<_>>()
@@ -573,6 +596,21 @@ pub extern "C" fn anagama_print_arr(ptr: i64, kind: i64) {
                 }
                 2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
                 3 => "[object Object]".to_string(),
+                // PAH54: RegExp element -> /pattern/flags from its
+                // payload [len, lastIndex, pat, flags].
+                5 => {
+                    if *v == 0 {
+                        String::new()
+                    } else {
+                        let p = *v as *const i64;
+                        let (pat, flags) = unsafe { (*p.add(2), *p.add(3)) };
+                        format!(
+                            "/{}/{}",
+                            String::from_utf8_lossy(&unsafe { str_bytes(pat) }),
+                            String::from_utf8_lossy(&unsafe { str_bytes(flags) })
+                        )
+                    }
+                }
                 _ => anagama_lir::fmt_num(f64::from_bits(*v as u64)),
             })
             .collect::<Vec<_>>()
@@ -1068,14 +1106,16 @@ fn str_string(ptr: i64) -> String {
     String::from_utf8_lossy(&unsafe { str_bytes(ptr) }).into_owned()
 }
 
-/// Build a header-first string array ([len, elems...]).
+/// Build a header-first string array ([len, elems...]). A `None`
+/// element is a non-participating capture: it stores the undefined
+/// sentinel, never the text "undefined".
 fn alloc_str_array(items: &[Option<String>]) -> i64 {
     let ptr = anagama_alloc_arr(items.len() as i64);
     for (i, item) in items.iter().enumerate() {
         let slot = item
             .as_deref()
             .map(make_string)
-            .unwrap_or_else(|| make_string("undefined"));
+            .unwrap_or(anagama_lir::UNDEF_STR);
         unsafe {
             *(ptr as *mut i64).add(i + 1) = slot;
         }

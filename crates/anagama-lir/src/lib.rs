@@ -2729,8 +2729,13 @@ impl<'m> RefVm<'m> {
                         let parts = rx::host_split(&pat, &flags, &subject, limit)?;
                         let mut v = vec![parts.len() as i64];
                         for p in parts {
-                            let s = p.unwrap_or_else(|| "undefined".to_string());
-                            v.push(self.alloc(HeapObj::Str(s)));
+                            // A non-participating capture is real
+                            // undefined, not the text "undefined".
+                            let id = match p {
+                                Some(s) => self.alloc(HeapObj::Str(s)),
+                                None => UNDEF_STR,
+                            };
+                            v.push(id);
                         }
                         self.alloc(HeapObj::Arr(v))
                     }
@@ -2805,8 +2810,23 @@ impl<'m> RefVm<'m> {
                                             "false".to_string()
                                         }
                                     }
-                                    2 => vm.str_of(*v),
+                                    2 => {
+                                        // JS join renders a non-participating
+                                        // capture (undefined) as empty text.
+                                        if *v == UNDEF_STR {
+                                            String::new()
+                                        } else {
+                                            vm.str_of(*v)
+                                        }
+                                    }
                                     3 => "[object Object]".to_string(),
+                                    // PAH54: RegExp element -> /pattern/flags.
+                                    5 => match vm.heap.get(v) {
+                                        Some(HeapObj::Arr(p)) if p.len() >= 4 => {
+                                            format!("/{}/{}", vm.str_of(p[2]), vm.str_of(p[3]))
+                                        }
+                                        _ => String::new(),
+                                    },
                                     _ => fmt_num(frombits(*v)),
                                 })
                                 .collect::<Vec<_>>()
@@ -2993,6 +3013,14 @@ impl<'m> RefVm<'m> {
                                 }
                                 2 => vm.str_of(*v),
                                 3 => "[object Object]".to_string(),
+                                // PAH54: RegExp element -> /pattern/flags
+                                // from its payload [len, lastIndex, pat, flags].
+                                5 => match vm.heap.get(v) {
+                                    Some(HeapObj::Arr(p)) if p.len() >= 4 => {
+                                        format!("/{}/{}", vm.str_of(p[2]), vm.str_of(p[3]))
+                                    }
+                                    _ => String::new(),
+                                },
                                 _ => fmt_num(frombits(*v)),
                             })
                             .collect::<Vec<_>>()

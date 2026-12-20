@@ -27,21 +27,26 @@
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 //!
-//! RegExp slice (PAH52/PAH53): literals and constant-folded
-//! `RegExp(...)`/`new RegExp(...)` are a static `Kind::Regex` carrying an
-//! index into a module-wide literal table; `test`/`exec` (and `match`,
-//! `search`, `split`, `replace`/`replaceAll` with a regex argument)
-//! lower to LIR `REGEX_OP` host calls backed by the same engine as D0
-//! (`anagama-interp::regex`). A RegExp value may cross function, return
-//! and module-global boundaries: its runtime payload is a one-slot array
-//! holding `lastIndex`, which `test`/`exec` read and update for g/y
-//! regexes, while `source`/`flags`/`global`/`sticky`/... read the static
-//! literal. Recorded gaps: `exec` on no match returns an empty array
-//! instead of null, its index/input live as elements (`.index`/`.input`
-//! work only inside a function, not across module globals), captures are
-//! not spliced into it, non-participating captures become the string
-//! "undefined", function replacements are unsupported, and a RegExp
-//! cannot be an array element or a non-constant constructor argument.
+//! RegExp slice (PAH52-PAH54): `Kind::Regex` optionally carries an
+//! index into a module-wide literal table; a runtime-constructed
+//! `new RegExp(pattern[, flags])` has no static literal at all. The
+//! runtime payload is a three-slot array `[lastIndex, pattern, flags]`,
+//! so `source`/`flags`/boolean flag accessors and every regex-taking
+//! operation read it at runtime. `test`/`exec` (and `match`, `search`,
+//! `split`, `replace`/`replaceAll` with a regex argument) lower to LIR
+//! `REGEX_OP` host calls backed by the same engine as D0
+//! (`anagama-interp::regex`). A RegExp value may cross function, return,
+//! module-global and array-element boundaries. Non-participating split
+//! captures are real undefined (the Ptr sentinel), an exec result that
+//! did not match prints and compares as null, and `.index`/`.input`
+//! provenance follows a module-global store/load.
+//!
+//! Recorded gaps: exec splices no capture groups (its `index`/`input`
+//! are elements 1/2, not properties) and a no-match exec still supports
+//! `.length`/element reads where JS throws on null; function
+//! replacements need a closure value; regex array elements must share one
+//! literal; a method cannot be called on a checked-get element; invalid
+//! runtime flags are not thrown.
 
 use crate::{ByteInst, DynFn, DynModule};
 use anagama_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
@@ -58,6 +63,10 @@ pub(crate) enum Leaf {
     Obj {
         shape: u32,
     },
+    /// PAH54: RegExp elements; `Some` is the static literal used when
+    /// the whole array is uniform (PRINT_ARR/ARR_JOIN code 5 reads
+    /// pattern+flags from the runtime payload), `None` a runtime one.
+    Regex(Option<u32>),
 }
 
 impl Leaf {
@@ -67,6 +76,7 @@ impl Leaf {
             Leaf::Bool => 1,
             Leaf::Str => 2,
             Leaf::Obj { .. } => 3,
+            Leaf::Regex(_) => 5,
         }
     }
     fn kind(self) -> Kind {
@@ -75,6 +85,7 @@ impl Leaf {
             Leaf::Bool => Kind::Bool,
             Leaf::Str => Kind::Str,
             Leaf::Obj { shape } => Kind::Obj { shape },
+            Leaf::Regex(idx) => Kind::Regex(idx),
         }
     }
 }
@@ -133,11 +144,11 @@ pub(crate) enum Kind {
     /// flag/elem pair, Batch AK). Usable ONLY at JumpIfFalse; printing,
     /// storing, returning or operating on it is an explicit Err.
     PhiBool,
-    /// RegExp literal (PAH52): index into `FnLower::regex_lits`
-    /// (pattern, flags). The slot holds the pattern string pointer;
-    /// pattern/flags are re-materialized as constants at each use so
-    /// no SSA value has to dominate a later block.
-    Regex(u32),
+    /// RegExp (PAH52/PAH54): `Some(i)` indexes `FnLower::regex_lits`
+    /// (pattern, flags) for a statically known literal; `None` is a
+    /// runtime-constructed RegExp (`new RegExp(runtimePattern)`) whose
+    /// pattern/flags live only in the runtime payload.
+    Regex(Option<u32>),
 }
 
 impl Kind {
@@ -192,6 +203,7 @@ type LowerFullOut = (
     std::collections::HashMap<u32, Kind>,
     Vec<Kind>,
     std::collections::HashMap<u32, Kind>,
+    std::collections::HashSet<u32>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,7 +325,8 @@ struct FnLower {
     /// Batch PS: seeded elem kinds by global index.
     global_elem_seed: Vec<Kind>,
     /// RegExp literals in this fn (pattern, flags), indexed by
-    /// `Kind::Regex` (PAH52). PAH53: seeded from the module-wide table.
+    /// `Kind::Regex(Some(i))` (PAH52). PAH53: seeded from the
+    /// module-wide table.
     regex_lits: Vec<(String, String)>,
     /// PAH53: SSA id -> constant string value (CONST_STR results).
     str_consts: HashMap<u32, String>,
@@ -325,6 +338,9 @@ struct FnLower {
     exec_sites: std::collections::HashSet<u32>,
     /// PAH53: local index -> holds an exec-shaped match array.
     local_exec: std::collections::HashSet<u32>,
+    /// PAH54: module-global index -> holds an exec-shaped match array,
+    /// so `.index`/`.input` provenance survives a global store/load.
+    global_exec: std::collections::HashSet<u32>,
 }
 
 impl FnLower {
@@ -377,8 +393,12 @@ impl FnLower {
     fn ret_dummy(&mut self) -> u32 {
         match self.own_ret_kind {
             Kind::Str | Kind::IdxStr => self.const_str(""),
-            // PAH53: a RegExp slot is a Ptr; carry a fresh lastIndex cell.
-            Kind::Regex(_) => self.new_regex_value(),
+            // PAH53: a RegExp slot is a Ptr; carry a fresh payload.
+            Kind::Regex(_) => {
+                let p = self.const_str("");
+                let fl = self.const_str("");
+                self.new_regex_value(p, fl)
+            }
             // Batch PJ: Arr slots need a real empty array (null
             // faults on ARR_LEN/LOAD_ARR header reads on CG tiers).
             Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
@@ -395,43 +415,65 @@ impl FnLower {
         self.str_consts.insert(v, s.to_string());
         v
     }
-    /// PAH53: runtime RegExp payload is a one-slot array holding
-    /// lastIndex (the pattern/flags live in the static literal table).
-    /// Sharing the array across assignments preserves JS's object
-    /// identity for lastIndex mutation.
-    fn new_regex_value(&mut self) -> u32 {
-        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1);
-        let idx0 = self.const_i(0);
+    /// PAH53: runtime RegExp payload is a three-slot array holding
+    /// lastIndex, the pattern string and the flags string (the static
+    /// literal table still answers compile-time questions). Sharing the
+    /// array across assignments preserves JS's object identity for
+    /// lastIndex mutation.
+    fn new_regex_value(&mut self, pat: u32, flags: u32) -> u32 {
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 3);
         let zero = self.const_i(0);
+        let zf = self.const_i(0);
         self.emit(LInst::new(
             op::STORE_ARR,
             LTy::Void,
             u32::MAX,
             arr,
-            idx0,
             zero,
+            zf,
+            0,
+            0,
+        ));
+        let i1 = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i1,
+            pat,
+            0,
+            0,
+        ));
+        let i2 = self.const_i(2);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i2,
+            flags,
             0,
             0,
         ));
         arr
     }
-    /// Emit a `REGEX_OP` host call (PAH52): the pattern/flags of the
-    /// regex literal at `idx` are re-materialized as constants here, so
-    /// the operands always dominate the use site regardless of block.
+    /// Emit a `REGEX_OP` host call (PAH52/PAH54): pattern and flags are
+    /// loaded from the RegExp payload at `rv` (slot 1/2) and the payload
+    /// itself is the trailing operand, so every operand dominates the
+    /// use site regardless of block.
     fn emit_regex(
         &mut self,
         aux: u32,
-        idx: u32,
+        rv: u32,
         subject: u32,
         extra: Option<u32>,
-        obj: Option<u32>,
         rty: LTy,
     ) -> Result<u32, String> {
-        let (pat, flags) = self.regex_lit(idx).ok_or_else(|| {
-            "D1 v0: RegExp kind crosses a function boundary unsupported".to_string()
-        })?;
-        let p = self.const_str(&pat);
-        let fl = self.const_str(&flags);
+        let i1 = self.const_i(1);
+        let p = self.fresh(op::LOAD_ARR, LTy::Ptr, rv, i1, 0, 0, 0);
+        let i2 = self.const_i(2);
+        let fl = self.fresh(op::LOAD_ARR, LTy::Ptr, rv, i2, 0, 0, 0);
         let start = self.pool.len() as i64;
         self.pool.extend([p, fl, subject]);
         let mut n = 3;
@@ -439,19 +481,23 @@ impl FnLower {
             self.pool.push(v);
             n += 1;
         }
-        if let Some(o) = obj {
-            self.pool.push(o);
+        // test/exec also carry the RegExp payload: the host reads/writes
+        // lastIndex there. Other ops only need pattern+flags (+extra).
+        if aux == 0 || aux == 1 {
+            self.pool.push(rv);
             n += 1;
         }
         Ok(self.fresh(op::REGEX_OP, rty, 0, 0, n, start, aux))
     }
     /// (pattern, flags) of a regex literal kind. `None` means the kind
-    /// crossed a function boundary (the table is per-fn), which callers
-    /// must reject rather than index.
-    fn regex_lit(&self, idx: u32) -> Option<(String, String)> {
-        self.regex_lits.get(idx as usize).cloned()
+    /// has no static literal (runtime-constructed RegExp) or the table
+    /// crossed a function boundary, which callers must handle rather
+    /// than index.
+    fn regex_lit(&self, idx: Option<u32>) -> Option<(String, String)> {
+        self.regex_lits.get(idx? as usize).cloned()
     }
-    /// Flags of a regex literal kind (empty for non-regex).
+    /// Flags of a regex literal kind (None for non-regex or a
+    /// runtime-constructed RegExp whose flags are only in the payload).
     fn regex_flags(&self, k: Kind) -> Option<String> {
         match k {
             Kind::Regex(i) => self.regex_lit(i).map(|(_, f)| f),
@@ -474,47 +520,75 @@ impl FnLower {
             }
         }
     }
-    /// PAH53: constant-fold `RegExp(pattern[, flags])` / `new RegExp(...)`
-    /// when both operands are compile-time constants. A RegExp source
-    /// copies its pattern and (absent/undefined flags) its flags.
+    /// Load slot `i` of a RegExp payload (0 lastIndex, 1 pattern,
+    /// 2 flags).
+    fn regex_payload_get(&mut self, rv: u32, i: u32) -> u32 {
+        let ii = self.const_i(i as i64);
+        self.fresh(op::LOAD_ARR, LTy::Ptr, rv, ii, 0, 0, 0)
+    }
+    /// PAH53/PAH54: lower `RegExp(pattern[, flags])` / `new RegExp(...)`.
+    /// With a compile-time constant pattern and flags it folds to a
+    /// static literal; otherwise the payload carries the runtime
+    /// pattern/flags and the kind has no static literal. A RegExp
+    /// source copies its pattern and (absent/undefined flags) its flags.
     fn fold_regex_ctor(&mut self, argvk: &[(u32, Kind)]) -> Result<(), String> {
-        let (pat, src_flags) = match argvk.first() {
-            None => (String::new(), String::new()),
-            Some((_, Kind::Regex(idx))) => self
-                .regex_lit(*idx)
-                .ok_or("D1 v0: RegExp kind crosses a function boundary unsupported")?,
-            Some((v, Kind::Str | Kind::IdxStr)) => (
-                self.str_consts
-                    .get(v)
-                    .cloned()
-                    .ok_or("D1 v0: RegExp constructor needs a constant pattern in D1")?,
-                String::new(),
+        // Probe pass: an unseeded argument may still become Str/Regex
+        // once call sites are collected; push a dynamic dummy instead
+        // of committing to an error.
+        if self.probe_obj && argvk.iter().any(|(_, k)| *k == Kind::Num) {
+            self.probe_used = true;
+            let p = self.const_str("");
+            let fl = self.const_str("");
+            let v = self.new_regex_value(p, fl);
+            self.push_k(v, Kind::Regex(None));
+            return Ok(());
+        }
+        let src_idx = match argvk.first() {
+            Some((_, Kind::Regex(idx))) => Some(*idx),
+            _ => None,
+        };
+        let (pat_v, pat_txt) = match argvk.first() {
+            None => (self.const_str(""), Some(String::new())),
+            Some((v, Kind::Regex(_))) => (
+                self.regex_payload_get(*v, 1),
+                src_idx.and_then(|i| self.regex_lit(i)).map(|(p, _)| p),
             ),
+            Some((v, Kind::Str | Kind::IdxStr)) => (*v, self.str_consts.get(v).cloned()),
             Some((_, k)) => {
                 return Err(format!(
                     "D1 v0: RegExp constructor pattern kind {k:?} unsupported"
                 ));
             }
         };
-        let flags = match argvk.get(1) {
-            None => src_flags,
-            Some((_, Kind::Void)) => src_flags,
-            Some((v, Kind::Str | Kind::IdxStr)) => self
-                .str_consts
-                .get(v)
-                .cloned()
-                .ok_or("D1 v0: RegExp constructor needs constant flags in D1")?,
+        let src_flags = src_idx.and_then(|i| self.regex_lit(i)).map(|(_, f)| f);
+        let (flags_v, flags_txt) = match argvk.get(1) {
+            None | Some((_, Kind::Void)) => match argvk.first() {
+                Some((v, Kind::Regex(_))) => (self.regex_payload_get(*v, 2), src_flags),
+                _ => (self.const_str(""), Some(String::new())),
+            },
+            Some((v, Kind::Str | Kind::IdxStr)) => (*v, self.str_consts.get(v).cloned()),
             Some((_, k)) => {
                 return Err(format!(
                     "D1 v0: RegExp constructor flags kind {k:?} unsupported"
                 ));
             }
         };
-        let flags = anagama_lir::regex_engine::normalize_flags(&flags)?;
-        anagama_lir::regex_engine::compile(&pat, &flags)?;
-        let idx = self.intern_regex(&pat, &flags);
-        let v = self.new_regex_value();
-        self.push_k(v, Kind::Regex(idx));
+        match (pat_txt, flags_txt) {
+            (Some(pat), Some(flags)) => {
+                let flags = anagama_lir::regex_engine::normalize_flags(&flags)?;
+                anagama_lir::regex_engine::compile(&pat, &flags)?;
+                let idx = self.intern_regex(&pat, &flags);
+                let p = self.const_str(&pat);
+                let fl = self.const_str(&flags);
+                let v = self.new_regex_value(p, fl);
+                self.push_k(v, Kind::Regex(Some(idx)));
+            }
+            _ => {
+                // Runtime pattern/flags: only the payload knows them.
+                let v = self.new_regex_value(pat_v, flags_v);
+                self.push_k(v, Kind::Regex(None));
+            }
+        }
         Ok(())
     }
     fn store_local(&mut self, idx: u32, val: u32) {
@@ -1817,6 +1891,9 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // Batch PS: elem kinds for ArrIdx/PhiBool globals.
     let mut merged_global_elem_kinds: std::collections::HashMap<u32, Kind> =
         std::collections::HashMap::new();
+    // PAH54: globals holding exec-shaped match arrays (provenance for
+    // `.index`/`.input`, merged across functions and rounds).
+    let mut merged_global_exec: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Pass A: lower all fns with Num params, merging object
     // shape kinds and collecting named-call arg kinds.
     let empty = ObjKindMap::new();
@@ -1830,7 +1907,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
-        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds, ge1) =
+        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds, ge1, gx1) =
             lower_fn_full(
                 m,
                 f,
@@ -1846,6 +1923,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     pass_a: true,
                     global_elem_kinds: Vec::new(),
                     regex_lits: &regex_lits,
+                    global_exec: &merged_global_exec,
                     exc_kinds: std::collections::HashMap::new(),
                     exc_sets: std::collections::HashMap::new(),
                     exc_kind: None,
@@ -1957,6 +2035,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         for (callee, ks) in sites {
             all_sites.push((callee, ks, f.name.clone()));
         }
+        merged_global_exec.extend(gx1);
         pass_a.push(func);
     }
     // Unanimous-kind inference (Batch EK/EW): params take the kind
@@ -2133,26 +2212,28 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             let mut round_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
             for (fi, f) in m.functions.iter().enumerate() {
                 let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr, ge2) = lower_fn_full(
-                    m,
-                    f,
-                    LowerSeeds {
-                        seed_kinds: &merged,
-                        param_kinds: &cur_params[fi],
-                        probe: true,
-                        call_ret_kinds: &ret_assign,
-                        own_ret_kind: own_ret,
-                        callee_param_kinds: &callee_params,
-                        globals_id,
-                        global_kinds: global_seed.clone(),
-                        pass_a: false,
-                        global_elem_kinds: elem_seed.clone(),
-                        regex_lits: &regex_lits,
-                        exc_kinds: fn_exc_kinds.clone(),
-                        exc_sets: fn_exc_sets.clone(),
-                        exc_kind: module_exc_kind,
-                    },
-                )?;
+                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr, ge2, gx2) =
+                    lower_fn_full(
+                        m,
+                        f,
+                        LowerSeeds {
+                            seed_kinds: &merged,
+                            param_kinds: &cur_params[fi],
+                            probe: true,
+                            call_ret_kinds: &ret_assign,
+                            own_ret_kind: own_ret,
+                            callee_param_kinds: &callee_params,
+                            globals_id,
+                            global_kinds: global_seed.clone(),
+                            pass_a: false,
+                            global_elem_kinds: elem_seed.clone(),
+                            regex_lits: &regex_lits,
+                            global_exec: &merged_global_exec,
+                            exc_kinds: fn_exc_kinds.clone(),
+                            exc_sets: fn_exc_sets.clone(),
+                            exc_kind: module_exc_kind,
+                        },
+                    )?;
                 for (callee, ks) in psites {
                     round_sites.push((callee, ks, f.name.clone()));
                 }
@@ -2283,6 +2364,12 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         *slot = *gk;
                     }
                 }
+                // PAH54: merge recollected exec-global provenance.
+                for gi in &gx2 {
+                    if merged_global_exec.insert(*gi) {
+                        changed = true;
+                    }
+                }
             }
             if round_sites != all_sites {
                 all_sites = round_sites;
@@ -2324,7 +2411,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         let merged_before_strict = merged.len();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3) = lower_fn_full(
+            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3, gx3) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
@@ -2339,6 +2426,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     pass_a: false,
                     global_elem_kinds: elem_seed.clone(),
                     regex_lits: &regex_lits,
+                    global_exec: &merged_global_exec,
                     exc_kinds: fn_exc_kinds.clone(),
                     exc_sets: fn_exc_sets.clone(),
                     exc_kind: module_exc_kind,
@@ -2361,6 +2449,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             if let Some(k) = unanimous_lenient_ret(f, &ret_kinds) {
                 new_rets.insert(fi as u32, k);
             }
+            merged_global_exec.extend(gx3);
             fns.push(func);
         }
         functions = fns;
@@ -2395,9 +2484,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         match k {
                             Kind::Void => anagama_lir::LTy::Void,
                             Kind::Bool => anagama_lir::LTy::I64,
-                            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. } => {
-                                anagama_lir::LTy::Ptr
-                            }
+                            Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::Obj { .. }
+                            | Kind::Regex(_) => anagama_lir::LTy::Ptr,
                             _ => anagama_lir::LTy::F64,
                         },
                     )
@@ -2447,7 +2538,8 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
-    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge) = lower_fn_full(
+    let no_globals = std::collections::HashSet::new();
+    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge, _gx) = lower_fn_full(
         module,
         f,
         LowerSeeds {
@@ -2461,6 +2553,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             global_kinds: Vec::new(),
             global_elem_kinds: Vec::new(),
             regex_lits: &[],
+            global_exec: &no_globals,
             pass_a: false,
             exc_kinds: std::collections::HashMap::new(),
             exc_sets: std::collections::HashMap::new(),
@@ -2497,6 +2590,9 @@ struct LowerSeeds<'a> {
     /// `Kind::Regex` indexes this shared table, so a regex value may
     /// cross a function or module-global boundary.
     regex_lits: &'a [(String, String)],
+    /// PAH54: module globals holding exec-shaped match arrays
+    /// (`.index`/`.input` provenance across a store/load).
+    global_exec: &'a std::collections::HashSet<u32>,
 }
 
 fn lower_fn_full(
@@ -2591,6 +2687,7 @@ fn lower_fn_full(
         regex_ctor: std::collections::HashSet::new(),
         exec_sites: std::collections::HashSet::new(),
         local_exec: std::collections::HashSet::new(),
+        global_exec: seeds.global_exec.clone(),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -3477,12 +3574,33 @@ fn lower_fn_full(
                         let flag = lo.load_local_typed(flag_slot, LTy::I64);
                         let zero_i = lo.const_i(0);
                         let res = if kother == Kind::Void {
-                            // `a[i] === undefined` idiom: true iff OOB.
+                            // `a[i] === undefined` idiom. A numeric OOB get
+                            // is undefined; a string element may also hold
+                            // the undefined sentinel in range (a
+                            // non-participating regex capture).
                             // Relational vs undefined is always false in JS.
                             if matches!(binop, BinOpKind::Eq | BinOpKind::Ne) {
-                                let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
-                                let c = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, code);
-                                lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                                if matches!(ek, Kind::Str | Kind::IdxStr) {
+                                    let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                                    let m1 = lo.const_i(-1);
+                                    let isundef =
+                                        lo.fresh(op::CMP_I, LTy::I64, elem_p, m1, 0, 0, 0);
+                                    let inr = lo.fresh(op::AND_I, LTy::I64, flag, isundef, 0, 0, 0);
+                                    let one = lo.const_i(1);
+                                    let notflag = lo.fresh(op::XOR_I, LTy::I64, flag, one, 0, 0, 0);
+                                    let bits = lo.fresh(op::OR_I, LTy::I64, inr, notflag, 0, 0, 0);
+                                    let bits = if *binop == BinOpKind::Ne {
+                                        let one = lo.const_i(1);
+                                        lo.fresh(op::XOR_I, LTy::I64, bits, one, 0, 0, 0)
+                                    } else {
+                                        bits
+                                    };
+                                    lo.fresh(op::TO_NUM_I, LTy::F64, bits, 0, 0, 0, 0)
+                                } else {
+                                    let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
+                                    let c = lo.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, code);
+                                    lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                                }
                             } else {
                                 lo.const_f(0.0)
                             }
@@ -3609,6 +3727,26 @@ fn lower_fn_full(
                         let m1 = lo.const_i(-1);
                         let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
                         let c = lo.fresh(op::CMP_I, LTy::I64, sv, m1, 0, 0, code);
+                        let r = lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0);
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
+                    // PAH54: an exec-shaped match array equals null when
+                    // it did not match (the empty D1 array is the
+                    // no-match carrier; a match always has >= 1 element).
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && ((matches!(kx, Kind::Arr { .. })
+                            && lo.exec_sites.contains(&x)
+                            && ky == Kind::Null)
+                            || (matches!(ky, Kind::Arr { .. })
+                                && lo.exec_sites.contains(&y)
+                                && kx == Kind::Null))
+                    {
+                        let av = if matches!(kx, Kind::Arr { .. }) { x } else { y };
+                        let len = lo.fresh(op::ARR_LEN, LTy::I64, av, 0, 0, 0, 0);
+                        let zero = lo.const_i(0);
+                        let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
+                        let c = lo.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, code);
                         let r = lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0);
                         lo.push_k(r, Kind::Bool);
                         continue;
@@ -4098,6 +4236,32 @@ fn lower_fn_full(
                         let r = lo.const_f(0.0);
                         lo.push_k(r, Kind::Bool);
                         continue;
+                    }
+                    // ArrIdx(Str) vs Void under Object.is: an in-range
+                    // element is undefined iff its slot holds the undefined
+                    // sentinel (a non-participating capture); an
+                    // out-of-range get is undefined.
+                    if (ka == Kind::ArrIdx && kb == Kind::Void)
+                        || (kb == Kind::ArrIdx && ka == Kind::Void)
+                    {
+                        let av = if ka == Kind::ArrIdx { a } else { b };
+                        let (flag_slot, elem_slot, ek) = *lo
+                            .idx_results
+                            .get(&av)
+                            .ok_or("D1 internal: ArrIdx without slots")?;
+                        if matches!(ek, Kind::Str | Kind::IdxStr) {
+                            let elem_ptr = lo.load_local_typed(elem_slot, LTy::Ptr);
+                            let m1 = lo.const_i(-1);
+                            let eq = lo.fresh(op::CMP_I, LTy::I64, elem_ptr, m1, 0, 0, 0);
+                            let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                            let inr = lo.fresh(op::AND_I, LTy::I64, flag, eq, 0, 0, 0);
+                            let one = lo.const_i(1);
+                            let notflag = lo.fresh(op::XOR_I, LTy::I64, flag, one, 0, 0, 0);
+                            let bits = lo.fresh(op::OR_I, LTy::I64, inr, notflag, 0, 0, 0);
+                            let r = lo.fresh(op::TO_NUM_I, LTy::F64, bits, 0, 0, 0, 0);
+                            lo.push_k(r, Kind::Bool);
+                            continue;
+                        }
                     }
                     // ArrIdx operands materialize to elem-or-NaN first
                     // (numeric elems only; Batch CX).
@@ -5029,62 +5193,85 @@ fn lower_fn_full(
                         // PAH52: String methods with a RegExp argument.
                         // The regex literal kind carries pattern+flags.
                         "match" if *argc == 1 && matches!(argvk[0].1, Kind::Regex(_)) => {
-                            let Kind::Regex(idx) = argvk[0].1 else {
-                                unreachable!()
+                            let rv = argvk[0].0;
+                            let global = lo.regex_flags(argvk[0].1).map(|fl| fl.contains('g'));
+                            let arr_k = Kind::Arr {
+                                depth: 1,
+                                leaf: Leaf::Str,
                             };
-                            // Global match yields all full matches; the
-                            // non-global result is exec-shaped.
-                            let global = lo
-                                .regex_flags(Kind::Regex(idx))
-                                .ok_or(
-                                    "D1 v0: RegExp kind crosses a function boundary unsupported",
-                                )?
-                                .contains('g');
-                            let v = lo.emit_regex(
-                                if global { 2 } else { 1 },
-                                idx,
-                                recv,
-                                None,
-                                if global { None } else { Some(argvk[0].0) },
-                                LTy::Ptr,
-                            )?;
-                            if global {
-                                // String.match with a global regex
-                                // resets lastIndex to 0 (PAH53).
+                            // String.match with a global regex resets
+                            // lastIndex to 0 (PAH53).
+                            let reset_last_index = |lo: &mut FnLower, rv: u32| {
                                 let i0 = lo.const_i(0);
                                 let z = lo.const_i(0);
                                 lo.emit(LInst::new(
                                     op::STORE_ARR,
                                     LTy::Void,
                                     u32::MAX,
-                                    argvk[0].0,
+                                    rv,
                                     i0,
                                     z,
                                     0,
                                     0,
                                 ));
+                            };
+                            match global {
+                                Some(false) => {
+                                    let v = lo.emit_regex(1, rv, recv, None, LTy::Ptr)?;
+                                    lo.exec_sites.insert(v);
+                                    lo.push_k(v, arr_k);
+                                }
+                                Some(true) => {
+                                    let v = lo.emit_regex(2, rv, recv, None, LTy::Ptr)?;
+                                    reset_last_index(&mut lo, rv);
+                                    lo.push_k(v, arr_k);
+                                }
+                                None => {
+                                    // Runtime flags: branch on
+                                    // flags.includes("g") and merge the
+                                    // two match shapes in a temp local.
+                                    let slot = lo.alloc_tmp_n(1)?;
+                                    let i2 = lo.const_i(2);
+                                    let fl = lo.fresh(op::LOAD_ARR, LTy::Ptr, rv, i2, 0, 0, 0);
+                                    let g = lo.const_str("g");
+                                    let has = lo.fresh(op::STR_INCLUDES, LTy::I64, fl, g, 0, 0, 0);
+                                    let (gb, ngb, join_b) = lo.new_blocks3();
+                                    let cur = lo.cur_block;
+                                    lo.blocks[cur].term = LTerm::CondBranch {
+                                        cond: has,
+                                        then_block: gb,
+                                        then_args: vec![],
+                                        else_block: ngb,
+                                        else_args: vec![],
+                                    };
+                                    lo.cur_block = gb;
+                                    let vg = lo.emit_regex(2, rv, recv, None, LTy::Ptr)?;
+                                    reset_last_index(&mut lo, rv);
+                                    lo.store_local(slot, vg);
+                                    lo.blocks[gb].term = LTerm::Branch {
+                                        block: join_b,
+                                        args: vec![],
+                                    };
+                                    lo.cur_block = ngb;
+                                    let vn = lo.emit_regex(1, rv, recv, None, LTy::Ptr)?;
+                                    lo.store_local(slot, vn);
+                                    lo.blocks[ngb].term = LTerm::Branch {
+                                        block: join_b,
+                                        args: vec![],
+                                    };
+                                    lo.cur_block = join_b;
+                                    let v = lo.load_local_typed(slot, LTy::Ptr);
+                                    lo.push_k(v, arr_k);
+                                }
                             }
-                            lo.push_k(
-                                v,
-                                Kind::Arr {
-                                    depth: 1,
-                                    leaf: Leaf::Str,
-                                },
-                            );
                         }
                         "search" if *argc == 1 && matches!(argvk[0].1, Kind::Regex(_)) => {
-                            let Kind::Regex(idx) = argvk[0].1 else {
-                                unreachable!()
-                            };
-                            let v = lo.emit_regex(3, idx, recv, None, None, LTy::F64)?;
+                            let v = lo.emit_regex(3, argvk[0].0, recv, None, LTy::F64)?;
                             lo.push_k(v, Kind::Num);
                         }
                         "split"
                             if (1..=2).contains(argc) && matches!(argvk[0].1, Kind::Regex(_)) =>
                         {
-                            let Kind::Regex(idx) = argvk[0].1 else {
-                                unreachable!()
-                            };
                             let lim = if *argc == 2 {
                                 let (larg, lk) = argvk[1];
                                 lo.no_str("split limit", lk)?;
@@ -5092,7 +5279,7 @@ fn lower_fn_full(
                             } else {
                                 lo.const_i(i64::MAX)
                             };
-                            let v = lo.emit_regex(4, idx, recv, Some(lim), None, LTy::Ptr)?;
+                            let v = lo.emit_regex(4, argvk[0].0, recv, Some(lim), LTy::Ptr)?;
                             lo.push_k(
                                 v,
                                 Kind::Arr {
@@ -5104,9 +5291,6 @@ fn lower_fn_full(
                         "replace" | "replaceAll"
                             if *argc == 2 && matches!(argvk[0].1, Kind::Regex(_)) =>
                         {
-                            let Kind::Regex(idx) = argvk[0].1 else {
-                                unreachable!()
-                            };
                             let (rarg, rk) = argvk[1];
                             if !matches!(rk, Kind::Str | Kind::IdxStr) {
                                 return Err(format!(
@@ -5115,7 +5299,7 @@ fn lower_fn_full(
                                 ));
                             }
                             let aux = if method == "replaceAll" { 6 } else { 5 };
-                            let v = lo.emit_regex(aux, idx, recv, Some(rarg), None, LTy::Ptr)?;
+                            let v = lo.emit_regex(aux, argvk[0].0, recv, Some(rarg), LTy::Ptr)?;
                             lo.push_k(v, Kind::Str);
                         }
                         "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd"
@@ -5409,6 +5593,11 @@ fn lower_fn_full(
                         Kind::Obj { shape } if all_same => Kind::Arr {
                             depth: 1,
                             leaf: Leaf::Obj { shape },
+                        },
+                        // PAH54: RegExp elements (uniform literal).
+                        Kind::Regex(idx) if all_same => Kind::Arr {
+                            depth: 1,
+                            leaf: Leaf::Regex(idx),
                         },
                         Kind::Arr { depth, leaf } if depth < 10 && all_same => Kind::Arr {
                             depth: depth + 1,
@@ -5741,12 +5930,9 @@ fn lower_fn_full(
                         continue;
                     }
                     if let Kind::Regex(idx) = kobj {
-                        // PAH53: RegExp accessors from the static
-                        // literal table; lastIndex lives in the
-                        // runtime payload's first slot.
-                        let (pat, fl) = lo
-                            .regex_lit(idx)
-                            .ok_or("D1 v0: RegExp kind crosses a function boundary unsupported")?;
+                        // PAH53/PAH54: lastIndex, source and flags all
+                        // live in the runtime payload; the static table
+                        // only short-cuts the boolean flag accessors.
                         match name.as_str() {
                             "lastIndex" => {
                                 let i0 = lo.const_i(0);
@@ -5755,24 +5941,53 @@ fn lower_fn_full(
                                 lo.push_k(v, Kind::Num);
                             }
                             "source" => {
-                                let v = lo.const_str(&pat);
+                                let i1 = lo.const_i(1);
+                                let v = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i1, 0, 0, 0);
                                 lo.push_k(v, Kind::Str);
                             }
                             "flags" => {
-                                let v = lo.const_str(&fl);
+                                let i2 = lo.const_i(2);
+                                let v = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
                                 lo.push_k(v, Kind::Str);
                             }
                             "global" | "ignoreCase" | "multiline" | "dotAll" | "sticky"
                             | "unicode" => {
-                                let on = match name.as_str() {
-                                    "global" => fl.contains('g'),
-                                    "ignoreCase" => fl.contains('i'),
-                                    "multiline" => fl.contains('m'),
-                                    "dotAll" => fl.contains('s'),
-                                    "sticky" => fl.contains('y'),
-                                    _ => fl.contains('u') || fl.contains('v'),
+                                let want: &[&str] = match name.as_str() {
+                                    "global" => &["g"],
+                                    "ignoreCase" => &["i"],
+                                    "multiline" => &["m"],
+                                    "dotAll" => &["s"],
+                                    "sticky" => &["y"],
+                                    _ => &["u", "v"],
                                 };
-                                let v = lo.const_f(if on { 1.0 } else { 0.0 });
+                                let v = match lo.regex_flags(Kind::Regex(idx)) {
+                                    Some(fl) => {
+                                        let on = want.iter().any(|w| fl.contains(w));
+                                        lo.const_f(if on { 1.0 } else { 0.0 })
+                                    }
+                                    None => {
+                                        // Runtime flags: fold
+                                        // flags.includes(w) over the
+                                        // payload string.
+                                        let i2 = lo.const_i(2);
+                                        let fl = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
+                                        let mut acc = lo.const_i(0);
+                                        for w in want {
+                                            let n = lo.const_str(w);
+                                            let inc = lo.fresh(
+                                                op::STR_INCLUDES,
+                                                LTy::I64,
+                                                fl,
+                                                n,
+                                                0,
+                                                0,
+                                                0,
+                                            );
+                                            acc = lo.fresh(op::OR_I, LTy::I64, acc, inc, 0, 0, 0);
+                                        }
+                                        lo.fresh(op::TO_NUM_I, LTy::F64, acc, 0, 0, 0, 0)
+                                    }
+                                };
                                 lo.push_k(v, Kind::Bool);
                             }
                             _ => {
@@ -7093,16 +7308,90 @@ fn lower_fn_full(
 
                                 Kind::Arr { .. } => {
                                     let aux = k.arr_aux();
-                                    lo.emit(LInst::new(
-                                        op::PRINT_ARR,
-                                        LTy::Void,
-                                        u32::MAX,
-                                        v,
-                                        0,
-                                        0,
-                                        0,
-                                        aux,
-                                    ));
+                                    if lo.exec_sites.contains(&v) {
+                                        // PAH54: a no-match exec result is
+                                        // null in JS (the D1 array stays the
+                                        // carrier: empty means no match).
+                                        let len = lo.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
+                                        let zero = lo.const_i(0);
+                                        let empty =
+                                            lo.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, 0);
+                                        let (hit_b, miss_b, join_b) = lo.new_blocks3();
+                                        let cur = lo.cur_block;
+                                        lo.blocks[cur].term = LTerm::CondBranch {
+                                            cond: empty,
+                                            then_block: miss_b,
+                                            then_args: vec![],
+                                            else_block: hit_b,
+                                            else_args: vec![],
+                                        };
+                                        lo.cur_block = hit_b;
+                                        lo.emit(LInst::new(
+                                            op::PRINT_ARR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            v,
+                                            0,
+                                            0,
+                                            0,
+                                            aux,
+                                        ));
+                                        let nl = lo.const_str("\n");
+                                        lo.emit(LInst::new(
+                                            op::PRINT_STR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            nl,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                        lo.blocks[hit_b].term = LTerm::Branch {
+                                            block: join_b,
+                                            args: vec![],
+                                        };
+                                        lo.cur_block = miss_b;
+                                        let nul = lo.const_str("null");
+                                        lo.emit(LInst::new(
+                                            op::PRINT_STR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            nul,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                        let nl = lo.const_str("\n");
+                                        lo.emit(LInst::new(
+                                            op::PRINT_STR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            nl,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                        lo.blocks[miss_b].term = LTerm::Branch {
+                                            block: join_b,
+                                            args: vec![],
+                                        };
+                                        lo.cur_block = join_b;
+                                        skip_nl = true;
+                                    } else {
+                                        lo.emit(LInst::new(
+                                            op::PRINT_ARR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            v,
+                                            0,
+                                            0,
+                                            0,
+                                            aux,
+                                        ));
+                                    }
                                 }
                                 Kind::PhiBool => {
                                     let (flag_slot, elem_slot, _ek) = *lo
@@ -7388,6 +7677,7 @@ fn lower_fn_full(
                                                 | Kind::IdxStr
                                                 | Kind::Arr { .. }
                                                 | Kind::Obj { .. }
+                                                | Kind::Regex(_)
                                         ) {
                                             LTy::Ptr
                                         } else {
@@ -7414,6 +7704,30 @@ fn lower_fn_full(
                                             LTy::Void,
                                             u32::MAX,
                                             elem,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ));
+                                    } else if matches!(ek, Kind::Regex(_)) {
+                                        // PAH54: element is a RegExp payload.
+                                        let i1 = lo.const_i(1);
+                                        let pat =
+                                            lo.fresh(op::LOAD_ARR, LTy::Ptr, elem, i1, 0, 0, 0);
+                                        let i2 = lo.const_i(2);
+                                        let fl =
+                                            lo.fresh(op::LOAD_ARR, LTy::Ptr, elem, i2, 0, 0, 0);
+                                        let slash = lo.const_str("/");
+                                        let a =
+                                            lo.fresh(op::STR_CONCAT, LTy::Ptr, slash, pat, 0, 0, 0);
+                                        let b =
+                                            lo.fresh(op::STR_CONCAT, LTy::Ptr, a, slash, 0, 0, 0);
+                                        let s = lo.fresh(op::STR_CONCAT, LTy::Ptr, b, fl, 0, 0, 0);
+                                        lo.emit(LInst::new(
+                                            op::PRINT_STR,
+                                            LTy::Void,
+                                            u32::MAX,
+                                            s,
                                             0,
                                             0,
                                             0,
@@ -7480,11 +7794,18 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
-                                Kind::Regex(idx) => {
-                                    let (pat, flags) = lo.regex_lit(idx).ok_or(
-                                        "D1 v0: RegExp kind crosses a function boundary unsupported",
-                                    )?;
-                                    let s = lo.const_str(&format!("/{pat}/{flags}"));
+                                Kind::Regex(_) => {
+                                    // PAH54: build /source/flags from the
+                                    // runtime payload (works for a regex
+                                    // with no static literal too).
+                                    let i1 = lo.const_i(1);
+                                    let pat = lo.fresh(op::LOAD_ARR, LTy::Ptr, v, i1, 0, 0, 0);
+                                    let i2 = lo.const_i(2);
+                                    let fl = lo.fresh(op::LOAD_ARR, LTy::Ptr, v, i2, 0, 0, 0);
+                                    let slash = lo.const_str("/");
+                                    let a = lo.fresh(op::STR_CONCAT, LTy::Ptr, slash, pat, 0, 0, 0);
+                                    let b = lo.fresh(op::STR_CONCAT, LTy::Ptr, a, slash, 0, 0, 0);
+                                    let s = lo.fresh(op::STR_CONCAT, LTy::Ptr, b, fl, 0, 0, 0);
                                     lo.emit(LInst::new(
                                         op::PRINT_STR,
                                         LTy::Void,
@@ -7700,6 +8021,9 @@ fn lower_fn_full(
                             _ => Kind::Num,
                         };
                         let v = lo.alloc();
+                        if lo.global_exec.contains(i) {
+                            lo.exec_sites.insert(v);
+                        }
                         lo.push_k(v, k);
                         continue;
                     }
@@ -7763,6 +8087,9 @@ fn lower_fn_full(
                     };
                     let packed = (lo.globals_id << 16) | *i;
                     let v = lo.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed);
+                    if lo.global_exec.contains(i) {
+                        lo.exec_sites.insert(v);
+                    }
                     lo.push_k(v, k);
                 }
                 ByteInst::StoreGlobal(i) => {
@@ -7774,6 +8101,11 @@ fn lower_fn_full(
                     // hidden host slots as the other pair-backed unions
                     // (flag = N+2i, elem = N+2i+1; the undefined arm
                     // stores NaN in the F64 payload).
+                    // PAH54: a global holding an exec-shaped match array
+                    // keeps `.index`/`.input` provenance across the store.
+                    if lo.exec_sites.contains(&v) {
+                        lo.global_exec.insert(*i);
+                    }
                     match lo.global_store_kinds.get(i) {
                         Some(prev) if *prev != k => {
                             // Batch PM: probe rounds tolerate Num
@@ -8278,12 +8610,14 @@ fn lower_fn_full(
                         None => {
                             // `lower_fn` on a lone fn has no module table.
                             let i = lo.regex_lits.len() as u32;
-                            lo.regex_lits.push((pattern.clone(), flags));
+                            lo.regex_lits.push((pattern.clone(), flags.clone()));
                             i
                         }
                     };
-                    let v = lo.new_regex_value();
-                    lo.push_k(v, Kind::Regex(idx));
+                    let p = lo.const_str(pattern);
+                    let fl = lo.const_str(&flags);
+                    let v = lo.new_regex_value(p, fl);
+                    lo.push_k(v, Kind::Regex(Some(idx)));
                 }
                 ByteInst::BuiltinMethod { method, argc } => {
                     let mut argvk = Vec::new();
@@ -8292,7 +8626,7 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (recv, rk) = lo.pop_k()?;
-                    let Kind::Regex(idx) = rk else {
+                    let Kind::Regex(_) = rk else {
                         // Probe pass (PAH53): a RegExp receiver may look
                         // Num until call sites are collected.
                         if lo.probe_obj && rk == Kind::Num {
@@ -8329,11 +8663,11 @@ fn lower_fn_full(
                     }
                     match method.as_str() {
                         "test" => {
-                            let v = lo.emit_regex(0, idx, subject, None, Some(recv), LTy::F64)?;
+                            let v = lo.emit_regex(0, recv, subject, None, LTy::F64)?;
                             lo.push_k(v, Kind::Bool);
                         }
                         "exec" => {
-                            let v = lo.emit_regex(1, idx, subject, None, Some(recv), LTy::Ptr)?;
+                            let v = lo.emit_regex(1, recv, subject, None, LTy::Ptr)?;
                             lo.exec_sites.insert(v);
                             lo.push_k(
                                 v,
@@ -8350,7 +8684,6 @@ fn lower_fn_full(
                             ));
                         }
                     }
-                    let _ = recv;
                 }
                 other => {
                     return Err(format!(
@@ -8387,6 +8720,7 @@ fn lower_fn_full(
     let global_store_kinds = std::mem::take(&mut lo.global_store_kinds);
     let global_store_elem_kinds = std::mem::take(&mut lo.global_store_elem_kinds);
     let throw_kinds = std::mem::take(&mut lo.throw_kinds);
+    let global_exec = std::mem::take(&mut lo.global_exec);
     Ok((
         LirFunction {
             name: f.name.clone(),
@@ -8424,6 +8758,7 @@ fn lower_fn_full(
         global_store_kinds,
         throw_kinds,
         global_store_elem_kinds,
+        global_exec,
     ))
 }
 
@@ -8762,8 +9097,8 @@ fn emit_array_join(
         return Err(format!("D1 v0: join nested too deep in {fname}"));
     }
     let elem_kind = Kind::Arr { depth, leaf }.elem_kind();
-    let slots = lo.alloc_tmp_n(2)?;
-    let (acc_slot, idx_slot) = (slots, slots + 1);
+    let slots = lo.alloc_tmp_n(3)?;
+    let (acc_slot, idx_slot, eslot) = (slots, slots + 1, slots + 2);
     let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
     let empty = lo.const_str("");
     lo.store_local(acc_slot, empty);
@@ -8806,11 +9141,55 @@ fn emit_array_join(
             let comma = lo.const_str(",");
             emit_array_join(lo, elem, d2, l2, comma, nest_depth + 1, fname)?
         }
+        // PAH54: a RegExp element joins as /pattern/flags.
+        Kind::Regex(_) => {
+            let i1 = lo.const_i(1);
+            let pat = lo.fresh(op::LOAD_ARR, LTy::Ptr, elem, i1, 0, 0, 0);
+            let i2 = lo.const_i(2);
+            let fl = lo.fresh(op::LOAD_ARR, LTy::Ptr, elem, i2, 0, 0, 0);
+            let slash = lo.const_str("/");
+            let a = lo.fresh(op::STR_CONCAT, LTy::Ptr, slash, pat, 0, 0, 0);
+            let b = lo.fresh(op::STR_CONCAT, LTy::Ptr, a, slash, 0, 0, 0);
+            lo.fresh(op::STR_CONCAT, LTy::Ptr, b, fl, 0, 0, 0)
+        }
         _ => {
             return Err(format!(
                 "D1 v0: join element kind {elem_kind:?} unsupported in {fname}"
             ));
         }
+    };
+    // A string element may be the undefined sentinel (a
+    // non-participating regex capture): JS join renders it as empty
+    // text, while the sentinel's ordinary string form is "undefined".
+    let elem_s = if matches!(elem_kind, Kind::Str | Kind::IdxStr) {
+        let m1 = lo.const_i(-1);
+        let defined = lo.fresh(op::CMP_I, LTy::I64, elem, m1, 0, 0, 1);
+        let (def_b, undef_b, after_b) = lo.new_blocks3();
+        let cur = lo.cur_block;
+        lo.blocks[cur].term = LTerm::CondBranch {
+            cond: defined,
+            then_block: def_b,
+            then_args: vec![],
+            else_block: undef_b,
+            else_args: vec![],
+        };
+        lo.cur_block = def_b;
+        lo.store_local(eslot, elem);
+        lo.blocks[def_b].term = LTerm::Branch {
+            block: after_b,
+            args: vec![],
+        };
+        lo.cur_block = undef_b;
+        let e = lo.const_str("");
+        lo.store_local(eslot, e);
+        lo.blocks[undef_b].term = LTerm::Branch {
+            block: after_b,
+            args: vec![],
+        };
+        lo.cur_block = after_b;
+        lo.load_local_typed(eslot, LTy::Ptr)
+    } else {
+        elem_s
     };
     let cur = lo.cur_block;
     let ne0 = lo.fresh(op::CMP_I, LTy::I64, idx_v, zero, 0, 0, 1);
@@ -9758,11 +10137,12 @@ console.log(/b/i);
 
     #[test]
     fn d1_regexp_recorded_gaps_err() {
-        // PAH53 recorded gaps: each unsupported RegExp surface is an
+        // PAH54 recorded gaps: each unsupported RegExp surface is an
         // explicit Err, never a silent reinterpretation. (Behavioral
-        // gaps that do not Err - exec no-match/null, index/input as
-        // properties, "undefined" capture strings - are recorded in the
-        // module header and exercised by d1_regexp_subset_behavior.)
+        // gaps that do not Err - exec no-match length/index reads,
+        // index/input as elements, heterogeneous regex arrays - are
+        // recorded in the module header and exercised by
+        // d1_regexp_subset_behavior.)
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
@@ -9773,18 +10153,19 @@ console.log(/b/i);
                 "console.log(\"ab\".matchAll(/b/g));\n",
                 "string method matchAll",
             ),
+            // A function replacement needs a closure value, which D1
+            // does not represent (recorded).
             (
                 "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
                 "MakeClosure",
             ),
-            ("const a = [/b/];\n", "array elements"),
+            // Regex array elements are uniform-literal only.
+            ("const a = [/b/, /c/];\n", "heterogeneous"),
+            // Calling a method on a checked-get element is a general
+            // ArrIdx limitation, not regex-specific.
             (
-                "const m = /b/.exec(\"ab\");\nconsole.log(m.index);\n",
-                "field access on kind Arr",
-            ),
-            (
-                "const p = \"a+\";\nconsole.log(new RegExp(p).test(\"aa\"));\n",
-                "RegExp constructor",
+                "const a = [/b/];\nconsole.log(a[0].test(\"ab\"));\n",
+                "non-regex kind ArrIdx",
             ),
             (
                 "const o = {r: /b/};\no.r.flags = \"x\";\n",
@@ -9911,17 +10292,96 @@ f();
 
     #[test]
     fn d1_regexp_subset_behavior() {
-        // PAH53 recorded behavioral gaps, pinned so they cannot drift
-        // silently into a different wrong answer:
-        // - exec on no match returns an empty array (Node: null)
-        // - non-participating split captures are the string "undefined"
-        //   (Node: undefined; console output is identical, join differs)
-        // Node: console.log("a||b"); console.log(null);
-        let src = r#"console.log("ab".split(/(x)?/).join("|"));
+        // PAH54: non-participating split captures are real undefined
+        // (the Ptr sentinel), and a no-match exec prints/compares as
+        // null. Node-verified output; the remaining approximations are
+        // recorded in the module header:
+        // - exec on no match is still an empty D1 array for .length/.index
+        //   reads and element gets (Node throws a TypeError on null)
+        // - exec exposes index/input as elements, not properties
+        let src = r#"function f() {
+  const a = "ab".split(/(x)?/);
+  console.log(a.join("|"));
+  console.log(a[1] === undefined);
+  console.log(a[1] === "x");
+  console.log(a[0] === undefined);
+  console.log(a[0] === "a");
+  console.log(a[9] === undefined);
+  console.log(Object.is(a[1], undefined));
+  console.log(Object.is(a[9], undefined));
+}
+f();
 const m = /z/.exec("ab");
-console.log(m.length);
+console.log(m);
+console.log(m === null);
+console.log(m !== null);
+const n = /b/.exec("ab");
+console.log(n === null);
+console.log(n[0]);
+console.log("ab".match(/z/));
+console.log("ab".match(/z/) === null);
 "#;
-        d1_string_backends(src, "a|undefined|b\n0\n");
+        d1_string_backends(
+            src,
+            "a||b\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\nnull\ntrue\nfalse\nfalse\nb\nnull\ntrue\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_exec_global_provenance() {
+        // PAH54: exec-shaped provenance (`.index`/`.input`) survives a
+        // module-global store and a cross-function load, and no-match
+        // nullness follows the global too. Node-verified output.
+        let src = r#"const m = /b/.exec("ab");
+console.log(m.index);
+console.log(m.input);
+function reads() { return m.index; }
+console.log(reads());
+const z = /z/.exec("ab");
+console.log(z);
+console.log(z === null);
+"#;
+        d1_string_backends(src, "1\nab\n1\nnull\ntrue\n");
+    }
+
+    #[test]
+    fn d1_regexp_array_elements() {
+        // PAH54: a uniformly-literal RegExp can be an array element; the
+        // array prints/joins via the element's runtime payload.
+        // Node-verified output (D1 prints arrays as their toString).
+        let src = r#"const a = [/b/];
+console.log(a.length);
+console.log(a.join("|"));
+console.log(a[0]);
+const b = [/x/i, /x/i];
+console.log(b.join("+"));
+"#;
+        d1_string_backends(src, "1\n/b/\n/b/\n/x/i+/x/i\n");
+    }
+
+    #[test]
+    fn d1_regexp_runtime_constructor() {
+        // PAH54: `new RegExp(runtimePattern[, runtimeFlags])` carries the
+        // pattern/flags in the RegExp payload; source/flags/global and
+        // every regex-taking string method read them at runtime, and a
+        // RegExp source copies its pattern/flags. Node-verified output.
+        let src = r#"const p = "a+";
+const r = new RegExp(p);
+console.log(r.test("aa"));
+console.log(r.source);
+console.log(r.flags.length);
+console.log(new RegExp(p, "i").test("AA"));
+console.log(new RegExp(p, "gi").global);
+const src = /c/g;
+const r2 = new RegExp(src);
+console.log(r2.source);
+console.log(r2.flags);
+console.log(new RegExp(src, "i").flags);
+console.log("aba".match(new RegExp("a", "g")).length);
+console.log("a1b".split(new RegExp("\\d")).join("|"));
+console.log("ab".search(new RegExp("b")));
+"#;
+        d1_string_backends(src, "true\na+\n0\ntrue\ntrue\nc\ng\ni\n2\na|b\n1\n");
     }
 
     #[test]
