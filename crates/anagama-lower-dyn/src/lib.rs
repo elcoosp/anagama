@@ -3605,6 +3605,23 @@ enum IterProtoKind {
     Map,
     Set,
     String,
+    /// PAH53: %RegExpStringIteratorPrototype% (String.prototype.matchAll).
+    RegExpString,
+}
+
+/// RegExp String Iterator source (PAH53). `String.prototype.matchAll`
+/// clones the regex at creation (pattern/flags plus the original's
+/// lastIndex), captures the subject string, and then matches lazily:
+/// every `next()` re-runs the clone from its own cursor, so later
+/// mutation of the original regex's lastIndex is not observed (Node).
+struct RegExpStringIterSource {
+    pattern: String,
+    flags: String,
+    subject: String,
+    last_index: usize,
+    /// Done latch: once set, every later step reports done and no
+    /// match runs again (Node's RegExp String Iterator).
+    done: bool,
 }
 
 /// Live array source of an iterator object (PAH48). While set,
@@ -3630,6 +3647,9 @@ struct IterState {
     /// PAH48: live array source; `None` for snapshot iterators and
     /// once an array iterator has reported done.
     array: Option<ArrayIterSource>,
+    /// PAH53: lazy RegExp String Iterator source; `None` for every
+    /// other iterator flavor.
+    regex: Option<RegExpStringIterSource>,
 }
 
 /// D0 sweep-v3: property attributes recorded by Object.defineProperty
@@ -5823,9 +5843,11 @@ fn str_method_value(
         }
         return Ok(v);
     }
-    // Batch JA: String.matchAll(regex) -> Arr of match-result
-    // Arrs (iterator-object subset, like Map keys): global flag
-    // required; empty matches advance one char.
+    // Batch JA/PAH53: String.matchAll(regex) -> live RegExp String
+    // Iterator. The regex is cloned at creation (pattern/flags and the
+    // original's lastIndex), so later mutation of the original is not
+    // observed; each next() matches lazily and empty matches advance
+    // one code point. The global flag is required.
     if method == "matchAll" {
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
             return Err("TypeError: String.matchAll arg must be a RegExp (subset)".into());
@@ -5836,31 +5858,8 @@ fn str_method_value(
                     .into(),
             );
         }
-        let mut out: Vec<Value> = Vec::new();
-        // matchAll clones the regex: it starts at lastIndex and leaves
-        // the original untouched (Node: lastIndex stays put).
-        let mut start = regex_last_index(args.first());
-        loop {
-            if start > s.len() {
-                break;
-            }
-            let (m, next) = vm.regex_exec_value(&pattern, &flags, s, true, start, true)?;
-            if matches!(m, Value::Null) {
-                break;
-            }
-            out.push(m);
-            if next <= start {
-                match s[next..].chars().next() {
-                    Some(c) => start = next + c.len_utf8(),
-                    None => break,
-                }
-            } else {
-                start = next;
-            }
-        }
-        return Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
-            anagama_interp::ArrVal::new(out),
-        ))));
+        let last_index = regex_last_index(args.first());
+        return Ok(vm.new_regex_string_iter(pattern, flags, s.to_string(), last_index));
     }
     // Batch JG: String.search(regexp|pattern-string) -> index.
     if method == "search" {
@@ -7767,7 +7766,7 @@ impl<'m> DynVm<'m> {
             _ => {
                 // A3/PAH49: iterator objects yield (and consume) their
                 // remaining items.
-                if let Some(items) = self.iter_drain(v) {
+                if let Some(items) = self.iter_drain(v)? {
                     return Ok(items);
                 }
                 if let Some(id) = self.coll_key(v, "__anagama_map_id") {
@@ -12802,7 +12801,7 @@ impl<'m> DynVm<'m> {
                         .collect()
                 } else if let Value::Arr(a) = &src {
                     a.borrow().elems.clone()
-                } else if let Some(items) = self.iter_drain(&src) {
+                } else if let Some(items) = self.iter_drain(&src)? {
                     // A3/PAH49: iterator objects (e.g. m.entries()).
                     items
                 } else {
@@ -13103,7 +13102,7 @@ impl<'m> DynVm<'m> {
                         .collect();
                 } else if let Some(id) = self.coll_key(&src, "__anagama_set_id") {
                     elems = self.set_states.get(&id).cloned().unwrap_or_default();
-                } else if let Some(items) = self.iter_drain(&src) {
+                } else if let Some(items) = self.iter_drain(&src)? {
                     // A3/PAH49: iterator objects (Map/Set keys/values/entries).
                     elems = items;
                 } else {
@@ -18261,6 +18260,59 @@ impl<'m> DynVm<'m> {
         if !identity_ok {
             return Err(self.throw_class_str("TypeError: next called on incompatible receiver"));
         }
+        // PAH53: a RegExp String Iterator re-runs its cloned regex from
+        // its own cursor. The source snapshot is copied out first so the
+        // exec call can borrow the VM mutably.
+        let regex_src = self.iter_states.get(&key).and_then(|st| {
+            st.regex.as_ref().map(|r| {
+                (
+                    r.pattern.clone(),
+                    r.flags.clone(),
+                    r.subject.clone(),
+                    r.last_index,
+                    r.done,
+                )
+            })
+        });
+        if let Some((pattern, flags, subject, last_index, done)) = regex_src {
+            if done || last_index > subject.len() {
+                if let Some(r) = self
+                    .iter_states
+                    .get_mut(&key)
+                    .and_then(|st| st.regex.as_mut())
+                {
+                    r.done = true;
+                }
+                return Ok((Value::Void, true));
+            }
+            let exec = self.regex_exec_value(&pattern, &flags, &subject, true, last_index, true);
+            let (m, next) = match exec {
+                Ok(v) => v,
+                Err(msg) => return Err(self.throw_class_str(&msg)),
+            };
+            let st = self.iter_states.get_mut(&key).expect("identity checked");
+            let Some(r) = st.regex.as_mut() else {
+                return Ok((Value::Void, true));
+            };
+            if matches!(m, Value::Null) {
+                r.done = true;
+                return Ok((Value::Void, true));
+            }
+            let empty = match &m {
+                Value::Arr(a) => {
+                    matches!(a.borrow().elems.first(), Some(Value::Str(s)) if s.is_empty())
+                }
+                _ => false,
+            };
+            // Spec: a global match sets lastIndex to the match end; an
+            // empty match advances one code point (AdvanceStringIndex).
+            r.last_index = if empty {
+                Self::advance_string_index(&subject, next)
+            } else {
+                next
+            };
+            return Ok((m, false));
+        }
         let st = self.iter_states.get_mut(&key).expect("identity checked");
         let array_src = st.array.as_ref().map(|s| (s.target.clone(), s.kind));
         let step = if let Some((target, kind)) = array_src {
@@ -18292,11 +18344,34 @@ impl<'m> DynVm<'m> {
     /// iterator (a second consumption is empty). A live array iterator
     /// drops its target once drained, so it stays done even if the
     /// array grows later.
-    fn iter_drain(&mut self, v: &Value) -> Option<Vec<Value>> {
-        let key = Self::obj_key(v)?;
-        let st = self.iter_states.get_mut(&key)?;
+    fn iter_drain(&mut self, v: &Value) -> Result<Option<Vec<Value>>, DynFlow> {
+        let Some(key) = Self::obj_key(v) else {
+            return Ok(None);
+        };
+        // PAH53: a RegExp String Iterator drains by stepping its lazy
+        // match loop; regex errors keep their throw flow.
+        let has_regex = self
+            .iter_states
+            .get(&key)
+            .map(|st| dyn_eq(&st.owner, v) && st.regex.is_some())
+            .unwrap_or(false);
+        if has_regex {
+            let mut out = Vec::new();
+            loop {
+                let (val, done) = self.iter_next_step(v)?;
+                if done {
+                    break;
+                }
+                out.push(val);
+            }
+            return Ok(Some(out));
+        }
+        let st = match self.iter_states.get_mut(&key) {
+            Some(st) => st,
+            None => return Ok(None),
+        };
         if !dyn_eq(&st.owner, v) {
-            return None;
+            return Ok(None);
         }
         if let Some(src) = st.array.take() {
             let len = Self::array_iter_len(&src.target);
@@ -18308,12 +18383,12 @@ impl<'m> DynVm<'m> {
             // drains see no items.
             st.index = 0;
             st.items = Vec::new();
-            return Some(items);
+            return Ok(Some(items));
         }
         let start = st.index.min(st.items.len());
         let items = st.items[start..].to_vec();
         st.index = st.items.len();
-        Some(items)
+        Ok(Some(items))
     }
 
     /// Custom-iterable drain for Array.from (PAH51): read
@@ -18406,6 +18481,18 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Advance one code point from byte index `i` for an empty match
+    /// (PAH53: the spec's AdvanceStringIndex). The UTF-8-backed string
+    /// cannot represent lone surrogate halves, so the non-unicode case
+    /// advances a full code point too (recorded subset); past the end
+    /// returns len+1 so the next exec attempt reports done.
+    fn advance_string_index(s: &str, i: usize) -> usize {
+        match s.get(i..).and_then(|rest| rest.chars().next()) {
+            Some(c) => i + c.len_utf8(),
+            None => s.len() + 1,
+        }
+    }
+
     /// One step of a live array iterator at index `i`.
     fn array_iter_step(src: &ArrayIterSource, i: usize) -> Value {
         let elem = Self::array_iter_elem(&src.target, i);
@@ -18427,6 +18514,7 @@ impl<'m> DynVm<'m> {
             IterProtoKind::Map => 0xFFFF_FE55,
             IterProtoKind::Set => 0xFFFF_FE56,
             IterProtoKind::String => 0xFFFF_FE57,
+            IterProtoKind::RegExpString => 0xFFFF_FE73,
         };
         if let Some(v) = self.closure_cache0.get(&cache_key) {
             return v.clone();
@@ -18441,6 +18529,7 @@ impl<'m> DynVm<'m> {
             IterProtoKind::Map => "Map Iterator",
             IterProtoKind::Set => "Set Iterator",
             IterProtoKind::String => "String Iterator",
+            IterProtoKind::RegExpString => "RegExp String Iterator",
         };
         let ctor = self.symbol_ctor();
         let tt = self.field_get_value(&ctor, "toStringTag");
@@ -18462,11 +18551,47 @@ impl<'m> DynVm<'m> {
                     items,
                     index: 0,
                     array: None,
+                    regex: None,
                 },
             );
             self.side_ops_since_prune += 1;
         }
         let proto = self.iter_proto(kind);
+        self.set_proto_link(&obj, proto);
+        obj
+    }
+
+    /// Allocate a lazy RegExp String Iterator (PAH53) for
+    /// `String.prototype.matchAll`: the clone of `pattern`/`flags`
+    /// starts at `last_index` and keeps its own cursor and done latch.
+    fn new_regex_string_iter(
+        &mut self,
+        pattern: String,
+        flags: String,
+        subject: String,
+        last_index: usize,
+    ) -> Value {
+        let obj = self.empty_obj();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.iter_states.insert(
+                key,
+                IterState {
+                    owner: obj.clone(),
+                    items: Vec::new(),
+                    index: 0,
+                    array: None,
+                    regex: Some(RegExpStringIterSource {
+                        pattern,
+                        flags,
+                        subject,
+                        last_index,
+                        done: false,
+                    }),
+                },
+            );
+            self.side_ops_since_prune += 1;
+        }
+        let proto = self.iter_proto(IterProtoKind::RegExpString);
         self.set_proto_link(&obj, proto);
         obj
     }
@@ -18513,6 +18638,7 @@ impl<'m> DynVm<'m> {
                     items: Vec::new(),
                     index: 0,
                     array: Some(ArrayIterSource { target, kind }),
+                    regex: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -19669,7 +19795,7 @@ impl<'m> DynVm<'m> {
                 out
             }
             Some(other) => {
-                if let Some(items) = self.iter_drain(other) {
+                if let Some(items) = self.iter_drain(other)? {
                     // A3/PAH49: Map(iterator) drains the iterator.
                     let mut out = Vec::new();
                     for e in &items {
@@ -19723,7 +19849,7 @@ impl<'m> DynVm<'m> {
             Some(Value::Arr(a)) => a.borrow().elems.clone(),
             Some(Value::Str(s)) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
             Some(other) => {
-                if let Some(items) = self.iter_drain(other) {
+                if let Some(items) = self.iter_drain(other)? {
                     // A3/PAH49: Set(iterator) drains the iterator.
                     items
                 } else if let Some(src_id) = self.coll_key(other, "__anagama_set_id") {
@@ -28306,8 +28432,8 @@ show("a1b2c".split(/(\d)/g));
         // non-global (exec-like), search (undefined is /(?:)/), and
         // String.raw over regex results. Expected output verified with
         // Node 26. Recorded subset: the regex-crate engine has no
-        // lookaround/backreferences, and matchAll yields an array
-        // (iterator-object subset) rather than a live iterator.
+        // lookaround/backreferences; matchAll yields a live RegExp
+        // String Iterator (PAH53), so for-of drives it through next().
         let (_v, out) = run(
             r#"const show = (l, v) => console.log(l + "=" + JSON.stringify(v));
 const t = (l, f) => { try { show(l, f()); } catch (e) { console.log(l + "!" + e.name); } };
@@ -28350,6 +28476,51 @@ t("raw", () => String.raw`${"a.b".replace(/\./, "\\")}|${"a\\b".match(/\\/)[0]}`
                 r#"m-groups=["a","1"]"#,
                 "s=[1,-1,0]",
                 r#"raw="a\\b|\\""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_string_matchall_iterator() {
+        // PAH53: String.matchAll returns a live RegExp String Iterator,
+        // not a recorded array. Node-verified (node -e, same source):
+        //   a=["1","2",true,true]
+        //   tag="[object RegExp String Iterator]"
+        //   self=true
+        //   spread="1,2"
+        //   li0=3  li1=5
+        //   src="1"
+        //   empty=[["aaa",0],["",3]]
+        // The regex is cloned at creation, so the original's lastIndex
+        // (set to 2 before creation, then reset to 0 between next()
+        // calls) does not move the iterator's cursor, and reassigning the
+        // source variable does not change the captured subject.
+        // Recorded subset: empty-match advancement is a code point in the
+        // UTF-8-backed string (Node's non-unicode case advances one
+        // UTF-16 code unit), and match.index is a byte offset.
+        let (_v, out) = run(
+            r#"const show = (l, v) => console.log(l + "=" + JSON.stringify(v));
+const it = "a1b2".matchAll(/(\d)/g);
+show("a", [it.next().value[0], it.next().value[0], it.next().done, it.next().done]);
+show("tag", Object.prototype.toString.call("a".matchAll(/a/g)));
+show("self", (() => { const m = "a".matchAll(/a/g); return m[Symbol.iterator]() === m; })());
+show("spread", [..."a1b2".matchAll(/(\d)/g)].map(m => m[1]).join(","));
+const r = /\d/g; r.lastIndex = 2; const it2 = "a1b2c3".matchAll(r); show("li0", it2.next().value.index); r.lastIndex = 0; show("li1", it2.next().value.index);
+let src = "a1"; const it3 = src.matchAll(/\d/g); src = "zz"; show("src", it3.next().value[0]);
+const empt = []; for (const m of "aaa".matchAll(/a*/g)) empt.push([m[0], m.index]); show("empty", empt);
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                r#"a=["1","2",true,true]"#,
+                r#"tag="[object RegExp String Iterator]""#,
+                "self=true",
+                r#"spread="1,2""#,
+                "li0=3",
+                "li1=5",
+                r#"src="1""#,
+                r#"empty=[["aaa",0],["",3]]"#,
             ]
         );
     }
