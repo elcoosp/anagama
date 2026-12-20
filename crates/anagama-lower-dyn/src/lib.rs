@@ -1913,6 +1913,7 @@ impl Lower {
                             | "crypto"
                             | "structuredClone"
                             | "Uint8Array"
+                            | "Buffer"
                             | "__anagama_iter_array__"
                             | "setTimeout"
                             | "setImmediate"
@@ -13870,6 +13871,13 @@ impl<'m> DynVm<'m> {
                 return self.buffer_alloc_dispatch(argv, true);
             }
             0xFFFF_FF99 => {
+                // Buffer.from(arrayBuffer[, offset[, length]])
+                // shares the ArrayBuffer's memory (a byte view).
+                if let Some(first @ Value::Arr(_)) = argv.first()
+                    && Self::is_arraybuffer(first)
+                {
+                    return self.buffer_from_arraybuffer(first, argv.get(1), argv.get(2));
+                }
                 let bytes = match argv.first() {
                     Some(Value::Str(s)) => {
                         let enc = argv
@@ -13884,21 +13892,49 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF9A => {
                 let Some(Value::Arr(list)) = argv.first() else {
-                    return Err(self.throw_class_str("TypeError: list must be an array"));
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"list\" argument must be an instance of Array",
+                    ));
                 };
+                let entries = list.borrow().elems.clone();
                 let mut bytes: Vec<u8> = Vec::new();
-                for el in list.borrow().elems.iter() {
+                for (i, el) in entries.iter().enumerate() {
                     match Self::byte_bytes(el) {
                         Some(b) => bytes.extend(b),
                         None => {
-                            return Err(
-                                self.throw_class_str("TypeError: concat entries must be Buffers")
-                            );
+                            return Err(self.throw_class_str(&format!(
+                                "TypeError: The \"list[{i}]\" argument must be an instance of Buffer or Uint8Array"
+                            )));
                         }
                     }
                 }
-                if let Some(total) = argv.get(1) {
-                    bytes.truncate(to_number_js(total).max(0.0) as usize);
+                // totalLength is ignored for an empty list (Node).
+                if !entries.is_empty()
+                    && let Some(total) = argv.get(1)
+                {
+                    match total {
+                        Value::Void => {}
+                        Value::Num(n) => {
+                            if n.is_nan()
+                                || n.fract() != 0.0
+                                || *n < 0.0
+                                || *n > 9_007_199_254_740_991.0
+                            {
+                                return Err(self.throw_class_str(&format!(
+                                    "RangeError: The value of \"length\" is out of range. It must be an integer. Received {}",
+                                    anagama_interp::js_num_to_string(*n)
+                                )));
+                            }
+                            // Exact length: truncate or zero-pad.
+                            bytes.resize(*n as usize, 0);
+                        }
+                        other => {
+                            return Err(self.throw_class_str(&format!(
+                                "TypeError: The \"length\" argument must be of type number. Received type {}",
+                                other.kind_name()
+                            )));
+                        }
+                    }
                 }
                 return Ok(self.make_buffer(&bytes));
             }
@@ -14850,6 +14886,18 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// ArrayBuffer holder predicate (Arr tagged
+    /// __anagama_arraybuffer by the ArrayBuffer constructor).
+    fn is_arraybuffer(v: &Value) -> bool {
+        let Value::Arr(a) = v else {
+            return false;
+        };
+        matches!(
+            a.borrow().prop("__anagama_arraybuffer"),
+            Some(Value::Bool(true))
+        )
+    }
+
     /// Batch NT: Uint8Array tag predicate (distinct from
     /// __anagama_buffer so Buffer.isBuffer stays false for u8).
     fn is_uint8(v: &Value) -> bool {
@@ -14915,52 +14963,149 @@ impl<'m> DynVm<'m> {
     /// truncate. In strict mode (Buffer.alloc/allocUnsafe) any
     /// non-numeric size throws the catchable TypeError Node raises;
     /// the legacy Buffer() form keeps the lenient ToNumber subset.
+    /// Validate/truncate a Buffer size argument (Node RangeError
+    /// text for NaN, negatives, Infinity and > MAX_SAFE_INTEGER).
+    fn buffer_size_arg(&mut self, n: f64) -> Result<usize, DynFlow> {
+        if n.is_nan() || n < 0.0 || n > 9_007_199_254_740_991.0 {
+            let shown = if n.is_nan() {
+                "NaN".to_string()
+            } else {
+                anagama_interp::js_num_to_string(n)
+            };
+            return Err(self.throw_class_str(&format!(
+                "RangeError: The value of \"size\" is out of range. It must be >= 0 && <= 9007199254740991. Received {shown}"
+            )));
+        }
+        Ok(n.trunc() as usize)
+    }
+
     fn buffer_alloc_dispatch(&mut self, argv: &[Value], strict: bool) -> Result<Value, DynFlow> {
-        let n = match argv.first() {
-            Some(Value::Num(n)) => {
-                if n.is_nan() || *n < 0.0 || *n > 9_007_199_254_740_991.0 {
-                    let shown = if n.is_nan() {
-                        "NaN".to_string()
-                    } else {
-                        anagama_interp::js_num_to_string(*n)
+        let first = argv.first();
+        if strict {
+            let n = match first {
+                Some(Value::Num(n)) => self.buffer_size_arg(*n)?,
+                other => {
+                    let desc = match other {
+                        Some(Value::Str(s)) => format!("type string ('{s}')"),
+                        Some(Value::Bool(b)) => format!("type boolean ({b})"),
+                        Some(Value::Null) => "null".to_string(),
+                        Some(Value::Obj { .. }) | Some(Value::ObjRt { .. }) => {
+                            "an instance of Object".to_string()
+                        }
+                        Some(Value::Arr(_)) => "an instance of Array".to_string(),
+                        Some(Value::Fn(_)) => "function".to_string(),
+                        _ => "undefined".to_string(),
                     };
                     return Err(self.throw_class_str(&format!(
-                        "RangeError: The value of \"size\" is out of range. It must be >= 0 && <= 9007199254740991. Received {shown}"
+                        "TypeError: The \"size\" argument must be of type number. Received {desc}"
                     )));
                 }
-                n.trunc() as usize
-            }
-            other if strict => {
-                let desc = match other {
-                    Some(Value::Str(s)) => format!("type string ('{s}')"),
-                    Some(Value::Bool(b)) => format!("type boolean ({b})"),
+            };
+            let fill = argv
+                .get(1)
+                .map(|v| match v {
+                    Value::Str(s) => s.bytes().next().unwrap_or(0),
+                    other => to_number_js(other) as u8,
+                })
+                .unwrap_or(0);
+            return Ok(self.make_buffer(&vec![fill; n]));
+        }
+        // Legacy Buffer(value[, encodingOrOffset[, length]]) /
+        // new Buffer(...) forms (Node 26 still defines them,
+        // deprecated). Numeric sizes zero-fill (Node's unsafe
+        // contents are unobservable in the subset, recorded);
+        // strings encode with the optional encoding; arrays take
+        // ToUint8 elements; Buffers/Uint8Arrays copy; ArrayBuffers
+        // share memory through a byte view.
+        match first {
+            None | Some(Value::Void) | Some(Value::Null) | Some(Value::Bool(_)) => {
+                let shown = match first {
                     Some(Value::Null) => "null".to_string(),
-                    Some(Value::Obj { .. }) | Some(Value::ObjRt { .. }) => {
-                        "an instance of Object".to_string()
-                    }
-                    Some(Value::Arr(_)) => "an instance of Array".to_string(),
-                    Some(Value::Fn(_)) => "function".to_string(),
+                    Some(Value::Bool(b)) => format!("type boolean ({b})"),
                     _ => "undefined".to_string(),
                 };
-                return Err(self.throw_class_str(&format!(
-                    "TypeError: The \"size\" argument must be of type number. Received {desc}"
-                )));
+                Err(self.throw_class_str(&format!(
+                    "TypeError: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received {shown}"
+                )))
             }
-            other => other.map(to_number_js).unwrap_or(0.0).max(0.0) as usize,
+            Some(Value::Num(n)) => {
+                let n = self.buffer_size_arg(*n)?;
+                Ok(self.make_buffer(&vec![0u8; n]))
+            }
+            Some(Value::Str(s)) => {
+                let enc = argv
+                    .get(1)
+                    .map(|v| v.to_display())
+                    .unwrap_or_else(|| "utf8".to_string());
+                let bytes = encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?;
+                Ok(self.make_buffer(&bytes))
+            }
+            Some(Value::Arr(a)) => {
+                if Self::is_arraybuffer(first.unwrap()) {
+                    return self.buffer_from_arraybuffer(
+                        first.unwrap(),
+                        argv.get(1),
+                        argv.get(2),
+                    );
+                }
+                let is_bytes = matches!(a.borrow().prop("__anagama_buffer"), Some(Value::Bool(true)))
+                    || matches!(
+                        a.borrow().prop("__anagama_uint8array"),
+                        Some(Value::Bool(true))
+                    );
+                let bytes: Vec<u8> = if is_bytes {
+                    Self::byte_bytes(first.unwrap()).unwrap_or_default()
+                } else {
+                    a.borrow().elems.iter().map(to_uint8).collect()
+                };
+                Ok(self.make_buffer(&bytes))
+            }
+            Some(other) => match Self::byte_bytes(other) {
+                Some(bytes) => Ok(self.make_buffer(&bytes)),
+                None => Err(self.throw_class_str(
+                    "TypeError: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object",
+                )),
+            },
+        }
+    }
+
+    /// `Buffer.from(arrayBuffer[, offset[, length]])` and the
+    /// legacy `Buffer(arrayBuffer, ...)` form: a Buffer view that
+    /// shares the ArrayBuffer's memory (Node semantics).
+    fn buffer_from_arraybuffer(
+        &mut self,
+        ab: &Value,
+        offset: Option<&Value>,
+        length: Option<&Value>,
+    ) -> Result<Value, DynFlow> {
+        let total = match ab {
+            Value::Arr(a) => a.borrow().elems.len(),
+            _ => 0,
         };
-        let fill = argv
-            .get(1)
-            .map(|v| match v {
-                Value::Str(s) => s.bytes().next().unwrap_or(0),
-                other => to_number_js(other) as u8,
-            })
-            .unwrap_or(0);
-        let p = self.buffer_proto();
-        let mut av = anagama_interp::ArrVal::new(vec![Value::Num(fill as f64); n]);
-        av.set_prop("__anagama_buffer", Value::Bool(true));
-        let v = Value::Arr(Rc::new(RefCell::new(av)));
-        self.set_proto_link(&v, p);
-        Ok(v)
+        let off_f = offset.map(to_number_js).unwrap_or(0.0);
+        let off = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
+        if off < 0.0 || off > total as f64 {
+            return Err(self.throw_class_str(&format!(
+                "RangeError: Start offset {} is outside the bounds of the buffer",
+                anagama_interp::js_num_to_string(off)
+            )));
+        }
+        let off = off as usize;
+        let remaining = total - off;
+        let len = match length {
+            None | Some(Value::Void) => remaining,
+            Some(v) => {
+                let n = to_number_js(v);
+                let t = if n.is_nan() { 0.0 } else { n.trunc() };
+                if t > remaining as f64 {
+                    return Err(
+                        self.throw_class_str("RangeError: \"length\" is outside of buffer bounds")
+                    );
+                }
+                if t < 0.0 { 0 } else { t as usize }
+            }
+        };
+        Ok(self.make_byte_view(ab, off as i64, (off + len) as i64))
     }
 
     /// `process` global subset (Batch GI): argv/env/version/
@@ -26043,25 +26188,49 @@ impl<'m> DynVm<'m> {
                                     continue;
                                 }
                                 "byteOffset" => {
-                                    let v = match &obj {
-                                        Value::Arr(a) => a
-                                            .borrow()
-                                            .prop("__anagama_u8_byteOffset")
-                                            .unwrap_or(Value::Num(0.0)),
-                                        _ => Value::Num(0.0),
+                                    // Views report their absolute offset
+                                    // into the shared backing buffer:
+                                    // view window offset + the root's own
+                                    // offset (e.g. a Uint8Array created
+                                    // over an ArrayBuffer at an offset).
+                                    let (root, view_off) = match byte_view_window(&obj) {
+                                        Some((r, o, _)) => (r, o),
+                                        None => (obj.clone(), 0),
                                     };
-                                    stack.push(v);
+                                    let root_off = match &root {
+                                        Value::Arr(a) => {
+                                            match a.borrow().prop("__anagama_u8_byteOffset") {
+                                                Some(Value::Num(n)) => n,
+                                                _ => 0.0,
+                                            }
+                                        }
+                                        _ => 0.0,
+                                    };
+                                    stack.push(Value::Num(view_off as f64 + root_off));
                                     continue;
                                 }
                                 "buffer" => {
-                                    let existing = match &obj {
+                                    // Views share the backing ArrayBuffer
+                                    // with their root (Node); unrelated
+                                    // byte values each get their own
+                                    // holder (Node's Buffer pool is not
+                                    // modeled, recorded).
+                                    let root = match byte_view_window(&obj) {
+                                        Some((r, _, _)) => r,
+                                        None => obj.clone(),
+                                    };
+                                    if Self::is_arraybuffer(&root) {
+                                        stack.push(root);
+                                        continue;
+                                    }
+                                    let existing = match &root {
                                         Value::Arr(a) => a.borrow().prop("__anagama_u8_buffer"),
                                         _ => None,
                                     };
                                     let v = match existing {
                                         Some(v) => v,
                                         None => {
-                                            let len = match &obj {
+                                            let len = match &root {
                                                 Value::Arr(a) => a.borrow().elems.len(),
                                                 _ => 0,
                                             };
@@ -26075,7 +26244,7 @@ impl<'m> DynVm<'m> {
                                                 let proto = self.ensure_proto(ab_cl);
                                                 self.set_proto_link(&holder, proto);
                                             }
-                                            if let Value::Arr(a) = &obj {
+                                            if let Value::Arr(a) = &root {
                                                 a.borrow_mut().set_prop(
                                                     "__anagama_u8_buffer",
                                                     holder.clone(),
@@ -30083,6 +30252,99 @@ console.log("from-len:" + Buffer.from("abc").length + ":" + Buffer.from([1,2,300
                 "allocUnsafe-2:OK:2",
                 "alloc-fill:AAAA",
                 "from-len:3:1,2,44,255",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_buffer_legacy_forms_views_and_concat() {
+        // PAH54: legacy Buffer()/new Buffer() argument forms,
+        // shared .buffer/.byteOffset on subarray views,
+        // Buffer.from(arrayBuffer, offset, length) sharing,
+        // Buffer.from(buffer) copying, Buffer.concat totalLength
+        // (truncate and zero-pad) and Uint8Array.set from views
+        // (including overlap). Expected output verified against
+        // Node 26.
+        //
+        // Recorded remaining subsets (not asserted here):
+        // - Node's deprecated Buffer(number) is uninitialized and its
+        //   Buffer instances live in an 8KB pool, so standalone
+        //   .byteOffset/.buffer.byteLength differ; D0 zero-fills and
+        //   gives each byte value its own backing holder. Views share
+        //   that holder and report correct relative offsets.
+        // - Legacy Buffer(number, extraArg) ignores the extra argument
+        //   where Node may throw (e.g. Buffer(4, "ab")).
+        // - Odd/invalid hex strings throw in D0 (encode_bytes) where
+        //   Node truncates (Buffer.from("abc", "hex") -> <ab>).
+        // - Buffer.from(array-like object) is not accepted (only
+        //   strings, arrays, Buffers/Uint8Arrays and ArrayBuffers).
+        let (_v, out) = run(
+            r#"function t(f){ try { return "OK:" + f(); } catch(e){ return e.name; } }
+console.log("legacy-str:" + Buffer("abc").toString());
+console.log("legacy-arr:" + Buffer([1,2,300]).toString("hex"));
+console.log("legacy-num:" + Buffer(3).length);
+console.log("legacy-hex:" + Buffer("ab","hex").toString("hex"));
+console.log("legacy-copy:" + Buffer(Buffer.from([7,8])).toString("hex"));
+console.log("legacy-ab:" + Buffer(new ArrayBuffer(4)).length);
+console.log("new-legacy-arr:" + new Buffer([1,2,300]).toString("hex"));
+console.log("legacy-bad:" + t(function(){ return Buffer(null); }));
+var u = new Uint8Array(new ArrayBuffer(8), 2, 4);
+var us = u.subarray(1,3);
+console.log("u8-view:" + u.byteOffset + ":" + us.byteOffset + ":" + us.byteLength + ":" + (us.buffer === u.buffer));
+var b = Buffer.from([1,2,3,4,5]);
+var bv = b.subarray(1,4).subarray(1);
+console.log("buf-view:" + bv.byteLength + ":" + (bv.buffer === b.buffer) + ":" + (bv.byteOffset - b.byteOffset));
+var ab = new ArrayBuffer(8);
+var w1 = Buffer.from(ab, 2, 3);
+var w2 = Buffer.from(ab);
+w1[0] = 77;
+console.log("ab-share:" + w2[2] + ":" + w1.byteOffset + ":" + (w1.buffer === ab));
+console.log("ab-bounds:" + t(function(){ return Buffer.from(ab, 9); }) + ":" + t(function(){ return Buffer.from(ab, 2, 7); }));
+var src = Buffer.from([1,2,3]);
+var cp = Buffer.from(src);
+src[0] = 99;
+console.log("from-copy:" + cp.toString("hex"));
+console.log("concat-def:" + Buffer.concat([Buffer.from([1,2]), Buffer.from([3])]).toString("hex"));
+console.log("concat-pad:" + Buffer.concat([Buffer.from([1,2]), Buffer.from([3])], 5).toString("hex"));
+console.log("concat-cut:" + Buffer.concat([Buffer.from([1,2]), Buffer.from([3])], 2).toString("hex"));
+console.log("concat-u8:" + Buffer.concat([new Uint8Array([1,2]), Buffer.from([3])]).toString("hex"));
+console.log("concat-empty:" + Buffer.concat([], 3).length);
+console.log("concat-bad:" + t(function(){ return Buffer.concat([Buffer.from([1])], -1); }));
+var s1 = new Uint8Array(6); s1.set(new Uint8Array([1,2,3]), 1);
+console.log("set-u8:" + String(s1));
+var s2 = new Uint8Array(4); s2.set(Buffer.from([9,8]), 2);
+console.log("set-buf:" + String(s2));
+var s3 = new Uint8Array([1,2,3,4,5]); s3.set(s3.subarray(1,4), 0);
+console.log("set-overlap:" + String(s3));
+console.log("set-oob:" + t(function(){ return new Uint8Array(2).set(new Uint8Array([1,2,3])); }));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "legacy-str:abc",
+                "legacy-arr:01022c",
+                "legacy-num:3",
+                "legacy-hex:ab",
+                "legacy-copy:0708",
+                "legacy-ab:4",
+                "new-legacy-arr:01022c",
+                "legacy-bad:TypeError",
+                "u8-view:2:3:2:true",
+                "buf-view:2:true:2",
+                "ab-share:77:2:true",
+                "ab-bounds:RangeError:RangeError",
+                "from-copy:010203",
+                "concat-def:010203",
+                "concat-pad:0102030000",
+                "concat-cut:0102",
+                "concat-u8:010203",
+                "concat-empty:0",
+                "concat-bad:RangeError",
+                "set-u8:0,1,2,3,0,0",
+                "set-buf:0,0,9,8",
+                "set-overlap:2,3,4,4,5",
+                "set-oob:RangeError",
             ]
         );
     }
