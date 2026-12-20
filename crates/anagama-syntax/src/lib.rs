@@ -257,6 +257,13 @@ pub enum StmtKind {
         param: Option<String>,
         catch_body: Vec<Stmt>,
     },
+    /// `try { body } finally { finalizer }` (D0). try/catch/finally nests:
+    /// the body is a single TryCatch statement and the finalizer runs on
+    /// every exit (normal, throw, return, break, continue).
+    TryFinally {
+        body: Vec<Stmt>,
+        finalizer: Vec<Stmt>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1043,6 +1050,7 @@ fn stmt_contains_await(s: &Stmt) -> bool {
         StmtKind::TryCatch {
             body, catch_body, ..
         } => in_stmts(body) || in_stmts(catch_body),
+        StmtKind::TryFinally { body, finalizer } => in_stmts(body) || in_stmts(finalizer),
         StmtKind::Throw(e) => expr_contains_await(e),
         StmtKind::FnDecl { .. } => false,
         _ => false,
@@ -1072,6 +1080,9 @@ fn stmt_contains_return(s: &Stmt) -> bool {
         StmtKind::TryCatch {
             body, catch_body, ..
         } => body.iter().any(stmt_contains_return) || catch_body.iter().any(stmt_contains_return),
+        StmtKind::TryFinally { body, finalizer } => {
+            body.iter().any(stmt_contains_return) || finalizer.iter().any(stmt_contains_return)
+        }
         StmtKind::FnDecl { .. } => false,
         _ => false,
     }
@@ -1123,6 +1134,9 @@ fn stmts_contain_labeled_break_continue(ss: &[Stmt]) -> bool {
             StmtKind::TryCatch {
                 body, catch_body, ..
             } => body.iter().any(one) || catch_body.iter().any(one),
+            StmtKind::TryFinally { body, finalizer } => {
+                body.iter().any(one) || finalizer.iter().any(one)
+            }
             StmtKind::Labeled { body, .. } => one(body),
             _ => false,
         }
@@ -1146,6 +1160,10 @@ fn stmt_assigns_flag(s: &Stmt, flags: &[String]) -> bool {
         } => {
             body.iter().any(|x| stmt_assigns_flag(x, flags))
                 || catch_body.iter().any(|x| stmt_assigns_flag(x, flags))
+        }
+        StmtKind::TryFinally { body, finalizer } => {
+            body.iter().any(|x| stmt_assigns_flag(x, flags))
+                || finalizer.iter().any(|x| stmt_assigns_flag(x, flags))
         }
         StmtKind::Labeled { body, .. } => stmt_assigns_flag(body, flags),
         _ => false,
@@ -1199,6 +1217,13 @@ fn xform_flag_list(ctx: &mut Ctx, stmts: Vec<Stmt>, brk: &str, cont: Option<&str
                     body: xform_flag_list(ctx, body, brk, cont),
                     param,
                     catch_body: xform_flag_list(ctx, catch_body, brk, cont),
+                },
+            },
+            StmtKind::TryFinally { body, finalizer } => Stmt {
+                id: s.id,
+                kind: StmtKind::TryFinally {
+                    body: xform_flag_list(ctx, body, brk, cont),
+                    finalizer: xform_flag_list(ctx, finalizer, brk, cont),
                 },
             },
             other => Stmt {
@@ -1402,6 +1427,14 @@ fn build_segments(
                 kind: other,
             },
         };
+        // try/finally with an await is not desugared: keep it an
+        // explicit Err rather than dropping the finalizer semantics.
+        if matches!(&stmt.kind, StmtKind::TryFinally { .. }) && stmt_contains_await(&stmt) {
+            ctx.err(format!(
+                "try/finally with await unsupported in subset in {name}"
+            ));
+            return None;
+        }
         // Batch NX (agent5 S2): awaits in ternary/logical
         // branches would evaluate eagerly at segment split.
         if stmt_await_in_branch(&stmt) {
@@ -2878,32 +2911,50 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         }
         Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
         Statement::TryStatement(tr) => {
-            if tr.finalizer.is_some() {
-                ctx.err("try/finally unsupported in M1 subset");
-                return None;
-            }
-            ctx.push_scope();
-            let param = match &tr.handler {
-                Some(h) => match h.param.as_ref().map(|cp| &cp.pattern) {
-                    Some(BindingPattern::BindingIdentifier(id)) => Some(ctx.declare(&id.name)),
-                    Some(_) => {
-                        ctx.err("unsupported catch binding pattern");
-                        ctx.pop_scope();
-                        return None;
-                    }
-                    None => None,
-                },
+            let try_block = convert_block(ctx, &tr.block);
+            let catch_stmt = match &tr.handler {
+                Some(h) => {
+                    ctx.push_scope();
+                    let param = match h.param.as_ref().map(|cp| &cp.pattern) {
+                        Some(BindingPattern::BindingIdentifier(id)) => Some(ctx.declare(&id.name)),
+                        Some(_) => {
+                            ctx.err("unsupported catch binding pattern");
+                            ctx.pop_scope();
+                            return None;
+                        }
+                        None => None,
+                    };
+                    let catch_body = convert_block(ctx, &h.body);
+                    ctx.pop_scope();
+                    Some(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::TryCatch {
+                            body: try_block.clone(),
+                            param,
+                            catch_body,
+                        },
+                    })
+                }
                 None => None,
             };
-            let catch_body = match &tr.handler {
-                Some(h) => convert_block(ctx, &h.body),
-                None => Vec::new(),
-            };
-            ctx.pop_scope();
-            StmtKind::TryCatch {
-                body: convert_block(ctx, &tr.block),
-                param,
-                catch_body,
+            match tr.finalizer.as_ref() {
+                Some(fb) => {
+                    let body = match catch_stmt {
+                        Some(st) => vec![st],
+                        None => try_block,
+                    };
+                    StmtKind::TryFinally {
+                        body,
+                        finalizer: convert_block(ctx, fb),
+                    }
+                }
+                None => match catch_stmt {
+                    Some(st) => st.kind,
+                    None => {
+                        ctx.err("try without catch or finally");
+                        return None;
+                    }
+                },
             }
         }
         Statement::EmptyStatement(_) => StmtKind::Block(vec![]),
@@ -2931,6 +2982,9 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     StmtKind::TryCatch {
                         body, catch_body, ..
                     } => binds_own_breaks(body) || binds_own_breaks(catch_body),
+                    StmtKind::TryFinally { body, finalizer } => {
+                        binds_own_breaks(body) || binds_own_breaks(finalizer)
+                    }
                     _ => false,
                 })
             }
@@ -4117,10 +4171,12 @@ mod tests {
     }
 
     #[test]
-    fn try_finally_is_explicit_error() {
+    fn try_finally_converts() {
         let out = parse_source("function f() { try { return 1; } finally { } }\n");
         assert!(
-            out.errors.iter().any(|e| e.contains("try/finally")),
+            out.errors
+                .iter()
+                .all(|e| e.contains("ADR-30") || e.is_empty()),
             "{:?}",
             out.errors
         );

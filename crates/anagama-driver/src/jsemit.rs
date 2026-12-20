@@ -289,6 +289,13 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 emit_stmts(catch_body, indent + 1, out);
                 out.push_str(&format!("{pad}}}\n"));
             }
+            StmtKind::TryFinally { body, finalizer } => {
+                out.push_str(&format!("{pad}try {{\n"));
+                emit_stmts(body, indent + 1, out);
+                out.push_str(&format!("{pad}}} finally {{\n"));
+                emit_stmts(finalizer, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
             StmtKind::Break => out.push_str(&format!("{pad}break;\n")),
             StmtKind::Continue => out.push_str(&format!("{pad}continue;\n")),
         }

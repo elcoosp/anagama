@@ -141,6 +141,25 @@ pub enum ByteInst {
     SetupTry {
         catch_pc: u32,
     },
+    /// Push a finally handler: abrupt completion (throw/return/break/
+    /// continue) runs the finalizer once, then resumes the completion.
+    SetupFinally {
+        finally_pc: u32,
+        site: u32,
+    },
+    /// Normal completion of a try body: pop the finally handler and
+    /// jump into the finalizer with a Normal completion.
+    EnterFinally,
+    /// End of a finalizer: dispatch the saved completion for `site`.
+    EndFinally {
+        site: u32,
+    },
+    /// break/continue leaving a try: run crossed finalizers, then
+    /// jump to `target` once the handler stack is back to `unwind_to`.
+    JumpFinally {
+        target: u32,
+        unwind_to: u32,
+    },
     EndTry,
     Throw,
     Return,
@@ -419,13 +438,17 @@ struct Lower {
     loops: Vec<LoopCtx>,
     pending_labels: Vec<String>,
     errors: Vec<String>,
-    try_depth: usize,
+    /// Number of handler entries (catch/finally) active at this point.
+    handler_depth: usize,
+    /// Next finally site id (per function: each frame has its own
+    /// completion slots).
+    finally_sites: u32,
 }
 
 struct LoopCtx {
     #[allow(dead_code)]
     start: usize,
-    try_depth: usize,
+    handler_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
     /// Labels attached to this context (loop or labeled block).
@@ -439,6 +462,14 @@ impl Lower {
     fn emit(&mut self, inst: ByteInst) -> usize {
         self.code.push(inst);
         self.code.len() - 1
+    }
+    /// Patch a break/continue placeholder: a plain Jump or a
+    /// JumpFinally (crossed try boundary) keeps its unwind target.
+    fn patch_jump(&mut self, at: usize, target: u32) {
+        match &mut self.code[at] {
+            ByteInst::JumpFinally { target: t, .. } => *t = target,
+            inst => *inst = ByteInst::Jump(target),
+        }
     }
     fn global_slot(&self, name: &str) -> Option<u32> {
         if self.declared.iter().any(|d| d == name) {
@@ -495,6 +526,10 @@ impl Lower {
                 } => {
                     Self::collect_var_names(body, out);
                     Self::collect_var_names(catch_body, out);
+                }
+                StmtKind::TryFinally { body, finalizer } => {
+                    Self::collect_var_names(body, out);
+                    Self::collect_var_names(finalizer, out);
                 }
                 StmtKind::Labeled { body, .. } => {
                     Self::collect_var_names(std::slice::from_ref(body.as_ref()), out)
@@ -675,7 +710,8 @@ impl Lower {
             loops: Vec::new(),
             pending_labels: Vec::new(),
             errors: Vec::new(),
-            try_depth: 0,
+            handler_depth: 0,
+            finally_sites: 0,
         };
         // Batch LM: var inits before defaults (hoisted reads
         // yield undefined); params/captures excluded.
@@ -2219,6 +2255,10 @@ impl Lower {
                     Self::collect_loop_decls(body, out);
                     Self::collect_loop_decls(catch_body, out);
                 }
+                StmtKind::TryFinally { body, finalizer } => {
+                    Self::collect_loop_decls(body, out);
+                    Self::collect_loop_decls(finalizer, out);
+                }
                 StmtKind::Labeled { body, .. } => {
                     Self::collect_loop_decls(std::slice::from_ref(body.as_ref()), out)
                 }
@@ -2454,7 +2494,7 @@ impl Lower {
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
-                    try_depth: self.try_depth,
+                    handler_depth: self.handler_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
                     labels: std::mem::take(&mut self.pending_labels),
@@ -2469,10 +2509,10 @@ impl Lower {
                 self.code[jf] = ByteInst::JumpIfFalse(end);
                 let ctx = self.loops.pop().unwrap();
                 for b in ctx.breaks {
-                    self.code[b] = ByteInst::Jump(end);
+                    self.patch_jump(b, end);
                 }
                 for c in ctx.continues {
-                    self.code[c] = ByteInst::Jump(start as u32);
+                    self.patch_jump(c, start as u32);
                 }
                 self.declared.truncate(saved_declared);
             }
@@ -2504,7 +2544,7 @@ impl Lower {
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
-                    try_depth: self.try_depth,
+                    handler_depth: self.handler_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
                     labels: std::mem::take(&mut self.pending_labels),
@@ -2524,10 +2564,10 @@ impl Lower {
                 self.code[jf] = ByteInst::JumpIfFalse(end);
                 let ctx = self.loops.pop().unwrap();
                 for b in ctx.breaks {
-                    self.code[b] = ByteInst::Jump(end);
+                    self.patch_jump(b, end);
                 }
                 for c in ctx.continues {
-                    self.code[c] = ByteInst::Jump(cont_target as u32);
+                    self.patch_jump(c, cont_target as u32);
                 }
                 self.declared.truncate(saved_declared);
             }
@@ -2552,7 +2592,7 @@ impl Lower {
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
-                    try_depth: self.try_depth,
+                    handler_depth: self.handler_depth,
                     breaks: Vec::new(),
                     continues: Vec::new(),
                     labels: std::mem::take(&mut self.pending_labels),
@@ -2585,10 +2625,10 @@ impl Lower {
                 self.code[jf] = ByteInst::JumpIfFalse(end);
                 let ctx = self.loops.pop().unwrap();
                 for b in ctx.breaks {
-                    self.code[b] = ByteInst::Jump(end);
+                    self.patch_jump(b, end);
                 }
                 for c in ctx.continues {
-                    self.code[c] = ByteInst::Jump(cont_target as u32);
+                    self.patch_jump(c, cont_target as u32);
                 }
             }
             StmtKind::Labeled { label, body } => {
@@ -2605,7 +2645,7 @@ impl Lower {
                     _ => {
                         self.loops.push(LoopCtx {
                             start: usize::MAX,
-                            try_depth: self.try_depth,
+                            handler_depth: self.handler_depth,
                             breaks: Vec::new(),
                             continues: Vec::new(),
                             labels: vec![label.clone()],
@@ -2615,7 +2655,7 @@ impl Lower {
                         let end = self.code.len() as u32;
                         let ctx = self.loops.pop().unwrap();
                         for b in ctx.breaks {
-                            self.code[b] = ByteInst::Jump(end);
+                            self.patch_jump(b, end);
                         }
                     }
                 }
@@ -2631,9 +2671,9 @@ impl Lower {
                 catch_body,
             } => {
                 let setup = self.emit(ByteInst::SetupTry { catch_pc: u32::MAX });
-                self.try_depth += 1;
+                self.handler_depth += 1;
                 self.stmts(body);
-                self.try_depth -= 1;
+                self.handler_depth -= 1;
                 self.emit(ByteInst::EndTry);
                 let jmp = self.emit(ByteInst::Jump(u32::MAX));
                 let catch_start = self.code.len() as u32;
@@ -2650,6 +2690,25 @@ impl Lower {
                 let end = self.code.len() as u32;
                 self.code[jmp] = ByteInst::Jump(end);
             }
+            StmtKind::TryFinally { body, finalizer } => {
+                let site = self.finally_sites;
+                self.finally_sites += 1;
+                let setup = self.emit(ByteInst::SetupFinally {
+                    finally_pc: u32::MAX,
+                    site,
+                });
+                self.handler_depth += 1;
+                self.stmts(body);
+                self.handler_depth -= 1;
+                self.emit(ByteInst::EnterFinally);
+                let fin_start = self.code.len() as u32;
+                self.code[setup] = ByteInst::SetupFinally {
+                    finally_pc: fin_start,
+                    site,
+                };
+                self.stmts(finalizer);
+                self.emit(ByteInst::EndFinally { site });
+            }
             StmtKind::Break | StmtKind::LabeledBreak(_) => {
                 let label = match &s.kind {
                     StmtKind::LabeledBreak(l) => Some(l.clone()),
@@ -2662,13 +2721,15 @@ impl Lower {
                     Some(l) => ctx.labels.contains(l),
                     None => ctx.is_loop,
                 });
-                if let Some(i) = target
-                    && self.try_depth > self.loops[i].try_depth
-                {
-                    self.errors
-                        .push("D0 skeleton: break across try boundary unsupported".into());
-                }
-                let j = self.emit(ByteInst::Jump(u32::MAX));
+                let j = match target {
+                    Some(i) if self.handler_depth > self.loops[i].handler_depth => {
+                        self.emit(ByteInst::JumpFinally {
+                            target: u32::MAX,
+                            unwind_to: self.loops[i].handler_depth as u32,
+                        })
+                    }
+                    _ => self.emit(ByteInst::Jump(u32::MAX)),
+                };
                 match target {
                     Some(i) => self.loops[i].breaks.push(j),
                     None => match &label {
@@ -2694,13 +2755,15 @@ impl Lower {
                         label.as_deref().unwrap_or("")
                     ));
                 }
-                if let Some(i) = target
-                    && self.try_depth > self.loops[i].try_depth
-                {
-                    self.errors
-                        .push("D0 skeleton: continue across try boundary unsupported".into());
-                }
-                let j = self.emit(ByteInst::Jump(u32::MAX));
+                let j = match target {
+                    Some(i) if self.handler_depth > self.loops[i].handler_depth => {
+                        self.emit(ByteInst::JumpFinally {
+                            target: u32::MAX,
+                            unwind_to: self.loops[i].handler_depth as u32,
+                        })
+                    }
+                    _ => self.emit(ByteInst::Jump(u32::MAX)),
+                };
                 match target {
                     Some(i) if self.loops[i].is_loop => self.loops[i].continues.push(j),
                     _ => match &label {
@@ -2833,6 +2896,10 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                     collect_globals(body, globals, globals_var);
                     collect_globals(catch_body, globals, globals_var);
                 }
+                StmtKind::TryFinally { body, finalizer } => {
+                    collect_globals(body, globals, globals_var);
+                    collect_globals(finalizer, globals, globals_var);
+                }
                 StmtKind::Labeled { body, .. } => {
                     collect_globals(std::slice::from_ref(body.as_ref()), globals, globals_var)
                 }
@@ -2904,7 +2971,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             loops: Vec::new(),
             pending_labels: Vec::new(),
             errors: Vec::new(),
-            try_depth: 0,
+            handler_depth: 0,
+            finally_sites: 0,
         };
         // Batch LM: var inits before defaults.
         lo.emit_var_inits(body, &tmpl_params);
@@ -3178,10 +3246,16 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                     catch_body,
                 } => {
                     walk_stmts(body, bound, free, fn_index);
+                    let n = bound.len();
                     if let Some(p) = param {
                         bound.push(p.clone());
                     }
                     walk_stmts(catch_body, bound, free, fn_index);
+                    bound.truncate(n);
+                }
+                StmtKind::TryFinally { body, finalizer } => {
+                    walk_stmts(body, bound, free, fn_index);
+                    walk_stmts(finalizer, bound, free, fn_index);
                 }
                 _ => {}
             }
@@ -3369,6 +3443,10 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 } => {
                     walk_stmts(body, acc, fn_index);
                     walk_stmts(catch_body, acc, fn_index);
+                }
+                StmtKind::TryFinally { body, finalizer } => {
+                    walk_stmts(body, acc, fn_index);
+                    walk_stmts(finalizer, acc, fn_index);
                 }
                 _ => {}
             }
@@ -5925,21 +6003,140 @@ impl From<&str> for DynFlow {
     }
 }
 
+/// One runtime handler entry: a catch target or a finally target.
+#[derive(Debug)]
+enum Handler {
+    Catch {
+        pc: usize,
+        stack_len: usize,
+    },
+    Finally {
+        pc: usize,
+        stack_len: usize,
+        site: u32,
+    },
+}
+
+/// What an abrupt exit carries across finalizers: the finalizer runs,
+/// then this is resumed (unless the finalizer itself completes
+/// abruptly, which replaces it).
+#[derive(Debug, Clone)]
+enum Completion {
+    Normal,
+    Return(Value),
+    Throw(Value),
+    Jump { target: usize, unwind_to: usize },
+}
+
+/// Per-frame handler stack plus one completion slot per finally site
+/// (a finally cannot re-enter itself within one frame, so a slot is
+/// enough; stale slots are overwritten on the next entry).
+#[derive(Debug, Default)]
+struct HandlerStack {
+    entries: Vec<Handler>,
+    pending: Vec<Option<Completion>>,
+}
+
+impl HandlerStack {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn push(&mut self, h: Handler) {
+        self.entries.push(h);
+    }
+    fn pop(&mut self) -> Option<Handler> {
+        self.entries.pop()
+    }
+    fn set_pending(&mut self, site: u32, c: Completion) {
+        let i = site as usize;
+        if self.pending.len() <= i {
+            self.pending.resize(i + 1, None);
+        }
+        self.pending[i] = Some(c);
+    }
+    fn take_pending(&mut self, site: u32) -> Option<Completion> {
+        self.pending.get_mut(site as usize).and_then(|s| s.take())
+    }
+}
+
+/// Resume an abrupt completion against the handler stack: discard
+/// catch handlers it does not enter, run the next finally (saving the
+/// completion for its EndFinally), or finish the completion.
+/// `Ok(Some(v))` means the frame returns `v`.
+fn dispatch_completion(
+    handlers: &mut HandlerStack,
+    stack: &mut Vec<Value>,
+    pc: &mut usize,
+    c: Completion,
+) -> Result<Option<Value>, DynFlow> {
+    match c {
+        Completion::Normal => Ok(None),
+        Completion::Return(v) => {
+            while let Some(h) = handlers.pop() {
+                match h {
+                    Handler::Catch { .. } => {}
+                    Handler::Finally {
+                        pc: fp,
+                        stack_len,
+                        site,
+                    } => {
+                        stack.truncate(stack_len);
+                        handlers.set_pending(site, Completion::Return(v));
+                        *pc = fp;
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(v))
+        }
+        Completion::Throw(v) => match handlers.pop() {
+            Some(Handler::Catch { pc: cp, stack_len }) => {
+                stack.truncate(stack_len);
+                stack.push(v);
+                *pc = cp;
+                Ok(None)
+            }
+            Some(Handler::Finally {
+                pc: fp,
+                stack_len,
+                site,
+            }) => {
+                stack.truncate(stack_len);
+                handlers.set_pending(site, Completion::Throw(v));
+                *pc = fp;
+                Ok(None)
+            }
+            None => Err(DynFlow::Throw(v)),
+        },
+        Completion::Jump { target, unwind_to } => {
+            while handlers.entries.len() > unwind_to {
+                match handlers.pop().expect("entries non-empty") {
+                    Handler::Catch { .. } => {}
+                    Handler::Finally {
+                        pc: fp,
+                        stack_len,
+                        site,
+                    } => {
+                        stack.truncate(stack_len);
+                        handlers.set_pending(site, Completion::Jump { target, unwind_to });
+                        *pc = fp;
+                        return Ok(None);
+                    }
+                }
+            }
+            *pc = target;
+            Ok(None)
+        }
+    }
+}
+
 fn unwind(
-    handlers: &mut Vec<(usize, usize)>,
+    handlers: &mut HandlerStack,
     stack: &mut Vec<Value>,
     pc: &mut usize,
     v: Value,
 ) -> Result<(), DynFlow> {
-    match handlers.pop() {
-        Some((catch_pc, slen)) => {
-            stack.truncate(slen);
-            stack.push(v);
-            *pc = catch_pc;
-            Ok(())
-        }
-        None => Err(DynFlow::Throw(v)),
-    }
+    dispatch_completion(handlers, stack, pc, Completion::Throw(v)).map(|_| ())
 }
 
 /// Depth bound used by on_big_stack (256MB native stack:
@@ -18652,7 +18849,7 @@ impl<'m> DynVm<'m> {
         let mut stack: Vec<Value> = Vec::new();
         let mut pc: usize = 0;
         let mut steps: u64 = 0;
-        let mut handlers: Vec<(usize, usize)> = Vec::new();
+        let mut handlers = HandlerStack::new();
         macro_rules! invoke_obj_method {
             ($slf:ident, $stack:ident, $method:expr, $argv:expr, $recv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
                 let names = $slf.shape_names($shape.get());
@@ -19446,7 +19643,47 @@ impl<'m> DynVm<'m> {
                     stack.push(v);
                 }
                 ByteInst::SetupTry { catch_pc } => {
-                    handlers.push((catch_pc as usize, stack.len()));
+                    handlers.push(Handler::Catch {
+                        pc: catch_pc as usize,
+                        stack_len: stack.len(),
+                    });
+                }
+                ByteInst::SetupFinally { finally_pc, site } => {
+                    handlers.push(Handler::Finally {
+                        pc: finally_pc as usize,
+                        stack_len: stack.len(),
+                        site,
+                    });
+                }
+                ByteInst::EnterFinally => match handlers.pop() {
+                    Some(Handler::Finally { pc: fp, site, .. }) => {
+                        handlers.set_pending(site, Completion::Normal);
+                        pc = fp;
+                    }
+                    _ => return Err("D0 finally stack mismatch".into()),
+                },
+                ByteInst::EndFinally { site } => {
+                    let c = handlers
+                        .take_pending(site)
+                        .ok_or("D0 missing finally completion")?;
+                    if let Some(v) = dispatch_completion(&mut handlers, &mut stack, &mut pc, c)? {
+                        return Ok(v);
+                    }
+                    continue;
+                }
+                ByteInst::JumpFinally { target, unwind_to } => {
+                    if let Some(v) = dispatch_completion(
+                        &mut handlers,
+                        &mut stack,
+                        &mut pc,
+                        Completion::Jump {
+                            target: target as usize,
+                            unwind_to: unwind_to as usize,
+                        },
+                    )? {
+                        return Ok(v);
+                    }
+                    continue;
                 }
                 ByteInst::EndTry => {
                     handlers.pop();
@@ -20729,7 +20966,16 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::Return => {
-                    return Ok(stack.pop().unwrap_or(Value::Void));
+                    let v = stack.pop().unwrap_or(Value::Void);
+                    match dispatch_completion(
+                        &mut handlers,
+                        &mut stack,
+                        &mut pc,
+                        Completion::Return(v),
+                    )? {
+                        Some(v) => return Ok(v),
+                        None => continue,
+                    }
                 }
                 ByteInst::PrintSpread { counts } => {
                     let vals = expand_spread_counts(self, &mut stack, &counts)?;
@@ -25722,6 +25968,120 @@ console.log('stale-attrs:' + staleAttrs);
         assert_eq!(
             out,
             vec!["stale-proto:0", "stale-fn-proto:0", "stale-attrs:0"]
+        );
+    }
+
+    #[test]
+    fn d0_try_finally_completions() {
+        // Finalizer runs once on every completion; a throw/return in
+        // the finalizer overrides the pending one. Node-verified
+        // (node --experimental-strip-types).
+        let (_v, out) = run(
+            r#"function f(){ try { return 1 } finally { console.log("fin") } }
+console.log(f());
+function g(){ try { throw 2 } finally { return 3 } }
+console.log(g());
+function h(){ try { return 1 } finally { throw 4 } }
+try { h(); } catch (e) { console.log("caught " + e); }
+function c(){ try { throw 5 } catch(e) { console.log("catch " + e) } finally { console.log("fin2") } }
+c();
+function u(){ try { throw 6 } finally { console.log("fin3") } }
+try { u(); } catch(e) { console.log("outer " + e); }
+function o(){ try { return 1 } finally { return 2 } }
+console.log(o());
+function n(){ try { console.log("body n") } finally { console.log("fin n") } return 9; }
+console.log(n());
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "fin", "1", "3", "caught 4", "catch 5", "fin2", "fin3", "outer 6", "2", "body n",
+                "fin n", "9"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_try_finally_loops() {
+        // break/continue leaving try or catch run the finalizer once
+        // per exit (including labeled jumps and a continue inside the
+        // finalizer itself). Node-verified.
+        let (_v, out) = run(r#"let i = 0;
+while (i < 3) {
+  i++;
+  try {
+    if (i === 2) continue;
+    if (i === 3) break;
+    console.log("body " + i);
+  } finally {
+    console.log("fin " + i);
+  }
+}
+let out = "";
+outer: for (let a=0; a<3; a++) {
+  try {
+    if (a===1) continue outer;
+    if (a===2) break outer;
+    out += "a" + a + ";";
+  } finally {
+    out += "f" + a + ";";
+  }
+}
+console.log(out);
+for (let i=0;i<3;i++) {
+  try {
+    console.log("body2 " + i);
+  } finally {
+    if (i === 1) continue;
+    console.log("fin2 " + i);
+  }
+}
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "body 1",
+                "fin 1",
+                "fin 2",
+                "fin 3",
+                "a0;f0;f1;f2;",
+                "body2 0",
+                "fin2 0",
+                "body2 1",
+                "body2 2",
+                "fin2 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_try_finally_nested_override() {
+        // Nested finalizers resume the pending completion in order;
+        // a throw caught inside the finalizer does not cancel it.
+        // Node-verified.
+        let (_v, out) = run(
+            r#"function e(){ try { try { return 1 } finally { return 2 } } finally { console.log("e outer") } }
+console.log(e());
+function q(){ try { return 1 } finally { try { throw 2 } catch(err) { console.log("inner caught " + err) } } }
+console.log(q());
+function x(){ try { try { return 1 } finally { throw 2 } } catch(err) { return "caught " + err } }
+console.log(x());
+function s(){ try { return 1 } finally { try { return 2 } finally { console.log("s inner") } } }
+console.log(s());
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "e outer",
+                "2",
+                "inner caught 2",
+                "1",
+                "caught 2",
+                "s inner",
+                "2"
+            ]
         );
     }
 }
