@@ -411,6 +411,11 @@ struct Ctx {
     /// PAH51): lets class lowering place field initializers right after
     /// the super call in a derived constructor.
     super_calls: usize,
+    /// Lexically-scoped private names of the classes being converted
+    /// (Batch PAH52), innermost class last. Each entry maps `#x` to the
+    /// hidden property name that stores it; nested classes can read an
+    /// enclosing class's private members, and inner names shadow outer.
+    private_stack: Vec<Vec<(String, String)>>,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -715,6 +720,7 @@ fn parse_source_with_type(
         strict: has_use_strict(&ret.program.directives) || ret.program.source_type.is_module(),
         class_stack: Vec::new(),
         super_calls: 0,
+        private_stack: Vec::new(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -2543,6 +2549,437 @@ fn class_key_expr(ctx: &mut Ctx, base: Expr, key: &PropertyKey<'_>) -> Option<Ex
     }
 }
 
+/// Hidden property name for private name `#x`, searched from the
+/// innermost class scope outwards (Batch PAH52): private names are
+/// lexically scoped, so a nested class can read an enclosing class's
+/// private members while an inner `#x` shadows an outer one.
+fn private_key(ctx: &Ctx, name: &str) -> Option<String> {
+    for scope in ctx.private_stack.iter().rev() {
+        if let Some((_, key)) = scope.iter().find(|(n, _)| n == name) {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+fn private_key_or_err(ctx: &mut Ctx, name: &str) -> Option<String> {
+    match private_key(ctx, name) {
+        Some(k) => Some(k),
+        None => {
+            ctx.err(format!("private name #{name} outside class"));
+            None
+        }
+    }
+}
+
+/// `Object.hasOwn(obj, key)`: the private brand test. Private storage is
+/// an own hidden property on the receiver, so this also rejects objects
+/// that merely inherit from a branded instance (Node's hard privacy).
+fn has_own(obj: Expr, key: &str) -> Expr {
+    Expr::Call(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("Object".to_string())),
+            "hasOwn".to_string(),
+        )),
+        vec![obj, Expr::Str(key.to_string())],
+    )
+}
+
+fn throw_type_error(ctx: &mut Ctx, msg: String) -> Stmt {
+    synth_stmt(
+        ctx,
+        StmtKind::Throw(Expr::New(
+            Box::new(Expr::Ident("TypeError".to_string())),
+            vec![Expr::Str(msg)],
+        )),
+    )
+}
+
+/// Define a hidden non-enumerable private element (field, method or
+/// static member) on `target`. Non-enumerable keeps private storage out
+/// of `Object.keys`/JSON and out of the static-inheritance copy loop,
+/// mirroring Node's invisible private slots.
+fn define_hidden(ctx: &mut Ctx, target: Expr, key: &str, value: Expr) -> Stmt {
+    let desc = Expr::ObjectLit(vec![
+        ("value".to_string(), value),
+        ("writable".to_string(), Expr::Bool(true)),
+        ("enumerable".to_string(), Expr::Bool(false)),
+        ("configurable".to_string(), Expr::Bool(true)),
+    ]);
+    synth_stmt(
+        ctx,
+        StmtKind::ExprStmt(Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Object".to_string())),
+                "defineProperty".to_string(),
+            )),
+            vec![target, Expr::Str(key.to_string()), desc],
+        )),
+    )
+}
+
+/// A generated arrow IIFE `(params) => { body }` applied to `args`.
+fn iife_arrow(_ctx: &mut Ctx, params: Vec<String>, body: Vec<Stmt>, args: Vec<Expr>) -> Expr {
+    Expr::Call(
+        Box::new(Expr::FnExpr {
+            params,
+            body,
+            rest: None,
+            defaults: Vec::new(),
+            arrow: true,
+            strict: true,
+        }),
+        args,
+    )
+}
+
+/// `obj.#x` read with a brand check (Batch PAH52). `obj` is evaluated
+/// once by the arrow IIFE; a receiver without the private slot throws a
+/// TypeError, matching Node's hard privacy.
+fn private_read(ctx: &mut Ctx, obj: Expr, key: &str, label: &str) -> Expr {
+    let seq = ctx.id();
+    ctx.push_scope();
+    let recv = ctx.declare(&format!("__anagama_recv_{seq}"));
+    let missing = Expr::UnaryNot(Box::new(has_own(Expr::Ident(recv.clone()), &key)));
+    let throw = throw_type_error(
+        ctx,
+        format!("Cannot read private member {label} from an object whose class did not declare it"),
+    );
+    let body = vec![
+        synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: missing,
+                then: vec![throw],
+                els: Vec::new(),
+            },
+        ),
+        synth_stmt(
+            ctx,
+            StmtKind::Return(Some(Expr::Member(
+                Box::new(Expr::Ident(recv.clone())),
+                key.to_string(),
+            ))),
+        ),
+    ];
+    ctx.pop_scope();
+    iife_arrow(ctx, vec![recv], body, vec![obj])
+}
+
+/// `obj.#x = value` (Batch PAH52). Node evaluates the right-hand side
+/// before the brand check (PutValue), so both are IIFE arguments.
+fn private_write(ctx: &mut Ctx, obj: Expr, value: Expr, key: &str, label: &str) -> Expr {
+    let seq = ctx.id();
+    ctx.push_scope();
+    let recv = ctx.declare(&format!("__anagama_recv_{seq}"));
+    let val = ctx.declare(&format!("__anagama_val_{seq}"));
+    let missing = Expr::UnaryNot(Box::new(has_own(Expr::Ident(recv.clone()), key)));
+    let throw = throw_type_error(
+        ctx,
+        format!("Cannot write private member {label} to an object whose class did not declare it"),
+    );
+    let body = vec![
+        synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: missing,
+                then: vec![throw],
+                els: Vec::new(),
+            },
+        ),
+        synth_stmt(
+            ctx,
+            StmtKind::Assign {
+                target: Expr::Member(Box::new(Expr::Ident(recv.clone())), key.to_string()),
+                value: Expr::Ident(val.clone()),
+            },
+        ),
+        synth_stmt(ctx, StmtKind::Return(Some(Expr::Ident(val.clone())))),
+    ];
+    ctx.pop_scope();
+    iife_arrow(ctx, vec![recv, val], body, vec![obj, value])
+}
+
+/// `#x in obj` (Batch PAH52): an own-slot test. Like the `in`
+/// operator, a non-object right-hand side throws a TypeError (Node
+/// rejects null, undefined and primitives).
+fn private_has(ctx: &mut Ctx, obj: Expr, key: &str) -> Expr {
+    let seq = ctx.id();
+    ctx.push_scope();
+    let recv = ctx.declare(&format!("__anagama_recv_{seq}"));
+    let typeof_recv = Expr::Typeof(Box::new(Expr::Ident(recv.clone())));
+    let is_obj = Expr::Logical {
+        and: true,
+        left: Box::new(Expr::BinOp(
+            BinOpKind::Eq,
+            Box::new(typeof_recv.clone()),
+            Box::new(Expr::Str("object".to_string())),
+        )),
+        right: Box::new(Expr::BinOp(
+            BinOpKind::Ne,
+            Box::new(Expr::Ident(recv.clone())),
+            Box::new(Expr::Ident("null".to_string())),
+        )),
+    };
+    let is_fn = Expr::BinOp(
+        BinOpKind::Eq,
+        Box::new(typeof_recv),
+        Box::new(Expr::Str("function".to_string())),
+    );
+    let valid = Expr::Logical {
+        and: false,
+        left: Box::new(is_obj),
+        right: Box::new(is_fn),
+    };
+    let invalid = Expr::UnaryNot(Box::new(valid));
+    let throw = throw_type_error(
+        ctx,
+        format!("Cannot use 'in' operator to search for '{key}'"),
+    );
+    let ret_has = synth_stmt(
+        ctx,
+        StmtKind::Return(Some(has_own(Expr::Ident(recv.clone()), key))),
+    );
+    let body = vec![
+        synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: invalid,
+                then: vec![throw],
+                els: Vec::new(),
+            },
+        ),
+        ret_has,
+    ];
+    ctx.pop_scope();
+    iife_arrow(ctx, vec![recv], body, vec![obj])
+}
+
+/// `obj.#m(args)` (Batch PAH52): brand check first (Node resolves the
+/// callee before evaluating arguments), then call the stored function
+/// with `obj` as receiver.
+fn private_call(
+    ctx: &mut Ctx,
+    m: &PrivateFieldExpression<'_>,
+    args: &[Argument<'_>],
+) -> Option<Expr> {
+    let key = private_key_or_err(ctx, m.field.name.as_str())?;
+    let obj = convert_expr(ctx, &m.object)?;
+    let label = m.field.name.to_string();
+    let seq = ctx.id();
+    ctx.push_scope();
+    let recv = ctx.declare(&format!("__anagama_recv_{seq}"));
+    let missing = Expr::UnaryNot(Box::new(has_own(Expr::Ident(recv.clone()), &key)));
+    let throw = throw_type_error(
+        ctx,
+        format!("Cannot read private member {label} from an object whose class did not declare it"),
+    );
+    // Arguments convert inside the helper scope but after the check,
+    // matching Node's callee-then-arguments evaluation order.
+    let args = convert_call_args(ctx, args)?;
+    let method = Expr::Member(Box::new(Expr::Ident(recv.clone())), key.to_string());
+    let call = call_with_receiver(method, Expr::Ident(recv.clone()), args);
+    let body = vec![
+        synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: missing,
+                then: vec![throw],
+                els: Vec::new(),
+            },
+        ),
+        synth_stmt(ctx, StmtKind::Return(Some(call))),
+    ];
+    ctx.pop_scope();
+    Some(iife_arrow(ctx, vec![recv], body, vec![obj]))
+}
+
+/// `method.call(receiver, args...)` (or `.apply(receiver, arr)` for a
+/// lone spread), shared by `super.m()` and private method calls.
+fn call_with_receiver(method: Expr, receiver: Expr, args: Vec<Expr>) -> Expr {
+    let (name, all) = match spread_only(&args) {
+        Some(arr) => ("apply", vec![receiver, arr]),
+        None => {
+            let mut all = vec![receiver];
+            all.extend(args);
+            ("call", all)
+        }
+    };
+    Expr::Call(
+        Box::new(Expr::Member(Box::new(method), name.to_string())),
+        all,
+    )
+}
+
+/// One `get`/`set` accessor emitted as a descriptor merge (Batch
+/// PAH52). There is no per-element class op, so the accessor is
+/// installed with Object.defineProperty while keeping a paired
+/// accessor already defined on the same key.
+fn convert_class_accessor(
+    ctx: &mut Ctx,
+    base: Expr,
+    key: &PropertyKey<'_>,
+    f: &Function<'_>,
+    is_get: bool,
+) -> Option<Vec<Stmt>> {
+    let mut out = Vec::new();
+    // The key value is used twice (lookup + define); computed keys may
+    // have effects, so bind them to a local first.
+    let key = match key {
+        PropertyKey::StaticIdentifier(id) => Expr::Str(id.name.to_string()),
+        PropertyKey::StaticStringLiteral(s) => {
+            Expr::Str(s.value.as_str().unwrap_or("").to_string())
+        }
+        PropertyKey::StaticNumericLiteral(n) => Expr::Str(format!("{}", n.value)),
+        PropertyKey::PrivateIdentifier(_) => {
+            ctx.err("private accessors unsupported in subset");
+            return None;
+        }
+        PropertyKey::StaticBigIntLiteral(_) => {
+            ctx.err("bigint class member key unsupported in subset");
+            return None;
+        }
+        other => {
+            let e = convert_expr(ctx, other.as_expression()?)?;
+            let seq = ctx.id();
+            let tmp = ctx.declare(&format!("__anagama_key_{seq}"));
+            out.push(synth_stmt(
+                ctx,
+                StmtKind::VarDecl {
+                    name: tmp.clone(),
+                    ty: None,
+                    init: e,
+                    is_var: false,
+                },
+            ));
+            Expr::Ident(tmp)
+        }
+    };
+    let value = convert_class_method(ctx, f)?;
+    let seq = ctx.id();
+    let desc = ctx.declare(&format!("__anagama_desc_{seq}"));
+    // let d = Object.getOwnPropertyDescriptor(base, key) || {};
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::VarDecl {
+            name: desc.clone(),
+            ty: None,
+            init: Expr::Logical {
+                and: false,
+                left: Box::new(Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("Object".to_string())),
+                        "getOwnPropertyDescriptor".to_string(),
+                    )),
+                    vec![base.clone(), key.clone()],
+                )),
+                right: Box::new(Expr::ObjectLit(Vec::new())),
+            },
+            is_var: false,
+        },
+    ));
+    // A data descriptor cannot become an accessor while it keeps
+    // value/writable (defineProperty would reject the mixed descriptor).
+    for field in ["value", "writable"] {
+        out.push(synth_stmt(
+            ctx,
+            StmtKind::ExprStmt(Expr::Delete(Box::new(Expr::Member(
+                Box::new(Expr::Ident(desc.clone())),
+                field.to_string(),
+            )))),
+        ));
+    }
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::Assign {
+            target: Expr::Member(
+                Box::new(Expr::Ident(desc.clone())),
+                if is_get { "get" } else { "set" }.to_string(),
+            ),
+            value,
+        },
+    ));
+    for (field, value) in [
+        ("configurable", Expr::Bool(true)),
+        ("enumerable", Expr::Bool(false)),
+    ] {
+        out.push(synth_stmt(
+            ctx,
+            StmtKind::Assign {
+                target: Expr::Member(Box::new(Expr::Ident(desc.clone())), field.to_string()),
+                value,
+            },
+        ));
+    }
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::ExprStmt(Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Object".to_string())),
+                "defineProperty".to_string(),
+            )),
+            vec![base, key, Expr::Ident(desc)],
+        )),
+    ));
+    Some(out)
+}
+
+/// `static { ... }` (Batch PAH52): the block body runs as a function
+/// called with the constructor as `this`, giving Node's `this` (= the
+/// class) and the block's own var scope.
+fn convert_static_block(
+    ctx: &mut Ctx,
+    b: &StaticBlock<'_>,
+    super_name: &Option<String>,
+    class_name: &str,
+) -> Option<Vec<Stmt>> {
+    let outer_strict = ctx.strict;
+    ctx.strict = true;
+    ctx.push_scope();
+    ctx.class_stack.push(ClassCtx {
+        super_name: super_name.clone(),
+        is_static: true,
+    });
+    predeclare_fn_decls(ctx, &b.body);
+    let stmts: Vec<Stmt> = b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect();
+    ctx.class_stack.pop();
+    ctx.pop_scope();
+    ctx.strict = outer_strict;
+    let f = Expr::FnExpr {
+        params: Vec::new(),
+        body: stmts,
+        rest: None,
+        defaults: Vec::new(),
+        arrow: false,
+        strict: true,
+    };
+    Some(vec![synth_stmt(
+        ctx,
+        StmtKind::ExprStmt(Expr::Call(
+            Box::new(Expr::Member(Box::new(f), "call".to_string())),
+            vec![Expr::Ident(class_name.to_string())],
+        )),
+    )])
+}
+
+/// Wrap a static field initializer so `this` is the constructor, like
+/// Node (a bare expression in the class IIFE would see the outer
+/// `this`).
+fn static_this_wrap(ctx: &mut Ctx, class_name: &str, value: Expr) -> Expr {
+    let f = Expr::FnExpr {
+        params: Vec::new(),
+        body: vec![synth_stmt(ctx, StmtKind::Return(Some(value)))],
+        rest: None,
+        defaults: Vec::new(),
+        arrow: false,
+        strict: true,
+    };
+    Expr::Call(
+        Box::new(Expr::Member(Box::new(f), "call".to_string())),
+        vec![Expr::Ident(class_name.to_string())],
+    )
+}
+
 /// The (unbound) method value `S.prototype.m` / `S.m` for `super.m`
 /// (Batch PAH51). Instance methods read through the superclass
 /// prototype, static methods through the constructor itself.
@@ -2655,8 +3092,9 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
 }
 
 /// Field initializers as `this.<key> = value;` statements in declaration
-/// order (Batch PAH51). Runs with the instance class context active so
-/// `super.m()` in an initializer desugars.
+/// order (Batch PAH51); private fields store into their hidden slot with
+/// a non-enumerable definition (Batch PAH52). Runs with the instance
+/// class context active so `super.m()` in an initializer desugars.
 fn convert_field_inits(ctx: &mut Ctx, fields: &[&PropertyDefinition<'_>]) -> Option<Vec<Stmt>> {
     let mut out = Vec::new();
     for p in fields {
@@ -2664,28 +3102,80 @@ fn convert_field_inits(ctx: &mut Ctx, fields: &[&PropertyDefinition<'_>]) -> Opt
             ctx.err("field decorators unsupported in subset");
             return None;
         }
-        let target = class_key_expr(ctx, Expr::Ident("this".to_string()), &p.key)?;
-        let value = match &p.value {
-            Some(e) => convert_expr(ctx, e)?,
-            None => Expr::Ident("undefined".to_string()),
+        match &p.key {
+            PropertyKey::PrivateIdentifier(id) => {
+                let key = private_key_or_err(ctx, id.name.as_str())?;
+                let value = match &p.value {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                out.push(define_hidden(
+                    ctx,
+                    Expr::Ident("this".to_string()),
+                    &key,
+                    value,
+                ));
+            }
+            other => {
+                let target = class_key_expr(ctx, Expr::Ident("this".to_string()), other)?;
+                let value = match &p.value {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                out.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Install private instance methods on `this` (Batch PAH52). Node adds
+/// them before field initializers run, so a field initializer can call
+/// `this.#m()`.
+fn private_method_inits(ctx: &mut Ctx, methods: &[&MethodDefinition<'_>]) -> Option<Vec<Stmt>> {
+    let mut out = Vec::new();
+    for m in methods {
+        let PropertyKey::PrivateIdentifier(id) = &m.key else {
+            continue;
         };
-        out.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+        if !m.decorators.is_empty() {
+            ctx.err("method decorators unsupported in subset");
+            return None;
+        }
+        match m.kind {
+            MethodDefinitionKind::Method => {}
+            _ => {
+                ctx.err("private accessors unsupported in subset");
+                return None;
+            }
+        }
+        let key = private_key_or_err(ctx, id.name.as_str())?;
+        let value = convert_class_method(ctx, &m.value)?;
+        out.push(define_hidden(
+            ctx,
+            Expr::Ident("this".to_string()),
+            &key,
+            value,
+        ));
     }
     Some(out)
 }
 
 /// Constructor function for a lowered class (Batch PAH51): the explicit
 /// `constructor` when present, else the default (forwarding to `super`
-/// when derived). Field initializers run at construction start for a
-/// base class and right after the `super(...)` call for a derived one.
+/// when derived). Private method installation and field initializers run
+/// at construction start for a base class and right after the
+/// `super(...)` call for a derived one.
 fn build_class_constructor(
     ctx: &mut Ctx,
     ctor: Option<&MethodDefinition<'_>>,
     fields: &[&PropertyDefinition<'_>],
+    private_methods: &[&MethodDefinition<'_>],
     derived: bool,
     class_name: &str,
 ) -> Option<Stmt> {
-    let field_inits = convert_field_inits(ctx, fields)?;
+    let mut setup = private_method_inits(ctx, private_methods)?;
+    setup.extend(convert_field_inits(ctx, fields)?);
     let (params, rest, defaults, mut stmts) = match ctor {
         Some(m) => {
             if !m.decorators.is_empty() {
@@ -2709,7 +3199,7 @@ fn build_class_constructor(
                         stmts.push(st);
                     }
                     if derived && !inserted && ctx.super_calls > before {
-                        stmts.extend(field_inits.iter().cloned());
+                        stmts.extend(setup.iter().cloned());
                         inserted = true;
                     }
                 }
@@ -2717,7 +3207,7 @@ fn build_class_constructor(
             if derived && !inserted {
                 // No statement-level super() found: keep the fields at
                 // the end rather than before the (required) call.
-                stmts.extend(field_inits.iter().cloned());
+                stmts.extend(setup.iter().cloned());
             }
             ctx.pop_scope();
             (params, rest, defaults, stmts)
@@ -2748,9 +3238,9 @@ fn build_class_constructor(
             ],
         );
         stmts.push(synth_stmt(ctx, StmtKind::ExprStmt(call)));
-        stmts.extend(field_inits);
+        stmts.extend(setup);
     } else if !derived {
-        stmts.splice(0..0, field_inits);
+        stmts.splice(0..0, setup);
     }
     // Class constructors throw when [[Call]]ed without `new` (there is
     // no new.target in D0; an instance check rejects every ordinary
@@ -2810,10 +3300,19 @@ fn convert_class(
     // failed_for_does_not_leak_scope).
     ctx.push_scope();
     let class_depth = ctx.class_stack.len();
+    let private_depth = ctx.private_stack.len();
     let out = convert_class_inner(ctx, class, name, declare_inner);
     ctx.class_stack.truncate(class_depth);
+    ctx.private_stack.truncate(private_depth);
     ctx.pop_scope();
     out
+}
+
+/// A `static` class element in source order: static fields and static
+/// blocks interleave at class definition time (Batch PAH52).
+enum StaticItem<'a> {
+    Field(&'a PropertyDefinition<'a>),
+    Block(&'a StaticBlock<'a>),
 }
 
 fn convert_class_inner(
@@ -2854,28 +3353,21 @@ fn convert_class_inner(
     let mut ctor: Option<&MethodDefinition<'_>> = None;
     let mut methods: Vec<&MethodDefinition<'_>> = Vec::new();
     let mut fields: Vec<&PropertyDefinition<'_>> = Vec::new();
-    let mut static_fields: Vec<&PropertyDefinition<'_>> = Vec::new();
+    let mut static_items: Vec<StaticItem<'_>> = Vec::new();
     for el in &class.body.body {
         match el {
             ClassElement::MethodDefinition(m) => match m.kind {
                 MethodDefinitionKind::Constructor => ctor = Some(m),
-                MethodDefinitionKind::Method => methods.push(m),
-                MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
-                    ctx.err("class accessors unsupported in subset");
-                    return None;
-                }
+                _ => methods.push(m),
             },
             ClassElement::PropertyDefinition(p) => {
                 if p.r#static {
-                    static_fields.push(p);
+                    static_items.push(StaticItem::Field(p));
                 } else {
                     fields.push(p);
                 }
             }
-            ClassElement::StaticBlock(_) => {
-                ctx.err("class static blocks unsupported in subset");
-                return None;
-            }
+            ClassElement::StaticBlock(b) => static_items.push(StaticItem::Block(b)),
             ClassElement::AccessorProperty(_) => {
                 ctx.err("class accessor properties unsupported in subset");
                 return None;
@@ -2886,11 +3378,46 @@ fn convert_class_inner(
             }
         }
     }
+    // Private names are in scope for the whole class body (including
+    // computed keys and methods defined before the declaration).
+    let mut private_names: Vec<String> = Vec::new();
+    for el in &class.body.body {
+        let key = match el {
+            ClassElement::MethodDefinition(m) => Some(&m.key),
+            ClassElement::PropertyDefinition(p) => Some(&p.key),
+            _ => None,
+        };
+        if let Some(PropertyKey::PrivateIdentifier(id)) = key {
+            let n = id.name.to_string();
+            if !private_names.contains(&n) {
+                private_names.push(n);
+            }
+        }
+    }
+    let class_seq = ctx.id();
+    let private_scope: Vec<(String, String)> = private_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), format!("__anagama_priv_{class_seq}_{i}")))
+        .collect();
+    ctx.private_stack.push(private_scope);
     ctx.class_stack.push(ClassCtx {
         super_name: super_name.clone(),
         is_static: false,
     });
-    let ctor_stmt = build_class_constructor(ctx, ctor, &fields, super_name.is_some(), &inner)?;
+    let private_methods: Vec<&MethodDefinition<'_>> = methods
+        .iter()
+        .copied()
+        .filter(|m| !m.r#static && matches!(&m.key, PropertyKey::PrivateIdentifier(_)))
+        .collect();
+    let ctor_stmt = build_class_constructor(
+        ctx,
+        ctor,
+        &fields,
+        &private_methods,
+        super_name.is_some(),
+        &inner,
+    )?;
     ctx.class_stack.pop();
     body.push(ctor_stmt);
     if let Some(sup) = &super_name {
@@ -2955,7 +3482,7 @@ fn convert_class_inner(
             },
         ));
     }
-    for m in methods {
+    for m in &methods {
         let base = if m.r#static {
             Expr::Ident(inner.clone())
         } else {
@@ -2964,31 +3491,76 @@ fn convert_class_inner(
                 "prototype".to_string(),
             )
         };
-        let target = class_key_expr(ctx, base, &m.key)?;
         ctx.class_stack.push(ClassCtx {
             super_name: super_name.clone(),
             is_static: m.r#static,
         });
-        let value = convert_class_method(ctx, &m.value)?;
-        ctx.class_stack.pop();
-        body.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
-    }
-    for p in static_fields {
-        if !p.decorators.is_empty() {
-            ctx.err("field decorators unsupported in subset");
-            return None;
-        }
-        let target = class_key_expr(ctx, Expr::Ident(inner.clone()), &p.key)?;
-        ctx.class_stack.push(ClassCtx {
-            super_name: super_name.clone(),
-            is_static: true,
-        });
-        let value = match &p.value {
-            Some(e) => convert_expr(ctx, e)?,
-            None => Expr::Ident("undefined".to_string()),
+        let stmts: Option<Vec<Stmt>> = match &m.key {
+            PropertyKey::PrivateIdentifier(id) => {
+                if m.r#static {
+                    match m.kind {
+                        MethodDefinitionKind::Method => private_key_or_err(ctx, id.name.as_str())
+                            .and_then(|key| {
+                                convert_class_method(ctx, &m.value).map(|v| {
+                                    vec![define_hidden(ctx, Expr::Ident(inner.clone()), &key, v)]
+                                })
+                            }),
+                        _ => {
+                            ctx.err("private accessors unsupported in subset");
+                            None
+                        }
+                    }
+                } else {
+                    // Installed per instance by the constructor.
+                    Some(Vec::new())
+                }
+            }
+            key => match m.kind {
+                MethodDefinitionKind::Get | MethodDefinitionKind::Set => convert_class_accessor(
+                    ctx,
+                    base,
+                    key,
+                    &m.value,
+                    m.kind == MethodDefinitionKind::Get,
+                ),
+                _ => class_key_expr(ctx, base, key).and_then(|target| {
+                    convert_class_method(ctx, &m.value)
+                        .map(|value| vec![synth_stmt(ctx, StmtKind::Assign { target, value })])
+                }),
+            },
         };
         ctx.class_stack.pop();
-        body.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+        body.extend(stmts?);
+    }
+    for item in &static_items {
+        match item {
+            StaticItem::Field(p) => {
+                if !p.decorators.is_empty() {
+                    ctx.err("field decorators unsupported in subset");
+                    return None;
+                }
+                ctx.class_stack.push(ClassCtx {
+                    super_name: super_name.clone(),
+                    is_static: true,
+                });
+                let value = match &p.value {
+                    Some(e) => convert_expr(ctx, e)?,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                let value = static_this_wrap(ctx, &inner, value);
+                let out = match &p.key {
+                    PropertyKey::PrivateIdentifier(id) => private_key_or_err(ctx, id.name.as_str())
+                        .map(|key| define_hidden(ctx, Expr::Ident(inner.clone()), &key, value)),
+                    key => class_key_expr(ctx, Expr::Ident(inner.clone()), key)
+                        .map(|target| synth_stmt(ctx, StmtKind::Assign { target, value })),
+                };
+                ctx.class_stack.pop();
+                body.push(out?);
+            }
+            StaticItem::Block(b) => {
+                body.extend(convert_static_block(ctx, b, &super_name, &inner)?);
+            }
+        }
     }
     // Hidden class-constructor brand (symbol-namespace field, never a
     // JS string key): Function.prototype.toString renders it as
@@ -3089,6 +3661,21 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         Box::new(convert_expr(ctx, &m.object)?),
                         Box::new(convert_expr(ctx, &m.expression)?),
                     ),
+                    AssignmentTarget::PrivateFieldExpression(m) => {
+                        // `this.#x = v;` as a statement (Batch PAH52).
+                        if a.operator != AssignmentOperator::Assign {
+                            ctx.err("compound assignment to private field unsupported in subset");
+                            return None;
+                        }
+                        let key = private_key_or_err(ctx, m.field.name.as_str())?;
+                        let obj = convert_expr(ctx, &m.object)?;
+                        let value = convert_expr(ctx, &a.right)?;
+                        let write = private_write(ctx, obj, value, &key, &m.field.name);
+                        return Some(Stmt {
+                            id,
+                            kind: StmtKind::ExprStmt(write),
+                        });
+                    }
                     other => {
                         ctx.err(format!("unsupported assignment target {other:?}"));
                         return None;
@@ -4637,6 +5224,18 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     Box::new(convert_expr(ctx, &m.object)?),
                     Box::new(convert_expr(ctx, &m.expression)?),
                 ),
+                AssignmentTarget::PrivateFieldExpression(m) => {
+                    // Node evaluates the RHS before the brand check
+                    // (PutValue), so both go through the helper IIFE.
+                    if a.operator != AssignmentOperator::Assign {
+                        ctx.err("compound assignment to private field unsupported in subset");
+                        return None;
+                    }
+                    let key = private_key_or_err(ctx, m.field.name.as_str())?;
+                    let obj = convert_expr(ctx, &m.object)?;
+                    let value = convert_expr(ctx, &a.right)?;
+                    return Some(private_write(ctx, obj, value, &key, &m.field.name));
+                }
                 other => {
                     ctx.err(format!("unsupported assignment target {other:?}"));
                     return None;
@@ -4718,6 +5317,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     let args = convert_call_args(ctx, &c.arguments)?;
                     return Some(super_method_call(method, args));
                 }
+                Expression::PrivateFieldExpression(m) => {
+                    return private_call(ctx, m, &c.arguments);
+                }
                 _ => {}
             }
             let callee = convert_expr(ctx, &c.callee)?;
@@ -4739,6 +5341,19 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             let obj = convert_expr(ctx, &m.object)?;
             let idx = convert_expr(ctx, &m.expression)?;
             Some(Expr::Index(Box::new(obj), Box::new(idx)))
+        }
+        Expression::PrivateFieldExpression(m) => {
+            // `obj.#x` read (Batch PAH52); calls/assignments are
+            // intercepted by their own arms above.
+            let key = private_key_or_err(ctx, m.field.name.as_str())?;
+            let obj = convert_expr(ctx, &m.object)?;
+            Some(private_read(ctx, obj, &key, &m.field.name))
+        }
+        Expression::PrivateInExpression(p) => {
+            // `#x in obj` (Batch PAH52): own-slot test, no throw.
+            let key = private_key_or_err(ctx, p.left.name.as_str())?;
+            let obj = convert_expr(ctx, &p.right)?;
+            Some(private_has(ctx, obj, &key))
         }
         Expression::ObjectExpression(o) => {
             // Batch PAH13: object spread desugars (D0 only) to
@@ -5398,9 +6013,10 @@ mod tests {
         // a later use of the loop variable name resolves to the
         // outer binding, not the loop's (renamed) one. Class
         // expressions convert since Batch PAH51, so the failing init
-        // here is a class element the subset still rejects.
+        // here is a class element the subset still rejects (an
+        // `accessor` property, Batch PAH52).
         let out = parse_source(
-            "export function f(): number { let y: number = 1; for (let y = class { get g() { return 1 } }; false;) {} return y; }\n",
+            "export function f(): number { let y: number = 1; for (let y = class { accessor g = 1 }; false;) {} return y; }\n",
         );
         assert!(!out.errors.is_empty(), "expected conversion errors");
         let f = out.module.function("f").unwrap();

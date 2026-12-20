@@ -8541,22 +8541,35 @@ impl<'m> DynVm<'m> {
     fn find_accessor_setter(&self, obj: &Value, name: &str) -> Option<Value> {
         let mut cur = obj.clone();
         for _ in 0..16 {
-            let Value::Obj {
-                shape: cshape,
-                fields: cfields,
-            } = &cur
-            else {
-                return None;
-            };
-            let cnames = self.shape_names(cshape.get());
-            match cnames.iter().position(|n| n == name) {
-                Some(i) => {
-                    let fv = cfields.borrow().get(i).cloned().unwrap_or(Value::Void);
-                    return accessor_parts(&fv).map(|(_, s)| s);
+            match &cur {
+                Value::Fn(cl) => {
+                    // Static accessors live in the constructor's own
+                    // property list (Batch PAH52).
+                    let v = cl
+                        .props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v.clone());
+                    return v.and_then(|v| accessor_parts(&v)).map(|(_, s)| s);
                 }
-                None => {
-                    cur = self.proto_link_of(&cur)?;
+                Value::Obj {
+                    shape: cshape,
+                    fields: cfields,
+                } => {
+                    let cnames = self.shape_names(cshape.get());
+                    match cnames.iter().position(|n| n == name) {
+                        Some(i) => {
+                            let fv = cfields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                            return accessor_parts(&fv).map(|(_, s)| s);
+                        }
+                        None => {
+                            cur = self.proto_link_of(&cur)?;
+                        }
+                    }
                 }
+                _ => return None,
             }
         }
         None
@@ -24769,7 +24782,23 @@ impl<'m> DynVm<'m> {
                             .find(|(n, _)| n == &name)
                             .map(|(_, v)| v.clone())
                             .unwrap_or(Value::Void);
-                        stack.push(v);
+                        // Accessor descriptors on function objects
+                        // (static get/set accessors) invoke like the
+                        // Obj path above; a setter-only reads undefined.
+                        match accessor_parts(&v) {
+                            Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                let recv = obj.clone();
+                                match self.call_accessor(&getter, &recv, &[]) {
+                                    Ok(out) => stack.push(out),
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            Some(_) => stack.push(Value::Void),
+                            _ => stack.push(v),
+                        }
                         continue;
                     }
                     // Batch PAB3: shared size intercept (helper).
@@ -28743,5 +28772,124 @@ console.log('merge64: ' + seq(a));
             out,
             vec!["class C {}", "true", "[object Function]", "TypeError"]
         );
+    }
+
+    #[test]
+    fn d0_class_accessors_and_private_members() {
+        // Batch PAH52: get/set accessors become prototype accessor
+        // descriptors (enumerable false, configurable true) and
+        // `#x`/`#m`/`static #s`/`#x in obj` desugar to hidden own
+        // slots with a brand check. Expected output verified against
+        // Node 26 on the same source:
+        //   1 / 10 / 42 / function function false true / 101
+        //   1 2 7 7 / true false true / true false 10 / 20
+        //   TypeError / static bad this: TypeError
+        //   1 2 true / 0 {}
+        let (_v, out) = run("class C {\n\
+               _v = 1;\n\
+               get x() { return this._v }\n\
+               set x(v) { this._v = v * 2 }\n\
+               static get y() { return 42 }\n\
+             }\n\
+             const c = new C();\n\
+             console.log(c.x);\n\
+             c.x = 5;\n\
+             console.log(c.x);\n\
+             console.log(C.y);\n\
+             const d = Object.getOwnPropertyDescriptor(C.prototype, \"x\");\n\
+             console.log(typeof d.get, typeof d.set, d.enumerable, d.configurable);\n\
+             class D extends C { get x() { return this._v + 100 } }\n\
+             console.log(new D().x);\n\
+             class A {\n\
+               #x = 1;\n\
+               static #s = 10;\n\
+               #m() { return this.#x + 1 }\n\
+               getX() { return this.#x }\n\
+               setX(v) { this.#x = v; return this.#x }\n\
+               callM() { return this.#m() }\n\
+               has(o) { return #x in o }\n\
+               static hasS(o) { return #s in o }\n\
+               static getS() { return this.#s }\n\
+               static setS(v) { this.#s = v }\n\
+               static bad(o) { return o.#x }\n\
+             }\n\
+             const a = new A();\n\
+             console.log(a.getX(), a.callM(), a.setX(7), a.getX());\n\
+             console.log(a.has(a), a.has({}), a.has(new A()));\n\
+             console.log(A.hasS(A), A.hasS(class B extends A {}), A.getS());\n\
+             A.setS(20);\n\
+             console.log(A.getS());\n\
+             try { A.bad({}) } catch (e) { console.log(e.name) }\n\
+             try { A.getS.call({}) } catch (e) { console.log(\"static bad this:\", e.name) }\n\
+             class B extends A {}\n\
+             const b = new B();\n\
+             console.log(b.getX(), b.callM(), b.has(b));\n\
+             console.log(Object.keys(a).length, JSON.stringify(a));\n");
+        assert_eq!(
+            out,
+            vec![
+                "1",
+                "10",
+                "42",
+                "function function false true",
+                "101",
+                "1 2 7 7",
+                "true false true",
+                "true false 10",
+                "20",
+                "TypeError",
+                "static bad this: TypeError",
+                "1 2 true",
+                "0 {}",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_class_static_blocks_and_this() {
+        // Batch PAH52: `static { ... }` runs in source order with
+        // static fields, with `this` bound to the constructor; static
+        // field initializers see the same `this`. Node-verified:
+        //   4 3 5 102 7 11
+        //   undefined
+        let (_v, out) = run("class T {\n\
+               static base = 2;\n\
+               static #hidden = 3;\n\
+               static {\n\
+                 this.doubled = this.base * 2;\n\
+                 this.secret = this.#hidden;\n\
+                 var local = 5;\n\
+                 this.local = local;\n\
+               }\n\
+               static fromThis = this.base + 100;\n\
+               static after = 7;\n\
+               static { this.total = this.doubled + this.after; }\n\
+             }\n\
+             console.log(T.doubled, T.secret, T.local, T.fromThis, T.after, T.total);\n\
+             console.log(typeof this.doubled);\n");
+        assert_eq!(out, vec!["4 3 5 102 7 11", "undefined"]);
+    }
+
+    #[test]
+    fn d0_class_private_brand_check_order() {
+        // Batch PAH52: `o.#m(f())` checks the brand before evaluating
+        // the arguments (Node resolves the callee first), while
+        // `o.#x = f()` evaluates the RHS before the brand check
+        // (PutValue). Node-verified:
+        //   call TypeError
+        //   write TypeError rhs
+        //   9
+        let (_v, out) = run("class A {\n\
+               #x = 0;\n\
+               #m(v) { return v }\n\
+               static probeCall(o, f) { return o.#m(f()) }\n\
+               static probeWrite(o, f) { o.#x = f() }\n\
+             }\n\
+             let log = [];\n\
+             try { A.probeCall({}, () => { log.push(\"arg\"); return 1 }) } catch (e) { console.log(\"call\", e.name, log.join(\",\")) }\n\
+             log = [];\n\
+             try { A.probeWrite({}, () => { log.push(\"rhs\"); return 1 }) } catch (e) { console.log(\"write\", e.name, log.join(\",\")) }\n\
+             console.log(A.probeCall(new A(), () => 9));\n");
+        assert_eq!(out, vec!["call TypeError ", "write TypeError rhs", "9"]);
     }
 }
