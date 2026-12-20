@@ -3320,6 +3320,25 @@ fn lower_fn_full(
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
+                    // PAH52: a Str value can be the at() undefined
+                    // sentinel (-1 Ptr), so comparing it with Void is a
+                    // runtime identity check, not the static fold below.
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && ((matches!(kx, Kind::Str | Kind::IdxStr) && ky == Kind::Void)
+                            || (kx == Kind::Void && matches!(ky, Kind::Str | Kind::IdxStr)))
+                    {
+                        let sv = if matches!(kx, Kind::Str | Kind::IdxStr) {
+                            x
+                        } else {
+                            y
+                        };
+                        let m1 = lo.const_i(-1);
+                        let code = if *binop == BinOpKind::Eq { 0 } else { 1 };
+                        let c = lo.fresh(op::CMP_I, LTy::I64, sv, m1, 0, 0, code);
+                        let r = lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0);
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
                     // Null/Void equality folds (Batch CS): kinds are
                     // known statically — null===null, void===void, cross false.
                     if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
@@ -3991,6 +4010,17 @@ fn lower_fn_full(
                         // (TYPEOF_ARRIDX already implements that map).
                         let (flag, _elem) = lo.voidnum_parts(v)?;
                         let code = lo.const_i(0);
+                        let r = lo.fresh(op::TYPEOF_ARRIDX, LTy::Ptr, flag, code, 0, 0, 0);
+                        lo.push_k(r, Kind::Str);
+                        continue;
+                    }
+                    if k == Kind::Str {
+                        // PAH52: at() OOB carries the undefined Ptr
+                        // sentinel, so typeof is a runtime identity
+                        // check (flag 1 = string, 0 = undefined).
+                        let m1 = lo.const_i(-1);
+                        let flag = lo.fresh(op::CMP_I, LTy::I64, v, m1, 0, 0, 1);
+                        let code = lo.const_i(2);
                         let r = lo.fresh(op::TYPEOF_ARRIDX, LTy::Ptr, flag, code, 0, 0, 0);
                         lo.push_k(r, Kind::Str);
                         continue;
@@ -9114,6 +9144,23 @@ console.log(\"a\\u{1F600}b\".substring(3, 1));
 console.log(\"a\\u{1F600}b\".substr(-1));
 ";
         d1_string_backends(src, "a\ntrue\ntrue\nb\na\ntrue\na\ntrue\n\u{1F600}\nb\n");
+    }
+
+    #[test]
+    fn d1_str_at_oob_is_undefined() {
+        // PAH52: at() OOB is the real undefined sentinel, so print,
+        // typeof and === all agree with Node (and in-range/negative
+        // indexing is unchanged). Node-verified.
+        let src = "console.log(\"abc\".at(9));
+console.log(typeof \"abc\".at(9));
+console.log(\"abc\".at(9) === undefined);
+console.log(\"abc\".at(9) === \"undefined\");
+console.log(\"abc\".at(9) === \"abc\".at(8));
+console.log(\"abc\".at(0));
+console.log(\"abc\".at(-1));
+console.log(\"abc\".at(-9) === undefined);
+";
+        d1_string_backends(src, "undefined\nundefined\ntrue\nfalse\ntrue\na\nc\ntrue\n");
     }
 
     #[test]

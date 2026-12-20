@@ -70,6 +70,8 @@ pub enum CmpOp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     ConstNull,
+    /// JS `undefined` (distinct from `null`): Ptr sentinel at the LIR level.
+    ConstUndef,
     ConstNum(f64),
     ConstBool(bool),
     ConstStr(String),
@@ -554,7 +556,7 @@ pub fn num_pred_code(name: &str) -> Option<u8> {
 
 fn collect_used(op: &Op, out: &mut Vec<u32>) {
     match op {
-        Op::ConstNull | Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
+        Op::ConstNull | Op::ConstUndef | Op::ConstNum(_) | Op::ConstBool(_) | Op::ConstStr(_) => {}
         Op::BinOp(_, a, b)
         | Op::Cmp(_, a, b)
         | Op::StrConcat(a, b)

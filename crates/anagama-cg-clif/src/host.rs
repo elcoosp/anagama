@@ -43,6 +43,11 @@ pub fn make_string(s: &str) -> i64 {
 }
 
 unsafe fn str_bytes(ptr: i64) -> Vec<u8> {
+    if ptr == anagama_lir::UNDEF_STR {
+        // Undefined renders as its JS text through legacy string
+        // consumers; STR_EQ and typeof special-case it by identity.
+        return b"undefined".to_vec();
+    }
     if ptr == 0 {
         return Vec::new();
     }
@@ -54,6 +59,9 @@ unsafe fn str_bytes(ptr: i64) -> Vec<u8> {
 }
 
 unsafe fn str_len(ptr: i64) -> i64 {
+    if ptr == anagama_lir::UNDEF_STR {
+        return 9;
+    }
     if ptr == 0 {
         return 0;
     }
@@ -409,11 +417,15 @@ pub extern "C" fn anagama_str_at(ptr: i64, idx: i64) -> i64 {
     let len = anagama_lir::utf16_len(&s) as i64;
     let i = if idx < 0 { len + idx } else { idx };
     let out = if i < 0 {
-        "undefined"
+        None
     } else {
-        anagama_lir::utf16_char_at(&s, i as usize).unwrap_or("undefined")
+        anagama_lir::utf16_char_at(&s, i as usize)
     };
-    alloc_str_bytes(out.as_bytes())
+    // Out of range is the real undefined sentinel, not the text.
+    match out {
+        Some(c) => alloc_str_bytes(c.as_bytes()),
+        None => anagama_lir::UNDEF_STR,
+    }
 }
 
 /// Batch PI: string-pattern replace (mode 1 = global).
@@ -484,11 +496,14 @@ pub extern "C" fn anagama_int_to_str(n: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_eq(a: i64, b: i64) -> i64 {
-    if unsafe { str_bytes(a) == str_bytes(b) } {
-        1
+    // The undefined sentinel is only === itself, never the real
+    // string "undefined".
+    let eq = if a == anagama_lir::UNDEF_STR || b == anagama_lir::UNDEF_STR {
+        a == b
     } else {
-        0
-    }
+        unsafe { str_bytes(a) == str_bytes(b) }
+    };
+    if eq { 1 } else { 0 }
 }
 
 #[unsafe(no_mangle)]

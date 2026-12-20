@@ -1812,6 +1812,7 @@ impl<'m> Vm<'m> {
         };
         match &inst.op {
             Op::ConstNull => set(Value::Null, vals),
+            Op::ConstUndef => set(Value::Void, vals),
             Op::ConstNum(n) => set(Value::Num(*n), vals),
             Op::ConstBool(b) => set(Value::Bool(*b), vals),
             Op::ConstStr(s) => set(Value::Str(s.clone()), vals),
@@ -2531,7 +2532,15 @@ impl<'m> Vm<'m> {
                 set(Value::Bool(Self::str_ends_with(&s, &n, pos)), vals);
             }
             Op::StrEq(a, b) => {
-                let r = vals[*a as usize].to_display() == vals[*b as usize].to_display();
+                // undefined (Void) is only === itself, never the real
+                // string "undefined" (PAH52, matches the Ptr sentinel
+                // on the compiled tiers).
+                let (x, y) = (&vals[*a as usize], &vals[*b as usize]);
+                let r = match (x, y) {
+                    (Value::Void, Value::Void) => true,
+                    (Value::Void, _) | (_, Value::Void) => false,
+                    _ => x.to_display() == y.to_display(),
+                };
                 set(Value::Bool(r), vals);
             }
             Op::ObjectIsNum(a, b) => {
@@ -2576,6 +2585,8 @@ impl<'m> Vm<'m> {
                     ) => std::rc::Rc::ptr_eq(s1, s2) && std::rc::Rc::ptr_eq(f1, f2),
                     (Value::Arr(a), Value::Arr(b)) => std::rc::Rc::ptr_eq(a, b),
                     (Value::Null, Value::Null) => true,
+                    // Ptr sentinel equality: at() OOB is the real undefined.
+                    (Value::Void, Value::Void) => true,
                     _ => false,
                 };
                 set(Value::Bool(r), vals);

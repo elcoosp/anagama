@@ -35,6 +35,12 @@ impl LTy {
     }
 }
 
+/// Runtime sentinel for JS `undefined` in a `Ptr`-typed string slot.
+/// Real string handles/pointers are positive and `null` is 0, so -1 is
+/// unambiguous: STR_AT returns it out of range, and PRINT_STR, STR_EQ
+/// and the typeof lowering recognize it.
+pub const UNDEF_STR: i64 = -1;
+
 pub mod op {
     pub const CONST_NUM: u8 = 1;
     pub const CONST_INT: u8 = 2;
@@ -705,6 +711,16 @@ fn lower_inst(
                 idmap.insert(tid, managed.id());
                 tymap.insert(managed.id(), LTy::Ptr);
                 tir_ty.insert(managed.id(), anagama_tir::Ty::Null);
+            }
+        }
+        T::ConstUndef => {
+            // Ptr-typed sentinel (not a string handle): print, STR_EQ and
+            // typeof treat it as the real undefined value.
+            let managed = em.const_int(UNDEF_STR);
+            if let Some(tid) = inst.dst {
+                idmap.insert(tid, managed.id());
+                tymap.insert(managed.id(), LTy::Ptr);
+                tir_ty.insert(managed.id(), anagama_tir::Ty::Void);
             }
         }
         T::ConstNum(n) => {
@@ -2174,9 +2190,14 @@ fn frombits(v: i64) -> f64 {
 
 impl<'m> RefVm<'m> {
     pub fn new(module: &'m LirModule) -> Self {
+        let mut heap = hashbrown::HashMap::with_hasher(foldhash::fast::RandomState::default());
+        // The undefined sentinel renders as "undefined" through the
+        // ordinary string path (print, concat, length), while STR_EQ
+        // still distinguishes it by identity.
+        heap.insert(UNDEF_STR, HeapObj::Str("undefined".into()));
         Self {
             module,
-            heap: hashbrown::HashMap::with_hasher(foldhash::fast::RandomState::default()),
+            heap,
             next_heap: 1,
             output: Vec::new(),
             line: String::new(),
@@ -2464,7 +2485,14 @@ impl<'m> RefVm<'m> {
                 set(vals, inst, id);
             }
             op::STR_EQ => {
-                let r = self.str_of(get(vals, inst.a)) == self.str_of(get(vals, inst.b));
+                let (a, b) = (get(vals, inst.a), get(vals, inst.b));
+                // The undefined sentinel is only === itself, never the
+                // real string "undefined".
+                let r = if a == UNDEF_STR || b == UNDEF_STR {
+                    a == b
+                } else {
+                    self.str_of(a) == self.str_of(b)
+                };
                 set(vals, inst, if r { 1 } else { 0 });
             }
             op::STR_CHAR_AT => {
@@ -2784,13 +2812,15 @@ impl<'m> RefVm<'m> {
                 let len = anagama_interp::utf16_len(&s) as i64;
                 let i = if i < 0 { len + i } else { i };
                 let out = if i < 0 {
-                    "undefined".to_string()
+                    None
                 } else {
                     anagama_interp::utf16_char_at(&s, i as usize)
-                        .unwrap_or("undefined")
-                        .to_string()
                 };
-                let id = self.alloc(HeapObj::Str(out));
+                // Out of range is the real undefined sentinel, not text.
+                let id = match out {
+                    Some(c) => self.alloc(HeapObj::Str(c.to_string())),
+                    None => UNDEF_STR,
+                };
                 set(vals, inst, id);
             }
             op::STR_REPLACE => {
@@ -3487,6 +3517,38 @@ mod tests {
         vm.call("main", &[]).unwrap();
         let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+    }
+
+    #[test]
+    fn str_at_oob_is_undefined_refvm() {
+        // PAH52: STR_AT OOB is the undefined Ptr sentinel, so RefVm's
+        // print/typeof/=== agree with T0 and Node; in-range and negative
+        // indices keep their old answers.
+        let src = "console.log(\"abc\".at(9));\nconsole.log(typeof \"abc\".at(9));\nconsole.log(\"abc\".at(9) === undefined);\nconsole.log(\"abc\".at(9) === \"undefined\");\nconsole.log(\"abc\".at(0));\nconsole.log(\"abc\".at(-1));\nconsole.log(\"abc\".at(-9));\n";
+        let out = anagama_syntax::parse_source(src);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+        // Node-verified: undefined, undefined, true, false, a, c, undefined.
+        assert_eq!(
+            lines1,
+            vec![
+                "undefined",
+                "undefined",
+                "true",
+                "false",
+                "a",
+                "c",
+                "undefined"
+            ]
+        );
     }
 
     #[test]

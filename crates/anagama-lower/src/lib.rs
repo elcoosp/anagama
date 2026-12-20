@@ -216,6 +216,12 @@ fn builtin_const(root: &str, field: &str) -> Option<f64> {
     }
 }
 
+/// PAH52: the JS `undefined` literal, the only Void expression with a
+/// defined Ptr-sentinel representation in the sealed tier.
+fn is_undefined_ident(e: &Expr) -> bool {
+    matches!(e, Expr::Ident(n) if n == "undefined")
+}
+
 fn env_get(env: &Env, name: &str) -> Option<(Ty, u32)> {
     env.iter()
         .rev()
@@ -743,6 +749,8 @@ impl<'a> FnLower<'a> {
             Expr::Ident(name) => {
                 if name == "null" {
                     Ok(self.emit(Op::ConstNull, true))
+                } else if name == "undefined" {
+                    Ok(self.emit(Op::ConstUndef, true))
                 } else {
                     match env_get(env, name) {
                         Some((_, id)) => Ok(id),
@@ -921,10 +929,18 @@ impl<'a> FnLower<'a> {
                 Err("logical assignment expressions unsupported in sealed tier (D0 only)".into())
             }
             Expr::Typeof(inner) => {
-                // JS evaluates the operand; keep its effects even
-                // though the type is folded statically.
+                // JS evaluates the operand exactly once. Str is the one
+                // type whose typeof is not fully static: at() can yield
+                // the undefined sentinel at run time (PAH52).
+                let ity = self.infer(env, inner);
+                if ity == Ty::Str {
+                    let v = self.lower_expr(env, inner, None)?;
+                    return self.lower_typeof_str(v);
+                }
+                // Other types are folded statically; keep the operand's
+                // effects.
                 let _ = self.lower_expr(env, inner, None)?;
-                match self.infer(env, inner) {
+                match ity {
                     Ty::Num => Ok(self.emit(Op::ConstStr("number".into()), true)),
                     Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
                     Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
@@ -1235,6 +1251,21 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::ConstBool(v), true));
                 }
             }
+            // PAH52: `str === undefined` compares against the undefined
+            // Ptr sentinel (at() OOB); null keeps its own value 0.
+            if (op == BinOpKind::Eq || op == BinOpKind::Ne)
+                && ((ta == Ty::Str && is_undefined_ident(b))
+                    || (tb == Ty::Str && is_undefined_ident(a)))
+            {
+                let x = self.lower_expr(env, a, None)?;
+                let y = self.lower_expr(env, b, None)?;
+                let eq = self.emit(Op::PtrEq(x, y), true);
+                return Ok(if op == BinOpKind::Eq {
+                    eq
+                } else {
+                    self.emit(Op::Not(eq), true)
+                });
+            }
             if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
                 return Err(
                     "equality on union operands unsupported in sealed tier (no runtime tags)"
@@ -1347,6 +1378,40 @@ impl<'a> FnLower<'a> {
             }
             t => Err(format!("condition on {t:?} unsupported in sealed tier")),
         }
+    }
+
+    /// PAH52: `typeof` on a Str value is `"undefined"` when the value is
+    /// the at() out-of-range sentinel and `"string"` otherwise. Branch on
+    /// pointer identity so in-range strings keep the static fast answer.
+    fn lower_typeof_str(&mut self, v: u32) -> Result<u32, String> {
+        let und = self.emit(Op::ConstUndef, true);
+        let cond = self.emit(Op::PtrEq(v, und), true);
+        let (then_b, _) = self.new_block(vec![]);
+        let (else_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = then_b;
+        let und_s = self.emit(Op::ConstStr("undefined".into()), true);
+        let then_end = self.cur;
+        self.cur = else_b;
+        let str_s = self.emit(Op::ConstStr("string".into()), true);
+        let else_end = self.cur;
+        let (join_b, ids) = self.new_block(vec![Ty::Str]);
+        self.cur = then_end;
+        self.branch_cur(join_b, vec![und_s]);
+        self.cur = else_end;
+        self.branch_cur(join_b, vec![str_s]);
+        self.cur = join_b;
+        Ok(ids[0])
     }
 
     fn lower_ternary(
