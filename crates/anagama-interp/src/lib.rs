@@ -2152,19 +2152,18 @@ impl JsonParser<'_> {
                             if (0xD800..=0xDBFF).contains(&cp)
                                 && self.b.get(self.i) == Some(&b'\\')
                                 && self.b.get(self.i + 1) == Some(&b'u')
+                                && let Some(hex2) = self.b.get(self.i + 2..self.i + 6)
                             {
-                                if let Some(hex2) = self.b.get(self.i + 2..self.i + 6) {
-                                    let cp2 = u32::from_str_radix(
-                                        std::str::from_utf8(hex2).map_err(|_| "bad utf8")?,
-                                        16,
-                                    )
-                                    .map_err(|_| "bad \\u")?;
-                                    if (0xDC00..=0xDFFF).contains(&cp2) {
-                                        self.i += 6;
-                                        let c = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
-                                        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-                                        continue;
-                                    }
+                                let cp2 = u32::from_str_radix(
+                                    std::str::from_utf8(hex2).map_err(|_| "bad utf8")?,
+                                    16,
+                                )
+                                .map_err(|_| "bad \\u")?;
+                                if (0xDC00..=0xDFFF).contains(&cp2) {
+                                    self.i += 6;
+                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
+                                    out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                                    continue;
                                 }
                             }
                             // Lone surrogates are unrepresentable in the
