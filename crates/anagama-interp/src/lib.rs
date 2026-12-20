@@ -718,13 +718,37 @@ pub fn str_at(s: &str, idx: i64) -> String {
         .unwrap_or_else(|| "undefined".to_string())
 }
 
+/// ECMAScript `WhiteSpace` + `LineTerminator`: the exact set that
+/// `trim`/`trimStart`/`trimEnd` strip. Rust's `char::is_whitespace`
+/// differs at U+FEFF (JS strips it) and U+0085 (JS keeps it).
+pub fn js_is_trim_ws(c: char) -> bool {
+    match c {
+        '\u{0009}'..='\u{000D}'
+        | '\u{0020}'
+        | '\u{00A0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200A}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{202F}'
+        | '\u{205F}'
+        | '\u{3000}'
+        | '\u{FEFF}' => true,
+        _ => false,
+    }
+}
+
 /// Batch PH: JS trimStart/trimEnd helpers (canonical).
 pub fn str_trim_start(s: &str) -> String {
-    s.trim_start().to_string()
+    s.trim_start_matches(js_is_trim_ws).to_string()
 }
 
 pub fn str_trim_end(s: &str) -> String {
-    s.trim_end().to_string()
+    s.trim_end_matches(js_is_trim_ws).to_string()
+}
+
+pub fn str_trim(s: &str) -> String {
+    str_trim_end(&str_trim_start(s))
 }
 
 /// Batch PF: JS charAt (char-indexed; NaN -> 0; OOB -> "").

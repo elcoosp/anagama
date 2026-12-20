@@ -2472,9 +2472,9 @@ impl<'m> RefVm<'m> {
                 let out = match inst.op {
                     op::STR_UPPER => s.to_uppercase(),
                     op::STR_LOWER => s.to_lowercase(),
-                    op::STR_TRIM_START => s.trim_start().to_string(),
-                    op::STR_TRIM_END => s.trim_end().to_string(),
-                    _ => s.trim().to_string(),
+                    op::STR_TRIM_START => anagama_interp::str_trim_start(&s),
+                    op::STR_TRIM_END => anagama_interp::str_trim_end(&s),
+                    _ => anagama_interp::str_trim(&s),
                 };
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
@@ -3171,6 +3171,10 @@ pub fn str_trim_start(s: &str) -> String {
 
 pub fn str_trim_end(s: &str) -> String {
     anagama_interp::str_trim_end(s)
+}
+
+pub fn str_trim(s: &str) -> String {
+    anagama_interp::str_trim(s)
 }
 
 /// Batch PA: padStart/padEnd delegation (canonical in interp).

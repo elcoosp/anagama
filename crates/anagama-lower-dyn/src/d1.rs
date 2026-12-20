@@ -6599,16 +6599,16 @@ fn lower_fn_full(
                     // Arr receivers emit real loops even in pass A.
                     let probe_dummy = lo.probe_obj
                         && rkind == Kind::Num
-                        && matches!(method.as_str(), "indexOf" | "join");
+                        && matches!(method.as_str(), "indexOf" | "join" | "concat");
                     if probe_dummy {
                         lo.probe_used = true;
                         let dummy = lo.alloc();
                         lo.push_k(
                             dummy,
-                            if method == "join" {
-                                Kind::Str
-                            } else {
+                            if method == "indexOf" {
                                 Kind::Num
+                            } else {
+                                Kind::Str
                             },
                         );
                     } else if method == "indexOf" && matches!(rkind, Kind::Arr { .. }) {
@@ -6679,6 +6679,35 @@ fn lower_fn_full(
                         let e = lo.fresh(op::STR_INDEX_OF, LTy::I64, recv, sarg, pos, 0, 0);
                         let v = lo.fresh(op::TO_NUM_I, LTy::F64, e, 0, 0, 0, 0);
                         lo.push_k(v, Kind::Num);
+                    } else if method == "concat" && matches!(rkind, Kind::Str | Kind::IdxStr) {
+                        // String.prototype.concat: the converter routes
+                        // the name to ArrCall, so a Str receiver folds
+                        // each ToString(arg) onto the receiver here.
+                        let mut acc = recv;
+                        for (arg, k) in argvk {
+                            let s = match k {
+                                Kind::Str | Kind::IdxStr => arg,
+                                Kind::Num => lo.fresh(op::NUM_TO_STR, LTy::Ptr, arg, 0, 0, 0, 0),
+                                Kind::ArrIdx => {
+                                    let m = lo.materialize_arridx(arg, &f.name)?;
+                                    lo.fresh(op::NUM_TO_STR, LTy::Ptr, m, 0, 0, 0, 0)
+                                }
+                                Kind::Bool => {
+                                    let ii = lo.fresh(op::TO_INT_F, LTy::I64, arg, 0, 0, 0, 0);
+                                    lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+                                }
+                                Kind::Void => lo.const_str("undefined"),
+                                Kind::Null => lo.const_str("null"),
+                                _ => {
+                                    return Err(format!(
+                                        "D1 v0: concat arg kind {k:?} unsupported in {}",
+                                        f.name
+                                    ));
+                                }
+                            };
+                            acc = lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, s, 0, 0, 0);
+                        }
+                        lo.push_k(acc, Kind::Str);
                     } else {
                         return Err(format!(
                             "D1 v0 unsupported bytecode in {}: ArrCall {method} on {rkind:?}",
@@ -8273,6 +8302,14 @@ f();
                 h::anagama_str_trim as *const () as usize,
             ),
             (
+                "anagama_str_trim_start",
+                h::anagama_str_trim_start as *const () as usize,
+            ),
+            (
+                "anagama_str_trim_end",
+                h::anagama_str_trim_end as *const () as usize,
+            ),
+            (
                 "anagama_str_includes",
                 h::anagama_str_includes as *const () as usize,
             ),
@@ -8635,6 +8672,85 @@ f();
         assert_eq!(
             captured.lock().unwrap().as_str(),
             "route\nROUTE\ntrue\nRout\n  \n"
+        );
+    }
+
+    #[test]
+    fn d1_string_trim_js_whitespace() {
+        use anagama_cg::Backend as _;
+        // JS trims U+FEFF and keeps U+0085; Rust's char::is_whitespace
+        // is the opposite. Every D1 execution path must follow the
+        // ECMAScript WhiteSpace + LineTerminator set.
+        let src = "function code(s: string) { let r = \"\"; for (let i = 0; i < s.length; i++) { r = r + s.charCodeAt(i) + \",\"; } return \"[\" + r + \"]\"; }\nfunction f() { console.log(code(\"\\uFEFFa\\uFEFF\".trim())); console.log(code(\"\\uFEFFa\\uFEFF\".trimStart())); console.log(code(\"\\uFEFFa\\uFEFF\".trimEnd())); console.log(code(\"\\u0085a\\u0085\".trim())); console.log(code(\" \\t\\n\\u00a0\\uFEFF \".trim())); }\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let expect = "[97,]\n[97,65279,]\n[65279,97,]\n[133,97,133,]\n[]\n";
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect, "RefVm trim output");
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            expect,
+            "Clif trim output"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            expect,
+            "Patch trim output"
+        );
+    }
+
+    #[test]
+    fn d1_string_concat_method() {
+        use anagama_cg::Backend as _;
+        // The converter routes `concat` to ArrCall by name; a Str
+        // receiver now folds each ToString(arg) instead of erroring.
+        let src = "function g(s: string) { return s.concat(\"!\", 2); }\nfunction f() { const s = \"ab\"; console.log(s.concat(\"cd\")); console.log(s.concat(\"cd\", \"ef\")); console.log(s.concat()); console.log(s.concat(1, true, null, undefined)); console.log(s.concat(\"\\u{1F600}\")); console.log(g(\"hi\")); }\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let expect = "abcd\nabcdef\nab\nab1truenullundefined\nab\u{1F600}\nhi!2\n";
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect, "RefVm concat output");
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            expect,
+            "Clif concat output"
+        );
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("f", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            expect,
+            "Patch concat output"
         );
     }
 

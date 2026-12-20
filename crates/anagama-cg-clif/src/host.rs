@@ -182,7 +182,7 @@ pub extern "C" fn anagama_str_trim_end(ptr: i64) -> i64 {
 pub extern "C" fn anagama_str_trim(ptr: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
-    alloc_str_bytes(s.trim().as_bytes())
+    alloc_str_bytes(anagama_lir::str_trim(&s).as_bytes())
 }
 
 #[unsafe(no_mangle)]
