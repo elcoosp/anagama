@@ -4761,10 +4761,666 @@ fn js_string_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Stable bottom-up merge sort for Array.prototype.sort/toSorted.
-/// `cmp(a, b)` is the JS comparator result; NaN is treated as +0
-/// (SortCompare). Equal keys keep their input order, which is the
-/// stability V8 guarantees.
+/// Below this length V8 sorts directly with binary insertion sort
+/// (`JSArray::kMaxInlineSortLength` as observed in the Node 26 build).
+const SORT_MAX_BINARY_INSERTION: usize = 7;
+/// Consecutive wins before a merge enters galloping mode.
+const SORT_MIN_GALLOP_WINS: i32 = 7;
+
+/// JS comparator result with NaN folded to +0 (SortCompareUserFn).
+fn sort_order<F>(cmp: &mut F, x: &Value, y: &Value) -> Result<f64, DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let order = cmp(x, y)?;
+    Ok(if order.is_nan() { 0.0 } else { order })
+}
+
+/// V8 `BinaryInsertionSort`: stable binary insertion of `[start, high)`
+/// into the already sorted `[low, start)`.
+fn binary_insertion_sort<F>(
+    items: &mut [Value],
+    low: usize,
+    start_arg: usize,
+    high: usize,
+    cmp: &mut F,
+) -> Result<(), DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let mut start = if low == start_arg {
+        start_arg + 1
+    } else {
+        start_arg
+    };
+    while start < high {
+        let pivot = items[start].clone();
+        let mut left = low;
+        let mut right = start;
+        while left < right {
+            let mid = left + ((right - left) >> 1);
+            let order = sort_order(cmp, &pivot, &items[mid])?;
+            if order < 0.0 {
+                right = mid;
+            } else {
+                left = mid + 1;
+            }
+        }
+        let mut p = start;
+        while p > left {
+            items[p] = items[p - 1].clone();
+            p -= 1;
+        }
+        items[left] = pivot;
+        start += 1;
+    }
+    Ok(())
+}
+
+/// V8 `CountAndMakeRun`: length of the natural run at `low_arg`, reversing
+/// descending runs. Ascending runs allow equals; descending runs are strict
+/// (stability).
+fn count_and_make_run<F>(
+    items: &mut [Value],
+    low_arg: usize,
+    high: usize,
+    cmp: &mut F,
+) -> Result<usize, DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let low = low_arg + 1;
+    if low == high {
+        return Ok(1);
+    }
+    let mut run_length = 2;
+    let mut order = sort_order(cmp, &items[low], &items[low - 1])?;
+    let descending = order < 0.0;
+    let mut idx = low + 1;
+    while idx < high {
+        order = sort_order(cmp, &items[idx], &items[idx - 1])?;
+        if descending {
+            if order >= 0.0 {
+                break;
+            }
+        } else if order < 0.0 {
+            break;
+        }
+        run_length += 1;
+        idx += 1;
+    }
+    if descending {
+        items[low_arg..low_arg + run_length].reverse();
+    }
+    Ok(run_length)
+}
+
+/// V8 `NodePower`: depth of a boundary in the merge tree (64-bit path).
+fn node_power(s1: usize, n1: usize, n2: usize, n: usize) -> i32 {
+    let a = 2 * s1 + n1;
+    let b = a + n1 + n2;
+    let n_ptr = n as i64;
+    let a_scaled = ((a as i64) << 30) / n_ptr;
+    let b_scaled = ((b as i64) << 30) / n_ptr;
+    let a32 = a_scaled as i32 as u32;
+    let b32 = b_scaled as i32 as u32;
+    (a32 ^ b32).leading_zeros() as i32
+}
+
+/// V8 `GallopLeft`: leftmost position for `key` in the sorted range.
+fn gallop_left<F>(
+    arr: &[Value],
+    key: &Value,
+    base: usize,
+    length: usize,
+    hint: usize,
+    cmp: &mut F,
+) -> Result<usize, DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let mut last_ofs: i64 = 0;
+    let mut offset: i64 = 1;
+    let mut order = sort_order(cmp, &arr[base + hint], key)?;
+    if order < 0.0 {
+        let max_ofs = (length - hint) as i64;
+        while offset < max_ofs {
+            order = sort_order(cmp, &arr[base + hint + offset as usize], key)?;
+            if order >= 0.0 {
+                break;
+            }
+            last_ofs = offset;
+            offset = (offset << 1) + 1;
+            if offset <= 0 {
+                offset = max_ofs;
+            }
+        }
+        if offset > max_ofs {
+            offset = max_ofs;
+        }
+        last_ofs += hint as i64;
+        offset += hint as i64;
+    } else {
+        let max_ofs = (hint + 1) as i64;
+        while offset < max_ofs {
+            order = sort_order(cmp, &arr[base + hint - offset as usize], key)?;
+            if order < 0.0 {
+                break;
+            }
+            last_ofs = offset;
+            offset = (offset << 1) + 1;
+            if offset <= 0 {
+                offset = max_ofs;
+            }
+        }
+        if offset > max_ofs {
+            offset = max_ofs;
+        }
+        let tmp = last_ofs;
+        last_ofs = hint as i64 - offset;
+        offset = hint as i64 - tmp;
+    }
+    last_ofs += 1;
+    while last_ofs < offset {
+        let m = last_ofs + ((offset - last_ofs) >> 1);
+        order = sort_order(cmp, &arr[base + m as usize], key)?;
+        if order < 0.0 {
+            last_ofs = m + 1;
+        } else {
+            offset = m;
+        }
+    }
+    Ok(offset as usize)
+}
+
+/// V8 `GallopRight`: rightmost position for `key` in the sorted range.
+fn gallop_right<F>(
+    arr: &[Value],
+    key: &Value,
+    base: usize,
+    length: usize,
+    hint: usize,
+    cmp: &mut F,
+) -> Result<usize, DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let mut last_ofs: i64 = 0;
+    let mut offset: i64 = 1;
+    let mut order = sort_order(cmp, key, &arr[base + hint])?;
+    if order < 0.0 {
+        let max_ofs = (hint + 1) as i64;
+        while offset < max_ofs {
+            order = sort_order(cmp, key, &arr[base + hint - offset as usize])?;
+            if order >= 0.0 {
+                break;
+            }
+            last_ofs = offset;
+            offset = (offset << 1) + 1;
+            if offset <= 0 {
+                offset = max_ofs;
+            }
+        }
+        if offset > max_ofs {
+            offset = max_ofs;
+        }
+        let tmp = last_ofs;
+        last_ofs = hint as i64 - offset;
+        offset = hint as i64 - tmp;
+    } else {
+        let max_ofs = (length - hint) as i64;
+        while offset < max_ofs {
+            order = sort_order(cmp, key, &arr[base + hint + offset as usize])?;
+            if order < 0.0 {
+                break;
+            }
+            last_ofs = offset;
+            offset = (offset << 1) + 1;
+            if offset <= 0 {
+                offset = max_ofs;
+            }
+        }
+        if offset > max_ofs {
+            offset = max_ofs;
+        }
+        last_ofs += hint as i64;
+        offset += hint as i64;
+    }
+    last_ofs += 1;
+    while last_ofs < offset {
+        let m = last_ofs + ((offset - last_ofs) >> 1);
+        order = sort_order(cmp, key, &arr[base + m as usize])?;
+        if order < 0.0 {
+            offset = m;
+        } else {
+            last_ofs = m + 1;
+        }
+    }
+    Ok(offset as usize)
+}
+
+/// How a merge finished: copy the rest of A, or the rest of B.
+enum MergeEnd {
+    Succeed,
+    CopyB,
+    CopyA,
+}
+
+/// Merge state shared across runs: pending (base, len) stack, boundary
+/// powers and the adaptive gallop threshold.
+struct SortState {
+    runs: Vec<(usize, usize)>,
+    powers: Vec<i32>,
+    min_gallop: i32,
+}
+
+/// V8 `MergeLow`: stable in-place merge of A[base_a..] into B, copying A.
+fn merge_low<F>(
+    items: &mut [Value],
+    base_a: usize,
+    length_a_arg: usize,
+    base_b: usize,
+    length_b_arg: usize,
+    state: &mut SortState,
+    cmp: &mut F,
+) -> Result<(), DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let mut length_a = length_a_arg;
+    let mut length_b = length_b_arg;
+    let mut temp: Vec<Value> = items[base_a..base_a + length_a].to_vec();
+    let mut dest = base_a;
+    let mut cursor_temp = 0;
+    let mut cursor_b = base_b;
+    items[dest] = items[cursor_b].clone();
+    dest += 1;
+    cursor_b += 1;
+    length_b -= 1;
+    let mut min_gallop = state.min_gallop;
+    let end = if length_b == 0 {
+        MergeEnd::Succeed
+    } else if length_a == 1 {
+        MergeEnd::CopyB
+    } else {
+        'outer: loop {
+            let mut nof_wins_a: i32 = 0;
+            let mut nof_wins_b: i32 = 0;
+            loop {
+                let order = sort_order(cmp, &items[cursor_b], &temp[cursor_temp])?;
+                if order < 0.0 {
+                    items[dest] = items[cursor_b].clone();
+                    dest += 1;
+                    cursor_b += 1;
+                    nof_wins_b += 1;
+                    length_b -= 1;
+                    nof_wins_a = 0;
+                    if length_b == 0 {
+                        break 'outer MergeEnd::Succeed;
+                    }
+                    if nof_wins_b >= min_gallop {
+                        break;
+                    }
+                } else {
+                    items[dest] = temp[cursor_temp].clone();
+                    dest += 1;
+                    cursor_temp += 1;
+                    nof_wins_a += 1;
+                    length_a -= 1;
+                    nof_wins_b = 0;
+                    if length_a == 1 {
+                        break 'outer MergeEnd::CopyB;
+                    }
+                    if nof_wins_a >= min_gallop {
+                        break;
+                    }
+                }
+            }
+            min_gallop += 1;
+            let mut first = true;
+            while nof_wins_a >= SORT_MIN_GALLOP_WINS || nof_wins_b >= SORT_MIN_GALLOP_WINS || first
+            {
+                first = false;
+                min_gallop = std::cmp::max(1, min_gallop - 1);
+                state.min_gallop = min_gallop;
+                nof_wins_a =
+                    gallop_right(&temp, &items[cursor_b], cursor_temp, length_a, 0, cmp)? as i32;
+                if nof_wins_a > 0 {
+                    let k = nof_wins_a as usize;
+                    for t in 0..k {
+                        items[dest + t] = temp[cursor_temp + t].clone();
+                    }
+                    dest += k;
+                    cursor_temp += k;
+                    length_a -= k;
+                    if length_a == 1 {
+                        break 'outer MergeEnd::CopyB;
+                    }
+                    if length_a == 0 {
+                        break 'outer MergeEnd::Succeed;
+                    }
+                }
+                items[dest] = items[cursor_b].clone();
+                dest += 1;
+                cursor_b += 1;
+                length_b -= 1;
+                if length_b == 0 {
+                    break 'outer MergeEnd::Succeed;
+                }
+                nof_wins_b =
+                    gallop_left(items, &temp[cursor_temp], cursor_b, length_b, 0, cmp)? as i32;
+                if nof_wins_b > 0 {
+                    let k = nof_wins_b as usize;
+                    for t in 0..k {
+                        items[dest + t] = items[cursor_b + t].clone();
+                    }
+                    dest += k;
+                    cursor_b += k;
+                    length_b -= k;
+                    if length_b == 0 {
+                        break 'outer MergeEnd::Succeed;
+                    }
+                }
+                items[dest] = temp[cursor_temp].clone();
+                dest += 1;
+                cursor_temp += 1;
+                length_a -= 1;
+                if length_a == 1 {
+                    break 'outer MergeEnd::CopyB;
+                }
+            }
+            min_gallop += 1;
+        }
+    };
+    state.min_gallop = min_gallop;
+    match end {
+        MergeEnd::Succeed => {
+            for t in 0..length_a {
+                items[dest + t] = temp[cursor_temp + t].clone();
+            }
+        }
+        MergeEnd::CopyB => {
+            for t in 0..length_b {
+                items[dest + t] = items[cursor_b + t].clone();
+            }
+            items[dest + length_b] = temp[cursor_temp].clone();
+        }
+        MergeEnd::CopyA => unreachable!(),
+    }
+    Ok(())
+}
+
+/// V8 `MergeHigh`: stable in-place merge from the back, copying B.
+fn merge_high<F>(
+    items: &mut [Value],
+    base_a: usize,
+    length_a_arg: usize,
+    base_b: usize,
+    length_b_arg: usize,
+    state: &mut SortState,
+    cmp: &mut F,
+) -> Result<(), DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let mut length_a = length_a_arg;
+    let mut length_b = length_b_arg;
+    let temp: Vec<Value> = items[base_b..base_b + length_b].to_vec();
+    let mut dest = base_b + length_b - 1;
+    let mut cursor_temp = length_b - 1;
+    let mut cursor_a = base_a + length_a - 1;
+    items[dest] = items[cursor_a].clone();
+    dest -= 1;
+    cursor_a -= 1;
+    length_a -= 1;
+    let mut min_gallop = state.min_gallop;
+    let end = if length_a == 0 {
+        MergeEnd::Succeed
+    } else if length_b == 1 {
+        MergeEnd::CopyA
+    } else {
+        'outer: loop {
+            let mut nof_wins_a: i32 = 0;
+            let mut nof_wins_b: i32 = 0;
+            loop {
+                let order = sort_order(cmp, &temp[cursor_temp], &items[cursor_a])?;
+                if order < 0.0 {
+                    items[dest] = items[cursor_a].clone();
+                    dest -= 1;
+                    cursor_a -= 1;
+                    nof_wins_a += 1;
+                    length_a -= 1;
+                    nof_wins_b = 0;
+                    if length_a == 0 {
+                        break 'outer MergeEnd::Succeed;
+                    }
+                    if nof_wins_a >= min_gallop {
+                        break;
+                    }
+                } else {
+                    items[dest] = temp[cursor_temp].clone();
+                    dest -= 1;
+                    cursor_temp -= 1;
+                    nof_wins_b += 1;
+                    length_b -= 1;
+                    nof_wins_a = 0;
+                    if length_b == 1 {
+                        break 'outer MergeEnd::CopyA;
+                    }
+                    if nof_wins_b >= min_gallop {
+                        break;
+                    }
+                }
+            }
+            min_gallop += 1;
+            let mut first = true;
+            while nof_wins_a >= SORT_MIN_GALLOP_WINS || nof_wins_b >= SORT_MIN_GALLOP_WINS || first
+            {
+                first = false;
+                min_gallop = std::cmp::max(1, min_gallop - 1);
+                state.min_gallop = min_gallop;
+                let k = gallop_right(
+                    items,
+                    &temp[cursor_temp],
+                    base_a,
+                    length_a,
+                    length_a - 1,
+                    cmp,
+                )?;
+                nof_wins_a = (length_a - k) as i32;
+                if nof_wins_a > 0 {
+                    let k = nof_wins_a as usize;
+                    dest -= k;
+                    cursor_a -= k;
+                    for t in 0..k {
+                        items[dest + 1 + t] = items[cursor_a + 1 + t].clone();
+                    }
+                    length_a -= k;
+                    if length_a == 0 {
+                        break 'outer MergeEnd::Succeed;
+                    }
+                }
+                items[dest] = temp[cursor_temp].clone();
+                dest -= 1;
+                cursor_temp -= 1;
+                length_b -= 1;
+                if length_b == 1 {
+                    break 'outer MergeEnd::CopyA;
+                }
+                let k = gallop_left(&temp, &items[cursor_a], 0, length_b, length_b - 1, cmp)?;
+                nof_wins_b = (length_b - k) as i32;
+                if nof_wins_b > 0 {
+                    let k = nof_wins_b as usize;
+                    dest -= k;
+                    cursor_temp -= k;
+                    for t in 0..k {
+                        items[dest + 1 + t] = temp[cursor_temp + 1 + t].clone();
+                    }
+                    length_b -= k;
+                    if length_b == 1 {
+                        break 'outer MergeEnd::CopyA;
+                    }
+                    if length_b == 0 {
+                        break 'outer MergeEnd::Succeed;
+                    }
+                }
+                items[dest] = items[cursor_a].clone();
+                dest -= 1;
+                cursor_a -= 1;
+                length_a -= 1;
+                if length_a == 0 {
+                    break 'outer MergeEnd::Succeed;
+                }
+            }
+            min_gallop += 1;
+        }
+    };
+    state.min_gallop = min_gallop;
+    match end {
+        MergeEnd::Succeed => {
+            if length_b > 0 {
+                let start = dest - (length_b - 1);
+                for t in 0..length_b {
+                    items[start + t] = temp[t].clone();
+                }
+            }
+        }
+        MergeEnd::CopyA => {
+            dest -= length_a;
+            cursor_a -= length_a;
+            for t in 0..length_a {
+                items[dest + 1 + t] = items[cursor_a + 1 + t].clone();
+            }
+            items[dest] = temp[cursor_temp].clone();
+        }
+        MergeEnd::CopyB => unreachable!(),
+    }
+    Ok(())
+}
+
+/// V8 `MergeAt`: merge runs `i` and `i + 1`, trimming their ends with
+/// galloping first.
+fn merge_at<F>(
+    items: &mut [Value],
+    i: usize,
+    state: &mut SortState,
+    cmp: &mut F,
+) -> Result<(), DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    let stack_size = state.runs.len();
+    let (mut base_a, mut length_a) = state.runs[i];
+    let (base_b, mut length_b) = state.runs[i + 1];
+    state.runs[i].1 = length_a + length_b;
+    if i + 3 == stack_size {
+        state.runs[i + 1] = state.runs[i + 2];
+    }
+    state.runs.pop();
+    // The last power slot is scratch; dropping it keeps powers indexed
+    // exactly like V8's fixed-size stack.
+    state.powers.pop();
+
+    let key_right = items[base_b].clone();
+    let k = gallop_right(items, &key_right, base_a, length_a, 0, cmp)?;
+    base_a += k;
+    length_a -= k;
+    if length_a == 0 {
+        return Ok(());
+    }
+    let key_left = items[base_a + length_a - 1].clone();
+    length_b = gallop_left(items, &key_left, base_b, length_b, length_b - 1, cmp)?;
+    if length_b == 0 {
+        return Ok(());
+    }
+    if length_a <= length_b {
+        merge_low(items, base_a, length_a, base_b, length_b, state, cmp)
+    } else {
+        merge_high(items, base_a, length_a, base_b, length_b, state, cmp)
+    }
+}
+
+/// V8 `ArrayPowerSortImpl`: natural runs extended to minrun, merged on a
+/// power-balanced stack (the TimSort machinery: minrun, binary insertion,
+/// galloping merges).
+fn power_sort_impl<F>(items: &mut [Value], length: usize, cmp: &mut F) -> Result<(), DynFlow>
+where
+    F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
+{
+    if length < 2 {
+        return Ok(());
+    }
+    let mut state = SortState {
+        runs: Vec::new(),
+        powers: Vec::new(),
+        min_gallop: SORT_MIN_GALLOP_WINS,
+    };
+    let mut remaining = length;
+    let mut mr_step = length;
+    let mut mr_mask = 0usize;
+    while mr_step >= 64 {
+        mr_step >>= 1;
+        mr_mask = (mr_mask << 1) | 1;
+    }
+    let mr_remainder = length & mr_mask;
+    let mr_threshold = mr_mask + 1;
+    let mut mr_accum = 0usize;
+    let mut low = 0usize;
+    while remaining != 0 {
+        mr_accum += mr_remainder;
+        let mut min_run_length = mr_step;
+        if mr_accum >= mr_threshold {
+            mr_accum -= mr_threshold;
+            min_run_length += 1;
+        }
+        let mut current_run_length = count_and_make_run(items, low, low + remaining, cmp)?;
+        if current_run_length < min_run_length {
+            let forced_run_length = std::cmp::min(min_run_length, remaining);
+            binary_insertion_sort(
+                items,
+                low,
+                low + current_run_length,
+                low + forced_run_length,
+                cmp,
+            )?;
+            current_run_length = forced_run_length;
+        }
+        let stack_size = state.runs.len();
+        if stack_size == 0 {
+            if current_run_length == remaining {
+                return Ok(());
+            }
+            state.runs.push((low, current_run_length));
+            state.powers.push(0);
+        } else {
+            let (prev_base, prev_len) = state.runs[stack_size - 1];
+            let p = node_power(prev_base, prev_len, current_run_length, length);
+            while state.runs.len() > 1 && state.powers[state.runs.len() - 2] > p {
+                let idx = state.runs.len() - 2;
+                merge_at(items, idx, &mut state, cmp)?;
+            }
+            let top = state.runs.len() - 1;
+            state.powers[top] = p;
+            state.runs.push((low, current_run_length));
+            state.powers.push(0);
+        }
+        low += current_run_length;
+        remaining -= current_run_length;
+    }
+    while state.runs.len() > 1 {
+        let mut n = state.runs.len() - 2;
+        if n > 0 && state.runs[n - 1].1 < state.runs[n + 1].1 {
+            n -= 1;
+        }
+        merge_at(items, n, &mut state, cmp)?;
+    }
+    Ok(())
+}
+
+/// Stable sort for Array.prototype.sort/toSorted, following V8's
+/// comparator call sequence. `cmp(a, b)` is the JS comparator result; NaN
+/// is treated as +0 (SortCompare). Equal keys keep their input order,
+/// which is the stability V8 guarantees.
 fn stable_sort_values<F>(items: &mut Vec<Value>, mut cmp: F) -> Result<(), DynFlow>
 where
     F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
@@ -4773,44 +5429,11 @@ where
     if n < 2 {
         return Ok(());
     }
-    let mut buf = items.clone();
-    let mut width = 1;
-    while width < n {
-        let mut lo = 0;
-        while lo < n {
-            let mid = (lo + width).min(n);
-            let hi = (lo + 2 * width).min(n);
-            let (mut i, mut j, mut k) = (lo, mid, lo);
-            while i < mid && j < hi {
-                let ord = cmp(&items[j], &items[i])?;
-                let ord = if ord.is_nan() { 0.0 } else { ord };
-                // Take the right run only when strictly smaller, so
-                // equal keys stay left-first.
-                if ord < 0.0 {
-                    buf[k] = items[j].clone();
-                    j += 1;
-                } else {
-                    buf[k] = items[i].clone();
-                    i += 1;
-                }
-                k += 1;
-            }
-            while i < mid {
-                buf[k] = items[i].clone();
-                i += 1;
-                k += 1;
-            }
-            while j < hi {
-                buf[k] = items[j].clone();
-                j += 1;
-                k += 1;
-            }
-            lo += 2 * width;
-        }
-        std::mem::swap(items, &mut buf);
-        width *= 2;
+    if n <= SORT_MAX_BINARY_INSERTION {
+        binary_insertion_sort(items, 0, 0, n, &mut cmp)?;
+        return Ok(());
     }
-    Ok(())
+    power_sort_impl(items, n, &mut cmp)
 }
 
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
@@ -25721,7 +26344,7 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "1|2|3||",
                 "0,1,2,3",
                 "1|2|3||",
-                "1,3;2,1;2,3",
+                "1,3;2,3;2,1",
                 "30||10||20",
                 "0,2,4",
                 "3|2",
@@ -28246,5 +28869,41 @@ var c=[1]; c.push(c); var d=[1]; d.push(d); console.log(c===d);
 var e={x:1}; e.y=e; var f={x:1}; f.y=f; console.log(e===f);
 "#);
         assert_eq!(out, vec!["true", "false", "false", "false", "false"]);
+    }
+
+    #[test]
+    fn d0_sort_comparator_call_sequence() {
+        // V8's comparator call order (recorded from Node 26): run
+        // detection compares (next, prev) and uses a strict compare for
+        // descending runs, arrays up to 7 elements go straight to binary
+        // insertion, and longer ones merge on a power-balanced run stack
+        // with galloping. Expected strings are Node's exact output.
+        let (_v, out) = run(r#"function seq(a) {
+  const log = [];
+  a.sort((x, y) => { log.push(x + ',' + y); return x - y; });
+  return log.join(';');
+}
+console.log('sorted: ' + seq([1,2,3,4,5,6,7,8,9,10]));
+console.log('rand10: ' + seq([5,2,9,1,7,3,10,4,8,6]));
+console.log('dup: ' + seq([3,1,3,1,3,1,2,2]));
+console.log('holes: ' + seq([3,,1,undefined,2]));
+let a = [];
+for (let k = 0; k < 8; k++) {
+  for (let j = 0; j < 8; j++) {
+    a.push(k % 2 === 0 ? k * 8 + j : k * 8 + 7 - j);
+  }
+}
+console.log('merge64: ' + seq(a));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "sorted: 2,1;3,2;4,3;5,4;6,5;7,6;8,7;9,8;10,9",
+                "rand10: 2,5;9,2;9,5;1,5;1,2;7,5;7,9;3,5;3,2;10,5;10,9;4,5;4,2;4,3;8,5;8,9;8,7;6,5;6,9;6,8;6,7",
+                "dup: 1,3;3,1;3,3;1,3;1,1;3,3;3,3;1,3;1,1;2,3;2,1;2,1;2,2;2,3;2,3",
+                "holes: 1,3;2,3;2,1",
+                "merge64: 1,0;2,1;3,2;4,3;5,4;6,5;7,6;15,7;14,15;14,4;14,7;14,15;13,5;13,14;13,7;12,5;12,13;12,7;11,6;11,13;11,12;11,7;10,6;10,13;10,11;10,7;9,7;9,13;9,11;9,10;8,7;8,12;8,10;8,9;16,8;16,12;16,14;16,15;17,8;17,13;17,15;17,16;18,9;18,14;18,16;18,17;19,9;19,14;19,17;19,18;20,10;20,15;20,18;20,19;21,10;21,16;21,19;21,20;22,11;22,17;22,20;22,21;23,11;23,17;23,20;23,22;31,12;31,18;31,21;31,23;30,12;30,19;30,22;30,31;30,23;29,13;29,20;29,23;29,31;29,30;28,13;28,20;28,29;28,22;28,23;27,14;27,21;27,29;27,23;27,28;26,14;26,22;26,29;26,27;26,23;25,15;25,23;25,29;25,27;25,26;24,15;24,23;24,28;24,26;24,25;33,32;34,33;35,34;36,35;37,36;38,37;39,38;47,39;46,47;46,36;46,39;46,47;45,37;45,46;45,39;44,37;44,45;44,39;43,38;43,45;43,44;43,39;42,38;42,45;42,43;42,39;41,39;41,45;41,43;41,42;40,39;40,44;40,42;40,41;48,40;48,44;48,46;48,47;49,40;49,45;49,47;49,48;50,41;50,46;50,48;50,49;51,41;51,46;51,49;51,50;52,42;52,47;52,50;52,51;53,42;53,48;53,51;53,52;54,43;54,49;54,52;54,53;55,43;55,49;55,52;55,54;63,44;63,50;63,53;63,55;62,44;62,51;62,54;62,63;62,55;61,45;61,52;61,55;61,63;61,62;60,45;60,52;60,61;60,54;60,55;59,46;59,53;59,61;59,55;59,60;58,46;58,54;58,61;58,59;58,55;57,47;57,55;57,61;57,59;57,58;56,47;56,55;56,60;56,58;56,57;32,0;32,1;32,3;32,7;32,15;32,31",
+            ]
+        );
     }
 }
