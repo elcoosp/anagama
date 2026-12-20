@@ -3115,7 +3115,11 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
 fn template_quasis(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Vec<String>> {
     let mut quasi = |el: &TemplateElement<'_>| -> Option<String> {
         match &el.value.cooked {
-            Some(c) => Some(c.as_str().unwrap_or("").to_string()),
+            Some(c) => Some(
+                c.chars()
+                    .map(|ch| ch.to_char().unwrap_or('\u{FFFD}'))
+                    .collect(),
+            ),
             None => {
                 ctx.err("template literal with invalid escape unsupported");
                 None
@@ -3164,7 +3168,15 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
 fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     match e {
         Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
-        Expression::StringLiteral(s) => Some(Expr::Str(s.value.as_str().unwrap_or("").to_string())),
+        Expression::StringLiteral(s) => Some(Expr::Str(
+            // Lone surrogates are unrepresentable in the UTF-8-backed
+            // value type: they degrade to U+FFFD (recorded). Valid
+            // surrogate pairs are already one scalar in `chars()`.
+            s.value
+                .chars()
+                .map(|c| c.to_char().unwrap_or('\u{FFFD}'))
+                .collect(),
+        )),
         Expression::TemplateLiteral(t) => convert_template(ctx, t),
         Expression::TaggedTemplateExpression(tt) => {
             // Desugar: tag`a${x}b` => tag(TMPL(["a", "b"], ["a", "b"]), x)
@@ -3178,7 +3190,11 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 .quasis
                 .iter()
                 .map(|el| match &el.value.cooked {
-                    Some(c) => Expr::Str(c.as_str().unwrap_or("").to_string()),
+                    Some(c) => Expr::Str(
+                        c.chars()
+                            .map(|ch| ch.to_char().unwrap_or('\u{FFFD}'))
+                            .collect(),
+                    ),
                     None => Expr::Ident("undefined".to_string()),
                 })
                 .collect();

@@ -1557,7 +1557,7 @@ impl Lower {
                         let (indent, space) = match args.get(2) {
                             None => (String::new(), false),
                             Some(Expr::Num(n)) => (" ".repeat((*n as usize).min(10)), false),
-                            Some(Expr::Str(s)) => (s.chars().take(10).collect(), false),
+                            Some(Expr::Str(s)) => (truncate_utf16(s, 10), false),
                             Some(Expr::Ident(n)) if n == "undefined" => (String::new(), false),
                             Some(_) => (String::new(), true),
                         };
@@ -3705,6 +3705,27 @@ fn json_value_identity(v: &Value) -> Option<usize> {
         Value::Cell(c) => json_value_identity(&c.borrow().clone()),
         _ => None,
     }
+}
+
+/// ECMA-262 `JSON.stringify` gap truncation: `gap.substring(0, 10)`
+/// counts UTF-16 code units. A split surrogate pair cannot be stored in
+/// the UTF-8-backed value type, so the dangling half degrades to U+FFFD
+/// (recorded; Node keeps the lone surrogate).
+fn truncate_utf16(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0usize;
+    for c in s.chars() {
+        let w = c.len_utf16();
+        if n + w > max {
+            if n < max {
+                out.push('\u{FFFD}');
+            }
+            break;
+        }
+        out.push(c);
+        n += w;
+    }
+    out
 }
 
 fn json_quote(s: &str) -> String {
@@ -5906,7 +5927,7 @@ impl<'m> DynVm<'m> {
                     " ".repeat(n.min(10.0) as usize)
                 }
             }
-            Value::Str(s) => s.chars().take(10).collect(),
+            Value::Str(s) => truncate_utf16(&s, 10),
             _ => String::new(),
         }
     }
@@ -22050,6 +22071,53 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_json_surrogate_matrix() {
+        // Well-formed JSON.stringify / JSON.parse \u handling.
+        // Node-verified expected output (node -e):
+        //   JSON.stringify("💥")                    === "\"💥\""
+        //   JSON.stringify("\ud800\udc00")          === "\"𐀀\""   (pair = one scalar)
+        //   JSON.stringify(JSON.parse('"\\ud83d\\udca5"')) === "\"💥\""
+        //   JSON.stringify(JSON.parse('"\\ud800\\udc00"')) === "\"𐀀\""
+        //   JSON.parse('"\\ud800"').length          === 1
+        //   JSON.stringify({a:1}, null, "💥"*6)     === "{\n💥💥💥💥💥\"a\": 1\n}"
+        //     (gap.substring(0,10) cuts 10 UTF-16 units = 5 emoji; same
+        //      for the literal and the runtime json_gap path)
+        // Recorded subset: the UTF-8-backed value type cannot carry a
+        // lone surrogate. Node gives JSON.stringify("\ud800") ===
+        // "\"\\ud800\"" and JSON.parse of it charCodeAt(0) === 0xD800;
+        // we keep U+FFFD (1 code unit, so lengths still agree).
+        let (_v, out) = run("console.log(JSON.stringify(\"💥\"));\n\
+             console.log(JSON.stringify(\"\\ud800\\udc00\"));\n\
+             console.log(JSON.stringify(JSON.parse('\"\\\\ud83d\\\\udca5\"')));\n\
+             console.log(JSON.stringify(JSON.parse('\"\\\\ud800\\\\udc00\"')));\n\
+             console.log(JSON.parse('\"\\\\ud800\"').length);\n\
+             console.log(JSON.stringify({a:1}, null, \"💥💥💥💥💥💥\"));\n\
+             const sp = \"💥💥💥💥💥💥\";\n\
+             console.log(JSON.stringify({a:1}, null, sp));\n\
+             console.log(JSON.stringify(\"\\ud800\"));\n\
+             console.log(JSON.stringify(\"a\\ud800b\"));\n\
+             console.log(JSON.stringify(JSON.parse('\"\\\\ud800\"')));\n");
+        assert_eq!(
+            out,
+            vec![
+                "\"💥\"",
+                "\"𐀀\"",
+                "\"💥\"",
+                "\"𐀀\"",
+                "1",
+                "{\n💥💥💥💥💥\"a\": 1\n}",
+                "{\n💥💥💥💥💥\"a\": 1\n}",
+                // Recorded: Node is "\"\\ud800\"".
+                "\"�\"",
+                // Recorded: Node is "\"a\\ud800b\"".
+                "\"a�b\"",
+                // Recorded: Node round-trips the lone surrogate.
+                "\"�\"",
+            ]
         );
     }
 

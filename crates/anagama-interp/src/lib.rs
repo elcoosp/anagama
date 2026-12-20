@@ -2054,6 +2054,28 @@ impl JsonParser<'_> {
                             )
                             .map_err(|_| "bad \\u")?;
                             self.i += 4;
+                            // A high surrogate followed by an escaped low
+                            // surrogate is one supplementary code point.
+                            if (0xD800..=0xDBFF).contains(&cp)
+                                && self.b.get(self.i) == Some(&b'\\')
+                                && self.b.get(self.i + 1) == Some(&b'u')
+                            {
+                                if let Some(hex2) = self.b.get(self.i + 2..self.i + 6) {
+                                    let cp2 = u32::from_str_radix(
+                                        std::str::from_utf8(hex2).map_err(|_| "bad utf8")?,
+                                        16,
+                                    )
+                                    .map_err(|_| "bad \\u")?;
+                                    if (0xDC00..=0xDFFF).contains(&cp2) {
+                                        self.i += 6;
+                                        let c = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
+                                        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Lone surrogates are unrepresentable in the
+                            // UTF-8-backed value type (recorded).
                             out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                         }
                         _ => return Err("bad JSON escape".into()),
@@ -2109,6 +2131,25 @@ mod tests {
             "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nconsole.log(fib(15));\n",
         );
         assert_eq!(lines, vec!["610"]);
+    }
+    #[test]
+    fn parse_json_surrogate_escapes() {
+        // A high/low surrogate escape pair is one supplementary scalar;
+        // a lone surrogate is unrepresentable in the UTF-8-backed value
+        // type and degrades to U+FFFD (recorded).
+        let Json::Str(s) = parse_json("\"\\ud83d\\udca5\"").unwrap() else {
+            panic!("expected string");
+        };
+        assert_eq!(s, "💥");
+        assert_eq!(s.encode_utf16().count(), 2);
+        let Json::Str(s) = parse_json("\"\\ud800\\udc00\"").unwrap() else {
+            panic!("expected string");
+        };
+        assert_eq!(s, "𐀀");
+        let Json::Str(s) = parse_json("\"\\ud800\"").unwrap() else {
+            panic!("expected string");
+        };
+        assert_eq!(s, "\u{FFFD}");
     }
     #[test]
     fn decode_null_vs_missing() {
