@@ -18973,16 +18973,15 @@ impl<'m> DynVm<'m> {
                 ));
             }
         }
-        if !self.is_extensible(&st.target) {
-            if target_names.len() != trap_names.len()
+        if !self.is_extensible(&st.target)
+            && (target_names.len() != trap_names.len()
                 || trap_names
                     .iter()
-                    .any(|n| !target_names.iter().any(|m| m == n))
-            {
-                return Err(self.proxy_type_error(
-                    "ownKeys trap result differs from the keys of a non-extensible target",
-                ));
-            }
+                    .any(|n| !target_names.iter().any(|m| m == n)))
+        {
+            return Err(self.proxy_type_error(
+                "ownKeys trap result differs from the keys of a non-extensible target",
+            ));
         }
         Ok(out)
     }
@@ -19082,7 +19081,7 @@ impl<'m> DynVm<'m> {
             let name = self.proxy_key_name(&k);
             if let Some(d) = self.proxy_own_desc(p, &name)?
                 && d.enumerable
-                && !out.iter().any(|n| *n == name)
+                && !out.contains(&name)
             {
                 out.push(name);
             }
