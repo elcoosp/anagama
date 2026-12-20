@@ -8230,27 +8230,10 @@ impl<'m> DynVm<'m> {
                     self.set_states.insert(new_id, new_vals);
                     return Ok(cloned);
                 }
-                // Error holders: proto link to an Error ctor
-                // prototype + message/name fields.
+                // Error holders: proto chain to Error.prototype;
+                // message/cause are own (name is inherited).
                 let names = self.shape_names(shape.get());
-                let proto_v = self.proto_link_of(v);
-                let is_error = names.iter().any(|n| n == "message")
-                    && names.iter().any(|n| n == "name")
-                    && proto_v
-                        .as_ref()
-                        .map(|p| {
-                            (0xFFFF_FF90u32..=0xFFFF_FF95u32).any(|code| {
-                                let ctor = self.error_ctor((code - 0xFFFF_FF90u32) as u8);
-                                match &ctor {
-                                    Value::Fn(cl) => {
-                                        let ep = self.ensure_proto(cl);
-                                        dyn_eq(p, &ep)
-                                    }
-                                    _ => false,
-                                }
-                            })
-                        })
-                        .unwrap_or(false);
+                let is_error = self.is_error_object(v);
                 if is_error {
                     let get = |n: &str| {
                         names
@@ -8259,8 +8242,11 @@ impl<'m> DynVm<'m> {
                             .and_then(|i| fields.borrow().get(i).cloned())
                             .unwrap_or(Value::Void)
                     };
-                    let ename = get("name").to_display();
-                    let code = match ename.as_str() {
+                    let ename = match get("name") {
+                        Value::Void => self.field_get_value(v, "name"),
+                        other => other,
+                    };
+                    let code = match ename.to_display().as_str() {
                         "TypeError" => 0xFFFF_FF91,
                         "RangeError" => 0xFFFF_FF92,
                         "SyntaxError" => 0xFFFF_FF93,
@@ -8274,7 +8260,7 @@ impl<'m> DynVm<'m> {
                     if has_cause {
                         let cause = get("cause");
                         let cc = self.clone_value(&cause, seen)?;
-                        let _ = self.dyn_field_set(&cloned, "cause", cc);
+                        self.set_hidden_field(&cloned, "cause", cc);
                     }
                     return Ok(cloned);
                 }
@@ -10121,6 +10107,24 @@ impl<'m> DynVm<'m> {
         *cl.proto.borrow_mut() = Some(v.clone());
         // Batch HZ: F.prototype.constructor === F from creation.
         let _ = self.dyn_field_set(&v, "constructor", Value::Fn(cl.clone()));
+        // Error-family prototypes own non-enumerable name/message
+        // (Node: Error.prototype.name === "Error", message === ""),
+        // so instances expose them by inheritance and
+        // `class X extends Error` inherits the right name.
+        let err_name = match cl.func {
+            0xFFFF_FF90 => Some("Error"),
+            0xFFFF_FF91 => Some("TypeError"),
+            0xFFFF_FF92 => Some("RangeError"),
+            0xFFFF_FF93 => Some("SyntaxError"),
+            0xFFFF_FF94 => Some("ReferenceError"),
+            0xFFFF_FF95 => Some("URIError"),
+            0xFFFF_FE54 => Some("AggregateError"),
+            _ => None,
+        };
+        if let Some(n) = err_name {
+            self.set_hidden_field(&v, "name", Value::Str(n.to_string()));
+            self.set_hidden_field(&v, "message", Value::Str(String::new()));
+        }
         // Chain to the shared Object.prototype anchor (Batch FP).
         // Batch PAD (S5): Error subtype prototypes chain to
         // Error.prototype (whose own proto is the anchor), so
@@ -10145,6 +10149,46 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&v, "toString", ts);
         }
         v
+    }
+
+    /// True when `v` is an Error instance: its prototype chain
+    /// reaches Error.prototype. Error prototype objects themselves
+    /// are excluded (Node: Object.prototype.toString.call(
+    /// Error.prototype) is "[object Object]", not "[object Error]").
+    fn is_error_object(&self, v: &Value) -> bool {
+        let Some(Value::Fn(ecl)) = self.closure_cache0.get(&0xFFFF_FF90) else {
+            return false;
+        };
+        let Some(ep) = ecl.proto.borrow().clone() else {
+            return false;
+        };
+        let ek = Self::obj_key(&ep);
+        let vk = Self::obj_key(v);
+        for code in [
+            0xFFFF_FF90u32,
+            0xFFFF_FF91,
+            0xFFFF_FF92,
+            0xFFFF_FF93,
+            0xFFFF_FF94,
+            0xFFFF_FF95,
+            0xFFFF_FE54,
+        ] {
+            if let Some(Value::Fn(cl)) = self.closure_cache0.get(&code)
+                && let Some(p) = cl.proto.borrow().as_ref()
+                && Self::obj_key(p) == vk
+            {
+                return false;
+            }
+        }
+        let mut cur = self.proto_link_of(v);
+        for _ in 0..16 {
+            let Some(p) = cur else { return false };
+            if Self::obj_key(&p) == ek {
+                return true;
+            }
+            cur = self.proto_link_of(&p);
+        }
+        false
     }
 
     /// The null-prototype marker object (created on demand).
@@ -10670,6 +10714,12 @@ impl<'m> DynVm<'m> {
                                         | "__anagama_fr_id"
                                 )
                             });
+                        // Error instances carry the [[ErrorData]]
+                        // internal slot in JS, so Object.prototype.
+                        // toString reports "[object Error]" for every
+                        // error class (and none for the prototypes
+                        // themselves, which are plain objects).
+                        let is_error = self.is_error_object(&recv);
                         let tag = if is_date_wrapper {
                             "[object Date]"
                         } else if is_weakref_wrapper {
@@ -10692,6 +10742,8 @@ impl<'m> DynVm<'m> {
                             "[object Number]"
                         } else if is_str_wrapper {
                             "[object String]"
+                        } else if is_error {
+                            "[object Error]"
                         } else {
                             "[object Object]"
                         };
@@ -10840,20 +10892,23 @@ impl<'m> DynVm<'m> {
                 let has = match &recv {
                     Value::Obj { shape, .. } => {
                         self.shape_names(shape.get()).iter().any(|n| n == &name)
+                            && self.prop_attrs_of(&recv, &name).enumerable
                     }
                     Value::Fn(cl) => {
                         name != "length"
                             && name != "name"
                             && name != "prototype"
                             && cl.props.borrow().iter().any(|(n, _)| n == &name)
+                            && self.prop_attrs_of(&recv, &name).enumerable
                     }
                     Value::Arr(a) => {
                         let b = a.borrow();
-                        b.prop(&name).is_some()
+                        (b.prop(&name).is_some()
                             || name
                                 .parse::<usize>()
                                 .map(|i| i < b.elems.len())
-                                .unwrap_or(false)
+                                .unwrap_or(false))
+                            && self.prop_attrs_of(&recv, &name).enumerable
                     }
                     Value::Str(s) => name
                         .parse::<usize>()
@@ -15558,8 +15613,37 @@ impl<'m> DynVm<'m> {
         DynFlow::Throw(self.make_error(code, &[Value::Str(msg.to_string())]))
     }
 
-    /// Build an Error object: {message, name} + proto link to
-    /// the constructor's prototype (Batch GE).
+    /// One-line stack head plus a short synthetic frame list. No
+    /// source locations are tracked in D0, so frames are anonymous
+    /// placeholders (recorded fidelity limit: Node emits real
+    /// `file:line:column` frames).
+    fn stack_string(name: &str, msg: &str) -> String {
+        let head = if msg.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}: {msg}")
+        };
+        format!("{head}\n    at <anonymous>")
+    }
+
+    /// Define a non-enumerable own data property (JS error `message`,
+    /// `stack`, `cause`, `errors` and prototype `name`/`message`).
+    fn set_hidden_field(&mut self, obj: &Value, name: &str, val: Value) {
+        let _ = self.dyn_field_set(obj, name, val);
+        self.set_prop_attrs(
+            obj,
+            name,
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+    }
+
+    /// Build an Error object: own non-enumerable message/stack/cause
+    /// plus a prototype link to the constructor's prototype, which
+    /// carries the inherited name/message (Batch GE; Error surface).
     fn make_error(&mut self, code: u32, argv: &[Value]) -> Value {
         let name = match code {
             0xFFFF_FF90 => "Error",
@@ -15596,16 +15680,21 @@ impl<'m> DynVm<'m> {
         if !matches!(ctor_val, Value::Void) {
             let _ = self.dyn_field_set(&proto, "constructor", ctor_val);
         }
-        let _ = self.dyn_field_set(&obj, "message", Value::Str(msg));
-        let _ = self.dyn_field_set(&obj, "name", Value::Str(name.to_string()));
-        // Batch NJ: Error options {cause} (own prop only).
+        // Own message only when an argument was supplied (Node:
+        // new Error(undefined) has no own message; name is inherited).
+        if !matches!(argv.first(), None | Some(Value::Void)) {
+            self.set_hidden_field(&obj, "message", Value::Str(msg.clone()));
+        }
+        // Batch NJ: Error options {cause} (own prop only, only when
+        // the options object actually has the key).
         if let Some(Value::Obj { shape, fields }) = argv.get(1) {
             let names = self.shape_names(shape.get());
             if let Some(i) = names.iter().position(|n| n == "cause") {
                 let cause = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
-                let _ = self.dyn_field_set(&obj, "cause", cause);
+                self.set_hidden_field(&obj, "cause", cause);
             }
         }
+        self.set_hidden_field(&obj, "stack", Value::Str(Self::stack_string(name, &msg)));
         obj
     }
 
@@ -15686,13 +15775,15 @@ impl<'m> DynVm<'m> {
             _ => unreachable!("aggregate_error_ctor returns sentinel Fn"),
         };
         let proto = self.ensure_proto(&ctor);
-        let _ = self.dyn_field_set(&proto, "name", Value::Str("AggregateError".to_string()));
-        let _ = self.dyn_field_set(&proto, "message", Value::Str(String::new()));
         let obj = self.empty_obj();
         self.set_proto_link(&obj, proto);
-        let _ = self.dyn_field_set(&obj, "message", Value::Str(msg));
-        let _ = self.dyn_field_set(&obj, "name", Value::Str("AggregateError".to_string()));
-        let _ = self.dyn_field_set(&obj, "errors", Self::arr_value(errors));
+        self.set_hidden_field(&obj, "message", Value::Str(msg.clone()));
+        self.set_hidden_field(&obj, "errors", Self::arr_value(errors));
+        self.set_hidden_field(
+            &obj,
+            "stack",
+            Value::Str(Self::stack_string("AggregateError", &msg)),
+        );
         obj
     }
 
@@ -22501,20 +22592,23 @@ impl<'m> DynVm<'m> {
     fn fmt_flow(&self, f: DynFlow) -> String {
         match f {
             DynFlow::Throw(v) => {
-                let err_disp = if let Value::Obj { shape, fields } = &v {
-                    let names = self.shape_names(shape.get());
-                    let get = |want: &str| {
-                        names.iter().position(|n| n == want).and_then(|i| {
-                            match fields.borrow().get(i) {
-                                Some(Value::Str(s)) => Some(s.clone()),
-                                _ => None,
-                            }
-                        })
+                // name/message are inherited from the error prototype
+                // (message may be an own non-enumerable property), so
+                // read through the proto chain like Error#toString.
+                let err_disp = if self.is_error_object(&v) {
+                    let name = match self.field_get_value(&v, "name") {
+                        Value::Void => "Error".to_string(),
+                        n => n.to_display(),
                     };
-                    match (get("name"), get("message")) {
-                        (Some(n), Some(m)) => Some(format!("{n}: {m}")),
-                        _ => None,
-                    }
+                    let msg = match self.field_get_value(&v, "message") {
+                        Value::Void => String::new(),
+                        m => m.to_display(),
+                    };
+                    Some(if msg.is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {msg}")
+                    })
                 } else {
                     None
                 };
@@ -28777,6 +28871,92 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "AggregateError: m",
                 "AggregateError|All promises were rejected|1,2",
                 "done",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_error_surface_stack_cause_tags() {
+        // AggregateError work follow-up: Object.prototype.toString
+        // reports "[object Error]" for every error class ([[ErrorData]]
+        // slot), `stack` is an own non-enumerable string starting
+        // "Name: message", `cause` is own only when the options object
+        // has the key, TypeError keeps name/message/toString,
+        // Object.keys(error) is empty, instanceof/subclassing hold, and
+        // AggregateError's errors property is a real array.
+        // Expected output verified against Node on the same source
+        // (types stripped) for every line except stack frames.
+        // Recorded subset: D0 tracks no source locations, so the stack
+        // is a synthetic one-frame list; Node emits real
+        // `file:line:column` frames. `class MyErr extends Error` also
+        // loses the message in D0: super() lowers to Error.call(this, …)
+        // and the returned Error object (which carries the message) is
+        // discarded, so sub-msg is "" (Node: "m") and sub-str is
+        // "Error" (Node: "Error: m"); name/tag/instanceof do match.
+        let (_v, out) = run(r#"const A = new AggregateError([], "m");
+console.log("agg-tag:" + Object.prototype.toString.call(A));
+console.log("agg-inst:" + (A instanceof Error) + ":" + (A instanceof AggregateError));
+console.log("agg-errors:" + Array.isArray(A.errors) + ":" + A.errors.length + ":" + A.name + ":" + A.message);
+const e = new Error("x");
+const stack = e.stack;
+console.log("stack-type:" + typeof stack);
+console.log("stack-own:" + Object.prototype.hasOwnProperty.call(e, "stack"));
+console.log("stack-enum:" + Object.prototype.propertyIsEnumerable.call(e, "stack"));
+console.log("stack-first:" + String(stack).split("\n")[0]);
+console.log("stack-frame:" + (String(stack).split("\n")[1].indexOf("at ") >= 0));
+console.log("cause42:" + new Error("x", {cause: 42}).cause);
+console.log("cause-none:" + new Error("x").cause);
+console.log("cause-undef-own:" + Object.prototype.hasOwnProperty.call(new Error("x", {cause: undefined}), "cause"));
+console.log("cause-notobj:" + new Error("x", 42).cause);
+console.log("cause-keys:" + JSON.stringify(Object.keys(new Error("x", {cause: 1}))));
+const t = new TypeError("t");
+console.log("te-name:" + t.name);
+console.log("te-msg:" + t.message);
+console.log("te-str:" + t.toString());
+console.log("te-tag:" + Object.prototype.toString.call(t));
+console.log("keys-error:" + JSON.stringify(Object.keys(new Error("x"))));
+console.log("keys-te:" + JSON.stringify(Object.keys(new TypeError("t"))));
+console.log("inst:" + (e instanceof Error) + ":" + (t instanceof Error) + ":" + (t instanceof TypeError));
+console.log("proto-tags:" + Object.prototype.toString.call(Error.prototype) + ":" + Object.prototype.toString.call(TypeError.prototype) + ":" + Object.prototype.toString.call(AggregateError.prototype));
+class MyErr extends Error {}
+const m = new MyErr("m");
+console.log("sub-inst:" + (m instanceof MyErr) + ":" + (m instanceof Error));
+console.log("sub-name:" + m.name);
+console.log("sub-tag:" + Object.prototype.toString.call(m));
+console.log("sub-msg:" + m.message);
+console.log("sub-str:" + m.toString());
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "agg-tag:[object Error]",
+                "agg-inst:true:true",
+                "agg-errors:true:0:AggregateError:m",
+                "stack-type:string",
+                "stack-own:true",
+                "stack-enum:false",
+                "stack-first:Error: x",
+                "stack-frame:true",
+                "cause42:42",
+                "cause-none:undefined",
+                "cause-undef-own:true",
+                "cause-notobj:undefined",
+                "cause-keys:[]",
+                "te-name:TypeError",
+                "te-msg:t",
+                "te-str:TypeError: t",
+                "te-tag:[object Error]",
+                "keys-error:[]",
+                "keys-te:[]",
+                "inst:true:true:true",
+                "proto-tags:[object Object]:[object Object]:[object Object]",
+                "sub-inst:true:true",
+                "sub-name:Error",
+                "sub-tag:[object Error]",
+                // Recorded: Node is "sub-msg:m".
+                "sub-msg:",
+                // Recorded: Node is "sub-str:Error: m".
+                "sub-str:Error",
             ]
         );
     }
