@@ -8284,6 +8284,127 @@
       ],
       "expected_anagama": "run",
       "expected_err_substrings": []
+    },
+    {
+      "name": "nanoid",
+      "version": "3.3.4",
+      "integrity_sha512": "sha512-MqBkQh/OHTS2egovRtLk45wEyNXwF+cokD+1YPf9u5VfJiRdAiRwB2froX5Co9Rh20xs4siNPm8naNotSD6RBw==",
+      "entry": "vendor/nanoid/index.cjs",
+      "entry_bytes": 1343,
+      "entry_sha256": "208a883b4ab6623c5340fce09719eb9c3cef111002c36263fa80682a8924b473",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst gen = __lib.customRandom(\"abc\", 4, (n) => { const a = []; for (let i = 0; i < n; i++) a.push(i); return a; });\nconsole.log(gen());\nconsole.log(gen(6));\nconsole.log(__lib.urlAlphabet.length);\n",
+      "expected_node_output": [
+        "cbac",
+        "cbacba",
+        "64"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file (index.cjs requires ./url-alphabet/index.cjs). Probe uses customRandom with a deterministic byte source; the default crypto-backed path still errors at D0 (host lacks the crypto/Buffer primitive, TypeError: undefined is not a function)."
+    },
+    {
+      "name": "yallist",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A==",
+      "entry": "vendor/yallist/yallist.js",
+      "entry_bytes": 8411,
+      "entry_sha256": "69a10f726d26f8d804a3deaeac89f0106ddfa03d576d13971002fffc8f0e8a56",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst list = new __lib();\nlist.push(1);\nlist.push(2);\nlist.push(3);\nconsole.log(list.length);\nconsole.log(list.toArray().join(\",\"));\nconsole.log(list.map((x) => x * 2).toArray().join(\",\"));\nlist.unshift(0);\nconsole.log(list.toArray().join(\",\"));\nlist.pop();\nconsole.log(list.toArray().join(\",\"));\n",
+      "expected_node_output": [
+        "3",
+        "1,2,3",
+        "2,4,6",
+        "0,1,2,3",
+        "0,1,2"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "generator function expressions unsupported in subset"
+      ],
+      "losses": "Entry requires ./iterator.js, whose generator function expression the converter rejects (subset). Published loss: expected_err_substrings."
+    },
+    {
+      "name": "char-regex",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-kWWXztvZ5SBQV+eRgKFeh8q5sLuZY2+8WUIzlxWVTg+oGwY14qylx1KbKzHd8P6ZYkAg0xyIDU9JMHhyJMZ1jw==",
+      "entry": "vendor/char-regex/index.js",
+      "entry_bytes": 1920,
+      "entry_sha256": "c4a6b11bf81090ebf12a0369fb61baa40bcdf5ea054abac45ef13952d1ee8ea1",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(\"abc\".match(module.exports()).length);\nconsole.log(\"a\\u{1F600}b\".match(module.exports()).length);\nconsole.log(Array.from(\"a\\u{1F600}b\").length);\n",
+      "expected_node_output": [
+        "3",
+        "3",
+        "3"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "look-around"
+      ],
+      "losses": "Generated Unicode regex uses look-ahead; the regex engine rejects look-around with an explicit SyntaxError."
+    },
+    {
+      "name": "fast-levenshtein",
+      "version": "2.0.6",
+      "integrity_sha512": "sha512-DCXu6Ifhqcks7TZKY3Hxp3y6qphY5SJZmrWMDrKcERSOXWQdMhU9Ig/PYrzyw/ul9jOIyh0N4M0tbC5hodg8dw==",
+      "entry": "vendor/fast-levenshtein/levenshtein.js",
+      "entry_bytes": 3932,
+      "entry_sha256": "1470a3a757e4bb0de73e0b2c032b549aedef68eb6189cf22a701f55d8b2b55e5",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.get(\"kitten\", \"sitting\"));\nconsole.log(module.exports.get(\"\", \"abc\"));\nconsole.log(module.exports.get(\"same\", \"same\"));\n",
+      "expected_node_output": [
+        "3",
+        "3",
+        "0"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Runs fully at D0; no recorded loss."
+    },
+    {
+      "name": "flatted",
+      "version": "3.3.1",
+      "integrity_sha512": "sha512-X8cqMLLie7KsNUDSdzeN8FYK9rEt4Dt67OsG/DNGnYTSDBG4uFAJFBnUeiV+zCVAvwFy56IjM9sH51jVaEhNxw==",
+      "entry": "vendor/flatted/cjs/index.js",
+      "entry_bytes": 3523,
+      "entry_sha256": "847a48820141172be88ec2e7e99544f22dddede9f5b87aa4b9ffea95b1a801de",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst o = { a: 1, b: [2, { c: 3 }] };\nconst s = module.exports.stringify(o);\nconsole.log(s);\nconst back = module.exports.parse(s);\nconsole.log(back.b[1].c);\nconst cyc = { x: 1 };\ncyc.self = cyc;\nconst s2 = module.exports.stringify(cyc);\nconsole.log(s2);\nconst p2 = module.exports.parse(s2);\nconsole.log(p2.self === p2);\n",
+      "expected_node_output": [
+        "[{\"a\":1,\"b\":\"1\"},[2,\"2\"],{\"c\":3}]",
+        "3",
+        "[{\"x\":1,\"self\":\"0\"}]",
+        "true"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported binding pattern in for-init declarator"
+      ],
+      "losses": "Entry uses a for-init binding pattern the converter rejects (subset). Published loss: expected_err_substrings."
+    },
+    {
+      "name": "ci-info",
+      "version": "4.1.0",
+      "integrity_sha512": "sha512-HutrvTNsF48wnxkzERIXOe5/mlcfFcbfCmwcg6CJnizbSue78AbDt+1cgl26zwn61WFxhcPykPfZrbqjGmBb4A==",
+      "entry": "vendor/ci-info/index.js",
+      "entry_bytes": 2728,
+      "entry_sha256": "a28b256449eabfd3794f48cf2b8df34642a92da529b2d0775677340b2bb44482",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(typeof __lib.isCI);\nconsole.log(__lib.isPR === null || typeof __lib.isPR === \"boolean\");\nconsole.log(__lib.id === null || typeof __lib.id === \"string\");\nconsole.log(__lib.name === null || typeof __lib.name === \"string\");\n",
+      "expected_node_output": [
+        "boolean",
+        "true",
+        "true",
+        "true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file (requires ./vendors.json). Probe asserts environment-independent export types only; isCI/name/id values depend on the runner environment."
     }
   ]
 }
