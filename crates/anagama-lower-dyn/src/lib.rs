@@ -3551,11 +3551,15 @@ pub struct DynVm<'m> {
     object_proto: Option<Value>,
     /// D0 sweep-v3: explicit property attributes ((allocation key,
     /// property name) -> attrs); absent means the all-true default.
-    prop_attrs: std::collections::HashMap<(usize, String), PropAttrs>,
+    /// Batch PAH47: the entry carries a weak identity token so a
+    /// recycled allocation key cannot inherit a dead object's attrs.
+    prop_attrs: std::collections::HashMap<(usize, String), (WeakKey, PropAttrs)>,
     /// Batch PAH46: objects made non-extensible by preventExtensions/
     /// freeze/seal, keyed by allocation identity. Absent means the
-    /// ordinary extensible default.
-    non_extensible: std::collections::HashSet<usize>,
+    /// ordinary extensible default. Batch PAH47: values are weak
+    /// identity tokens (upgrade + ptr_eq) so recycled keys read as
+    /// absent.
+    non_extensible: std::collections::HashMap<usize, WeakKey>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -5803,7 +5807,7 @@ impl<'m> DynVm<'m> {
             sentinel_singletons: std::collections::HashMap::new(),
             object_proto: None,
             prop_attrs: std::collections::HashMap::new(),
-            non_extensible: std::collections::HashSet::new(),
+            non_extensible: std::collections::HashMap::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -6925,11 +6929,17 @@ impl<'m> DynVm<'m> {
     }
 
     /// D0 sweep-v3: recorded attributes for (obj, name); absent means
-    /// the ordinary all-true data property default.
+    /// the ordinary all-true data property default. Batch PAH47:
+    /// entries are validated against the live allocation, so a stale
+    /// key from a freed object reads as absent.
     fn prop_attrs_of(&self, obj: &Value, name: &str) -> PropAttrs {
-        Self::obj_key(obj)
-            .and_then(|k| self.prop_attrs.get(&(k, name.to_string())).copied())
-            .unwrap_or(PropAttrs::DATA)
+        let Some(k) = Self::obj_key(obj) else {
+            return PropAttrs::DATA;
+        };
+        match self.prop_attrs.get(&(k, name.to_string())) {
+            Some((token, attrs)) if Self::weak_key_matches(token, obj) => *attrs,
+            _ => PropAttrs::DATA,
+        }
     }
 
     fn set_prop_attrs(&mut self, obj: &Value, name: &str, attrs: PropAttrs) {
@@ -6937,8 +6947,8 @@ impl<'m> DynVm<'m> {
         let key = (k, name.to_string());
         if attrs == PropAttrs::DATA {
             self.prop_attrs.remove(&key);
-        } else {
-            self.prop_attrs.insert(key, attrs);
+        } else if let Some(token) = Self::weak_key_of(obj) {
+            self.prop_attrs.insert(key, (token, attrs));
         }
     }
 
@@ -6951,17 +6961,22 @@ impl<'m> DynVm<'m> {
     /// Batch PAH46: extensibility state. Only object-like values are
     /// tracked; primitives keep the ordinary extensible default here
     /// (their Object.isExtensible result is false, handled at the
-    /// builtin arm).
+    /// builtin arm). Batch PAH47: the weak identity token must still
+    /// match, otherwise a recycled key is treated as a fresh object.
     fn is_extensible(&self, obj: &Value) -> bool {
-        match Self::obj_key(obj) {
-            Some(k) => !self.non_extensible.contains(&k),
+        let Some(k) = Self::obj_key(obj) else {
+            return true;
+        };
+        match self.non_extensible.get(&k) {
+            Some(token) => !Self::weak_key_matches(token, obj),
             None => true,
         }
     }
 
     fn prevent_extensions(&mut self, obj: &Value) {
-        if let Some(k) = Self::obj_key(obj) {
-            self.non_extensible.insert(k);
+        let Some(k) = Self::obj_key(obj) else { return };
+        if let Some(token) = Self::weak_key_of(obj) {
+            self.non_extensible.insert(k, token);
         }
     }
 
@@ -20278,7 +20293,7 @@ impl<'m> DynVm<'m> {
                                         && self
                                             .prop_attrs
                                             .get(&(id, i.to_string()))
-                                            .map(|x| x.enumerable)
+                                            .map(|(_, x)| x.enumerable)
                                             .unwrap_or(true)
                                 })
                                 .count() as f64
@@ -20317,7 +20332,7 @@ impl<'m> DynVm<'m> {
                                         && self
                                             .prop_attrs
                                             .get(&(id, i.to_string()))
-                                            .map(|x| x.enumerable)
+                                            .map(|(_, x)| x.enumerable)
                                             .unwrap_or(true)
                                 })
                                 .map(|(i, _)| i)
@@ -23809,5 +23824,24 @@ console.log("\u{1F600}".at(0) === "\u{1F600}", "\u{1F600}".at(1) === "", "\u{1F6
                 "true true true",
             ]
         );
+    }
+
+    #[test]
+    fn d0_object_integrity_identity_reuse() {
+        // Batch PAH47: side-table keys are allocation identities, so a
+        // freed object's key can be recycled by a later allocation.
+        // Churn many frozen temporaries (dropping each), then query
+        // fresh objects: none may inherit the dead objects' integrity
+        // state or property attributes.
+        let (_v, out) = run(r#"let sealed = 0;
+for (let i = 0; i < 4000; i++) { Object.freeze({a: i}); }
+for (let i = 0; i < 4000; i++) { if (Object.isSealed({})) sealed++; }
+console.log('sealed-false-positives:' + sealed);
+let stuck = 0;
+for (let i = 0; i < 4000; i++) { Object.freeze({a: i}); }
+for (let i = 0; i < 4000; i++) { const o = {a: 1}; o.a = 2; if (o.a === 1) stuck++; }
+console.log('stale-attrs:' + stuck);
+"#);
+        assert_eq!(out, vec!["sealed-false-positives:0", "stale-attrs:0"]);
     }
 }
