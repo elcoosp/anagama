@@ -9180,7 +9180,7 @@ impl<'m> DynVm<'m> {
                 {
                     let elems: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
                     let av = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems)));
-                    return Ok(arr_method_value(self, &av, "slice", &argv[1..])?);
+                    return arr_method_value(self, &av, "slice", &argv[1..]);
                 }
                 let Value::Arr(a) = &recv else {
                     return Err(self.throw_class_str("TypeError: array method on non-array"));
@@ -9194,7 +9194,7 @@ impl<'m> DynVm<'m> {
                     _ => "reverse",
                 };
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
-                return Ok(arr_method_value(self, &a, method, &rest)?);
+                return arr_method_value(self, &a, method, &rest);
             }
             0xFFFF_FE36 => {
                 // String.raw(template, ...subs): join raw segments with
@@ -16864,11 +16864,11 @@ impl<'m> DynVm<'m> {
         // Optional trailing zone token, stripped before the time so
         // "13:30:00 GMT" keeps its clock intact.
         let mut zone_ms: Option<f64> = None;
-        if let Some(pos) = rest.rfind(char::is_whitespace) {
-            if let Some(off) = zone_offset(&rest[pos + 1..]) {
-                zone_ms = Some(off);
-                rest = rest[..pos].trim_end();
-            }
+        if let Some(pos) = rest.rfind(char::is_whitespace)
+            && let Some(off) = zone_offset(&rest[pos + 1..])
+        {
+            zone_ms = Some(off);
+            rest = rest[..pos].trim_end();
         }
         let toks: Vec<&str> = rest.split_whitespace().collect();
         if toks.is_empty() {

@@ -514,12 +514,11 @@ pub fn utf16_code_point_at(s: &str, idx: i64) -> f64 {
     let Some(u) = units.nth(idx as usize) else {
         return f64::NAN;
     };
-    if (0xD800..=0xDBFF).contains(&u) {
-        if let Some(lo) = units.next() {
-            if (0xDC00..=0xDFFF).contains(&lo) {
-                return (0x10000 + (((u as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00)) as f64;
-            }
-        }
+    if (0xD800..=0xDBFF).contains(&u)
+        && let Some(lo) = units.next()
+        && (0xDC00..=0xDFFF).contains(&lo)
+    {
+        return (0x10000 + (((u as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00)) as f64;
     }
     u as f64
 }

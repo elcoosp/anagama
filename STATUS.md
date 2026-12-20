@@ -1,5 +1,5 @@
 ---
-milestone: PAH48 swarm-2 wrap-up (12-agent wave, corpus 418)
+milestone: PAH49 swarm-3 wrap-up (11-agent wave, corpus 424)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -5931,6 +5931,94 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     sentinel (repinned); is-zero removed from the pin set (runs but
     diverges on Float32Array, recorded; vendor kept dep-only):
     344 libs (231 run).
+
+899. **Corpus round 39** (swarm corpus39): 6 npm libs vendored pristine
+    (is-windows, shebang-regex, is-stream, pify, function-bind,
+    is-callable) -> 424 libs (310 run, 114 pinned Err). is-stream,
+    function-bind and is-callable pin exact converter errors;
+    has-symbols rejected (Symbol support partial: Node true/function
+    vs D0 false/function) and not added. Losses recorded per entry.
+
+900. **Typed test262 expansion** (swarm t262typed): 2 typed + 12 D0
+    cases for PAH41-48 features (Object integrity, array accessors,
+    Symbol/Math, loop capture, Buffer views, UTF-16, JSON gap,
+    template identity, array iterators, Promise.all over Set,
+    split(RegExp), rich try/catch). Typed skeleton 39/64 (25
+    pre-existing failures all from missing tsgo type erasure), D0
+    subset 172 cases all Node-exact. Dropped with reasons: strict
+    frozen write, try/finally, surrogate-pair indexing, astral
+    indexOf, codePointAt low index, subarray .buffer identity.
+
+901. **Legacy Date strings** (swarm datelegacy): zone-less legacy forms
+    parse as local time (not UTC), trailing GMT/UTC/numeric offsets
+    (incl. `GMT+0100`) pin the instant; date-only ISO stays UTC.
+    Node-vs-D0 matrix now 7/7. Test `d0_date_legacy_forms`.
+
+902. **fdlibm expm1/atanh** (swarm libm): `js_expm1`/`js_atanh`/
+    `js_log1p` in anagama-std (V8 uses fdlibm here, not correctly
+    rounded); D0 wired to them. expm1 200/200 and atanh 200/200
+    bit-exact vs Node on the wide table (was 191/200, 122/200).
+    Recorded: log1p, log10 (24/200 mismatches) and log2 (6/200)
+    remain on platform libm (V8 now uses llvm-libc).
+
+903. **Real AggregateError** (swarm aggerror): constructor from an
+    errors iterable, Error prototype chain, `Error.prototype.toString`,
+    used by Promise.any ("All promises were rejected").
+    Test `d0_aggregate_error_real_ctor`, Node-byte-identical.
+
+904. **Array mutators honor integrity attributes** (swarm frozenmut):
+    push/pop/shift/unshift/splice/sort/reverse/fill/copyWithin and
+    length writes go through checked [[Set]]/[[Delete]] when the array
+    is constrained (frozen/sealed/non-extensible), throwing TypeError
+    like Node; sloppy element writes stay silent. Recorded: partial
+    state after a throw follows the spec write order; error message
+    wording is not V8-identical. Test
+    `d0_array_mutator_integrity_matrix`.
+
+905. **STR_CHAR_CODE aux mode** (swarm d1char): aux 0 legacy
+    char-indexed code point (relational compare, unchanged), aux 1
+    `charCodeAt` code unit, aux 2 `codePointAt` pair-combining. RefVm,
+    Clif host, aarch64/x86 stencils and wasm updated. Recorded:
+    codePointAt OOB is NaN in D1 (Node/D0 undefined; D1 v0 has no
+    Void/Num merge). Test `d1_utf16_char_code_and_code_point`.
+
+906. **D1 remaining UTF-16 methods** (swarm d1utf): lastIndexOf,
+    startsWith, endsWith, includes, substring, substr and
+    padStart/padEnd address code units in D1 via new LIR/interp
+    helpers (utf16_substring/substr/pad/last_index_of/starts_with/
+    ends_with/includes) implemented in RefVm and the Clif host.
+
+907. **Iterator draining + prototypes** (swarm iteradv): consuming an
+    iterator advances it to done (spread/Array.from/Object.fromEntries/
+    Map/Set init), drained live array iterators stay done; distinct
+    Array/Map/Set Iterator prototypes with own @@toStringTag. Recorded:
+    for-of still peeks via the index shim without advancing; iterator
+    objects still expose the length/index shim. Test
+    `d0_iterator_consumption_and_prototypes`.
+
+908. **String/object edges** (swarm smallstr): Reflect.ownKeys rejects
+    primitives with TypeError; tagged-template own-key order
+    ["0","1","length","raw"]; Array iterator methods accept array-likes
+    and strings; String-wrapper index/length descriptor attributes.
+    Recorded: Reflect.getOwnPropertyDescriptor still shares the Object
+    sentinel (primitives must coerce there), Reflect.defineProperty
+    return-value shape unchanged. Test `d0_smallstr_edge_divergences`.
+
+909. **try/finally in D0** (swarm tryfinally): finalizers run exactly
+    once on normal completion, throw, return, break/continue and
+    labeled jumps; a completion in the finalizer overrides the pending
+    one; nested finalizers resume in order. New syntax
+    `StmtKind::TryFinally`, D0 handler stack/Completion machinery,
+    sealed/D1 explicit rejection, jsemit emission. Tests
+    `d0_try_finally_completions`, `d0_try_finally_loops`,
+    `d0_try_finally_nested_override`.
+
+910. **Swarm-3 integration**: eleven agents in isolated worktrees;
+    because macOS revoked this process's access to `~/Documents`
+    mid-run, agents ran their tests in-worktree but commits and the
+    final integration were driven through Rex (the terminal app keeps
+    its own permission) and an accessible clone; merged sequentially
+    with shared test-module conflicts resolved keeping every test.
 
 886. **Strict-mode frozen/sealed mutation throws** (D0, swarm strict):
     `strict_code` tracked per executing template; `reject_mutation`
