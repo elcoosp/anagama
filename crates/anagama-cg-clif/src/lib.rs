@@ -1326,7 +1326,8 @@ fn emit_object_inner(
 mod tests {
     use super::*;
     fn pipeline(src: &str) -> LirModule {
-        let out = anagama_syntax::parse_source(src);
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         let resolved = anagama_types::from_syntax(&out.module, "test");
         let tir =

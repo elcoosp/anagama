@@ -8054,11 +8054,9 @@
         "false",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported expression at span"
-      ],
-      "losses": "Class expression (class C {}) is an unsupported expression; probe spans the pristine entry + suffix."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch PAH51 (class bodies in D0): probe output matches Node exactly. Previously pinned Err on class expressions."
     },
     {
       "name": "balanced-match",

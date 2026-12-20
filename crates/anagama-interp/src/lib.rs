@@ -2981,7 +2981,9 @@ mod tests {
         try_run_src(src).unwrap_or_else(|e| panic!("run: {e}"))
     }
     fn try_run_src(src: &str) -> Result<(Value, Vec<String>), String> {
-        let out = anagama_syntax::parse_source(src);
+        // T0 shares the index-loop for-of desugar (no iterator protocol).
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         let resolved = anagama_types::from_syntax(&out.module, "test");
         let m =
             anagama_lower::lower_module(&out.module, &resolved).unwrap_or_else(|e| panic!("{e:?}"));

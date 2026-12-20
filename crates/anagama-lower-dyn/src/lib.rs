@@ -5029,7 +5029,7 @@ where
 {
     let mut length_a = length_a_arg;
     let mut length_b = length_b_arg;
-    let mut temp: Vec<Value> = items[base_a..base_a + length_a].to_vec();
+    let temp: Vec<Value> = items[base_a..base_a + length_a].to_vec();
     let mut dest = base_a;
     let mut cursor_temp = 0;
     let mut cursor_b = base_b;
@@ -5087,9 +5087,7 @@ where
                     gallop_right(&temp, &items[cursor_b], cursor_temp, length_a, 0, cmp)? as i32;
                 if nof_wins_a > 0 {
                     let k = nof_wins_a as usize;
-                    for t in 0..k {
-                        items[dest + t] = temp[cursor_temp + t].clone();
-                    }
+                    items[dest..dest + k].clone_from_slice(&temp[cursor_temp..cursor_temp + k]);
                     dest += k;
                     cursor_temp += k;
                     length_a -= k;
@@ -5135,9 +5133,8 @@ where
     state.min_gallop = min_gallop;
     match end {
         MergeEnd::Succeed => {
-            for t in 0..length_a {
-                items[dest + t] = temp[cursor_temp + t].clone();
-            }
+            items[dest..dest + length_a]
+                .clone_from_slice(&temp[cursor_temp..cursor_temp + length_a]);
         }
         MergeEnd::CopyB => {
             for t in 0..length_b {
@@ -5280,9 +5277,7 @@ where
         MergeEnd::Succeed => {
             if length_b > 0 {
                 let start = dest - (length_b - 1);
-                for t in 0..length_b {
-                    items[start + t] = temp[t].clone();
-                }
+                items[start..start + length_b].clone_from_slice(&temp[..length_b]);
             }
         }
         MergeEnd::CopyA => {
@@ -5421,7 +5416,7 @@ where
 /// comparator call sequence. `cmp(a, b)` is the JS comparator result; NaN
 /// is treated as +0 (SortCompare). Equal keys keep their input order,
 /// which is the stability V8 guarantees.
-fn stable_sort_values<F>(items: &mut Vec<Value>, mut cmp: F) -> Result<(), DynFlow>
+fn stable_sort_values<F>(items: &mut [Value], mut cmp: F) -> Result<(), DynFlow>
 where
     F: FnMut(&Value, &Value) -> Result<f64, DynFlow>,
 {
@@ -6312,7 +6307,7 @@ std::thread_local! {
 /// constructors and set/add all agree (Object.is(key, 0) holds).
 fn normalize_map_key(v: Value) -> Value {
     match v {
-        Value::Num(n) if n == 0.0 => Value::Num(0.0),
+        Value::Num(n) => Value::Num(if n == 0.0 { 0.0 } else { n }),
         other => other,
     }
 }

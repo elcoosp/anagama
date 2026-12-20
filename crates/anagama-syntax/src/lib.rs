@@ -380,6 +380,11 @@ pub enum ForOfLowering {
 struct Ctx {
     next_id: u32,
     for_of: ForOfLowering,
+    /// Inside an async function body (PAH51): the iterator-protocol
+    /// for-of desugar wraps the loop in try/finally, which the async
+    /// transform cannot rewrite when it contains `await`; async bodies
+    /// keep the legacy index-loop desugar.
+    async_body: bool,
     /// Converter recursion depth (Batch DY): deeply nested
     /// expressions/statements (e.g. 3000-term binop chains)
     /// overflowed the native stack before this guard existed.
@@ -632,6 +637,7 @@ fn parse_source_with_type(
     let mut ctx = Ctx {
         next_id: 0,
         for_of,
+        async_body: false,
         errors: Vec::new(),
         scopes: vec![Vec::new()],
         scope_seq: 0,
@@ -2110,6 +2116,8 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         .return_type
         .as_ref()
         .map(|a| convert_ty(ctx, &a.type_annotation));
+    let prev_async = ctx.async_body;
+    ctx.async_body = f.r#async;
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
@@ -2120,6 +2128,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         }
         None => Vec::new(),
     };
+    ctx.async_body = prev_async;
     if f.r#async {
         body = async_desugar(ctx, &name, body)?;
     }
@@ -3330,7 +3339,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ctx.err("for-await-of unsupported in subset");
                 return None;
             }
-            if ctx.for_of == ForOfLowering::IndexLoop {
+            if ctx.for_of == ForOfLowering::IndexLoop || ctx.async_body {
                 return convert_for_of_index(ctx, f).map(|kind| Stmt { id, kind });
             }
             // Desugar to the iterator protocol (PAH51):
@@ -4643,6 +4652,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         ctx.strict = strict;
                         ctx.push_scope();
                         let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+                        let prev_async = ctx.async_body;
+                        ctx.async_body = f.r#async;
                         let mut body = match &f.body {
                             Some(b) => {
                                 predeclare_fn_decls(ctx, &b.statements);
@@ -4653,6 +4664,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             }
                             None => Vec::new(),
                         };
+                        ctx.async_body = prev_async;
                         if f.r#async {
                             body = async_desugar(ctx, "<method>", body)?;
                         }
@@ -4780,6 +4792,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // leaking to an undeclared global (TDZ at recursion).
             let self_name = f.id.as_ref().map(|id| ctx.declare(&id.name));
             let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+            let prev_async = ctx.async_body;
+            ctx.async_body = f.r#async;
             let mut body = match &f.body {
                 Some(b) => {
                     predeclare_fn_decls(ctx, &b.statements);
@@ -4790,6 +4804,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 }
                 None => Vec::new(),
             };
+            ctx.async_body = prev_async;
             if f.r#async {
                 body = async_desugar(ctx, "<fn-expr>", body)?;
             }
@@ -4845,6 +4860,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             ctx.strict = strict;
             ctx.push_scope();
             let (params, rest, defaults) = fn_param_names(ctx, &a.params);
+            let prev_async = ctx.async_body;
+            ctx.async_body = a.r#async;
             let mut body = match &a.body {
                 ArrowFunctionBody::FunctionBody(b) => {
                     predeclare_fn_decls(ctx, &b.statements);
@@ -4861,6 +4878,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     None => Vec::new(),
                 },
             };
+            ctx.async_body = prev_async;
             if a.r#async {
                 body = async_desugar(ctx, "<arrow>", body)?;
             }

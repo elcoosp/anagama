@@ -3416,7 +3416,9 @@ mod tests {
         // (Node: "é" 1, "🙂" 2, "a🙂b" 4) and for-of must still visit
         // each code point exactly once.
         let src = "console.log(\"é\".length);\nconsole.log(\"🙂\".length);\nconsole.log(\"a🙂b\".length);\nfunction f(): void { let n: number = 0; for (const c of \"a🙂b\") { n = n + 1; } console.log(n); }\nf();\n";
-        let out = anagama_syntax::parse_source(src);
+        // RefVm/LIR cannot lower the iterator-protocol for-of (PAH51).
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         let resolved = anagama_types::from_syntax(&out.module, "test");
         let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
