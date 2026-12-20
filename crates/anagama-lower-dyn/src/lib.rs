@@ -4939,6 +4939,28 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             _ => Value::Num(-1.0),
         });
     }
+    // Batch PAH48: String.split(RegExp) via the sticky split
+    // algorithm; the limit is ToUint32 (regex separators only).
+    if method == "split"
+        && let Some((pattern, flags)) = args.first().and_then(DynVm::regex_of)
+    {
+        let limit = match args.get(1) {
+            None | Some(Value::Void) => u32::MAX as usize,
+            Some(v) => {
+                let n = to_number_js(v);
+                if !n.is_finite() || n == 0.0 {
+                    0
+                } else {
+                    let m = n.trunc() % 4294967296.0;
+                    (if m < 0.0 { m + 4294967296.0 } else { m }) as usize
+                }
+            }
+        };
+        let parts = DynVm::regex_split_value(&pattern, &flags, s, limit)?;
+        return Ok(Value::Arr(Rc::new(RefCell::new(
+            anagama_interp::ArrVal::new(parts),
+        ))));
+    }
     if matches!(method, "replace")
         && args
             .first()
@@ -7908,6 +7930,78 @@ impl<'m> DynVm<'m> {
                 Ok((Value::Arr(Rc::new(RefCell::new(av))), next))
             }
         }
+    }
+
+    /// `String.prototype.split(RegExp)` (ECMA-262 22.2.5.11):
+    /// sticky scan from the cursor, segments between matches,
+    /// capture groups spliced in (undefined for non-participating
+    /// groups), ToUint32 limit. Uses the regex-crate subset, so
+    /// lookaround/backreferences stay unavailable (recorded).
+    fn regex_split_value(
+        pattern: &str,
+        flags: &str,
+        subject: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let re = Self::compile_js_regex(pattern, flags)?;
+        let mut out: Vec<Value> = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let size = subject.len();
+        if size == 0 {
+            // Spec step 11: an empty subject is [] iff the regex
+            // matches it, else [""].
+            let matched = re
+                .captures_at(subject, 0)
+                .is_some_and(|c| c.get(0).is_some_and(|m| m.start() == 0));
+            if !matched {
+                out.push(Value::Str(String::new()));
+            }
+            return Ok(out);
+        }
+        let advance = |q: usize| -> usize {
+            match subject[q..].chars().next() {
+                Some(ch) => q + ch.len_utf8(),
+                None => subject.len(),
+            }
+        };
+        let mut p = 0usize;
+        let mut q = 0usize;
+        while q < size {
+            // Sticky exec at q: a hit later in the subject is a miss.
+            let caps = match re.captures_at(subject, q) {
+                Some(c) if c.get(0).is_some_and(|m| m.start() == q) => c,
+                _ => {
+                    q = advance(q);
+                    continue;
+                }
+            };
+            let m = caps.get(0).unwrap();
+            let e = m.end().min(size);
+            if e == p {
+                // Empty match at the cursor: advance one char.
+                q = advance(q);
+                continue;
+            }
+            out.push(Value::Str(subject[p..m.start()].to_string()));
+            if out.len() == limit {
+                return Ok(out);
+            }
+            p = e;
+            for i in 1..caps.len() {
+                out.push(match caps.get(i) {
+                    Some(g) => Value::Str(g.as_str().to_string()),
+                    None => Value::Void,
+                });
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+            q = p;
+        }
+        out.push(Value::Str(subject[p..].to_string()));
+        Ok(out)
     }
 
     /// Dispatch a sentinel builtin call, with VM-aware cases
@@ -23406,6 +23500,58 @@ console.log(new RegExp("\\p{L}", "u").test("x"));
                 "",
                 "u",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_split_regexp() {
+        // String.split(RegExp): segments between matches, capture
+        // groups spliced in (undefined for non-participating
+        // groups), ToUint32 limit, sticky empty-match advancement.
+        // Lookaround/backreferences remain unavailable (regex-crate
+        // subset, recorded). Expected output verified with Node.
+        let (_v, out) = run(r#"const show = (a) => console.log(JSON.stringify(a));
+show("a1b2c".split(/(\d)/));
+show("abc".split(/x/));
+show("a,b".split(/,/, 1));
+show("a1b2c".split(/(\d)/, 3));
+show("a1b2c".split(/(\d)/, 0));
+show("ab".split(/(?:)/));
+show("abc".split(/(x)?b/));
+show("abc".split(/(b)|(z)/));
+show("".split(/x/));
+show("".split(/(?:)/));
+show("aaa".split(/a/));
+show("abc".split(/$/));
+show("a1b2c".split(/(\d)/, -1));
+show("a1b2c".split(/(\d)/, "2"));
+show("a1b2c".split(/(\d)/, NaN));
+show("a1b2c".split(/(\d)/, 4294967297));
+show("A1b".split(/[a-z]/i));
+show("a1b2c".split(/(\d)/g));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                r#"["a","1","b","2","c"]"#,
+                r#"["abc"]"#,
+                r#"["a"]"#,
+                r#"["a","1","b"]"#,
+                "[]",
+                r#"["a","b"]"#,
+                r#"["a",null,"c"]"#,
+                r#"["a","b",null,"c"]"#,
+                r#"[""]"#,
+                "[]",
+                r#"["","","",""]"#,
+                r#"["abc"]"#,
+                r#"["a","1","b","2","c"]"#,
+                r#"["a","1"]"#,
+                "[]",
+                r#"["a"]"#,
+                r#"["","1",""]"#,
+                r#"["a","1","b","2","c"]"#,
             ]
         );
     }
