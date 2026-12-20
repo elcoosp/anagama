@@ -383,6 +383,8 @@ impl FnLower {
             // faults on ARR_LEN/LOAD_ARR header reads on CG tiers).
             Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
             Kind::Obj { .. } => self.const_i(0),
+            // Void|Num: the undefined arm's payload is NaN.
+            Kind::VoidNum => self.const_f(f64::NAN),
             _ => self.const_f(0.0),
         }
     }
@@ -765,6 +767,61 @@ impl FnLower {
         Ok((flag, elem))
     }
 
+    /// Normalize one side of a comparison against a Void|Num pair to
+    /// `(flag, F64 payload)` with flag 0 = undefined, 1 = number and
+    /// any other flag never equal (string/object/boolean arms).
+    /// Runtime-tagged unions are projected by their own flag so the
+    /// undefined arm still matches `undefined` while a string/object
+    /// payload can never be mistaken for a number.
+    fn voidnum_cmp_side(&mut self, v: u32, k: Kind) -> Result<Option<(u32, u32)>, String> {
+        match k {
+            Kind::VoidNum => {
+                let (f, e) = self.voidnum_parts(v)?;
+                Ok(Some((f, e)))
+            }
+            Kind::Num => Ok(Some((self.const_i(1), v))),
+            Kind::Void => Ok(Some((self.const_i(0), self.const_f(f64::NAN)))),
+            Kind::ArrIdx => {
+                let (fs, es, ek) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: ArrIdx without slots")?;
+                let flag = self.load_local_typed(fs, LTy::I64);
+                if ek == Kind::Num {
+                    let elem = self.load_local_typed(es, LTy::F64);
+                    Ok(Some((flag, elem)))
+                } else {
+                    // flag stays 0 (OOB undefined) or becomes 2
+                    // (non-numeric element), never matching a number.
+                    let f2 = self.fresh(op::ADD_I, LTy::I64, flag, flag, 0, 0, 0);
+                    Ok(Some((f2, self.const_f(0.0))))
+                }
+            }
+            Kind::PhiBool => {
+                let (fs, es, _) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: PhiBool without slots")?;
+                let flag = self.load_local_typed(fs, LTy::I64);
+                let elem = self.load_local_typed(es, LTy::F64);
+                Ok(Some((flag, elem)))
+            }
+            Kind::NumStr => {
+                let (fs, es, _) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: Num|Str without slots")?;
+                let flag = self.load_local_typed(fs, LTy::I64);
+                let elem = self.load_local_typed(es, LTy::F64);
+                Ok(Some((flag, elem)))
+            }
+            // null and object are never strictly equal to undefined or
+            // a number; flag 2 can never match Void|Num's 0/1.
+            Kind::ObjNull { .. } => Ok(Some((self.const_i(2), self.const_f(0.0)))),
+            _ => Ok(None),
+        }
+    }
+
     /// String(Void|Num) via split-block into a tmp slot: the
     /// undefined arm is the literal "undefined", the number arm
     /// is NUM_TO_STR (non-destructive).
@@ -835,6 +892,34 @@ impl FnLower {
         let base = self.tmp_base + self.tmp_used;
         self.tmp_used += n;
         Ok(base)
+    }
+    /// Hidden host-slot index for cross-frame Void|Num pair transfer.
+    /// Slots live after the per-global hidden pair slots (N+2i) and
+    /// below the exception cells (0xFFFE/0xFFFF): offset 0 is the
+    /// return flag, 1+pos the flag for argument `pos`.
+    fn transfer_slot(&self, off: usize) -> Result<u32, String> {
+        let idx = self.n_globals * 3 + off;
+        if idx >= 0xFFFE {
+            return Err("D1 v0: pair transfer slots exhausted (module too large)".into());
+        }
+        Ok(idx as u32)
+    }
+    fn load_transfer(&mut self, idx: u32) -> u32 {
+        let packed = (self.globals_id << 16) | idx;
+        self.fresh(op::LOAD_GLOBAL, LTy::I64, 0, 0, 0, 0, packed)
+    }
+    fn store_transfer(&mut self, idx: u32, v: u32) {
+        let packed = (self.globals_id << 16) | idx;
+        self.emit(LInst::new(
+            op::STORE_GLOBAL,
+            LTy::I64,
+            u32::MAX,
+            v,
+            0,
+            0,
+            0,
+            packed,
+        ));
     }
     /// Record a branch-out snapshot for phi materialization at `target`.
     /// If phi slots for target already exist (back-edge predecessor),
@@ -1242,6 +1327,20 @@ fn numstr_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
     }
 }
 
+/// Void|Num family marker synthesis: Void x Num x VoidNum merge into
+/// the pair-backed VoidNum marker whenever a VoidNum is present.
+fn voidnum_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
+    let fam = |k: Kind| matches!(k, Kind::Void | Kind::Num | Kind::VoidNum);
+    if !fam(a) || !fam(b) {
+        return None;
+    }
+    if a == Kind::VoidNum || b == Kind::VoidNum {
+        Some(Kind::VoidNum)
+    } else {
+        None
+    }
+}
+
 fn infer_param_assign(
     m: &DynModule,
     all_sites: &[(u32, Vec<Kind>, String)],
@@ -1263,13 +1362,22 @@ fn infer_param_assign(
                 }
                 seen = true;
                 match ks.get(pi) {
-                    Some(
-                        Kind::ArrIdx
-                        | Kind::PhiBool
-                        | Kind::ObjNull { .. }
-                        | Kind::NumStr
-                        | Kind::VoidNum,
-                    ) => {
+                    Some(k) if matches!(k, Kind::Void | Kind::Num | Kind::VoidNum) => {
+                        // Void|Num family collapses to the pair-backed
+                        // VoidNum marker when any site is a VoidNum.
+                        match want {
+                            None => want = Some(*k),
+                            Some(prev) if prev == *k => {}
+                            Some(prev) if voidnum_marker_kind(prev, *k).is_some() => {
+                                want = Some(Kind::VoidNum)
+                            }
+                            Some(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr) => {
                         ok = false;
                         break;
                     }
@@ -1336,6 +1444,15 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         let first = live[0];
         if matches!(first, Kind::Obj { .. }) && live.iter().all(|k| *k == first) {
             return Some(first);
+        }
+        // Void|Num family: a VoidNum return with only family members
+        // (Void/Num) yields the pair-backed union.
+        if live.contains(&Kind::VoidNum)
+            && live
+                .iter()
+                .all(|k| matches!(k, Kind::Void | Kind::Num | Kind::VoidNum))
+        {
+            return Some(Kind::VoidNum);
         }
         // Batch OZ: unanimous Bool returns too (the call boundary slot is
         // F64 per the param/return mapping, so consumers dispatch as Bool
@@ -1754,6 +1871,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         merged_global_elem_kinds.insert(gi, Kind::Obj { shape });
                     }
                 }
+                // Void x Num x VoidNum merges into the VoidNum marker.
+                Some(prev) if *prev != gk && voidnum_marker_kind(*prev, gk).is_some() => {
+                    merged_global_kinds.insert(gi, Kind::VoidNum);
+                    merged_global_elem_kinds.insert(gi, Kind::Num);
+                }
                 Some(prev)
                     if *prev != gk
                         && *prev != Kind::Num
@@ -2090,6 +2212,16 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                                     if let Some(slot) = elem_seed.get_mut(*gi as usize) {
                                         *slot = Kind::Obj { shape };
                                     }
+                                }
+                            }
+                        }
+                        // Void x Num x VoidNum synthesizes VoidNum.
+                        Some(prev) if *prev != *gk && voidnum_marker_kind(*prev, *gk).is_some() => {
+                            if *prev != Kind::VoidNum {
+                                merged_global_kinds.insert(*gi, Kind::VoidNum);
+                                merged_global_elem_kinds.insert(*gi, Kind::Num);
+                                if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                                    *slot = Kind::Num;
                                 }
                             }
                         }
@@ -2475,6 +2607,20 @@ fn lower_fn_full(
     for (i, k) in seeds.param_kinds.iter().enumerate() {
         if *k != Kind::Num {
             lo.local_kinds.insert(i as u32, *k);
+        }
+    }
+    // Void|Num params arrive as their F64 payload plus a flag word in
+    // the per-position transfer slot (written by ByteInst::Call).
+    for (i, k) in seeds.param_kinds.iter().enumerate() {
+        if *k == Kind::VoidNum {
+            let pv = lo.load_local_typed(i as u32, LTy::F64);
+            let idx = lo.transfer_slot(1 + i)?;
+            let flag = lo.load_transfer(idx);
+            let (fs, es) = lo.alloc_tmp_pair()?;
+            lo.store_local(fs, flag);
+            lo.store_local(es, pv);
+            lo.local_kinds.insert(i as u32, Kind::VoidNum);
+            lo.local_idx_pairs.insert(i as u32, (fs, es, Kind::Num));
         }
     }
     // first leader block
@@ -2985,32 +3131,8 @@ fn lower_fn_full(
                     // flag+payload. Anything else is an explicit Err.
                     if kx == Kind::VoidNum || ky == Kind::VoidNum {
                         if matches!(binop, BinOpKind::Eq | BinOpKind::Ne) {
-                            fn vn_side(
-                                lo: &mut FnLower,
-                                v: u32,
-                                k: Kind,
-                                fname: &str,
-                            ) -> Result<Option<(u32, u32)>, String> {
-                                // (flag, F64 payload). Other runtime-tagged
-                                // unions Err rather than answer wrongly.
-                                match k {
-                                    Kind::VoidNum => {
-                                        let (f, e) = lo.voidnum_parts(v)?;
-                                        Ok(Some((f, e)))
-                                    }
-                                    Kind::Num => Ok(Some((lo.const_i(1), v))),
-                                    Kind::Void => Ok(Some((lo.const_i(0), lo.const_f(f64::NAN)))),
-                                    Kind::ArrIdx
-                                    | Kind::PhiBool
-                                    | Kind::ObjNull { .. }
-                                    | Kind::NumStr => Err(format!(
-                                        "D1 v0: Void|Num equality vs runtime-tagged {k:?} unsupported in {fname}"
-                                    )),
-                                    _ => Ok(None),
-                                }
-                            }
-                            let sx = vn_side(&mut lo, x, kx, &f.name)?;
-                            let sy = vn_side(&mut lo, y, ky, &f.name)?;
+                            let sx = lo.voidnum_cmp_side(x, kx)?;
+                            let sy = lo.voidnum_cmp_side(y, ky)?;
                             let res = match (sx, sy) {
                                 (Some((fx, ex)), Some((fy, ey))) => {
                                     // Equal flags, then undefined (flag 0)
@@ -3766,7 +3888,12 @@ fn lower_fn_full(
                     // Batch PV2: Object.is on NumStr — flag+domain
                     // masked select (mirror the Eq arm; STR_EQ only
                     // on guarded ptrs, numeric logic masked out).
-                    if ka == Kind::NumStr || kb == Kind::NumStr {
+                    // A Void|Num side is handled by the VoidNum arm
+                    // below (it projects NumStr's flag/payload too).
+                    if (ka == Kind::NumStr || kb == Kind::NumStr)
+                        && ka != Kind::VoidNum
+                        && kb != Kind::VoidNum
+                    {
                         fn numstr_side_o(
                             lo: &mut FnLower,
                             v: u32,
@@ -3819,30 +3946,8 @@ fn lower_fn_full(
                     }
                     // Void|Num Object.is: SameValue on flag+payload.
                     if ka == Kind::VoidNum || kb == Kind::VoidNum {
-                        fn vn_side_o(
-                            lo: &mut FnLower,
-                            v: u32,
-                            k: Kind,
-                            fname: &str,
-                        ) -> Result<Option<(u32, u32)>, String> {
-                            match k {
-                                Kind::VoidNum => {
-                                    let (f, e) = lo.voidnum_parts(v)?;
-                                    Ok(Some((f, e)))
-                                }
-                                Kind::Num => Ok(Some((lo.const_i(1), v))),
-                                Kind::Void => Ok(Some((lo.const_i(0), lo.const_f(f64::NAN)))),
-                                Kind::ArrIdx
-                                | Kind::PhiBool
-                                | Kind::ObjNull { .. }
-                                | Kind::NumStr => Err(format!(
-                                    "D1 v0: Object.is on Void|Num vs runtime-tagged {k:?} unsupported in {fname}"
-                                )),
-                                _ => Ok(None),
-                            }
-                        }
-                        let sa = vn_side_o(&mut lo, a, ka, &f.name)?;
-                        let sb = vn_side_o(&mut lo, b, kb, &f.name)?;
+                        let sa = lo.voidnum_cmp_side(a, ka)?;
+                        let sb = lo.voidnum_cmp_side(b, kb)?;
                         let r = match (sa, sb) {
                             (Some((fa, ea)), Some((fb, eb))) => {
                                 let fe = lo.fresh(op::CMP_I, LTy::I64, fa, fb, 0, 0, 0);
@@ -4624,6 +4729,24 @@ fn lower_fn_full(
                             } else {
                                 argv.push(lo.materialize_arridx(a, &f.name)?);
                             }
+                        } else if matches!(ka, Kind::Void | Kind::Num | Kind::VoidNum)
+                            && lo.callee_param_kinds.get(func).and_then(|ks| ks.get(pos))
+                                == Some(&Kind::VoidNum)
+                        {
+                            // Void|Num argument: the flag word travels in
+                            // this position's transfer slot, the F64
+                            // payload in the normal argument slot.
+                            let (flag_v, elem_v) = match ka {
+                                Kind::VoidNum => {
+                                    let (fl, e) = lo.voidnum_parts(a)?;
+                                    (fl, e)
+                                }
+                                Kind::Void => (lo.const_i(0), lo.const_f(f64::NAN)),
+                                _ => (lo.const_i(1), a),
+                            };
+                            let idx = lo.transfer_slot(1 + pos)?;
+                            lo.store_transfer(idx, flag_v);
+                            argv.push(elem_v);
                         } else if ka == Kind::NumStr {
                             return Err(format!(
                                 "D1 v0: Num|Str union as call argument unsupported in {}",
@@ -4682,7 +4805,25 @@ fn lower_fn_full(
                     } else {
                         LTy::F64
                     };
+                    if rk == Kind::VoidNum {
+                        // Default flag for an implicit fallthrough
+                        // return: the callee overwrites it on every
+                        // explicit Return.
+                        let z = lo.const_i(0);
+                        let idx = lo.transfer_slot(0)?;
+                        lo.store_transfer(idx, z);
+                    }
                     let v = lo.fresh(op::CALL, rty, 0, 0, *argc, start, *func);
+                    if rk == Kind::VoidNum {
+                        // Rebuild the pair from the F64 payload and the
+                        // flag word the callee left in the transfer slot.
+                        let idx = lo.transfer_slot(0)?;
+                        let flag = lo.load_transfer(idx);
+                        let (fs, es) = lo.alloc_tmp_pair()?;
+                        lo.store_local(fs, flag);
+                        lo.store_local(es, v);
+                        lo.idx_results.insert(v, (fs, es, Kind::Num));
+                    }
                     lo.push_k(v, rk);
                     // Exception check (Batch FJ): if the callee threw
                     // (cell flag set), dispatch to the innermost handler
@@ -7572,7 +7713,11 @@ fn lower_fn_full(
                     // an intervening call may have stored since).
                     if matches!(
                         k,
-                        Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                        Kind::ArrIdx
+                            | Kind::PhiBool
+                            | Kind::ObjNull { .. }
+                            | Kind::NumStr
+                            | Kind::VoidNum
                     ) {
                         let ek = lo
                             .global_idx_pairs
@@ -7625,17 +7770,10 @@ fn lower_fn_full(
                     if *i > 0xFFFF {
                         return Err(format!("D1 v0: global index {i} too large in {}", f.name));
                     }
-                    // Void|Num pair in a module global is not threaded
-                    // through the hidden host slots yet: Err loudly
-                    // instead of storing the pair handle.
-                    if k == Kind::VoidNum
-                        || lo.global_kinds.get(*i as usize) == Some(&Kind::VoidNum)
-                    {
-                        return Err(format!(
-                            "D1 v0: Void|Num union global unsupported in {}",
-                            f.name
-                        ));
-                    }
+                    // Void|Num pairs are threaded through the same
+                    // hidden host slots as the other pair-backed unions
+                    // (flag = N+2i, elem = N+2i+1; the undefined arm
+                    // stores NaN in the F64 payload).
                     match lo.global_store_kinds.get(i) {
                         Some(prev) if *prev != k => {
                             // Batch PM: probe rounds tolerate Num
@@ -7644,6 +7782,7 @@ fn lower_fn_full(
                             if !(lo.probe_obj && (*prev == Kind::Num || k == Kind::Num))
                                 && objnull_marker_kind(*prev, k).is_none()
                                 && numstr_marker_kind(*prev, k).is_none()
+                                && voidnum_marker_kind(*prev, k).is_none()
                             {
                                 return Err(format!(
                                     "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
@@ -7660,6 +7799,7 @@ fn lower_fn_full(
                         Some(prev) if *prev != Kind::Num => {
                             match objnull_marker_kind(*prev, k)
                                 .or_else(|| numstr_marker_kind(*prev, k))
+                                .or_else(|| voidnum_marker_kind(*prev, k))
                             {
                                 Some(mk) => mk,
                                 None => *prev,
@@ -7671,7 +7811,7 @@ fn lower_fn_full(
                     if let Kind::ObjNull { shape } = rec {
                         lo.global_store_elem_kinds.insert(*i, Kind::Obj { shape });
                     }
-                    if rec == Kind::NumStr {
+                    if rec == Kind::NumStr || rec == Kind::VoidNum {
                         lo.global_store_elem_kinds.insert(*i, Kind::Num);
                     }
                     if lo.probe_obj && lo.global_kinds.is_empty() {
@@ -7683,7 +7823,11 @@ fn lower_fn_full(
                     // (mirrors the StoreLocal persistence); no host emit.
                     if matches!(
                         k,
-                        Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                        Kind::ArrIdx
+                            | Kind::PhiBool
+                            | Kind::ObjNull { .. }
+                            | Kind::NumStr
+                            | Kind::VoidNum
                     ) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
@@ -7760,13 +7904,19 @@ fn lower_fn_full(
                             .get(*i as usize)
                             .copied()
                             .unwrap_or(Kind::Num);
+                        let voidnum_seed = seed_now == Kind::VoidNum;
                         if matches!(
                             seed_now,
-                            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                            Kind::ArrIdx
+                                | Kind::PhiBool
+                                | Kind::ObjNull { .. }
+                                | Kind::NumStr
+                                | Kind::VoidNum
                         ) && !matches!(
                             k,
                             Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
-                        ) {
+                        ) && (!voidnum_seed || matches!(k, Kind::Void | Kind::Num))
+                        {
                             // Batch PV: NumStr seed — Str stores flag 3,
                             // Num stores flag 1 (the hardcoded-1 trap);
                             // elem kind stays the Num placeholder.
@@ -7792,6 +7942,8 @@ fn lower_fn_full(
                             };
                             let one = lo.const_i(if numstr_seed {
                                 if k == Kind::Str { 3 } else { 1 }
+                            } else if voidnum_seed {
+                                if k == Kind::Void { 0 } else { 1 }
                             } else if objnull_seed.is_some() && k == Kind::Null {
                                 0
                             } else {
@@ -7799,6 +7951,8 @@ fn lower_fn_full(
                             });
                             let elem_v = if objnull_seed.is_some() && k == Kind::Null {
                                 lo.const_i(0)
+                            } else if voidnum_seed && k == Kind::Void {
+                                lo.const_f(f64::NAN)
                             } else {
                                 v
                             };
@@ -7806,7 +7960,7 @@ fn lower_fn_full(
                             lo.store_local(ne, elem_v);
                             let elem_kind = match objnull_seed {
                                 Some(shape) => Kind::Obj { shape },
-                                None if numstr_seed => Kind::Num,
+                                None if numstr_seed || voidnum_seed => Kind::Num,
                                 None => k,
                             };
                             lo.global_idx_pairs.insert(*i, (nf, ne, elem_kind));
@@ -7901,6 +8055,28 @@ fn lower_fn_full(
                                 f.name
                             ));
                         }
+                        Ok((v, Kind::VoidNum)) if lo.own_ret_kind == Kind::VoidNum => {
+                            // Encode the pair for the caller: the flag
+                            // word goes to the transfer slot, the F64
+                            // payload is the ordinary return value.
+                            let (fl, e) = lo.voidnum_parts(v)?;
+                            let idx = lo.transfer_slot(0)?;
+                            lo.store_transfer(idx, fl);
+                            e
+                        }
+                        Ok((_v, Kind::Void)) if lo.own_ret_kind == Kind::VoidNum => {
+                            let idx = lo.transfer_slot(0)?;
+                            let z = lo.const_i(0);
+                            lo.store_transfer(idx, z);
+                            lo.const_f(f64::NAN)
+                        }
+                        Ok((v, Kind::Num)) if lo.own_ret_kind == Kind::VoidNum => {
+                            let idx = lo.transfer_slot(0)?;
+                            let one = lo.const_i(1);
+                            lo.store_transfer(idx, one);
+                            v
+                        }
+                        Ok((_v, Kind::VoidNum)) if lo.probe_obj => lo.ret_dummy(),
                         Ok((_v, Kind::VoidNum)) => {
                             return Err(format!(
                                 "D1 v0: Void|Num union return unsupported in {}",
@@ -8194,6 +8370,12 @@ fn lower_fn_full(
                     block: next_b,
                     args: vec![],
                 };
+            } else if lo.own_ret_kind == Kind::VoidNum {
+                // Implicit fallthrough return of a Void|Num function is
+                // `undefined`: NaN payload with flag 0 (the caller's
+                // transfer slot was pre-set to 0).
+                let nan = lo.const_f(f64::NAN);
+                lo.blocks[lo.cur_block].term = LTerm::Return(Some(nan));
             }
         }
     }
@@ -9855,6 +10037,145 @@ f(true); f(false);
 "#;
         let expect =
             "undefined\n5\nundefined\nundefined\n3\n97\nundefined\n5\n7\nundefined\n3\nundefined\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_code_point_at_void_num_cross_union_eq() {
+        // Node-verified: === and Object.is between the Void|Num pair and
+        // the other runtime-tagged unions (ArrIdx, PhiBool, ObjNull,
+        // NumStr) project each side's flag: the undefined arm matches
+        // OOB undefined, a number matches a numeric payload, and the
+        // string/object/boolean arms never match.
+        let src = r#"function f1(c) {
+  const arr = [97];
+  const ai = c ? arr[0] : arr[9];
+  console.log("a".codePointAt(0) === ai);
+  console.log("a".codePointAt(9) === ai);
+  console.log(Object.is("a".codePointAt(0), ai));
+  console.log(Object.is("a".codePointAt(9), ai));
+}
+function f2(c) {
+  const arr = [97];
+  const pb = c && arr[0];
+  console.log("a".codePointAt(0) === pb);
+  console.log("a".codePointAt(9) === pb);
+  console.log(Object.is("a".codePointAt(0), pb));
+}
+function f3(c) {
+  const on = c ? {a: 1} : null;
+  console.log("a".codePointAt(0) === on);
+  console.log("a".codePointAt(9) === on);
+  console.log(Object.is("a".codePointAt(9), on));
+}
+function f4(c) {
+  const ns = c ? 97 : "x";
+  console.log("a".codePointAt(0) === ns);
+  console.log("a".codePointAt(9) === ns);
+  console.log(Object.is("a".codePointAt(0), ns));
+  console.log(Object.is("a".codePointAt(9), ns));
+}
+f1(true); f2(true); f3(true); f4(true);
+f1(false); f2(false); f3(false); f4(false);
+"#;
+        let expect = "true\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\nfalse\nfalse\ntrue\nfalse\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_code_point_at_void_num_array_no_go() {
+        // NO-GO: D1 arrays hold one untyped slot per element; a Void|Num
+        // pair needs a flag word too, and there is no per-element tag
+        // (a NaN payload would conflate `undefined` with the number
+        // NaN). Both the literal and the store are explicit Errs.
+        // Repro: `const a = ["a".codePointAt(9)];` / `a[0] = "a".codePointAt(0);`
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { const a = [\"a\".codePointAt(9)]; console.log(a[0]); }\n");
+        assert!(e.contains("VoidNum"), "got: {e}");
+        let e = err_of("function f() { const a = [1]; a[0] = \"a\".codePointAt(9); }\n");
+        assert!(e.contains("VoidNum"), "got: {e}");
+        let e = err_of("function f() { const a = [1]; a[0] = \"a\".codePointAt(0); }\n");
+        assert!(e.contains("VoidNum"), "got: {e}");
+    }
+
+    #[test]
+    fn d1_code_point_at_void_num_return_and_args() {
+        // Node-verified: the Void|Num pair crosses returns and call
+        // arguments (flag word in hidden transfer slots): direct union
+        // returns, identity round-trips, Num/Void arguments into a
+        // VoidNum param, and two union args in one call.
+        let src = r#"function pick(c) { return c ? "a".codePointAt(9) : "a".codePointAt(0); }
+console.log(pick(true)); console.log(typeof pick(true));
+console.log(pick(false)); console.log(typeof pick(false));
+function id(x) { return x; }
+console.log(id("a".codePointAt(9))); console.log(typeof id("a".codePointAt(9)));
+console.log(id("a".codePointAt(0))); console.log(typeof id("a".codePointAt(0)));
+console.log(id(undefined)); console.log(typeof id(undefined));
+console.log(id(5)); console.log(typeof id(5));
+function echo(x) { console.log(x); console.log(typeof x); }
+echo("a".codePointAt(9)); echo("a".codePointAt(0));
+function two(a, b) { console.log(a); console.log(typeof a); console.log(b); console.log(typeof b); }
+two("a".codePointAt(9), "a".codePointAt(0));
+two("a".codePointAt(0), "a".codePointAt(9));
+"#;
+        let expect = "undefined\nundefined\n97\nnumber\nundefined\nundefined\n97\nnumber\nundefined\nundefined\n5\nnumber\nundefined\nundefined\n97\nnumber\nundefined\nundefined\n97\nnumber\n97\nnumber\nundefined\nundefined\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_code_point_at_void_num_param_coercion() {
+        // Node-verified: Num/Void args into a VoidNum param, arithmetic on
+        // the payload (undefined -> NaN), explicit `return undefined`, and
+        // implicit fallthrough returning undefined.
+        let src = r#"function addOne(x) { return x + 1; }
+console.log(addOne("a".codePointAt(0)));
+console.log(addOne("a".codePointAt(9)));
+console.log(addOne(5));
+console.log(addOne(undefined));
+function maybe(c) { if (c) return "a".codePointAt(9); return undefined; }
+console.log(maybe(true)); console.log(typeof maybe(true));
+console.log(maybe(false)); console.log(typeof maybe(false));
+function fall(c) { if (c) return "a".codePointAt(9); }
+console.log(fall(true)); console.log(typeof fall(true));
+console.log(fall(false)); console.log(typeof fall(false));
+console.log(fall(false) + 1);
+"#;
+        let expect = "98\nNaN\n6\nNaN\nundefined\nundefined\nundefined\nundefined\nundefined\nundefined\nundefined\nundefined\nNaN\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_code_point_at_void_num_global() {
+        // Node-verified: a Void|Num pair stored in a module global keeps
+        // its flag across functions (hidden host pair slots), including
+        // concrete Num/Void stores back into the union and reads from a
+        // callee.
+        let src = r#"let g = "a".codePointAt(9);
+console.log(g);
+console.log(typeof g);
+let h = "a".codePointAt(0);
+console.log(h);
+console.log(typeof h);
+g = 5;
+console.log(g);
+console.log(typeof g);
+g = undefined;
+console.log(g);
+console.log(typeof g);
+console.log(g === undefined);
+function bump() { g = "z".codePointAt(4); }
+bump();
+console.log(g);
+console.log(typeof g);
+g = "z".codePointAt(0);
+console.log(g);
+console.log(typeof g);
+"#;
+        let expect = "undefined\nundefined\n97\nnumber\n5\nnumber\nundefined\nundefined\ntrue\nundefined\nundefined\n122\nnumber\n";
         d1_string_backends(src, expect);
     }
 
