@@ -12458,9 +12458,28 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FFBB => {
                 // Array.from(source[, mapFn[, thisArg]]) subset (Batch NF):
-                // arrays, strings, Map/Set holders, array-likes; mapFn
-                // is called with thisArg bound (PAH50).
+                // arrays, strings, Map/Set holders, array-likes, iterator
+                // objects and custom @@iterator objects; mapFn is called
+                // with thisArg bound (PAH50). PAH51: null/undefined and a
+                // non-callable mapFn throw TypeError, and a mapFn throw
+                // closes a custom iterator through return().
                 let src = argv.first().cloned().unwrap_or(Value::Void);
+                // Spec order: the mapFn check precedes the items check.
+                let map_fn = argv.get(1).cloned().filter(|f| !matches!(f, Value::Void));
+                if let Some(f) = &map_fn
+                    && !matches!(f, Value::Fn(_))
+                {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: {} is not a function",
+                        f.to_display()
+                    )));
+                }
+                if matches!(src, Value::Null | Value::Void) {
+                    return Err(
+                        self.throw_class_str("TypeError: null or undefined is not iterable")
+                    );
+                }
+                let this_arg = argv.get(2).cloned().unwrap_or(Value::Void);
                 let mut elems: Vec<Value> = Vec::new();
                 if let Some(id) = self.coll_key(&src, "__anagama_map_id") {
                     let entries = self.map_states.get(&id).cloned().unwrap_or_default();
@@ -12490,11 +12509,19 @@ impl<'m> DynVm<'m> {
                                 })
                                 .collect()
                         }
+                        // Strings iterate code points, not UTF-16 units.
                         Value::Str(s) => {
                             elems = s.chars().map(|c| Value::Str(c.to_string())).collect()
                         }
-                        Value::Null | Value::Void => {}
                         _ => {
+                            // PAH51: a custom @@iterator wins over the
+                            // array-like length path (and is mapped lazily
+                            // so a throw can close it).
+                            if let Some(items) =
+                                self.array_from_iter(&src, map_fn.as_ref(), &this_arg)?
+                            {
+                                return Ok(Self::arr_value(items));
+                            }
                             let len_f = to_number_js(&self.field_get_value(&src, "length"));
                             let len = if len_f.is_nan() || len_f < 0.0 {
                                 0
@@ -12512,11 +12539,7 @@ impl<'m> DynVm<'m> {
                         }
                     }
                 }
-                if let Some(f) = argv.get(1)
-                    && matches!(f, Value::Fn(_))
-                {
-                    let f = f.clone();
-                    let this_arg = argv.get(2).cloned().unwrap_or(Value::Void);
+                if let Some(f) = map_fn {
                     let mut out = Vec::with_capacity(elems.len());
                     for (i, e) in elems.into_iter().enumerate() {
                         out.push(self.call_fn_value_this(
@@ -17255,6 +17278,76 @@ impl<'m> DynVm<'m> {
         let items = st.items[start..].to_vec();
         st.index = st.items.len();
         Some(items)
+    }
+
+    /// Custom-iterable drain for Array.from (PAH51): read
+    /// `src[@@iterator]`, step `next()` and apply `map_fn` (with
+    /// `this_arg`) as each item arrives. A mapFn throw closes the
+    /// iterator first (`return()` when present), per IteratorClose.
+    /// Returns None when `src` has no @@iterator (the caller keeps the
+    /// array-like path); a present non-callable @@iterator is the
+    /// spec's TypeError.
+    fn array_from_iter(
+        &mut self,
+        src: &Value,
+        map_fn: Option<&Value>,
+        this_arg: &Value,
+    ) -> Result<Option<Vec<Value>>, DynFlow> {
+        let Some(sym_key) = symbol_key(&self.iterator_symbol()) else {
+            return Ok(None);
+        };
+        let method = self.field_get_value(src, &sym_key);
+        match &method {
+            Value::Void => return Ok(None),
+            Value::Fn(_) => {}
+            other => {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: {} is not a function",
+                    other.to_display()
+                )));
+            }
+        }
+        let it = self.call_fn_value_this(&method, src, &[])?;
+        let mut out = Vec::new();
+        loop {
+            let next = self.field_get_value(&it, "next");
+            if !matches!(next, Value::Fn(_)) {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: {} is not a function",
+                    next.to_display()
+                )));
+            }
+            let res = self.call_fn_value_this(&next, &it, &[])?;
+            if !matches!(
+                res,
+                Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+            ) {
+                return Err(self.throw_class_str("TypeError: iterator result is not an object"));
+            }
+            if truthy(&self.field_get_value(&res, "done")) {
+                return Ok(Some(out));
+            }
+            let value = self.field_get_value(&res, "value");
+            let mapped = match map_fn {
+                Some(f) => match self.call_fn_value_this(
+                    f,
+                    this_arg,
+                    &[value, Value::Num(out.len() as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let close = self.field_get_value(&it, "return");
+                        if matches!(close, Value::Fn(_)) {
+                            // IteratorClose: the mapFn error wins.
+                            let _ = self.call_fn_value_this(&close, &it, &[]);
+                        }
+                        return Err(e);
+                    }
+                },
+                None => value,
+            };
+            out.push(mapped);
+        }
     }
 
     /// Current length of a live array-iterator target (holes count).
@@ -26345,6 +26438,52 @@ t("of1", () => Array.of(1));
                 "iter 2 [7,8] 0,1",
                 "of0 0 [] ",
                 "of1 1 [1] 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_from_error_semantics() {
+        // PAH51: Array.from throws on null/undefined and on a
+        // non-callable mapFn, iterates strings by code point, clamps a
+        // negative length, binds thisArg, and closes a custom iterator
+        // (calls return()) when the mapFn throws. Oracle: the same
+        // source under Node.
+        let (_v, out) = run(r#"function t(label, f) {
+  try { var a = f(); console.log(label, a.length, JSON.stringify(a)); }
+  catch (e) { console.log(label, e.name); }
+}
+t("null", () => Array.from(null));
+t("undef", () => Array.from(undefined));
+t("mapnull", () => Array.from([1], null));
+t("mapnum", () => Array.from([1], 5));
+t("emoji", () => Array.from("😀a"));
+t("neglen", () => Array.from({length:-1}));
+t("thisArg", () => Array.from({length:2}, function(){return this.k}, {k:7}));
+var log = [];
+var iterable = {};
+iterable[Symbol.iterator] = function() {
+  var i = 0;
+  return {
+    next: function() { return { value: i++, done: false }; },
+    return: function() { log.push("return"); return { done: true }; }
+  };
+};
+try { Array.from(iterable, function() { throw new Error("boom"); }); } catch(e) { console.log("close", e.message); }
+console.log("log", log.join(","));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "null TypeError",
+                "undef TypeError",
+                "mapnull TypeError",
+                "mapnum TypeError",
+                "emoji 2 [\"😀\",\"a\"]",
+                "neglen 0 []",
+                "thisArg 2 [7,7]",
+                "close boom",
+                "log return",
             ]
         );
     }
