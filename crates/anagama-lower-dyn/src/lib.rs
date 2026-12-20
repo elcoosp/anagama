@@ -3533,8 +3533,11 @@ pub struct DynVm<'m> {
     /// FO): indices continue after `module.functions`.
     extra_fns: Vec<DynFn>,
     /// Instance -> prototype-object links (Batch FO), keyed by
-    /// the instance's fields allocation identity.
-    proto_links: std::collections::HashMap<usize, Value>,
+    /// the instance's fields allocation identity. Batch PAH48:
+    /// entries carry a weak identity token (upgrade + ptr_eq) so a
+    /// recycled allocation key cannot inherit a dead instance's
+    /// prototype.
+    proto_links: std::collections::HashMap<usize, (WeakKey, Value)>,
     /// Zero-capture closure memo (Batch FO): top-level function
     /// loads re-execute MakeClosure per reference in this
     /// skeleton; memoizing by template index preserves function
@@ -3582,14 +3585,17 @@ pub struct DynVm<'m> {
     promise_any: std::collections::HashMap<usize, (usize, Vec<Value>)>,
     /// Stream states by instance key (Batch GR).
     stream_states: std::collections::HashMap<usize, StreamState>,
-    /// crypto Hash states (Batch GJ): instance key -> (algo, buffered bytes).
-    hash_states: std::collections::HashMap<usize, (String, Vec<u8>)>,
+    /// crypto Hash states (Batch GJ): instance key -> (algo, buffered
+    /// bytes). Batch PAH48: token-validated like proto_links.
+    hash_states: std::collections::HashMap<usize, (WeakKey, (String, Vec<u8>))>,
     /// Requiring-module directory stack (Batch GE): relative
     /// require() resolves against the innermost loaded module.
     dir_stack: Vec<std::path::PathBuf>,
     /// EventEmitter listener table (Batch GA): instance key ->
-    /// (type, original fn, callback fn, once) entries.
-    emitter_listeners: std::collections::HashMap<usize, Vec<(String, Value, Value, bool)>>,
+    /// (type, original fn, callback fn, once) entries. Batch PAH48:
+    /// token-validated like proto_links.
+    emitter_listeners:
+        std::collections::HashMap<usize, (WeakKey, Vec<(String, Value, Value, bool)>)>,
     /// Resolved path -> exports memo (Batch FR).
     require_cache: std::collections::HashMap<String, Value>,
     /// Map/Set states by monotonic collection id (Batch HE;
@@ -6738,7 +6744,7 @@ impl<'m> DynVm<'m> {
                 // Error holders: proto link to an Error ctor
                 // prototype + message/name fields.
                 let names = self.shape_names(shape.get());
-                let proto_v = self.proto_links.get(&key).cloned();
+                let proto_v = self.proto_link_of(v);
                 let is_error = names.iter().any(|n| n == "message")
                     && names.iter().any(|n| n == "name")
                     && proto_v
@@ -6848,7 +6854,7 @@ impl<'m> DynVm<'m> {
             _ => {}
         }
         // Inherited walk along proto links.
-        let mut cur = Self::obj_key(v).and_then(|k| self.proto_links.get(&k).cloned());
+        let mut cur = self.proto_link_of(v);
         for _ in 0..16 {
             let Some(p) = cur else { break };
             if let Some(anchor) = &self.object_proto
@@ -6885,7 +6891,7 @@ impl<'m> DynVm<'m> {
                 }
                 push(name, &mut out);
             }
-            cur = Self::obj_key(&p).and_then(|k| self.proto_links.get(&k).cloned());
+            cur = self.proto_link_of(&p);
         }
         out
     }
@@ -7114,8 +7120,7 @@ impl<'m> DynVm<'m> {
                     return accessor_parts(&fv).map(|(_, s)| s);
                 }
                 None => {
-                    let k = Self::obj_key(&cur)?;
-                    cur = self.proto_links.get(&k).cloned()?;
+                    cur = self.proto_link_of(&cur)?;
                 }
             }
         }
@@ -7757,9 +7762,7 @@ impl<'m> DynVm<'m> {
         } else {
             self.object_proto.clone().unwrap()
         };
-        if let Some(key) = Self::obj_key(&v) {
-            self.proto_links.insert(key, anchor);
-        }
+        self.set_proto_link(&v, anchor);
         v
     }
 
@@ -7783,16 +7786,13 @@ impl<'m> DynVm<'m> {
         };
         let mut cur = obj.clone();
         for _ in 0..16 {
-            let Some(k) = Self::obj_key(&cur) else {
+            let Some(p) = self.proto_link_of(&cur) else {
                 return false;
             };
-            let Some(p) = self.proto_links.get(&k) else {
-                return false;
-            };
-            if Self::obj_key(p) == Some(mk) {
+            if Self::obj_key(&p) == Some(mk) {
                 return true;
             }
-            cur = p.clone();
+            cur = p;
         }
         false
     }
@@ -7984,9 +7984,7 @@ impl<'m> DynVm<'m> {
         // Batch NR: link RegExp.prototype so instanceof works
         // for literals, ctor results, and clones alike.
         let proto = self.regexp_proto();
-        if let Some(k) = Self::obj_key(&v) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&v, proto);
         v
     }
 
@@ -8897,10 +8895,7 @@ impl<'m> DynVm<'m> {
                 let mut cur = arg.clone();
                 let mut any_link = false;
                 for _ in 0..32 {
-                    let Some(k) = Self::obj_key(&cur) else {
-                        break;
-                    };
-                    let Some(p) = self.proto_links.get(&k).cloned() else {
+                    let Some(p) = self.proto_link_of(&cur) else {
                         break;
                     };
                     any_link = true;
@@ -10464,18 +10459,13 @@ impl<'m> DynVm<'m> {
                 }
                 let proto = self.hash_proto();
                 let inst = self.empty_obj();
-                if let Some(k) = Self::obj_key(&inst) {
-                    self.proto_links.insert(k, proto);
-                    self.hash_states.insert(k, (algo, Vec::new()));
-                }
+                self.set_proto_link(&inst, proto);
+                self.set_hash_state(&inst, (algo, Vec::new()));
                 return Ok(inst);
             }
             0xFFFF_FFB1 => {
                 // hash.update(data[, enc]) — recv-prefixed argv.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                let Some(key) = Self::obj_key(&recv) else {
-                    return Err(self.throw_class_str("TypeError: update on non-hash"));
-                };
                 let bytes = match argv.get(1) {
                     Some(Value::Str(s)) => {
                         let enc = argv
@@ -10491,7 +10481,7 @@ impl<'m> DynVm<'m> {
                     }
                     _ => Vec::new(),
                 };
-                match self.hash_states.get_mut(&key) {
+                match self.hash_state_mut(&recv) {
                     Some((_, buf)) => buf.extend(bytes),
                     None => return Err(self.throw_class_str("TypeError: update on non-hash")),
                 }
@@ -10500,11 +10490,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFB2 => {
                 // hash.digest([enc]) — buffered: repeatable.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                let Some(key) = Self::obj_key(&recv) else {
-                    return Err(self.throw_class_str("TypeError: digest on non-hash"));
-                };
-                let (algo, buf) = match self.hash_states.get(&key) {
-                    Some((a, b)) => (a.clone(), b.clone()),
+                let (algo, buf) = match self.hash_state_of(&recv) {
+                    Some(state) => state,
                     None => return Err(self.throw_class_str("TypeError: digest on non-hash")),
                 };
                 let digest = hash_bytes(&algo, &buf);
@@ -10588,22 +10575,13 @@ impl<'m> DynVm<'m> {
                 }
                 // Batch IY2: direct null-prototype -> Null.
                 if let Some(mp) = self.null_proto.as_ref()
-                    && let Some(k) = Self::obj_key(&target)
-                    && let Some(p) = self.proto_links.get(&k)
-                    && Self::obj_key(p) == Self::obj_key(mp)
+                    && let Some(p) = self.proto_link_of(&target)
+                    && Self::obj_key(&p) == Self::obj_key(mp)
                 {
                     return Ok(Value::Null);
                 }
-                if let Value::Fn(cl) = &target {
-                    let k = Rc::as_ptr(cl) as usize;
-                    if let Some(p) = self.proto_links.get(&k) {
-                        return Ok(p.clone());
-                    }
-                }
-                if let Some(k) = Self::obj_key(&target)
-                    && let Some(p) = self.proto_links.get(&k)
-                {
-                    return Ok(p.clone());
+                if let Some(p) = self.proto_link_of(&target) {
+                    return Ok(p);
                 }
                 return Ok(match &target {
                     // Batch IY2: per-kind prototype fallbacks.
@@ -10658,9 +10636,7 @@ impl<'m> DynVm<'m> {
                 // Object.setPrototypeOf(obj, proto)
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let proto = argv.get(1).cloned().unwrap_or(Value::Null);
-                if let Some(k) = Self::obj_key(&target) {
-                    self.proto_links.insert(k, proto);
-                }
+                self.set_proto_link(&target, proto);
                 return Ok(target);
             }
             0xFFFF_FFBE => {
@@ -10764,9 +10740,7 @@ impl<'m> DynVm<'m> {
                 }
                 let o = self.empty_obj();
                 let marker = self.null_proto();
-                if let Some(k) = Self::obj_key(&o) {
-                    self.proto_links.insert(k, marker);
-                }
+                self.set_proto_link(&o, marker);
                 for (i, item) in items.into_iter().enumerate() {
                     let key_v = self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?;
                     let key = match &key_v {
@@ -11359,11 +11333,9 @@ impl<'m> DynVm<'m> {
                 let obj = self.empty_obj();
                 if matches!(proto, Value::Null) {
                     let marker = self.null_proto();
-                    if let Some(k) = Self::obj_key(&obj) {
-                        self.proto_links.insert(k, marker);
-                    }
-                } else if let Some(k) = Self::obj_key(&obj) {
-                    self.proto_links.insert(k, proto);
+                    self.set_proto_link(&obj, marker);
+                } else {
+                    self.set_proto_link(&obj, proto);
                 }
                 if let Some(Value::Obj { shape, fields }) = argv.get(1) {
                     let names = self.shape_names(shape.get());
@@ -11909,9 +11881,7 @@ impl<'m> DynVm<'m> {
                 };
                 let sup_proto = self.ensure_proto(&sup);
                 let ctor_proto = self.ensure_proto(&ctor);
-                if let Some(k) = Self::obj_key(&ctor_proto) {
-                    self.proto_links.insert(k, sup_proto);
-                }
+                self.set_proto_link(&ctor_proto, sup_proto);
                 let _ = self.dyn_field_set(&ctor_proto, "constructor", Value::Fn(ctor.clone()));
                 let _ = self.dyn_field_set(&Value::Fn(ctor.clone()), "super_", Value::Fn(sup));
                 return Ok(Value::Void);
@@ -12090,9 +12060,7 @@ impl<'m> DynVm<'m> {
         // Node — chain the buffer proto to the u8 proto so
         // `buf instanceof Uint8Array` holds.
         let up = self.uint8_proto();
-        if let Some(k) = Self::obj_key(&m) {
-            self.proto_links.insert(k, up);
-        }
+        self.set_proto_link(&m, up);
         self.closure_cache0.insert(0xFFFF_FFAE, m.clone());
         m
     }
@@ -12151,9 +12119,7 @@ impl<'m> DynVm<'m> {
         av.set_prop("__anagama_uint8array", Value::Bool(true));
         let v = Value::Arr(Rc::new(RefCell::new(av)));
         let proto = self.uint8_proto();
-        if let Some(k) = Self::obj_key(&v) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&v, proto);
         v
     }
 
@@ -12268,9 +12234,7 @@ impl<'m> DynVm<'m> {
         av.set_prop("__anagama_buffer", Value::Bool(true));
         let v = Value::Arr(Rc::new(RefCell::new(av)));
         let proto = self.buffer_proto();
-        if let Some(k) = Self::obj_key(&v) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&v, proto);
         v
     }
 
@@ -12552,9 +12516,7 @@ impl<'m> DynVm<'m> {
         let mut av = anagama_interp::ArrVal::new(vec![Value::Num(fill as f64); n]);
         av.set_prop("__anagama_buffer", Value::Bool(true));
         let v = Value::Arr(Rc::new(RefCell::new(av)));
-        if let Some(k) = Self::obj_key(&v) {
-            self.proto_links.insert(k, p);
-        }
+        self.set_proto_link(&v, p);
         Ok(v)
     }
 
@@ -12659,9 +12621,7 @@ impl<'m> DynVm<'m> {
         };
         let proto = self.ensure_proto(&ctor);
         let inst = self.empty_obj();
-        if let Some(k) = Self::obj_key(&inst) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&inst, proto);
         inst
     }
 
@@ -12717,12 +12677,7 @@ impl<'m> DynVm<'m> {
                 let cb = argv.get(2).cloned().unwrap_or(Value::Void);
                 let once = code == 0xFFFF_FF63;
                 let is_stream = self.stream_states.contains_key(&key);
-                self.emitter_listeners.entry(key).or_default().push((
-                    ty.clone(),
-                    cb.clone(),
-                    cb,
-                    once,
-                ));
+                self.emitter_push(&recv, (ty.clone(), cb.clone(), cb, once));
                 if is_stream && ty == "data" {
                     if let Some(st) = self.stream_states.get_mut(&key) {
                         st.flowing = true;
@@ -12733,11 +12688,7 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF64 => {
                 let ty = ty_of(1);
-                let entries = self
-                    .emitter_listeners
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
+                let entries = self.emitter_list(&recv).cloned().unwrap_or_default();
                 let matching: Vec<(Value, Value, bool)> = entries
                     .iter()
                     .filter(|(t, _, _, _)| *t == ty)
@@ -12747,7 +12698,7 @@ impl<'m> DynVm<'m> {
                     return Ok(Value::Bool(false));
                 }
                 if matching.iter().any(|(_, _, once)| *once)
-                    && let Some(list) = self.emitter_listeners.get_mut(&key)
+                    && let Some(list) = self.emitter_list_mut(&recv)
                 {
                     list.retain(|(t, _, _, once)| !(*t == ty && *once));
                 }
@@ -12759,7 +12710,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF65 => {
                 let ty = ty_of(1);
                 let target = argv.get(2).cloned().unwrap_or(Value::Void);
-                if let Some(list) = self.emitter_listeners.get_mut(&key)
+                if let Some(list) = self.emitter_list_mut(&recv)
                     && let Some(pos) = list
                         .iter()
                         .position(|(t, orig, _, _)| *t == ty && dyn_eq(orig, &target))
@@ -12770,7 +12721,7 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF66 => {
                 let ty = argv.get(1).cloned();
-                if let Some(list) = self.emitter_listeners.get_mut(&key) {
+                if let Some(list) = self.emitter_list_mut(&recv) {
                     match &ty {
                         Some(Value::Str(t)) => list.retain(|(x, _, _, _)| x != t),
                         _ => list.clear(),
@@ -12781,8 +12732,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF67 => {
                 let ty = ty_of(1);
                 let n = self
-                    .emitter_listeners
-                    .get(&key)
+                    .emitter_list(&recv)
                     .map(|l| l.iter().filter(|(t, _, _, _)| *t == ty).count())
                     .unwrap_or(0);
                 Ok(Value::Num(n as f64))
@@ -12790,8 +12740,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF68 => {
                 let ty = ty_of(1);
                 let fns: Vec<Value> = self
-                    .emitter_listeners
-                    .get(&key)
+                    .emitter_list(&recv)
                     .map(|l| {
                         l.iter()
                             .filter(|(t, _, _, _)| *t == ty)
@@ -12860,9 +12809,7 @@ impl<'m> DynVm<'m> {
             }
         };
         let proto = self.ensure_proto(&ctor);
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto.clone());
-        }
+        self.set_proto_link(&obj, proto.clone());
         let msg = match argv.first() {
             Some(Value::Str(s)) => s.clone(),
             Some(other) => other.to_display(),
@@ -12970,14 +12917,7 @@ impl<'m> DynVm<'m> {
 
     /// Fire local listeners for `ty` (stream pump helper).
     fn emit_local(&mut self, obj: &Value, ty: &str, args: &[Value]) -> Result<bool, DynFlow> {
-        let Some(key) = Self::obj_key(obj) else {
-            return Ok(false);
-        };
-        let entries = self
-            .emitter_listeners
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
+        let entries = self.emitter_list(obj).cloned().unwrap_or_default();
         let matching: Vec<Value> = entries
             .iter()
             .filter(|(t, _, _, _)| t == ty)
@@ -12987,7 +12927,7 @@ impl<'m> DynVm<'m> {
             return Ok(false);
         }
         if entries.iter().any(|(t, _, _, once)| t == ty && *once)
-            && let Some(list) = self.emitter_listeners.get_mut(&key)
+            && let Some(list) = self.emitter_list_mut(obj)
         {
             list.retain(|(t, _, _, once)| !(t == ty && *once));
         }
@@ -13036,7 +12976,7 @@ impl<'m> DynVm<'m> {
         let proto = self.stream_proto(code);
         let inst = self.empty_obj();
         if let Some(k) = Self::obj_key(&inst) {
-            self.proto_links.insert(k, proto);
+            self.set_proto_link(&inst, proto);
             self.stream_states.insert(
                 k,
                 StreamState {
@@ -13563,16 +13503,16 @@ impl<'m> DynVm<'m> {
             Value::ObjRt { .. } => {}
             _ => {}
         }
+        if let Some(pv) = self.proto_link_of(v) {
+            work.push(pv);
+        }
+        if let Some(list) = self.emitter_list(v) {
+            for (_, orig, cb, _) in list {
+                work.push(orig.clone());
+                work.push(cb.clone());
+            }
+        }
         if let Some(key) = Self::obj_key(v) {
-            if let Some(pv) = self.proto_links.get(&key) {
-                work.push(pv.clone());
-            }
-            if let Some(list) = self.emitter_listeners.get(&key) {
-                for (_, orig, cb, _) in list {
-                    work.push(orig.clone());
-                    work.push(cb.clone());
-                }
-            }
             if let Some(st) = self.stream_states.get(&key) {
                 work.push(st.obj.clone());
                 work.extend(st.chunks.iter().cloned());
@@ -13781,6 +13721,21 @@ impl<'m> DynVm<'m> {
         if aborted {
             return;
         }
+        // Batch PAH48: drop allocation-keyed side-table entries whose key
+        // allocation is gone (Batch PAH47 recorded unbounded growth).
+        // Only provably dead keys are removed: a live-but-unmarked object
+        // keeps its strong state, since the mark set is not authoritative
+        // for these tables.
+        self.prop_attrs
+            .retain(|_, (token, _)| Self::weak_key_alive(token));
+        self.non_extensible
+            .retain(|_, token| Self::weak_key_alive(token));
+        self.proto_links
+            .retain(|_, (token, _)| Self::weak_key_alive(token));
+        self.hash_states
+            .retain(|_, (token, _)| Self::weak_key_alive(token));
+        self.emitter_listeners
+            .retain(|_, (token, _)| Self::weak_key_alive(token));
         self.weakmap_states.retain(|id, es| {
             if !wm_holders.contains_key(id) {
                 return false;
@@ -13865,9 +13820,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_weakmap_id;
         self.next_weakmap_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_weakmap_id", Value::Num(id as f64));
         self.weakmap_states.insert(id, Vec::new());
         obj
@@ -13879,9 +13832,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_weakset_id;
         self.next_weakset_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_weakset_id", Value::Num(id as f64));
         self.weakset_states.insert(id, Vec::new());
         obj
@@ -13949,9 +13900,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_weakref_id;
         self.next_weakref_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_weakref_id", Value::Num(id as f64));
         self.weakrefs.insert(
             id,
@@ -13974,9 +13923,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_fr_id;
         self.next_fr_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_fr_id", Value::Num(id as f64));
         self.fr_states.insert(
             id,
@@ -14781,6 +14728,88 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    /// Batch PAH48: validated proto-link read. `obj_key` is a raw
+    /// allocation address for Obj/Fn, so a freed instance's slot can
+    /// be recycled; the weak identity token must still match before
+    /// the stored prototype is trusted. A stale key reads as no link.
+    fn proto_link_of(&self, v: &Value) -> Option<Value> {
+        let k = Self::obj_key(v)?;
+        match self.proto_links.get(&k) {
+            Some((token, proto)) if Self::weak_key_matches(token, v) => Some(proto.clone()),
+            _ => None,
+        }
+    }
+
+    /// Batch PAH48: proto-link write carrying the weak identity token
+    /// (replaces any stale entry at a recycled key).
+    fn set_proto_link(&mut self, v: &Value, proto: Value) {
+        let Some(k) = Self::obj_key(v) else { return };
+        if let Some(token) = Self::weak_key_of(v) {
+            self.proto_links.insert(k, (token, proto));
+        }
+    }
+
+    /// Batch PAH48: validated hash-state read (same recycled-key guard
+    /// as proto_links).
+    fn hash_state_of(&self, v: &Value) -> Option<(String, Vec<u8>)> {
+        let k = Self::obj_key(v)?;
+        match self.hash_states.get(&k) {
+            Some((token, state)) if Self::weak_key_matches(token, v) => Some(state.clone()),
+            _ => None,
+        }
+    }
+
+    fn hash_state_mut(&mut self, v: &Value) -> Option<&mut (String, Vec<u8>)> {
+        let k = Self::obj_key(v)?;
+        if !matches!(self.hash_states.get(&k), Some((t, _)) if Self::weak_key_matches(t, v)) {
+            return None;
+        }
+        self.hash_states.get_mut(&k).map(|(_, state)| state)
+    }
+
+    fn set_hash_state(&mut self, v: &Value, state: (String, Vec<u8>)) {
+        let Some(k) = Self::obj_key(v) else { return };
+        if let Some(token) = Self::weak_key_of(v) {
+            self.hash_states.insert(k, (token, state));
+        }
+    }
+
+    /// Batch PAH48: validated EventEmitter listener reads.
+    fn emitter_list(&self, v: &Value) -> Option<&Vec<(String, Value, Value, bool)>> {
+        let k = Self::obj_key(v)?;
+        match self.emitter_listeners.get(&k) {
+            Some((token, list)) if Self::weak_key_matches(token, v) => Some(list),
+            _ => None,
+        }
+    }
+
+    fn emitter_list_mut(&mut self, v: &Value) -> Option<&mut Vec<(String, Value, Value, bool)>> {
+        let k = Self::obj_key(v)?;
+        if !matches!(self.emitter_listeners.get(&k), Some((t, _)) if Self::weak_key_matches(t, v)) {
+            return None;
+        }
+        self.emitter_listeners.get_mut(&k).map(|(_, list)| list)
+    }
+
+    /// Batch PAH48: append a listener, replacing any stale entry at a
+    /// recycled key.
+    fn emitter_push(&mut self, v: &Value, entry: (String, Value, Value, bool)) {
+        let Some(k) = Self::obj_key(v) else { return };
+        let valid = matches!(
+            self.emitter_listeners.get(&k),
+            Some((t, _)) if Self::weak_key_matches(t, v)
+        );
+        if !valid {
+            let Some(token) = Self::weak_key_of(v) else {
+                return;
+            };
+            self.emitter_listeners.insert(k, (token, Vec::new()));
+        }
+        if let Some((_, list)) = self.emitter_listeners.get_mut(&k) {
+            list.push(entry);
+        }
+    }
+
     fn obj_key(v: &Value) -> Option<usize> {
         match v {
             Value::Obj { fields, .. } => Some(Rc::as_ptr(fields) as usize),
@@ -15129,18 +15158,15 @@ impl<'m> DynVm<'m> {
         if depth > 16 {
             return Value::Void;
         }
-        let Some(key) = Self::obj_key(obj) else {
+        let Some(proto) = self.proto_link_of(obj) else {
             return Value::Void;
         };
-        let Some(proto) = self.proto_links.get(&key) else {
-            return Value::Void;
-        };
-        match proto {
+        match &proto {
             Value::Obj { shape, fields } => {
                 let names = self.shape_names(shape.get());
                 match names.iter().position(|n| n.as_str() == name) {
                     Some(idx) => fields.borrow().get(idx).cloned().unwrap_or(Value::Void),
-                    None => self.proto_lookup(proto, name, depth + 1),
+                    None => self.proto_lookup(&proto, name, depth + 1),
                 }
             }
             Value::Fn(cl) => {
@@ -15309,10 +15335,7 @@ impl<'m> DynVm<'m> {
         }
         let mut cur = lhs.clone();
         for _ in 0..16 {
-            let Some(key) = Self::obj_key(&cur) else {
-                return Ok(false);
-            };
-            let next = match self.proto_links.get(&key).cloned() {
+            let next = match self.proto_link_of(&cur) {
                 Some(p) => p,
                 None => match self.implicit_proto(&cur) {
                     Some(p) => p,
@@ -15616,9 +15639,7 @@ impl<'m> DynVm<'m> {
             );
         }
         let proto = self.iter_proto();
-        if let Some(key) = Self::obj_key(&obj) {
-            self.proto_links.insert(key, proto);
-        }
+        self.set_proto_link(&obj, proto);
         obj
     }
 
@@ -15637,9 +15658,7 @@ impl<'m> DynVm<'m> {
             );
         }
         let proto = self.iter_proto();
-        if let Some(key) = Self::obj_key(&obj) {
-            self.proto_links.insert(key, proto);
-        }
+        self.set_proto_link(&obj, proto);
         obj
     }
 
@@ -16510,9 +16529,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let _ = self.dyn_field_set(&obj, "__anagama_time", Value::Num(ms));
         let proto = self.date_proto();
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         obj
     }
 
@@ -16669,9 +16686,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_map_id;
         self.next_map_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_map_id", Value::Num(id as f64));
         self.map_states.insert(id, Vec::new());
         let pairs: Vec<(Value, Value)> = match init {
@@ -16736,9 +16751,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_set_id;
         self.next_set_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_set_id", Value::Num(id as f64));
         self.set_states.insert(id, Vec::new());
         let vals: Vec<Value> = match init {
@@ -16867,9 +16880,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_promise_id;
         self.next_promise_id += 1;
-        if let Some(k) = Self::obj_key(&obj) {
-            self.proto_links.insert(k, proto);
-        }
+        self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__promise_id", Value::Num(id as f64));
         self.promises.insert(
             id,
@@ -19426,9 +19437,7 @@ impl<'m> DynVm<'m> {
                     if cl.func == 0xFFFF_FFC0 {
                         let proto = self.ensure_proto(cl);
                         let inst = self.empty_obj();
-                        if let Some(k) = Self::obj_key(&inst) {
-                            self.proto_links.insert(k, proto);
-                        }
+                        self.set_proto_link(&inst, proto);
                         stack.push(inst);
                         continue;
                     }
@@ -19542,9 +19551,7 @@ impl<'m> DynVm<'m> {
                         let holder = Value::Arr(Rc::new(RefCell::new(av)));
                         // Batch NT: link ArrayBuffer.prototype.
                         let proto = self.ensure_proto(cl);
-                        if let Some(k) = Self::obj_key(&holder) {
-                            self.proto_links.insert(k, proto);
-                        }
+                        self.set_proto_link(&holder, proto);
                         stack.push(holder);
                         continue;
                     }
@@ -19572,9 +19579,7 @@ impl<'m> DynVm<'m> {
                         // missing — getPrototypeOf fell back to the
                         // Object anchor; corpus is-plain-obj exposed).
                         let proto = self.ensure_proto(cl);
-                        if let Some(k) = Self::obj_key(&obj) {
-                            self.proto_links.insert(k, proto);
-                        }
+                        self.set_proto_link(&obj, proto);
                         stack.push(obj);
                         continue;
                     }
@@ -19587,9 +19592,7 @@ impl<'m> DynVm<'m> {
                         let _ = self.dyn_field_set(&obj, "__anagama_bool", Value::Bool(b));
                         // Batch PAF: link Boolean.prototype.
                         let proto = self.ensure_proto(cl);
-                        if let Some(k) = Self::obj_key(&obj) {
-                            self.proto_links.insert(k, proto);
-                        }
+                        self.set_proto_link(&obj, proto);
                         stack.push(obj);
                         continue;
                     }
@@ -19623,9 +19626,7 @@ impl<'m> DynVm<'m> {
                         // missing — getPrototypeOf fell back to the
                         // Object anchor).
                         let proto = self.ensure_proto(cl);
-                        if let Some(k) = Self::obj_key(&obj) {
-                            self.proto_links.insert(k, proto);
-                        }
+                        self.set_proto_link(&obj, proto);
                         stack.push(obj);
                         continue;
                     }
@@ -19637,9 +19638,7 @@ impl<'m> DynVm<'m> {
                     if cl.func == 0xFFFF_FF51 {
                         let proto = self.ensure_proto(cl);
                         let inst = self.empty_obj();
-                        if let Some(key) = Self::obj_key(&inst) {
-                            self.proto_links.insert(key, proto);
-                        }
+                        self.set_proto_link(&inst, proto);
                         stack.push(inst);
                         continue;
                     }
@@ -19665,9 +19664,7 @@ impl<'m> DynVm<'m> {
                     // Batch FO: link the fresh instance to the
                     // constructor's prototype object.
                     let proto = self.ensure_proto(cl);
-                    if let Some(key) = Self::obj_key(&obj) {
-                        self.proto_links.insert(key, proto);
-                    }
+                    self.set_proto_link(&obj, proto);
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = obj.clone();
@@ -22026,9 +22023,7 @@ impl<'m> DynVm<'m> {
                                             let ab_ctor = self.arraybuffer_ctor();
                                             if let Value::Fn(ab_cl) = &ab_ctor {
                                                 let proto = self.ensure_proto(ab_cl);
-                                                if let Some(k) = Self::obj_key(&holder) {
-                                                    self.proto_links.insert(k, proto);
-                                                }
+                                                self.set_proto_link(&holder, proto);
                                             }
                                             if let Value::Arr(a) = &obj {
                                                 a.borrow_mut().set_prop(
@@ -22189,8 +22184,7 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "__proto__" {
-                            let k = Rc::as_ptr(cl) as usize;
-                            let v = self.proto_links.get(&k).cloned().unwrap_or(Value::Void);
+                            let v = self.proto_link_of(&obj).unwrap_or(Value::Void);
                             stack.push(v);
                             continue;
                         }
@@ -24811,6 +24805,47 @@ console.log(w[0] === "\u{1F600}", w[1] === "");
                 // (false false); we read the scalar then "".
                 "true true",
             ]
+        );
+    }
+
+    #[test]
+    fn d0_proto_link_identity_reuse() {
+        // Batch PAH48: proto_links and the other allocation-keyed side
+        // tables share obj_key with the integrity tables PAH47 fixed.
+        // Churn instances that carry a distinctive prototype link
+        // (dropping each), then query fresh allocations: none may
+        // inherit a dead allocation's prototype.
+        let (_v, out) = run(r#"let staleObj = 0;
+for (let i = 0; i < 8000; i++) { Object.create({marker: i}); }
+for (let i = 0; i < 8000; i++) {
+  if (Object.getPrototypeOf({}).marker !== undefined) staleObj++;
+}
+console.log('stale-proto:' + staleObj);
+
+let staleFn = 0;
+for (let i = 0; i < 8000; i++) {
+  const mk = (x) => ({ fn: () => x });
+  Object.setPrototypeOf(mk(i).fn, {marker: i});
+}
+for (let i = 0; i < 8000; i++) {
+  const mk = (x) => ({ fn: () => x });
+  if (Object.getPrototypeOf(mk(i).fn).marker !== undefined) staleFn++;
+}
+console.log('stale-fn-proto:' + staleFn);
+
+let staleAttrs = 0;
+for (let i = 0; i < 8000; i++) {
+  Object.defineProperty({}, 'k', {value: i, enumerable: false});
+}
+for (let i = 0; i < 8000; i++) {
+  const o = {k: 1};
+  if (!Object.keys(o).includes('k')) staleAttrs++;
+}
+console.log('stale-attrs:' + staleAttrs);
+"#);
+        assert_eq!(
+            out,
+            vec!["stale-proto:0", "stale-fn-proto:0", "stale-attrs:0"]
         );
     }
 }
