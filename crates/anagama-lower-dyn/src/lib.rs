@@ -7605,12 +7605,15 @@ impl<'m> DynVm<'m> {
                         names.push(i.to_string());
                     }
                 }
+                // OrdinaryOwnPropertyKeys order: array indices,
+                // then "length" (created with the array), then
+                // later-added named props in insertion order.
+                names.push("length".to_string());
                 for (n, _) in &b.props {
                     if !n.starts_with("__sym_") {
                         names.push(n.clone());
                     }
                 }
-                names.push("length".to_string());
             }
             // Batch PAH26: string primitives expose their indices
             // and length. D9: one index per UTF-16 code unit.
@@ -7631,6 +7634,22 @@ impl<'m> DynVm<'m> {
             _ => {}
         }
         names
+    }
+
+    /// String-wrapper detection for descriptor attributes: a wrapper
+    /// object has own names `0..len-1` followed by `length`. Returns
+    /// the string length. Mirrors the Object.keys wrapper test.
+    fn string_wrapper_len(&self, target: &Value) -> Option<usize> {
+        let Value::Obj { shape, .. } = target else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let cn = names.len();
+        if cn >= 1 && names[cn - 1] == "length" && (0..cn - 1).all(|j| names[j] == j.to_string()) {
+            Some(cn - 1)
+        } else {
+            None
+        }
     }
 
     /// Batch PAH46: apply an integrity level to every own property.
@@ -9294,8 +9313,17 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF04 => {
                 // Reflect.ownKeys(target) (Batch HK subset):
                 // Obj shape names; Fn length/name + own props;
-                // Arr indices + length; Str indices + length.
+                // Arr indices + length. Primitives (including
+                // symbols) are rejected with a TypeError, unlike
+                // Object.keys/getOwnPropertyNames which coerce.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(&target, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))
+                    || symbol_desc(&target).is_some()
+                {
+                    return Err(
+                        self.throw_class_str("TypeError: Reflect.ownKeys called on non-object")
+                    );
+                }
                 let elems: Vec<Value> = match &target {
                     Value::Obj { shape, .. } => self
                         .shape_names(shape.get())
@@ -9371,6 +9399,26 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         _ => {}
+                    }
+                    // String-wrapper indices are read-only,
+                    // enumerable, non-configurable; `length` is
+                    // read-only, non-enumerable, non-configurable.
+                    if let Some(len) = self.string_wrapper_len(&target) {
+                        if k == "length" {
+                            attrs = PropAttrs {
+                                writable: false,
+                                enumerable: false,
+                                configurable: false,
+                            };
+                        } else if let Ok(i) = k.parse::<usize>()
+                            && i < len
+                        {
+                            attrs = PropAttrs {
+                                writable: false,
+                                enumerable: true,
+                                configurable: false,
+                            };
+                        }
                     }
                     let accessor = accessor_parts(&v).is_some();
                     self.fill_own_desc(&desc, v, attrs, accessor);
@@ -10233,7 +10281,19 @@ impl<'m> DynVm<'m> {
                 // keys/values/entries return live array iterator
                 // objects (PAH48).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let iter_kind = match code {
+                    0xFFFF_FE4F => Some(ArrayIterKind::Keys),
+                    0xFFFF_FE50 => Some(ArrayIterKind::Values),
+                    0xFFFF_FE51 => Some(ArrayIterKind::Entries),
+                    _ => None,
+                };
                 let Value::Arr(a) = &recv else {
+                    if let Some(kind) = iter_kind {
+                        // Array-likes (and strings) are ToObject'd,
+                        // read once into a snapshot array.
+                        let elems = self.array_like_elems(&recv)?;
+                        return Ok(self.new_array_iter(Self::arr_value(elems), kind));
+                    }
                     return Err(self
                         .throw_class_str("TypeError: Array method called on non-array (subset)"));
                 };
@@ -16120,6 +16180,37 @@ impl<'m> DynVm<'m> {
         let proto = self.iter_proto(kind);
         self.set_proto_link(&obj, proto);
         obj
+    }
+
+    /// Array-like snapshot for the iterator methods (D0): ToObject
+    /// the receiver, read `length`, then indices 0..length. Strings
+    /// read one element per UTF-16 code unit. Getters run once here;
+    /// Node's iterator would read them lazily (recorded subset).
+    fn array_like_elems(&mut self, recv: &Value) -> Result<Vec<Value>, DynFlow> {
+        if matches!(recv, Value::Null | Value::Void) {
+            return Err(self
+                .throw_class_str("TypeError: Array.prototype method called on null or undefined"));
+        }
+        if let Value::Str(s) = recv {
+            return Ok((0..anagama_interp::utf16_len(s))
+                .map(|i| {
+                    Value::Str(
+                        anagama_interp::utf16_char_at(s, i)
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                })
+                .collect());
+        }
+        let len_f = to_number_js(&self.field_get_value(recv, "length"));
+        let len = if len_f.is_nan() || len_f <= 0.0 {
+            0
+        } else {
+            (len_f.min(9_007_199_254_740_991.0) as usize).min(1_000_000)
+        };
+        Ok((0..len)
+            .map(|i| self.field_get_value(recv, &i.to_string()))
+            .collect())
     }
 
     /// Allocate a live array iterator object (PAH48) over `target`.
@@ -23438,6 +23529,59 @@ mod tests {
                 "false",
                 "true",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_smallstr_edge_divergences() {
+        // D0 small-string edge bundle: Reflect.* reject primitives,
+        // tagged-template own-key order, array-like iterator methods,
+        // String-wrapper own index/length descriptor attributes.
+        // Expected output verified against Node 26 (node smallstr_test.js).
+        let (_v, out) = run(r#"function show(label, fn) {
+  try { console.log(label + ":" + JSON.stringify(fn())); }
+  catch (e) { console.log(label + ":THROW:" + e.name); }
+}
+show("ownKeys-str", () => Reflect.ownKeys("abc"));
+show("ownKeys-num", () => Reflect.ownKeys(1));
+show("ownKeys-null", () => Reflect.ownKeys(null));
+show("ownKeys-arr", () => Reflect.ownKeys([1, 2]));
+show("ownKeys-wrap", () => Reflect.ownKeys(new String("ab")));
+function tag(strings) { return Object.getOwnPropertyNames(strings).join(","); }
+console.log("template:" + tag`a${1}b`);
+function mk() { const o = {}; o[0] = "a"; o[1] = "b"; o.length = 2; return o; }
+console.log("values:" + JSON.stringify([...Array.prototype.values.call(mk())]));
+console.log("keys:" + JSON.stringify([...Array.prototype.keys.call(mk())]));
+console.log("entries:" + JSON.stringify([...Array.prototype.entries.call(mk())]));
+console.log("str-values:" + JSON.stringify([...Array.prototype.values.call("ab")]));
+const s = new String("ab");
+console.log("skeys:" + JSON.stringify(Object.keys(s)));
+console.log("snames:" + JSON.stringify(Object.getOwnPropertyNames(s)));
+console.log("sidx:" + s[0]);
+const d1 = Object.getOwnPropertyDescriptor(s, "1");
+console.log("sdesc1:" + d1.value + ":" + d1.writable + ":" + d1.enumerable + ":" + d1.configurable);
+const dl = Object.getOwnPropertyDescriptor(s, "length");
+console.log("sdesclen:" + dl.value + ":" + dl.writable + ":" + dl.enumerable + ":" + dl.configurable);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "ownKeys-str:THROW:TypeError",
+                "ownKeys-num:THROW:TypeError",
+                "ownKeys-null:THROW:TypeError",
+                "ownKeys-arr:[\"0\",\"1\",\"length\"]",
+                "ownKeys-wrap:[\"0\",\"1\",\"length\"]",
+                "template:0,1,length,raw",
+                "values:[\"a\",\"b\"]",
+                "keys:[0,1]",
+                "entries:[[0,\"a\"],[1,\"b\"]]",
+                "str-values:[\"a\",\"b\"]",
+                "skeys:[\"0\",\"1\"]",
+                "snames:[\"0\",\"1\",\"length\"]",
+                "sidx:a",
+                "sdesc1:b:false:true:false",
+                "sdesclen:2:false:false:false",
             ]
         );
     }
