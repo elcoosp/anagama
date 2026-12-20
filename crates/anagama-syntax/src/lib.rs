@@ -370,11 +370,15 @@ pub struct ParseOutcome {
 /// How `for-of` is desugared. D0 runs the iterator protocol
 /// (`Symbol.iterator`/`next`/`done`/`value`, with IteratorClose);
 /// the D1/LIR subset still lowers the legacy index loop (PAH51).
+/// T0 has no Symbol/method-call surface but does have a native
+/// iterator value, so it drives the same steps through dedicated ops
+/// (`NativeProtocol`, PAH52).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ForOfLowering {
     #[default]
     IteratorProtocol,
     IndexLoop,
+    NativeProtocol,
 }
 
 struct Ctx {
@@ -3445,6 +3449,9 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             if ctx.for_of == ForOfLowering::IndexLoop || ctx.async_body {
                 return convert_for_of_index(ctx, f).map(|kind| Stmt { id, kind });
             }
+            if ctx.for_of == ForOfLowering::NativeProtocol {
+                return convert_for_of_native(ctx, f).map(|kind| Stmt { id, kind });
+            }
             // Desugar to the iterator protocol (PAH51):
             //   for (const v of coll) body
             //     => {
@@ -4148,6 +4155,117 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
             }),
             body,
         })
+    })();
+    ctx.pop_scope();
+    r
+}
+
+/// T0-native `for-of` desugar (PAH52). The sealed TIR tier has no
+/// Symbol/method-call surface, so the iterator is driven by dedicated
+/// ops the T0 interpreter implements (`__t0_iter_init`/`step`/`value`/
+/// `close`). For built-in iterables (array/string) this is the protocol
+/// with the same observable order: `step` advances and reports `done`,
+/// `value` reads the current item, and `close` runs after the loop
+/// (break and fallthrough both reach it). A `return` out of the body
+/// skips `close`, which is unobservable for built-in iterators (they
+/// have no `return` method); user iterators are not T0 values yet.
+fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKind> {
+    let coll_expr = convert_expr(ctx, &f.right)?;
+    ctx.push_scope();
+    let r: Option<StmtKind> = (|| {
+        let pattern = match &f.left {
+            ForStatementLeft::VariableDeclaration(v) => &v.declarations.first()?.id,
+            _ => {
+                ctx.err("unsupported for-of left (only a binding declaration)");
+                return None;
+            }
+        };
+        let head_is_var = matches!(
+            &f.left,
+            ForStatementLeft::VariableDeclaration(v)
+                if v.kind == VariableDeclarationKind::Var
+        );
+        let ident_name = match pattern {
+            BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
+            _ => None,
+        };
+        let uid = ctx.id();
+        let iter_name = format!("__forof_iter_{uid}");
+        let call =
+            |name: &str, args: Vec<Expr>| Expr::Call(Box::new(Expr::Ident(name.to_string())), args);
+        let item_expr = call("__t0_iter_value", vec![Expr::Ident(iter_name.clone())]);
+        let mut body: Vec<Stmt> = Vec::new();
+        let item_name = match ident_name {
+            Some(name) => {
+                let bound = name.clone();
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: head_is_var,
+                        name,
+                        ty: None,
+                        init: item_expr,
+                    },
+                });
+                bound
+            }
+            None => {
+                let item_name = format!("__forof_item_{uid}");
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: item_name.clone(),
+                        ty: None,
+                        init: item_expr,
+                    },
+                });
+                item_name
+            }
+        };
+        if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+            body.extend(desugar_binding_pattern(
+                ctx,
+                pattern,
+                Expr::Ident(item_name),
+                head_is_var,
+            )?);
+        }
+        body.extend(stmt_as_block(ctx, &f.body));
+        let mut loop_body = vec![Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: call("__t0_iter_step", vec![Expr::Ident(iter_name.clone())]),
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Break,
+                }],
+                els: vec![],
+            },
+        }];
+        loop_body.extend(body);
+        Some(StmtKind::Block(vec![
+            Stmt {
+                id: ctx.id(),
+                kind: StmtKind::VarDecl {
+                    is_var: false,
+                    name: iter_name.clone(),
+                    ty: None,
+                    init: call("__t0_iter_init", vec![coll_expr]),
+                },
+            },
+            Stmt {
+                id: ctx.id(),
+                kind: StmtKind::While {
+                    cond: Expr::Bool(true),
+                    body: loop_body,
+                },
+            },
+            Stmt {
+                id: ctx.id(),
+                kind: StmtKind::ExprStmt(call("__t0_iter_close", vec![Expr::Ident(iter_name)])),
+            },
+        ]))
     })();
     ctx.pop_scope();
     r

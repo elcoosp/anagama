@@ -61,9 +61,12 @@ pub fn compile_source(source: &str) -> Result<Pipeline, Vec<String>> {
 /// Parse/type/lower to TIR only. The T0 oracle executes TIR, so it must
 /// not inherit LIR-representation limits (Batch PAH48).
 pub fn compile_tir_source(source: &str) -> Result<anagama_tir::Module, Vec<String>> {
-    // T0 shares the index-loop for-of desugar (no iterator protocol).
-    let outcome =
-        anagama_syntax::parse_source_with_for_of(source, anagama_syntax::ForOfLowering::IndexLoop);
+    // T0 drives for-of through its native iterator ops (it has no
+    // Symbol/method-call surface); other tiers keep their own desugar.
+    let outcome = anagama_syntax::parse_source_with_for_of(
+        source,
+        anagama_syntax::ForOfLowering::NativeProtocol,
+    );
     let mut errors: Vec<String> = outcome.errors.clone();
     let resolved = anagama_types::best_effort(source, &outcome.module);
     let tir = match anagama_lower::lower_module(&outcome.module, &resolved) {

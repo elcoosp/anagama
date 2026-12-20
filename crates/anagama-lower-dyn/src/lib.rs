@@ -7593,6 +7593,8 @@ impl<'m> DynVm<'m> {
                 }
             }
             Value::ObjRt { .. } => None,
+            // T0-only native iterator never reaches the D0 JSON path.
+            Value::Iter(_) => None,
         })
     }
     fn dyn_json_to_value(&self, j: &anagama_interp::Json) -> Value {
@@ -7813,6 +7815,8 @@ impl<'m> DynVm<'m> {
                 self.clone_value(&inner, seen)
             }
             Value::Fn(_) => Err(self.data_clone_err("function")),
+            // T0-only native iterator: not a D0 value.
+            Value::Iter(_) => Err(self.data_clone_err("object")),
             Value::ObjRt { .. } => Err(self.data_clone_err("host object")),
             Value::Arr(a) => {
                 let key = Self::obj_key(v).unwrap_or(0);
@@ -17117,7 +17121,9 @@ impl<'m> DynVm<'m> {
             None | Some(Value::Void) | Some(Value::Null) | Some(Value::Tdz) | Some(Value::Hole) => {
                 self.empty_obj()
             }
-            Some(v @ (Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))) => v.clone(),
+            Some(v @ (Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) | Value::Iter(_))) => {
+                v.clone()
+            }
             Some(Value::Str(s)) => {
                 let obj = self.empty_obj();
                 // D9: one own index per UTF-16 code unit; a surrogate

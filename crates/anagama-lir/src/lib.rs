@@ -1057,6 +1057,13 @@ fn lower_inst(
                 "Object integrity statics are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
             );
         }
+        T::IterInit { .. } | T::IterStep { .. } | T::IterValue { .. } | T::IterClose { .. } => {
+            // PAH52: native iterator ops back T0's for-of protocol;
+            // other tiers keep the index-loop or D0 protocol desugar.
+            return Err(
+                "native iterator ops are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
+            );
+        }
         T::FieldGet { obj, shape, offset } => {
             let lo = a(idmap, *obj);
             let field_ty = m

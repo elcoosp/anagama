@@ -63,12 +63,74 @@ impl ArrVal {
     }
 }
 
+/// PAH52: T0's native iterator target.
+#[derive(Debug, Clone)]
+enum IterTarget {
+    Arr(Rc<RefCell<ArrVal>>),
+    Str(String),
+}
+
+/// PAH52: T0's native iterator: a cursor over an array or string.
+/// `index` counts array elements or UTF-16 code units; `current` is
+/// the item produced by the last successful step.
+#[derive(Debug, Clone)]
+pub struct IterVal {
+    target: IterTarget,
+    index: usize,
+    current: Value,
+    done: bool,
+}
+
+impl IterVal {
+    /// Advance one step; returns `done` (true also after exhaustion,
+    /// so a second call past the end stays done).
+    fn step(&mut self) -> bool {
+        if self.done {
+            return true;
+        }
+        let target = self.target.clone();
+        match &target {
+            IterTarget::Arr(a) => {
+                let a = a.borrow();
+                if self.index < a.elems.len() {
+                    // Array iterators yield undefined for holes.
+                    self.current = match &a.elems[self.index] {
+                        Value::Hole => Value::Void,
+                        v => v.clone(),
+                    };
+                    self.index += 1;
+                    false
+                } else {
+                    self.done = true;
+                    true
+                }
+            }
+            IterTarget::Str(s) => {
+                // String iterators yield Unicode code points (a surrogate
+                // pair is one item and advances two UTF-16 units).
+                if self.index < utf16_len(s) {
+                    let b = utf16_boundary(s, self.index);
+                    let ch = s[b..].chars().next().unwrap();
+                    self.current = Value::Str(ch.to_string());
+                    self.index += ch.len_utf16();
+                    false
+                } else {
+                    self.done = true;
+                    true
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     Num(f64),
     Bool(bool),
     Str(String),
     Fn(Rc<ClosureVal>),
+    /// PAH52: native iterator value (for-of protocol in T0).
+    Iter(Rc<RefCell<IterVal>>),
     Obj {
         shape: Rc<Cell<u32>>,
         fields: Rc<RefCell<Vec<Value>>>,
@@ -936,6 +998,7 @@ impl Value {
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => s.clone(),
             Value::Fn(_) => "function".into(),
+            Value::Iter(_) => "[object Iterator]".into(),
             Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".into(),
             Value::Arr(a) => a
                 .borrow()
@@ -957,7 +1020,7 @@ impl Value {
             Value::Bool(_) => "boolean",
             Value::Str(_) => "string",
             Value::Fn(_) => "function",
-            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) => "object",
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Iter(_) => "object",
             Value::Cell(_) => "cell",
             Value::Tdz => "undefined",
             Value::Void | Value::Hole => "undefined",
@@ -1099,6 +1162,15 @@ impl<'m> Vm<'m> {
     }
 
     // ---- Batch PAH48: Object integrity statics -------------------
+
+    /// PAH52: unwrap a native iterator value (through closure cells).
+    fn iter_of(v: &Value) -> Option<Rc<RefCell<IterVal>>> {
+        match v {
+            Value::Iter(i) => Some(i.clone()),
+            Value::Cell(c) => Self::iter_of(&c.borrow()),
+            _ => None,
+        }
+    }
 
     /// Stable id for an object-like value (primitives have none).
     fn obj_key(v: &Value) -> Option<usize> {
@@ -2128,6 +2200,48 @@ impl<'m> Vm<'m> {
                 };
                 set(Value::Num(n), vals);
             }
+            Op::IterInit { coll } => {
+                let c = vals[*coll as usize].clone();
+                let target = match &c {
+                    Value::Arr(a) => IterTarget::Arr(a.clone()),
+                    Value::Str(s) => IterTarget::Str(s.clone()),
+                    other => {
+                        return Err(format!(
+                            "for-of over {} is not iterable in T0",
+                            other.kind_name()
+                        ));
+                    }
+                };
+                set(
+                    Value::Iter(Rc::new(RefCell::new(IterVal {
+                        target,
+                        index: 0,
+                        current: Value::Void,
+                        done: false,
+                    }))),
+                    vals,
+                );
+            }
+            Op::IterStep { iter } => {
+                let it = Self::iter_of(&vals[*iter as usize])
+                    .ok_or_else(|| "iterator step on non-iterator".to_string())?;
+                let done = it.borrow_mut().step();
+                set(Value::Bool(done), vals);
+            }
+            Op::IterValue { iter } => {
+                let it = Self::iter_of(&vals[*iter as usize])
+                    .ok_or_else(|| "iterator value on non-iterator".to_string())?;
+                let v = it.borrow().current.clone();
+                set(v, vals);
+            }
+            Op::IterClose { iter } => {
+                // Built-in array/string iterators have no `return`
+                // method, so IteratorClose is a no-op (the observable
+                // part for T0's iterable surface).
+                if let Some(it) = Self::iter_of(&vals[*iter as usize]) {
+                    it.borrow_mut().done = true;
+                }
+            }
             Op::StrConcat(a, b) => {
                 let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
                 set(
@@ -3140,6 +3254,44 @@ mod tests {
             "console.log(\"é\".length);\nconsole.log(\"🙂\".length);\nconsole.log(\"a🙂b\".length);\nfunction f(): void { let n: number = 0; for (const c of \"a🙂b\") { n = n + 1; } console.log(n); }\nf();\n",
         );
         assert_eq!(lines, vec!["1", "2", "4", "3"]);
+    }
+    fn run_src_native(src: &str) -> (Value, Vec<String>) {
+        let out = anagama_syntax::parse_source_with_for_of(
+            src,
+            anagama_syntax::ForOfLowering::NativeProtocol,
+        );
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let m =
+            anagama_lower::lower_module(&out.module, &resolved).unwrap_or_else(|e| panic!("{e:?}"));
+        run_entry(&m, "main").unwrap()
+    }
+    #[test]
+    fn for_of_native_iterator_protocol() {
+        // PAH52: T0 drives for-of through native iterator ops. Arrays,
+        // strings (code points, a surrogate pair is one item), break
+        // (close runs after the loop), destructuring and nesting all
+        // match the protocol's observable order.
+        let (_, lines) = run_src_native(
+            "let sum: number = 0;\n\
+             for (const x of [10, 20, 30]) { sum = sum + x; }\n\
+             console.log(sum);\n\
+             let chars: number = 0;\n\
+             let last: string = \"\";\n\
+             for (const c of \"a🙂b\") { chars = chars + 1; last = c; }\n\
+             console.log(chars);\n\
+             console.log(last);\n\
+             let n: number = 0;\n\
+             for (const x of [1, 2, 3, 4]) { if (x === 3) { break; } n = n + x; }\n\
+             console.log(n);\n\
+             let s: number = 0;\n\
+             for (const [a, b] of [[1, 2], [3, 4]]) { s = s + a * b; }\n\
+             console.log(s);\n\
+             let t: number = 0;\n\
+             for (const row of [[1, 2], [3, 4]]) { for (const v of row) { t = t + v; } }\n\
+             console.log(t);\n",
+        );
+        assert_eq!(lines, vec!["60", "3", "b", "3", "14", "10"]);
     }
     #[test]
     fn lone_surrogate_unit_reads() {

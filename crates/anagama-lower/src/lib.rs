@@ -394,6 +394,32 @@ impl<'a> FnLower<'a> {
                 es.first().map(|x| self.infer(env, x)).unwrap_or(Ty::Num),
             )),
             Expr::Call(callee, args) => match &**callee {
+                // PAH52: T0-native iterator ops emitted by the
+                // ForOfLowering::NativeProtocol desugar.
+                Expr::Ident(n)
+                    if env_get(env, n).is_none()
+                        && !self.sigs.contains_key(n)
+                        && matches!(
+                            n.as_str(),
+                            "__t0_iter_init"
+                                | "__t0_iter_step"
+                                | "__t0_iter_value"
+                                | "__t0_iter_close"
+                        ) =>
+                {
+                    match n.as_str() {
+                        "__t0_iter_init" => {
+                            args.first().map(|a| self.infer(env, a)).unwrap_or(Ty::Any)
+                        }
+                        "__t0_iter_value" => match args.first().map(|a| self.infer(env, a)) {
+                            Some(Ty::Arr(t)) => *t,
+                            Some(Ty::Str) => Ty::Str,
+                            _ => Ty::Any,
+                        },
+                        "__t0_iter_close" => Ty::Void,
+                        _ => Ty::Bool,
+                    }
+                }
                 // Batch OU: conversions / parsers -> Num.
                 Expr::Member(obj, m)
                     if matches!(&**obj, Expr::Ident(x) if x == "Number")
@@ -1497,6 +1523,32 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_call(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) -> Result<u32, String> {
+        // PAH52: T0-native iterator ops (emitted by the
+        // ForOfLowering::NativeProtocol desugar). A user binding of the
+        // same name takes precedence and lowers as an ordinary call.
+        if let Expr::Ident(name) = callee
+            && env_get(env, name).is_none()
+            && !self.sigs.contains_key(name)
+            && matches!(
+                name.as_str(),
+                "__t0_iter_init" | "__t0_iter_step" | "__t0_iter_value" | "__t0_iter_close"
+            )
+        {
+            let arg = match args {
+                [a] => a,
+                _ => return Err(format!("{name} expects 1 arg")),
+            };
+            let v = self.lower_expr(env, arg, None)?;
+            return Ok(self.emit(
+                match name.as_str() {
+                    "__t0_iter_init" => Op::IterInit { coll: v },
+                    "__t0_iter_step" => Op::IterStep { iter: v },
+                    "__t0_iter_value" => Op::IterValue { iter: v },
+                    _ => Op::IterClose { iter: v },
+                },
+                true,
+            ));
+        }
         // console.log(...)
         if let Expr::Member(obj, m) = callee {
             if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {

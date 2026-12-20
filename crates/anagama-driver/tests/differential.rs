@@ -1474,6 +1474,58 @@ fn t0_d0_object_integrity_parity() {
 }
 
 #[test]
+fn t0_d0_for_of_iterator_parity() {
+    // PAH52: T0 drives for-of through its native iterator ops while D0
+    // runs the Symbol.iterator protocol desugar. Both must agree with
+    // Node on arrays, strings (code points) and destructuring.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-forof-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "let sum = 0;\n\
+         for (const x of [10, 20, 30]) { sum += x; }\n\
+         console.log(sum);\n\
+         let chars = 0;\n\
+         let last = \"\";\n\
+         for (const c of \"a\\u{1F642}b\") { chars++; last = c; }\n\
+         console.log(chars);\n\
+         console.log(last);\n\
+         for (const [a, b] of [[1, 2], [3, 4]]) { console.log(a * b); }\n\
+         let n = 0;\n\
+         for (const x of [1, 2, 3, 4]) { if (x === 3) { break; } n += x; }\n\
+         console.log(n);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0);
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn t0_clif_astral_string_parity() {
     // Astral string operations: T0, D0, Clif and Node must agree on
     // UTF-16 code-unit indexing/search wherever the result is a

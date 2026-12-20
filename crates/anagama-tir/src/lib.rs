@@ -111,6 +111,23 @@ pub enum Op {
         val: u32,
     },
     ArrayLen(u32),
+    /// PAH52: native iterator over an array/string value (T0 runtime
+    /// surface for the for-of protocol). `IterInit` makes the iterator,
+    /// `IterStep` advances and returns done, `IterValue` reads the item
+    /// the last step produced, `IterClose` releases it (built-in
+    /// iterators have no `return`, so close is a no-op today).
+    IterInit {
+        coll: u32,
+    },
+    IterStep {
+        iter: u32,
+    },
+    IterValue {
+        iter: u32,
+    },
+    IterClose {
+        iter: u32,
+    },
     StrConcat(u32, u32),
     StrEq(u32, u32),
     /// Batch OT: string search (agent9 slices 2-3).
@@ -643,6 +660,10 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::Not(a)
         | Op::ToInt(a)
         | Op::ArrayLen(a)
+        | Op::IterInit { coll: a }
+        | Op::IterStep { iter: a }
+        | Op::IterValue { iter: a }
+        | Op::IterClose { iter: a }
         | Op::NumPred(a, _)
         | Op::Print { value: a, .. } => out.push(*a),
         Op::Call { args, .. } => out.extend(args.iter().copied()),
