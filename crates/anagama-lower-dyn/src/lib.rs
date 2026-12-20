@@ -16,6 +16,7 @@ use std::rc::Rc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ByteInst {
     ConstNum(f64),
+    ConstBigInt(anagama_interp::BigIntVal),
     ConstBool(bool),
     ConstStr(String),
     ConstVoid,
@@ -33,6 +34,11 @@ pub enum ByteInst {
     BinOp(BinOpKind),
     Neg,
     Not,
+    /// Bitwise NOT (ToNumeric then BigInt NOT / ToInt32 NOT).
+    BitNot,
+    /// `++`/`--`: ToNumeric the value then add the Number delta,
+    /// preserving BigInt (BigInt delta) versus Number.
+    AddDelta(f64),
     Jump(u32),
     JumpIfFalse(u32),
     Call {
@@ -809,6 +815,15 @@ impl Lower {
             Expr::Num(n) => {
                 self.emit(ByteInst::ConstNum(*n));
             }
+            Expr::BigInt(s) => match anagama_interp::BigIntVal::parse(s) {
+                Some(v) => {
+                    self.emit(ByteInst::ConstBigInt(v));
+                }
+                None => {
+                    self.errors.push(format!("D0: bad BigInt literal {s}"));
+                    self.emit(ByteInst::ConstNum(f64::NAN));
+                }
+            },
             Expr::Str(s) => {
                 self.emit(ByteInst::ConstStr(s.clone()));
             }
@@ -849,6 +864,7 @@ impl Lower {
                     || n == "ReferenceError"
                     || n == "URIError"
                     || n == "Boolean"
+                    || n == "BigInt"
                     || n == "process"
                     || n == "Promise"
                     || n == "queueMicrotask"
@@ -928,6 +944,7 @@ impl Lower {
                             "setInterval" => 38,
                             "clearInterval" => 39,
                             "Boolean" => 21,
+                            "BigInt" => 49,
                             _ => 4,
                         },
                     });
@@ -1029,6 +1046,10 @@ impl Lower {
             Expr::UnaryNot(x) => {
                 self.expr(x);
                 self.emit(ByteInst::Not);
+            }
+            Expr::UnaryBitNot(x) => {
+                self.expr(x);
+                self.emit(ByteInst::BitNot);
             }
             Expr::Typeof(inner) => {
                 // typeof on a bare pseudo-global/builtin name is
@@ -1301,15 +1322,12 @@ impl Lower {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::MemberLength);
                         // ++/-- apply ToNumeric to the old value.
-                        self.emit(ByteInst::ToNumber);
                         if *prefix {
-                            self.emit(ByteInst::ConstNum(*delta));
-                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::AddDelta(*delta));
                             self.emit(ByteInst::FieldSetDup("length".to_string()));
                         } else {
                             self.emit(ByteInst::Dup);
-                            self.emit(ByteInst::ConstNum(*delta));
-                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::AddDelta(*delta));
                             self.emit(ByteInst::FieldSetKeep("length".to_string()));
                         }
                     }
@@ -1317,15 +1335,12 @@ impl Lower {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::FieldGet(f.clone()));
                         // ++/-- apply ToNumeric to the old value.
-                        self.emit(ByteInst::ToNumber);
                         if *prefix {
-                            self.emit(ByteInst::ConstNum(*delta));
-                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::AddDelta(*delta));
                             self.emit(ByteInst::FieldSetDup(f.clone()));
                         } else {
                             self.emit(ByteInst::Dup);
-                            self.emit(ByteInst::ConstNum(*delta));
-                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::AddDelta(*delta));
                             self.emit(ByteInst::FieldSetKeep(f.clone()));
                         }
                     }
@@ -1334,17 +1349,14 @@ impl Lower {
                         self.emit(ByteInst::Dup2);
                         self.emit(ByteInst::ArrayGet);
                         // ++/-- apply ToNumeric to the old value.
-                        self.emit(ByteInst::ToNumber);
                         if *prefix {
                             // [obj, idx, old] -> [obj, idx, new]; Dup-store.
-                            self.emit(ByteInst::ConstNum(*delta));
-                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::AddDelta(*delta));
                             self.emit(ByteInst::ArraySetDup);
                         } else {
                             // [obj, idx, old] -> Dup/Add -> [obj, idx, old, new].
                             self.emit(ByteInst::Dup);
-                            self.emit(ByteInst::ConstNum(*delta));
-                            self.emit(ByteInst::BinOp(BinOpKind::Add));
+                            self.emit(ByteInst::AddDelta(*delta));
                             self.emit(ByteInst::ArraySetKeep);
                         }
                     }
@@ -1362,32 +1374,26 @@ impl Lower {
                 if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
                     // ++/-- apply ToNumeric to the old value.
-                    self.emit(ByteInst::ToNumber);
                     if *prefix {
-                        self.emit(ByteInst::ConstNum(*delta));
-                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::AddDelta(*delta));
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::StoreGlobal(gi));
                     } else {
                         self.emit(ByteInst::Dup);
-                        self.emit(ByteInst::ConstNum(*delta));
-                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::AddDelta(*delta));
                         self.emit(ByteInst::StoreGlobal(gi));
                     }
                 } else {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
                     // ++/-- apply ToNumeric to the old value.
-                    self.emit(ByteInst::ToNumber);
                     if *prefix {
-                        self.emit(ByteInst::ConstNum(*delta));
-                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::AddDelta(*delta));
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::StoreLocal(i));
                     } else {
                         self.emit(ByteInst::Dup);
-                        self.emit(ByteInst::ConstNum(*delta));
-                        self.emit(ByteInst::BinOp(BinOpKind::Add));
+                        self.emit(ByteInst::AddDelta(*delta));
                         self.emit(ByteInst::StoreLocal(i));
                     }
                 }
@@ -1872,6 +1878,7 @@ impl Lower {
                             | "ReferenceError"
                             | "URIError"
                             | "Boolean"
+                            | "BigInt"
                             | "Promise"
                             | "Map"
                             | "Set"
@@ -3082,9 +3089,11 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 walk_expr(a, bound, free, fn_index);
                 walk_expr(b, bound, free, fn_index);
             }
-            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) | Expr::TypeCast(a, _) => {
-                walk_expr(a, bound, free, fn_index)
-            }
+            Expr::UnaryNeg(a)
+            | Expr::UnaryNot(a)
+            | Expr::UnaryPlus(a)
+            | Expr::UnaryBitNot(a)
+            | Expr::TypeCast(a, _) => walk_expr(a, bound, free, fn_index),
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
             Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
             Expr::Typeof(e) | Expr::TemplateString(e) => walk_expr(e, bound, free, fn_index),
@@ -3343,9 +3352,11 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 walk_expr(a, acc, fn_index);
                 walk_expr(b, acc, fn_index);
             }
-            Expr::UnaryNeg(a) | Expr::UnaryNot(a) | Expr::UnaryPlus(a) | Expr::TypeCast(a, _) => {
-                walk_expr(a, acc, fn_index)
-            }
+            Expr::UnaryNeg(a)
+            | Expr::UnaryNot(a)
+            | Expr::UnaryPlus(a)
+            | Expr::UnaryBitNot(a)
+            | Expr::TypeCast(a, _) => walk_expr(a, acc, fn_index),
             Expr::Call(c, args) => {
                 walk_expr(c, acc, fn_index);
                 for a in args {
@@ -3765,6 +3776,7 @@ fn truthy(v: &Value) -> bool {
         Value::Num(n) => *n != 0.0 && !n.is_nan(),
         Value::Str(s) => !s.is_empty(),
         Value::Void | Value::Null | Value::Hole => false,
+        Value::BigInt(b) => !b.is_zero(),
         _ => true,
     }
 }
@@ -5819,6 +5831,14 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
     if is_undef(a) || is_undef(b) {
         return is_undef(a) && is_undef(b);
     }
+    // BigInt compares by mathematical value against Number/String/
+    // Boolean (never through the lossy f64 path).
+    if let Value::BigInt(x) = a {
+        return bigint_loose_eq(x, b);
+    }
+    if let Value::BigInt(y) = b {
+        return bigint_loose_eq(y, a);
+    }
     // Batch MV: object-vs-primitive compares via ToPrimitive
     // (`[3] == 3`, `[1,2] == "1,2"`); object-vs-object stays
     // reference equality below.
@@ -5850,6 +5870,102 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn is_bigint(v: &Value) -> bool {
+    matches!(v, Value::BigInt(_))
+}
+
+fn bigint_mix_error() -> String {
+    "TypeError: Cannot mix BigInt and other types, use explicit conversions".to_string()
+}
+
+/// Exact ordering of a BigInt against an f64 (None for NaN).
+fn bigint_cmp_f64(b: &anagama_interp::BigIntVal, n: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if n.is_nan() {
+        return None;
+    }
+    if n == f64::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if n == f64::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    let t = n.trunc();
+    let bt = anagama_interp::BigIntVal::from_f64(t).expect("trunc of finite f64 is integral");
+    match b.cmp(&bt) {
+        Ordering::Equal => {
+            let frac = n - t;
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else if frac < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        o => Some(o),
+    }
+}
+
+/// Abstract equality with one BigInt side (spec 7.2.13/7.2.14).
+fn bigint_loose_eq(x: &anagama_interp::BigIntVal, other: &Value) -> bool {
+    use std::cmp::Ordering;
+    match other {
+        Value::BigInt(y) => x == y.as_ref(),
+        Value::Num(n) => bigint_cmp_f64(x, *n) == Some(Ordering::Equal),
+        // StringToBigInt: the BigInt(string) grammar, not ToNumber.
+        Value::Str(s) => anagama_interp::BigIntVal::parse(s).is_some_and(|y| &y == x),
+        Value::Bool(b) => bigint_cmp_f64(x, if *b { 1.0 } else { 0.0 }) == Some(Ordering::Equal),
+        Value::Cell(c) => bigint_loose_eq(x, &c.borrow()),
+        Value::Void | Value::Null | Value::Hole | Value::Tdz => false,
+        // Object: ToPrimitive then compare the primitive.
+        v => bigint_loose_eq(x, &prim_value(v)),
+    }
+}
+
+/// BigInt shifts: the count is a BigInt; a negative count shifts the
+/// other way. Huge counts are the recorded size subset.
+fn bigint_shift(
+    a: &anagama_interp::BigIntVal,
+    b: &anagama_interp::BigIntVal,
+    left: bool,
+) -> Result<anagama_interp::BigIntVal, String> {
+    let negative = b.is_negative();
+    let mag = if negative { b.neg() } else { b.clone() };
+    let count = mag
+        .to_u64()
+        .ok_or_else(|| "RangeError: Maximum BigInt size exceeded".to_string())?;
+    if count > 1_000_000 {
+        return Err("RangeError: Maximum BigInt size exceeded".to_string());
+    }
+    let left = if negative { !left } else { left };
+    Ok(if left { a.shl(count) } else { a.shr(count) })
+}
+
+fn cmp_ord(o: Option<std::cmp::Ordering>, op: BinOpKind) -> bool {
+    use BinOpKind as B;
+    match (o, op) {
+        (Some(o), B::Lt) => o.is_lt(),
+        (Some(o), B::Le) => o.is_le(),
+        (Some(o), B::Gt) => o.is_gt(),
+        (Some(o), B::Ge) => o.is_ge(),
+        _ => false,
+    }
+}
+
+fn bigint_pow(
+    a: &anagama_interp::BigIntVal,
+    b: &anagama_interp::BigIntVal,
+) -> Result<anagama_interp::BigIntVal, String> {
+    a.pow(b).ok_or_else(|| {
+        if b.is_negative() {
+            "RangeError: Exponent must be positive".to_string()
+        } else {
+            "RangeError: Maximum BigInt size exceeded".to_string()
+        }
+    })
+}
+
 fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
     use BinOpKind as B;
     let cmp = |r: bool| Value::Bool(r);
@@ -5863,41 +5979,103 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
             if matches!(px, Value::Str(_)) || matches!(py, Value::Str(_)) {
                 Value::Str(format!("{}{}", prim_display(&px), prim_display(&py)))
             } else {
-                // Batch LP: JS ToNumber coercion (undefined -> NaN,
-                // numeric strings parse, bool/null convert).
-                Value::Num(to_number_js(&x) + to_number_js(&y))
+                match (&px, &py) {
+                    (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.add(b))),
+                    _ if is_bigint(&px) || is_bigint(&py) => return Err(bigint_mix_error()),
+                    // Batch LP: JS ToNumber coercion (undefined -> NaN,
+                    // numeric strings parse, bool/null convert).
+                    _ => Value::Num(to_number_js(&x) + to_number_js(&y)),
+                }
             }
         }
-        B::Sub => Value::Num(to_number_js(&x) - to_number_js(&y)),
-        B::Mul => Value::Num(to_number_js(&x) * to_number_js(&y)),
-        B::Div => Value::Num(to_number_js(&x) / to_number_js(&y)),
-        B::Rem => Value::Num(to_number_js(&x) % to_number_js(&y)),
-        B::Pow => Value::Num(to_number_js(&x).powf(to_number_js(&y))),
+        B::Sub => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.sub(b))),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(to_number_js(&x) - to_number_js(&y)),
+        },
+        B::Mul => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.mul(b))),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(to_number_js(&x) * to_number_js(&y)),
+        },
+        B::Div => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(
+                a.div(b)
+                    .ok_or_else(|| "RangeError: Division by zero".to_string())?,
+            )),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(to_number_js(&x) / to_number_js(&y)),
+        },
+        B::Rem => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(
+                a.rem(b)
+                    .ok_or_else(|| "RangeError: Division by zero".to_string())?,
+            )),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(to_number_js(&x) % to_number_js(&y)),
+        },
+        B::Pow => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(bigint_pow(a, b)?)),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(to_number_js(&x).powf(to_number_js(&y))),
+        },
         B::Instanceof => return Err("instanceof is handled by the VM (proto links)".into()),
         B::In => return Err("in is handled by the VM (shape lookup)".into()),
         B::LooseEq => Value::Bool(loose_eq(&x, &y)),
         B::LooseNe => Value::Bool(!loose_eq(&x, &y)),
-        B::BitOr => {
-            Value::Num((anagama_interp::to_int32_js(&x) | anagama_interp::to_int32_js(&y)) as f64)
-        }
-        B::BitAnd => {
-            Value::Num((anagama_interp::to_int32_js(&x) & anagama_interp::to_int32_js(&y)) as f64)
-        }
-        B::BitXor => {
-            Value::Num((anagama_interp::to_int32_js(&x) ^ anagama_interp::to_int32_js(&y)) as f64)
-        }
-        B::Shl => Value::Num(
-            (anagama_interp::to_int32_js(&x) << (anagama_interp::to_int32_js(&y) as u32 & 31))
-                as f64,
-        ),
-        B::Shr => Value::Num(
-            (anagama_interp::to_int32_js(&x) >> (anagama_interp::to_int32_js(&y) as u32 & 31))
-                as f64,
-        ),
-        B::UShr => Value::Num(
-            ((anagama_interp::to_int32_js(&x) as u32)
-                >> (anagama_interp::to_int32_js(&y) as u32 & 31)) as f64,
-        ),
+        B::BitOr => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.bitor(b))),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(
+                (anagama_interp::to_int32_js(&x) | anagama_interp::to_int32_js(&y)) as f64,
+            ),
+        },
+        B::BitAnd => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.bitand(b))),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(
+                (anagama_interp::to_int32_js(&x) & anagama_interp::to_int32_js(&y)) as f64,
+            ),
+        },
+        B::BitXor => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.bitxor(b))),
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(
+                (anagama_interp::to_int32_js(&x) ^ anagama_interp::to_int32_js(&y)) as f64,
+            ),
+        },
+        B::Shl => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => {
+                Value::BigInt(Rc::new(bigint_shift(a, b, true)?))
+            }
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(
+                (anagama_interp::to_int32_js(&x) << (anagama_interp::to_int32_js(&y) as u32 & 31))
+                    as f64,
+            ),
+        },
+        B::Shr => match (&x, &y) {
+            (Value::BigInt(a), Value::BigInt(b)) => {
+                Value::BigInt(Rc::new(bigint_shift(a, b, false)?))
+            }
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(
+                (anagama_interp::to_int32_js(&x) >> (anagama_interp::to_int32_js(&y) as u32 & 31))
+                    as f64,
+            ),
+        },
+        B::UShr => match (&x, &y) {
+            (Value::BigInt(_), Value::BigInt(_)) => {
+                return Err(
+                    "TypeError: BigInts have no unsigned right shift, use >> instead".to_string(),
+                );
+            }
+            _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
+            _ => Value::Num(
+                ((anagama_interp::to_int32_js(&x) as u32)
+                    >> (anagama_interp::to_int32_js(&y) as u32 & 31)) as f64,
+            ),
+        },
         B::Eq | B::Ne => {
             let eq = match (&x, &y) {
                 (Value::Num(a), Value::Num(b)) => a == b,
@@ -5926,6 +6104,7 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
                 ) => Rc::ptr_eq(h1, h2) && r1 == r2,
                 (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
                 (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
+                (Value::BigInt(a), Value::BigInt(b)) => a == b,
                 _ => false,
             };
             cmp(if op == B::Eq { eq } else { !eq })
@@ -5941,6 +6120,29 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
                     B::Le => a <= b,
                     B::Gt => a > b,
                     _ => a >= b,
+                },
+                // BigInt ordering is exact (NaN makes every
+                // comparison false; f64 never equals through
+                // rounding).
+                (Value::BigInt(a), Value::BigInt(b)) => match op {
+                    B::Lt => a.cmp(b).is_lt(),
+                    B::Le => a.cmp(b).is_le(),
+                    B::Gt => a.cmp(b).is_gt(),
+                    _ => a.cmp(b).is_ge(),
+                },
+                (Value::BigInt(a), Value::Num(n)) => cmp_ord(bigint_cmp_f64(a, *n), op),
+                (Value::Num(n), Value::BigInt(b)) => {
+                    cmp_ord(bigint_cmp_f64(b, *n).map(|o| o.reverse()), op)
+                }
+                // String side: StringToBigInt; an invalid string
+                // makes the comparison false.
+                (Value::BigInt(a), Value::Str(s)) => match anagama_interp::BigIntVal::parse(s) {
+                    Some(b) => cmp_ord(Some(a.as_ref().cmp(&b)), op),
+                    None => false,
+                },
+                (Value::Str(s), Value::BigInt(b)) => match anagama_interp::BigIntVal::parse(s) {
+                    Some(a) => cmp_ord(Some(a.cmp(b)), op),
+                    None => false,
                 },
                 _ => {
                     let (m, n) = (to_number_js(&px), to_number_js(&py));
@@ -6558,6 +6760,12 @@ impl<'m> DynVm<'m> {
             }
             Value::Bool(b) => Some(b.to_string()),
             Value::Str(s) => Some(json_quote(s)),
+            // BigInt has no JSON representation (spec throws).
+            Value::BigInt(_) => {
+                return Err(
+                    self.throw_class_str("TypeError: Do not know how to serialize a BigInt")
+                );
+            }
             // Batch PAE (G1): symbol values serialize as
             // undefined (top-level / omitted in objects / null
             // in arrays via the callers' None handling).
@@ -6923,7 +7131,9 @@ impl<'m> DynVm<'m> {
         seen: &mut std::collections::HashMap<usize, Value>,
     ) -> Result<Value, DynFlow> {
         match v {
-            Value::Num(_) | Value::Bool(_) | Value::Str(_) | Value::Null => Ok(v.clone()),
+            Value::Num(_) | Value::Bool(_) | Value::Str(_) | Value::Null | Value::BigInt(_) => {
+                Ok(v.clone())
+            }
             Value::Void | Value::Tdz => Ok(Value::Void),
             // Batch PAF: structuredClone preserves holes.
             Value::Hole => Ok(Value::Hole),
@@ -12929,6 +13139,58 @@ impl<'m> DynVm<'m> {
                 // >=1e21 fall through to the JS number string.
                 return Ok(Value::Str(anagama_interp::js_num_to_fixed(n, d)));
             }
+            0xFFFF_FE70 => {
+                // BigInt(value): ToBigInt conversion.
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let b = self.to_bigint_vm(&v)?;
+                return Ok(Value::BigInt(Rc::new(b)));
+            }
+            0xFFFF_FE71 | 0xFFFF_FE72 => {
+                // BigInt.asIntN / asUintN (bits is ToIndex'd).
+                let bits_v = argv.first().cloned().unwrap_or(Value::Void);
+                let to_index = |n: f64| -> u64 {
+                    if n.is_nan() || n <= 0.0 {
+                        0
+                    } else if n.is_infinite() {
+                        u64::MAX
+                    } else {
+                        n.trunc() as u64
+                    }
+                };
+                let bits = match &bits_v {
+                    Value::Num(n) => to_index(*n),
+                    Value::BigInt(_) => {
+                        return Err(self.throw_class_str(
+                            "TypeError: Cannot convert a BigInt value to a number",
+                        ));
+                    }
+                    _ => to_index(self.to_number_vm(&bits_v)?),
+                };
+                let x = self.to_bigint_vm(&argv.get(1).cloned().unwrap_or(Value::Void))?;
+                let is_int = code == 0xFFFF_FE71;
+                let r = if bits > 1_000_000 {
+                    // Width beyond the subset cap: a value that fits
+                    // keeps its identity (asUintN of a negative
+                    // would be astronomically large - recorded).
+                    if !x.is_negative() || is_int {
+                        x
+                    } else {
+                        return Err(
+                            self.throw_class_str("RangeError: Maximum BigInt size exceeded")
+                        );
+                    }
+                } else {
+                    let r = if is_int {
+                        x.as_int_n(bits)
+                    } else {
+                        x.as_uint_n(bits)
+                    };
+                    r.ok_or_else(|| {
+                        self.throw_class_str("RangeError: Maximum BigInt size exceeded")
+                    })?
+                };
+                return Ok(Value::BigInt(Rc::new(r)));
+            }
             0xFFFF_FFC6 => {
                 return Ok(Value::Bool(truthy(
                     &argv.first().cloned().unwrap_or(Value::Void),
@@ -13115,8 +13377,19 @@ impl<'m> DynVm<'m> {
         // excluded (no coercion, probe-verified).
         let converted: Vec<Value>;
         let argv: &[Value] = match code {
-            0xFFFF_FF00
-            | 0xFFFF_FF20..=0xFFFF_FF29
+            // Number() is not ToNumber: it converts a BigInt to its
+            // mathematical value instead of throwing.
+            0xFFFF_FF00 => {
+                converted = argv
+                    .iter()
+                    .map(|a| match a {
+                        Value::BigInt(b) => Ok(Value::Num(b.to_f64())),
+                        _ => self.to_number_vm(a).map(Value::Num),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                &converted
+            }
+            0xFFFF_FF20..=0xFFFF_FF29
             | 0xFFFF_FFBC
             | 0xFFFF_FFE4
             | 0xFFFF_FF09
@@ -15317,6 +15590,48 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    /// BigInt constructor sentinel with the asIntN/asUintN statics.
+    fn bigint_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE70) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FE70);
+        let _ = self.dyn_field_set(&v, "asIntN", Self::sentinel_fn(0xFFFF_FE71));
+        let _ = self.dyn_field_set(&v, "asUintN", Self::sentinel_fn(0xFFFF_FE72));
+        self.closure_cache0.insert(0xFFFF_FE70, v.clone());
+        v
+    }
+
+    /// ToBigInt (spec 7.1.14): the BigInt() constructor conversion.
+    #[allow(clippy::wrong_self_convention)]
+    fn to_bigint_vm(&mut self, v: &Value) -> Result<anagama_interp::BigIntVal, DynFlow> {
+        use anagama_interp::BigIntVal;
+        match v {
+            Value::BigInt(b) => Ok((**b).clone()),
+            Value::Bool(b) => Ok(BigIntVal::from_i64(if *b { 1 } else { 0 })),
+            Value::Str(s) => BigIntVal::parse(s).ok_or_else(|| {
+                self.throw_class_str(&format!("SyntaxError: Cannot convert {s} to a BigInt"))
+            }),
+            Value::Num(n) => BigIntVal::from_f64(*n).ok_or_else(|| {
+                self.throw_class_str(&format!(
+                    "RangeError: The number {} cannot be converted to a BigInt because it is not an integer",
+                    anagama_interp::js_num_to_string(*n)
+                ))
+            }),
+            Value::Void | Value::Tdz => {
+                Err(self.throw_class_str("TypeError: Cannot convert undefined to a BigInt"))
+            }
+            Value::Null => {
+                Err(self.throw_class_str("TypeError: Cannot convert null to a BigInt"))
+            }
+            Value::Cell(c) => self.to_bigint_vm(&c.borrow()),
+            other => Err(self.throw_class_str(&format!(
+                "TypeError: Cannot convert {} to a BigInt",
+                other.to_display()
+            ))),
+        }
+    }
+
     /// Boolean constructor sentinel (memoized, Batch IY2).
     fn boolean_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FFC6) {
@@ -15924,6 +16239,10 @@ impl<'m> DynVm<'m> {
         if let Some(desc) = symbol_desc(v) {
             return format!("Symbol({desc})");
         }
+        // Node's inspect appends the BigInt suffix (String(1n) is "1").
+        if let Value::BigInt(b) = v {
+            return format!("{}n", b.to_decimal_string());
+        }
         if let Value::Obj { shape, fields } = v {
             let names = self.shape_names(shape.get());
             if names.len() == 1
@@ -15989,6 +16308,13 @@ impl<'m> DynVm<'m> {
             Some(Value::Bool(b)) => {
                 let obj = self.empty_obj();
                 let _ = self.dyn_field_set(&obj, "__anagama_bool", Value::Bool(*b));
+                obj
+            }
+            // Recorded subset: the BigInt wrapper carries its primitive
+            // under a hidden slot; there is no BigInt.prototype yet.
+            Some(Value::BigInt(b)) => {
+                let obj = self.empty_obj();
+                let _ = self.dyn_field_set(&obj, "__anagama_bigint", Value::BigInt(b.clone()));
                 obj
             }
             Some(Value::Cell(c)) => {
@@ -16436,6 +16762,13 @@ impl<'m> DynVm<'m> {
         let p = self.to_primitive(v, PrimHint::Number)?;
         if symbol_direct(&p) {
             return Err(self.symbol_type_error("number"));
+        }
+        // ToNumber(BigInt) is a TypeError; the Number() constructor
+        // is the one caller that converts a BigInt instead.
+        if matches!(p, Value::BigInt(_)) {
+            return Err(
+                self.throw_class_str("TypeError: Cannot convert a BigInt value to a number")
+            );
         }
         Ok(to_number_js(&p))
     }
@@ -19587,6 +19920,7 @@ impl<'m> DynVm<'m> {
             pc += 1;
             match inst {
                 ByteInst::ConstNum(n) => stack.push(Value::Num(n)),
+                ByteInst::ConstBigInt(n) => stack.push(Value::BigInt(Rc::new(n))),
                 ByteInst::ConstBool(b) => stack.push(Value::Bool(b)),
                 ByteInst::ConstStr(s) => stack.push(Value::Str(s)),
                 ByteInst::ConstVoid => stack.push(Value::Void),
@@ -19645,6 +19979,7 @@ impl<'m> DynVm<'m> {
                             Value::Fn(_) => "function",
                             Value::Void | Value::Tdz => "undefined",
                             Value::Null => "object",
+                            Value::BigInt(_) => "bigint",
                             Value::Arr(a)
                                 if matches!(
                                     a.borrow().prop("__anagama_symbol"),
@@ -19660,6 +19995,7 @@ impl<'m> DynVm<'m> {
                         Value::Str(_) => "string",
                         Value::Fn(_) => "function",
                         Value::Void | Value::Tdz => "undefined",
+                        Value::BigInt(_) => "bigint",
                         Value::Arr(a)
                             if matches!(
                                 a.borrow().prop("__anagama_symbol"),
@@ -19975,7 +20311,18 @@ impl<'m> DynVm<'m> {
                                 other => return Err(other),
                             }
                         }
-                        stack.push(binop(op, px, py)?);
+                        // Class-prefixed errors (BigInt mix/range,
+                        // division by zero) are catchable Throws.
+                        match binop(op, px, py) {
+                            Ok(v) => stack.push(v),
+                            Err(e) => match self.throw_class_str(&e) {
+                                DynFlow::Throw(tv) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                other => return Err(other),
+                            },
+                        }
                     }
                 }
                 // Batch PAD (U2): unary minus coerces via
@@ -20010,8 +20357,65 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     }
+                    // Unary minus is ToNumeric: BigInt keeps its type.
+                    if let Value::BigInt(b) = &v {
+                        stack.push(Value::BigInt(Rc::new(b.neg())));
+                        continue;
+                    }
                     match self.to_number_vm(&v) {
                         Ok(n) => stack.push(Value::Num(-n)),
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::BitNot => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if symbol_contains(&v) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Cannot convert a Symbol value to a number".into(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
+                    // ToNumeric: BigInt NOT stays BigInt, else ToInt32.
+                    if let Value::BigInt(b) = &v {
+                        stack.push(Value::BigInt(Rc::new(b.bitnot())));
+                        continue;
+                    }
+                    match self.to_number_vm(&v) {
+                        Ok(n) => {
+                            let i = anagama_interp::to_int32_js(&Value::Num(n));
+                            stack.push(Value::Num(!i as f64));
+                        }
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::AddDelta(delta) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    // ToNumeric then +delta: BigInt increments by a
+                    // BigInt, everything else by a Number.
+                    if let Value::BigInt(b) = &v {
+                        let d = anagama_interp::BigIntVal::from_f64(delta)
+                            .expect("update delta is an integer");
+                        stack.push(Value::BigInt(Rc::new(b.add(&d))));
+                        continue;
+                    }
+                    match self.to_number_vm(&v) {
+                        Ok(n) => stack.push(Value::Num(n + delta)),
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
                             continue;
@@ -20089,13 +20493,18 @@ impl<'m> DynVm<'m> {
                     // Batch PAG: mode 0 number-hint conversion;
                     // modes 1/2 string-hint first (parseInt spec).
                     let n = match mode {
-                        0 => match self.to_number_vm(&v) {
-                            Ok(n) => n,
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
+                        // Number(BigInt) is the mathematical value, not
+                        // ToNumber (which throws for BigInt).
+                        0 => match &v {
+                            Value::BigInt(b) => b.to_f64(),
+                            _ => match self.to_number_vm(&v) {
+                                Ok(n) => n,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            },
                         },
                         1 => match self.to_string_vm(&v) {
                             Ok(s) => parse_float_js(&Value::Str(s)),
@@ -20507,6 +20916,7 @@ impl<'m> DynVm<'m> {
                         33 => Self::sentinel_fn(0xFFFF_FF0C),
                         34 => self.symbol_ctor(),
                         35 => self.arraybuffer_ctor(),
+                        49 => self.bigint_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -27281,6 +27691,161 @@ show('def-over-ro-strict', function () { 'use strict'; var o = mkin(); Object.de
                 "def-over-get:OK:2,true",
                 "def-over-set:OK:2,true,undefined",
                 "def-over-ro-strict:OK:3,true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_bigint_tonumeric_and_operators() {
+        // BigInt primitives: typeof, same-type arithmetic, mixed-type
+        // TypeErrors, exact equality/ordering against Number/String,
+        // update expressions, BigInt()/asIntN/asUintN, String
+        // conversion, JSON rejection, Number() conversion and
+        // truthiness. Every expected line is Node v26.14.0 output for
+        // the same source (differential probe, not hand-written).
+        //
+        // Recorded subsets: no BigInt.prototype (wrapper objects carry
+        // a hidden slot only), aggregate console display of a BigInt
+        // element lacks the `n` suffix, and shifts/exponents capped at
+        // 1_000_000 bits throw RangeError("Maximum BigInt size
+        // exceeded") where Node would build an astronomically large
+        // value.
+        let (_v, out) = run(r#"function show(label, f) {
+  try {
+    const v = f();
+    console.log(label + ' => ' + (typeof v === 'bigint' ? String(v) + 'n' : String(v)) + ' (' + typeof v + ')');
+  } catch (e) {
+    console.log(label + ' => THROW ' + e.name + ': ' + e.message);
+  }
+}
+show('typeof 1n', () => typeof 1n);
+show('1n + 1n', () => 1n + 1n);
+show('1n + 1', () => 1n + 1);
+show('1n == 1', () => 1n == 1);
+show('1n === 1', () => 1n === 1);
+show('1n < 2', () => 1n < 2);
+show('+1n', () => +1n);
+show('-1n', () => -1n);
+show('~1n', () => ~1n);
+show('1n << 2n', () => 1n << 2n);
+show('1n / 2n', () => 1n / 2n);
+show('2n ** 3n', () => 2n ** 3n);
+show('x++', () => { let x = 1n; const r = x++; return String(r) + ',' + String(x); });
+show('++x', () => { let x = 1n; const r = ++x; return String(r) + ',' + String(x); });
+show('x--', () => { let x = 1n; const r = x--; return String(r) + ',' + String(x); });
+show('--x', () => { let x = 1n; const r = --x; return String(r) + ',' + String(x); });
+show('BigInt("5")', () => BigInt("5"));
+show('BigInt(5)', () => BigInt(5));
+show('BigInt(1.5)', () => BigInt(1.5));
+show('BigInt.asIntN(8, 255n)', () => BigInt.asIntN(8, 255n));
+show('BigInt.asUintN(8, -1n)', () => BigInt.asUintN(8, -1n));
+show('String(1n)', () => String(1n));
+show('`${1n}`', () => `${1n}`);
+show('JSON.stringify(1n)', () => JSON.stringify(1n));
+show('Number(1n)', () => Number(1n));
+show('Boolean(0n)', () => Boolean(0n));
+show('1n % 2n', () => 1n % 2n);
+show('-7n / 2n', () => -7n / 2n);
+show('-7n % 3n', () => -7n % 3n);
+show('1n & 3n', () => 1n & 3n);
+show('1n | 2n', () => 1n | 2n);
+show('5n ^ 3n', () => 5n ^ 3n);
+show('1n >> 2n', () => 1n >> 2n);
+show('-1n >> 2n', () => -1n >> 2n);
+show('1n << -1n', () => 1n << -1n);
+show('1n >> -1n', () => 1n >> -1n);
+show('1n >>> 0n', () => 1n >>> 0n);
+show('1n / 0n', () => 1n / 0n);
+show('2n ** -1n', () => 2n ** -1n);
+show('0n ** 0n', () => 0n ** 0n);
+show('1n == "1"', () => 1n == "1");
+show('1n == "1.0"', () => 1n == "1.0");
+show('0n == ""', () => 0n == "");
+show('1n == true', () => 1n == true);
+show('0n == false', () => 0n == false);
+show('1n + "x"', () => 1n + "x");
+show('1n < 1.5', () => 1n < 1.5);
+show('1n < "2"', () => 1n < "2");
+show('1n < NaN', () => 1n < NaN);
+show('2n**100n / 3n', () => 2n ** 100n / 3n);
+show('2n**100n % 3n', () => 2n ** 100n % 3n);
+show('-(2n**100n)', () => -(2n ** 100n));
+show('Number(2n**200n)', () => Number(2n ** 200n));
+show('2n**200n > 1e60', () => 2n ** 200n > 1e60);
+show('BigInt("")', () => BigInt(""));
+show('BigInt("0x10")', () => BigInt("0x10"));
+show('BigInt(true)', () => BigInt(true));
+show('!0n', () => !0n);
+show('Boolean(1n)', () => Boolean(1n));
+show('typeof BigInt', () => typeof BigInt);
+show('9007199254740993n == 9007199254740992', () => 9007199254740993n == 9007199254740992);
+show('9007199254740993n > 9007199254740992', () => 9007199254740993n > 9007199254740992);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "typeof 1n => bigint (string)",
+                "1n + 1n => 2n (bigint)",
+                "1n + 1 => THROW TypeError: Cannot mix BigInt and other types, use explicit conversions",
+                "1n == 1 => true (boolean)",
+                "1n === 1 => false (boolean)",
+                "1n < 2 => true (boolean)",
+                "+1n => THROW TypeError: Cannot convert a BigInt value to a number",
+                "-1n => -1n (bigint)",
+                "~1n => -2n (bigint)",
+                "1n << 2n => 4n (bigint)",
+                "1n / 2n => 0n (bigint)",
+                "2n ** 3n => 8n (bigint)",
+                "x++ => 1,2 (string)",
+                "++x => 2,2 (string)",
+                "x-- => 1,0 (string)",
+                "--x => 0,0 (string)",
+                "BigInt(\"5\") => 5n (bigint)",
+                "BigInt(5) => 5n (bigint)",
+                "BigInt(1.5) => THROW RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer",
+                "BigInt.asIntN(8, 255n) => -1n (bigint)",
+                "BigInt.asUintN(8, -1n) => 255n (bigint)",
+                "String(1n) => 1 (string)",
+                "`${1n}` => 1 (string)",
+                "JSON.stringify(1n) => THROW TypeError: Do not know how to serialize a BigInt",
+                "Number(1n) => 1 (number)",
+                "Boolean(0n) => false (boolean)",
+                "1n % 2n => 1n (bigint)",
+                "-7n / 2n => -3n (bigint)",
+                "-7n % 3n => -1n (bigint)",
+                "1n & 3n => 1n (bigint)",
+                "1n | 2n => 3n (bigint)",
+                "5n ^ 3n => 6n (bigint)",
+                "1n >> 2n => 0n (bigint)",
+                "-1n >> 2n => -1n (bigint)",
+                "1n << -1n => 0n (bigint)",
+                "1n >> -1n => 2n (bigint)",
+                "1n >>> 0n => THROW TypeError: BigInts have no unsigned right shift, use >> instead",
+                "1n / 0n => THROW RangeError: Division by zero",
+                "2n ** -1n => THROW RangeError: Exponent must be positive",
+                "0n ** 0n => 1n (bigint)",
+                "1n == \"1\" => true (boolean)",
+                "1n == \"1.0\" => false (boolean)",
+                "0n == \"\" => true (boolean)",
+                "1n == true => true (boolean)",
+                "0n == false => true (boolean)",
+                "1n + \"x\" => 1x (string)",
+                "1n < 1.5 => true (boolean)",
+                "1n < \"2\" => true (boolean)",
+                "1n < NaN => false (boolean)",
+                "2n**100n / 3n => 422550200076076467165567735125n (bigint)",
+                "2n**100n % 3n => 1n (bigint)",
+                "-(2n**100n) => -1267650600228229401496703205376n (bigint)",
+                "Number(2n**200n) => 1.6069380442589903e+60 (number)",
+                "2n**200n > 1e60 => true (boolean)",
+                "BigInt(\"\") => 0n (bigint)",
+                "BigInt(\"0x10\") => 16n (bigint)",
+                "BigInt(true) => 1n (bigint)",
+                "!0n => true (boolean)",
+                "Boolean(1n) => true (boolean)",
+                "typeof BigInt => function (string)",
+                "9007199254740993n == 9007199254740992 => false (boolean)",
+                "9007199254740993n > 9007199254740992 => true (boolean)",
             ]
         );
     }

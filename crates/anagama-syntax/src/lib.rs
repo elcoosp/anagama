@@ -98,6 +98,9 @@ pub enum MemberKey {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Num(f64),
+    /// BigInt literal `123n` (decimal digits of the exact value;
+    /// parsed by the lowering tiers that support BigInt).
+    BigInt(String),
     Str(String),
     Bool(bool),
     Ident(String),
@@ -105,6 +108,8 @@ pub enum Expr {
     UnaryNeg(Box<Expr>),
     UnaryPlus(Box<Expr>),
     UnaryNot(Box<Expr>),
+    /// `~x` (BigInt-aware: ToNumeric then bitwise NOT).
+    UnaryBitNot(Box<Expr>),
     /// `x++` / `++x` / `x--` / `--x` (delta +-1.0, prefix flag).
     IncDec {
         name: String,
@@ -455,6 +460,7 @@ impl Ctx {
             || name == "ReferenceError"
             || name == "URIError"
             || name == "Boolean"
+            || name == "BigInt"
             || name == "process"
             || name == "Buffer"
             || name == "RegExp"
@@ -865,6 +871,7 @@ fn replace_awaits_expr(e: &Expr, temp: &str, found: &mut Vec<Expr>) -> Expr {
         Expr::UnaryNeg(x) => Expr::UnaryNeg(Box::new(replace_awaits_expr(x, temp, found))),
         Expr::UnaryPlus(x) => Expr::UnaryPlus(Box::new(replace_awaits_expr(x, temp, found))),
         Expr::UnaryNot(x) => Expr::UnaryNot(Box::new(replace_awaits_expr(x, temp, found))),
+        Expr::UnaryBitNot(x) => Expr::UnaryBitNot(Box::new(replace_awaits_expr(x, temp, found))),
         Expr::IncDecMember {
             obj,
             key,
@@ -977,6 +984,7 @@ fn expr_await_in_branch(e: &Expr) -> bool {
         Expr::UnaryNeg(x)
         | Expr::UnaryPlus(x)
         | Expr::UnaryNot(x)
+        | Expr::UnaryBitNot(x)
         | Expr::Typeof(x)
         | Expr::TemplateString(x)
         | Expr::Delete(x)
@@ -3246,6 +3254,9 @@ pub(crate) fn convert_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
 fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
     match e {
         Expression::NumericLiteral(n) => Some(Expr::Num(n.value)),
+        // BigInt literals carry their exact value; the decimal form
+        // keeps every tier's parser free of radix/separator handling.
+        Expression::BigIntLiteral(b) => Some(Expr::BigInt(b.value.to_string())),
         Expression::StringLiteral(s) => Some(Expr::Str(
             // Lone surrogates are unrepresentable in the UTF-8-backed
             // value type: they degrade to U+FFFD (recorded). Valid
@@ -3375,6 +3386,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     let raw = id.name.as_str();
                     let builtins = [
                         "Number",
+                        "BigInt",
                         "Math",
                         "Array",
                         "isFinite",
@@ -3460,13 +3472,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             UnaryOperator::LogicalNot => {
                 Some(Expr::UnaryNot(Box::new(convert_expr(ctx, &u.argument)?)))
             }
-            // Batch LV: `~x` desugars to `x ^ -1` (ToInt32 both
-            // sides in the BitXor binop, matching JS ~ semantics).
-            UnaryOperator::BitwiseNot => Some(Expr::BinOp(
-                BinOpKind::BitXor,
-                Box::new(convert_expr(ctx, &u.argument)?),
-                Box::new(Expr::Num(-1.0)),
-            )),
+            // Batch LV kept `~x` as `x ^ -1` for Numbers; a real
+            // unary node is needed because BigInt has no mixed-type
+            // XOR with the Number literal -1 (`~1n` must be -2n).
+            UnaryOperator::BitwiseNot => {
+                Some(Expr::UnaryBitNot(Box::new(convert_expr(ctx, &u.argument)?)))
+            }
             // Batch HH: `void expr` evaluates expr for effect and
             // yields undefined — the Sequence desugar carries both.
             UnaryOperator::Void => Some(Expr::Sequence(vec![

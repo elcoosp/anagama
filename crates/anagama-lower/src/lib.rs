@@ -312,6 +312,10 @@ impl<'a> FnLower<'a> {
             Expr::TemplateString(_) => Ty::Str,
             Expr::Await(_) => Ty::Any,
             Expr::Num(_) => Ty::Num,
+            // BigInt has no sealed-tier representation (D0 only).
+            Expr::BigInt(_) => Ty::Any,
+            // ~x is a Number in the sealed tier (ToInt32).
+            Expr::UnaryBitNot(_) => Ty::Num,
             Expr::Str(_) => Ty::Str,
             Expr::Bool(_) => Ty::Bool,
             Expr::Ident(n) => {
@@ -695,6 +699,19 @@ impl<'a> FnLower<'a> {
                 Err("sequence expressions unsupported in sealed tier (D0 only, Batch FT)".into())
             }
             Expr::Num(n) => Ok(self.emit(Op::ConstNum(*n), true)),
+            Expr::BigInt(_) => {
+                Err("BigInt literals unsupported in sealed tier (D0 only)".into())
+            }
+            // Sealed ~x stays the Number form x ^ -1.
+            Expr::UnaryBitNot(a) => {
+                if !matches!(self.infer(env, a), Ty::Num | Ty::Any) {
+                    return Err("bitwise NOT on non-number operand unsupported in sealed tier"
+                        .into());
+                }
+                let x = self.lower_expr(env, a, Some(&Ty::Num))?;
+                let m1 = self.emit(Op::ConstNum(-1.0), true);
+                Ok(self.emit(Op::BinOp(BinOp::BitXor, x, m1), true))
+            }
             Expr::Str(s) => Ok(self.emit(Op::ConstStr(s.clone()), true)),
             Expr::Bool(b) => Ok(self.emit(Op::ConstBool(*b), true)),
             Expr::Ident(name) => {

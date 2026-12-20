@@ -42,6 +42,8 @@ fn op_str(op: BinOpKind) -> &'static str {
 pub fn emit_expr(e: &Expr) -> String {
     match e {
         Expr::Num(n) => num(*n),
+        Expr::BigInt(s) => format!("{s}n"),
+        Expr::UnaryBitNot(x) => format!("(~{})", emit_expr(x)),
         Expr::Str(s) => format!("{s:?}"),
         Expr::Bool(b) => b.to_string(),
         Expr::Ident(n) => n.clone(),

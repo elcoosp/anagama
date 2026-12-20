@@ -1910,6 +1910,9 @@ fn lower_fn_full(
                     let v = lo.const_f(*n);
                     lo.push(v);
                 }
+                ByteInst::ConstBigInt(_) => {
+                    return Err(format!("D1 v0: BigInt is D0 only (in {})", f.name));
+                }
                 ByteInst::ConstVoid => {
                     let v = lo.const_f(0.0);
                     lo.push_k(v, Kind::Void);
@@ -3320,6 +3323,52 @@ fn lower_fn_full(
                     let r = lo.const_str(s);
                     lo.push_k(r, Kind::Str);
                     let _ = v;
+                }
+                ByteInst::BitNot => {
+                    // ~x on Numbers: ToInt32, NOT, back to f64.
+                    let (x, kx) = lo.pop_k()?;
+                    lo.no_str("bitwise NOT operand", kx)?;
+                    let xi = lo.fresh(op::TO_INT_F, LTy::I64, x, 0, 0, 0, 0);
+                    let m1 = lo.const_i(-1);
+                    let t = lo.fresh(op::XOR_I, LTy::I64, xi, m1, 0, 0, 0);
+                    let c32 = lo.const_i(32);
+                    let sh = lo.fresh(op::SHL_I, LTy::I64, t, c32, 0, 0, 0);
+                    let w = lo.fresh(op::SHR_I, LTy::I64, sh, c32, 0, 0, 0);
+                    let v = lo.fresh(op::TO_NUM_I, LTy::F64, w, 0, 0, 0, 0);
+                    lo.push(v);
+                }
+                ByteInst::AddDelta(delta) => {
+                    // ++/-- on Numbers: ToNumber then add the delta
+                    // (same conversions as the ToNumber arm).
+                    let (v, k) = lo.pop_k()?;
+                    let n = match k {
+                        Kind::Num => v,
+                        Kind::Str | Kind::IdxStr => {
+                            let rd = lo.const_i(0);
+                            let md = lo.const_i(0);
+                            lo.fresh(op::PARSE_NUM, LTy::F64, v, rd, md, 0, 0)
+                        }
+                        Kind::Bool => {
+                            let ii = lo.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                            lo.fresh(op::TO_NUM_I, LTy::F64, ii, 0, 0, 0, 0)
+                        }
+                        Kind::Void => lo.const_f(f64::NAN),
+                        Kind::Null => lo.const_f(0.0),
+                        Kind::ArrIdx => lo.materialize_arridx(v, &f.name)?,
+                        Kind::NumStr => {
+                            let (_i3, n) = lo.numstr_num_value(v)?;
+                            n
+                        }
+                        _ => {
+                            return Err(format!(
+                                "D1 v0: ++/-- of kind {k:?} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                    };
+                    let d = lo.const_f(*delta);
+                    let r = lo.fresh(op::ADD_F, LTy::F64, n, d, 0, 0, 0);
+                    lo.push(r);
                 }
                 ByteInst::Neg => {
                     let (x, kx) = lo.pop_k()?;

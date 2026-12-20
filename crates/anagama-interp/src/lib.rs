@@ -5,6 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod bigint;
+pub use bigint::BigIntVal;
+
 /// A closure value (D0 dynamic tier; the sealed T0 never produces these).
 /// `func` indexes the DynModule function table (template body);
 /// captures are by-value snapshots taken at creation time.
@@ -91,6 +94,10 @@ pub enum Value {
     /// from Void (explicit undefined) for presence semantics;
     /// normalized to Void at JS-visible reads.
     Hole,
+    /// ECMAScript BigInt primitive (D0 subset): arbitrary-precision
+    /// integer, distinct from Number for `typeof`/`===` and never
+    /// implicitly mixed in arithmetic.
+    BigInt(Rc<BigIntVal>),
 }
 
 /// JS Number::toString (radix 10) subset (Batch NF):
@@ -941,6 +948,7 @@ impl Value {
             Value::Null => "null".into(),
             Value::Cell(c) => c.borrow().to_display(),
             Value::Tdz => "undefined".into(),
+            Value::BigInt(b) => b.to_decimal_string(),
         }
     }
     pub fn kind_name(&self) -> &'static str {
@@ -954,6 +962,7 @@ impl Value {
             Value::Tdz => "undefined",
             Value::Void | Value::Hole => "undefined",
             Value::Null => "object",
+            Value::BigInt(_) => "bigint",
         }
     }
     fn truthy(&self) -> bool {
@@ -962,6 +971,7 @@ impl Value {
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !s.is_empty(),
             Value::Void | Value::Null => false,
+            Value::BigInt(b) => !b.is_zero(),
             _ => true,
         }
     }
@@ -1416,6 +1426,7 @@ impl<'m> Vm<'m> {
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !s.is_empty(),
             Value::Void | Value::Null | Value::Hole | Value::Tdz => false,
+            Value::BigInt(b) => !b.is_zero(),
             _ => true,
         }
     }
@@ -1433,6 +1444,7 @@ impl<'m> Vm<'m> {
             (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
             (Value::Fn(x), Value::Fn(y)) => Rc::ptr_eq(x, y),
             (Value::ObjRt { rref: x, .. }, Value::ObjRt { rref: y, .. }) => x == y,
+            (Value::BigInt(x), Value::BigInt(y)) => x == y,
             _ => false,
         }
     }
