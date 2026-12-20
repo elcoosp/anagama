@@ -8083,10 +8083,17 @@ console.log(\"a\\u{1F600}b\".substr(-1));
         // code units (fill stops at the last whole scalar); split on the
         // empty separator yields one element per code unit, with the
         // lone-half contents unrepresentable (recorded).
+        //
+        // Recorded pad subset: "x".padStart(4, "\u{1F600}") needs 3 fill
+        // units; the pad's only whole scalar is 2 units, so we stop at
+        // "😀x" (length 3). Node reaches length 4 by appending a lone
+        // high surrogate, which a UTF-8-backed string value cannot hold.
         let src = "console.log(\"a\".padStart(3, \"\\u{1F600}\") === \"\\u{1F600}a\");
 console.log(\"a\".padEnd(3, \"\\u{1F600}\") === \"a\\u{1F600}\");
 console.log(\"\\u{1F600}\".padStart(4, \"ab\"));
 console.log(\"\\u{1F600}\".padStart(3, \"x\"));
+console.log(\"x\".padStart(4, \"\\u{1F600}\").length);
+console.log(\"x\".padStart(4, \"\\u{1F600}\") === \"\\u{1F600}x\");
 console.log(\"a\\u{1F600}b\".split(\"\\u{1F600}\").length);
 console.log(\"a\\u{1F600}b\".split(\"\\u{1F600}\")[1]);
 console.log(\"a\\u{1F600}b\".split(\"\").length);
@@ -8095,7 +8102,7 @@ console.log(\"a\\u{1F600}b\".split(\"\").join(\"\") === \"a\\u{1F600}b\");
 ";
         d1_string_backends(
             src,
-            "true\ntrue\nab\u{1F600}\nx\u{1F600}\n2\nb\n4\n3\ntrue\n",
+            "true\ntrue\nab\u{1F600}\nx\u{1F600}\n3\ntrue\n2\nb\n4\n3\ntrue\n",
         );
     }
 
@@ -8106,9 +8113,19 @@ console.log(\"a\\u{1F600}b\".split(\"\").join(\"\") === \"a\\u{1F600}b\");
         // units, so an astral scalar yields its surrogate halves.
         // The relational-compare loop keeps STR_CHAR_CODE aux 0
         // (char-indexed code point) and is covered separately by
-        // d1_numstr_str_relational. Recorded subset: codePointAt OOB
-        // is NaN here (F64 op + Kind::Num) where Node/D0 return
-        // undefined; charCodeAt OOB is NaN in both.
+        // d1_numstr_str_relational.
+        //
+        // Recorded subset (no cheap D1 v0 fix): codePointAt OOB is NaN
+        // here because STR_CHAR_CODE is an F64 op whose result Kind is
+        // Num, while Node/D0 return undefined. Kind is a static
+        // per-value tag; a runtime Void|Num merge needs a pair-backed
+        // flag+payload union with every consumer (print, typeof, ===,
+        // truthiness, ToString/concat, locals, phi marker synthesis)
+        // handling both arms, like NumStr/ObjNull. A bare Void sentinel
+        // is deliberately rejected (d1_void_null_then_value_errs: it
+        // would silently print the later value on the undefined path),
+        // and the sealed tiers have no runtime union tags at all
+        // (docs/union-tagging.md). charCodeAt OOB is NaN in both.
         let src = r#"function f() {
   const s = "\u{1F600}a";
   console.log(s.charCodeAt(0));

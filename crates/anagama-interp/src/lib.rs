@@ -2249,15 +2249,17 @@ impl<'m> Vm<'m> {
                 let s = vals[*src as usize].to_display();
                 let i = vals[*idx as usize].as_num()? as i64;
                 // D9: at() is a UTF-16 code-unit index (negative from
-                // the end); OOB keeps the recorded "undefined" text.
+                // the end). OOB is the real undefined value (Void), so
+                // typeof/=== agree with Node and D0; a trailing
+                // surrogate half stays "" (unrepresentable, recorded).
                 let len = utf16_len(&s) as i64;
                 let i = if i < 0 { len + i } else { i };
                 let out = if i < 0 || i >= len {
-                    "undefined".to_string()
+                    Value::Void
                 } else {
-                    utf16_char_at(&s, i as usize).unwrap_or("").to_string()
+                    Value::Str(utf16_char_at(&s, i as usize).unwrap_or("").to_string())
                 };
-                set(Value::Str(out), vals);
+                set(out, vals);
             }
             Op::StrUpper(src) => {
                 let s = vals[*src as usize].to_display();
@@ -3090,6 +3092,9 @@ mod tests {
         // unrepresentable in the UTF-8-backed value, so a trailing-half
         // read yields "" (Node yields a one-unit lone surrogate) and a
         // leading-half read yields the whole scalar (length 2, Node 1).
+        // Padding stops at the last whole scalar, so an odd remaining
+        // unit is left unfilled ("x".padStart(4, "😀") is length 3;
+        // Node emits a lone half for length 4).
         let (_, lines) = run_src(
             "const s = \"a\\u{1F600}b\";\n\
              console.log(s.length);\n\
@@ -3114,13 +3119,14 @@ mod tests {
              console.log(s.charAt(1).length);\n\
              console.log(s.charAt(2).length);\n\
              console.log(s.at(-1));\n\
-             console.log(s.padEnd(6, \"\\u{1F600}\").length);\n",
+             console.log(s.padEnd(6, \"\\u{1F600}\").length);\n\
+             console.log(\"x\".padStart(4, \"\\u{1F600}\").length);\n",
         );
         assert_eq!(
             lines,
             vec![
                 "4", "3", "1", "0", "true", "true", "true", "97", "55357", "56832", "98", "97",
-                "128512", "56832", "98", "😀", "a😀", "😀", "b", "2", "0", "b", "6",
+                "128512", "56832", "98", "😀", "a😀", "😀", "b", "2", "0", "b", "6", "3",
             ]
         );
     }
@@ -3166,6 +3172,22 @@ console.log(t.codePointAt(1));
                 "true", "56832", "128512",
             ]
         );
+    }
+    #[test]
+    fn at_out_of_range_is_undefined() {
+        // T0 at() OOB yields the real undefined value (Void), not the
+        // literal "undefined" text. Observed at the interp value level:
+        // at()'s TIR type is Str, so source-level consumers either fold
+        // statically (typeof) or coerce numerically (Cmp/length) and
+        // cannot see the runtime Void.
+        let out = anagama_syntax::parse_source(
+            "function f(): string { return \"abc\".at(9); }\n\
+             function g(): string { return \"abc\".at(0); }\n",
+        );
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let m = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        assert!(matches!(run_entry(&m, "f").unwrap().0, Value::Void));
+        assert!(matches!(run_entry(&m, "g").unwrap().0, Value::Str(ref s) if s == "a"));
     }
     #[test]
     fn object_integrity_statics_matrix() {
