@@ -331,6 +331,64 @@ pub fn utf16_index_of(s: &str, needle: &str, from: usize) -> i64 {
     }
 }
 
+/// D9: JavaScript `String.prototype.lastIndexOf` in UTF-16 code-unit
+/// space. `pos` is already clamped to `0..=len` by the caller; only a
+/// match whose start unit is `<= pos` counts. A representable needle
+/// never begins with a lone surrogate, so matches only start on scalar
+/// boundaries and scanning those boundaries is exact.
+pub fn utf16_last_index_of(s: &str, needle: &str, pos: usize) -> i64 {
+    let len = utf16_len(s);
+    let pos = pos.min(len);
+    if needle.is_empty() {
+        return pos as i64;
+    }
+    let mut best = -1i64;
+    let mut unit = 0usize;
+    for (b, c) in s.char_indices() {
+        if unit > pos {
+            break;
+        }
+        if s[b..].starts_with(needle) {
+            best = unit as i64;
+        }
+        unit += c.len_utf16();
+    }
+    best
+}
+
+/// D9: JavaScript `String.prototype.startsWith` in UTF-16 code-unit
+/// space (`pos` already clamped to `0..=len`). Comparing raw code
+/// units is exact: `pos` may address a trailing surrogate, and a
+/// representable needle never begins with a lone surrogate, so only
+/// the empty needle matches there.
+pub fn utf16_starts_with(s: &str, needle: &str, pos: usize) -> bool {
+    let hay: Vec<u16> = s.encode_utf16().skip(pos).collect();
+    let ndl: Vec<u16> = needle.encode_utf16().collect();
+    hay.starts_with(&ndl)
+}
+
+/// D9: JavaScript `String.prototype.endsWith` in UTF-16 code-unit
+/// space (`end` already clamped). `end` may cut a surrogate pair; a
+/// representable needle never ends with a high surrogate, so only the
+/// empty needle can match a cut pair.
+pub fn utf16_ends_with(s: &str, needle: &str, end: usize) -> bool {
+    let hay: Vec<u16> = s.encode_utf16().take(end).collect();
+    let ndl: Vec<u16> = needle.encode_utf16().collect();
+    hay.ends_with(&ndl)
+}
+
+/// D9: JavaScript `String.prototype.includes` in UTF-16 code-unit
+/// space (`from` already clamped to `0..=len`). Raw code-unit search
+/// is exact for representable needles (see `utf16_starts_with`).
+pub fn utf16_includes(s: &str, needle: &str, from: usize) -> bool {
+    let hay: Vec<u16> = s.encode_utf16().skip(from).collect();
+    let ndl: Vec<u16> = needle.encode_utf16().collect();
+    if ndl.is_empty() {
+        return true;
+    }
+    hay.windows(ndl.len()).any(|w| w == ndl.as_slice())
+}
+
 /// D9: `split("")` in UTF-16 code-unit space. A surrogate pair yields
 /// its scalar for the leading unit and `""` for the trailing unit
 /// (consistent with `utf16_char_at`; joining the parts rebuilds the

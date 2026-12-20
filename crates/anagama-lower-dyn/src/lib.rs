@@ -5091,48 +5091,44 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Str(s.trim_end().to_string())
         }
         "includes" => {
-            // Batch IH: optional fromIndex (char-indexed subset;
-            // negative clamps to 0 per String.prototype.includes).
+            // Batch IH: optional fromIndex. D9: positions are
+            // UTF-16 code units (negative clamps to 0, unlike
+            // Array.includes' count-from-end).
             arity(1..=2)?;
             let needle = arg_str(0)?;
+            let len = anagama_interp::utf16_len(s);
             let from = if args.len() > 1 {
-                // JS String.includes clamps negative positions to
-                // 0 (unlike Array.includes' count-from-end).
                 let f = arg_num(1)?.trunc() as i64;
-                if f < 0 { 0 } else { f as usize }
+                if f < 0 { 0 } else { (f as usize).min(len) }
             } else {
                 0
             };
-            let hay: String = s.chars().skip(from).collect();
-            Value::Bool(hay.contains(&needle))
+            Value::Bool(anagama_interp::utf16_includes(s, &needle, from))
         }
         "startsWith" => {
-            // Batch ON: char-indexed like includes (JS clamps
-            // negative positions to 0, beyond-end to len).
+            // Batch ON: optional position. D9: UTF-16 code units
+            // (JS clamps negative positions to 0, beyond-end to len).
             arity(1..=2)?;
             let needle = arg_str(0)?;
-            let chars: Vec<char> = s.chars().collect();
-            let len = chars.len() as i64;
+            let len = anagama_interp::utf16_len(s) as i64;
             let from = if args.len() > 1 {
                 (arg_num(1)?.trunc() as i64).clamp(0, len) as usize
             } else {
                 0
             };
-            let hay: String = chars[from..].iter().collect();
-            Value::Bool(hay.starts_with(&needle))
+            Value::Bool(anagama_interp::utf16_starts_with(s, &needle, from))
         }
         "endsWith" => {
+            // D9: end position is in UTF-16 code units.
             arity(1..=2)?;
             let needle = arg_str(0)?;
-            let chars: Vec<char> = s.chars().collect();
-            let len = chars.len() as i64;
+            let len = anagama_interp::utf16_len(s) as i64;
             let end = if args.len() > 1 {
                 (arg_num(1)?.trunc() as i64).clamp(0, len) as usize
             } else {
-                chars.len()
+                len as usize
             };
-            let hay: String = chars[..end].iter().collect();
-            Value::Bool(hay.ends_with(&needle))
+            Value::Bool(anagama_interp::utf16_ends_with(s, &needle, end))
         }
         "slice" => {
             arity(1..=2)?;
@@ -5181,13 +5177,17 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Num(cp as f64)
         }
         "padStart" | "padEnd" => {
-            // Batch IX: pad to target length (char-indexed
-            // subset; default pad is a single space).
+            // Batch IX: pad to target length (default pad is a
+            // single space). D9: the target and current lengths are
+            // UTF-16 code units. The fill stops at the last whole
+            // scalar that fits: a lone surrogate half is
+            // unrepresentable, so an odd remaining unit is left
+            // unfilled (Node would emit the half).
             arity(1..=2)?;
             let raw = arg_num(0)?;
             let target = if raw.is_nan() { 0.0 } else { raw.trunc() };
-            let cur = s.chars().count() as f64;
-            if target <= cur {
+            let cur = anagama_interp::utf16_len(s);
+            if target <= cur as f64 {
                 return Ok(Value::Str(s.to_string()));
             }
             let pad = if args.len() > 1 {
@@ -5198,12 +5198,22 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             if pad.is_empty() {
                 return Ok(Value::Str(s.to_string()));
             }
-            let need = (target - cur) as usize;
-            let mut fill: String = String::new();
-            while fill.chars().count() < need {
-                fill.push_str(&pad);
+            let need = (target - cur as f64) as usize;
+            let mut fill = String::new();
+            let mut units = 0usize;
+            'fill: loop {
+                for c in pad.chars() {
+                    let n = c.len_utf16();
+                    if units + n > need {
+                        break 'fill;
+                    }
+                    fill.push(c);
+                    units += n;
+                    if units == need {
+                        break 'fill;
+                    }
+                }
             }
-            let fill: String = fill.chars().take(need).collect();
             if method == "padStart" {
                 Value::Str(format!("{fill}{s}"))
             } else {
@@ -5248,9 +5258,10 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             Value::Str(ch.to_string())
         }
         "substring" => {
+            // D9: indices are UTF-16 code units; NaN/negative clamp
+            // to 0, beyond-end to len, and start > end swaps.
             arity(1..=2)?;
-            let chars: Vec<char> = s.chars().collect();
-            let len = chars.len() as i64;
+            let len = anagama_interp::utf16_len(s) as i64;
             let norm = |v: f64| -> usize {
                 if v.is_nan() {
                     0
@@ -5267,7 +5278,7 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
             if a > b {
                 std::mem::swap(&mut a, &mut b);
             }
-            Value::Str(chars[a..b].iter().collect())
+            Value::Str(anagama_interp::utf16_slice(s, a, b).to_string())
         }
         "split" => {
             // Batch FX: string-separator split (regex separator
@@ -5326,56 +5337,52 @@ fn str_method_value(s: &str, method: &str, args: &[Value]) -> Result<Value, Stri
         }
         "lastIndexOf" => {
             // Batch ON fix: honor the position argument (was
-            // ignored — plain rfind). JS: last occurrence whose
-            // start is <= pos (default len); NaN pos -> 0;
-            // empty needle -> clamped pos. Char-indexed subset.
+            // ignored - plain rfind). JS: last occurrence whose
+            // start is <= pos (default len); NaN pos -> len
+            // (Batch PAH16); empty needle -> clamped pos.
+            // D9: positions are UTF-16 code units.
             arity(1..=2)?;
             let needle = arg_str(0)?;
-            let chars: Vec<char> = s.chars().collect();
-            let len = chars.len() as i64;
+            let len = anagama_interp::utf16_len(s) as i64;
             let pos_f = if args.len() > 1 {
                 arg_num(1)?
             } else {
                 len as f64
             };
-            // Batch PAH16: NaN pos means +inf for lastIndexOf
-            // (spec), i.e. search from the end (was 0).
             let pos = if pos_f.is_nan() {
                 len as usize
             } else {
                 (pos_f.trunc() as i64).clamp(0, len) as usize
             };
-            if needle.is_empty() {
-                return Ok(Value::Num(pos as f64));
-            }
-            let ndl: Vec<char> = needle.chars().collect();
-            if ndl.len() > chars.len() {
-                return Ok(Value::Num(-1.0));
-            }
-            let max_start = pos.min(chars.len() - ndl.len());
-            let found = (0..=max_start)
-                .rev()
-                .find(|&i| chars[i..i + ndl.len()] == ndl[..]);
-            match found {
-                Some(i) => Value::Num(i as f64),
-                None => Value::Num(-1.0),
-            }
+            Value::Num(anagama_interp::utf16_last_index_of(s, &needle, pos) as f64)
         }
         "substr" => {
-            // Legacy substr(start, length): start may be negative.
+            // Legacy substr(start, length). D9: both are UTF-16
+            // code units; a negative start counts from the end.
+            let len = anagama_interp::utf16_len(s) as i64;
             let start_f = args.first().map(to_number_js).unwrap_or(0.0);
-            let len_chars = s.chars().count() as i64;
-            let mut start = start_f as i64;
+            let mut start = if start_f.is_nan() {
+                0
+            } else {
+                start_f.trunc() as i64
+            };
             if start < 0 {
-                start = (len_chars + start).max(0);
+                start = len.saturating_add(start).max(0);
             }
+            let start = start.min(len) as usize;
             // JS: an explicit undefined length means "to the end".
             let take = match args.get(1) {
-                None | Some(Value::Void) => len_chars,
-                Some(v) => (to_number_js(v) as i64).max(0),
+                None | Some(Value::Void) => (len - start as i64).max(0) as usize,
+                Some(v) => {
+                    let n = to_number_js(v);
+                    if n.is_nan() || n <= 0.0 {
+                        0
+                    } else {
+                        (n.trunc() as i64).min(len) as usize
+                    }
+                }
             };
-            let out: String = s.chars().skip(start as usize).take(take as usize).collect();
-            Value::Str(out)
+            Value::Str(anagama_interp::utf16_slice(s, start, start + take).to_string())
         }
         "replace" => {
             // Batch PI: delegate to the canonical helper (JS-literal
@@ -7153,7 +7160,7 @@ impl<'m> DynVm<'m> {
                 name == "length"
                     || name
                         .parse::<usize>()
-                        .map(|i| i < s.chars().count())
+                        .map(|i| i < anagama_interp::utf16_len(s))
                         .unwrap_or(false)
             }
             _ => false,
@@ -7193,9 +7200,9 @@ impl<'m> DynVm<'m> {
                 names.push("length".to_string());
             }
             // Batch PAH26: string primitives expose their indices
-            // and length.
+            // and length. D9: one index per UTF-16 code unit.
             Value::Str(s) => {
-                for i in 0..s.chars().count() {
+                for i in 0..anagama_interp::utf16_len(s) {
                     names.push(i.to_string());
                 }
                 names.push("length".to_string());
@@ -8368,9 +8375,16 @@ impl<'m> DynVm<'m> {
                 }
             }
             Value::Str(s) => {
-                for (i, _) in s.chars().enumerate() {
+                // D9: one entry per UTF-16 code unit. A surrogate
+                // pair's trailing unit has no storable lone half, so
+                // it reads "" (Node reads the lone surrogate).
+                for i in 0..anagama_interp::utf16_len(s) {
                     keys.push(Value::Str(i.to_string()));
-                    vals.push(Value::Str(s.chars().nth(i).unwrap().to_string()));
+                    vals.push(Value::Str(
+                        anagama_interp::utf16_char_at(s, i)
+                            .unwrap_or("")
+                            .to_string(),
+                    ));
                 }
             }
             Value::Num(_) | Value::Bool(_) => {
@@ -8639,7 +8653,7 @@ impl<'m> DynVm<'m> {
                     }
                     Value::Str(s) => name
                         .parse::<usize>()
-                        .map(|i| i < s.chars().count())
+                        .map(|i| i < anagama_interp::utf16_len(s))
                         .unwrap_or(false),
                     _ => false,
                 };
@@ -8912,7 +8926,7 @@ impl<'m> DynVm<'m> {
                         out
                     }
                     Value::Str(s) => {
-                        let mut out: Vec<Value> = (0..s.chars().count())
+                        let mut out: Vec<Value> = (0..anagama_interp::utf16_len(s))
                             .map(|i| Value::Str(i.to_string()))
                             .collect();
                         out.push(Value::Str("length".to_string()));
@@ -10986,7 +11000,7 @@ impl<'m> DynVm<'m> {
                         name == "length"
                             || name
                                 .parse::<usize>()
-                                .map(|i| i < s.chars().count())
+                                .map(|i| i < anagama_interp::utf16_len(s))
                                 .unwrap_or(false)
                     }
                     _ => false,
@@ -11111,7 +11125,7 @@ impl<'m> DynVm<'m> {
                         name == "length"
                             || name
                                 .parse::<usize>()
-                                .map(|i| i < s.chars().count())
+                                .map(|i| i < anagama_interp::utf16_len(s))
                                 .unwrap_or(false)
                     }
                     _ => false,
@@ -11261,9 +11275,12 @@ impl<'m> DynVm<'m> {
                         }
                         Value::Str(s) => {
                             // String sources expose their index properties
-                            // (chars, matching the string-wrapper model);
-                            // length is not enumerable.
-                            for (i, ch) in s.chars().enumerate() {
+                            // (D9: one per UTF-16 code unit, matching the
+                            // string-wrapper model; a surrogate pair's
+                            // trailing unit reads "" since a lone half is
+                            // unrepresentable); length is not enumerable.
+                            for i in 0..anagama_interp::utf16_len(s) {
+                                let ch = anagama_interp::utf16_char_at(s, i).unwrap_or("");
                                 self.dyn_field_set(
                                     &target,
                                     &i.to_string(),
@@ -14645,10 +14662,18 @@ impl<'m> DynVm<'m> {
             Some(v @ (Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))) => v.clone(),
             Some(Value::Str(s)) => {
                 let obj = self.empty_obj();
-                for (i, ch) in s.chars().enumerate() {
+                // D9: one own index per UTF-16 code unit; a surrogate
+                // pair's trailing unit reads "" (a lone half cannot be
+                // stored, Node reads the lone surrogate).
+                for i in 0..anagama_interp::utf16_len(s) {
+                    let ch = anagama_interp::utf16_char_at(s, i).unwrap_or("");
                     let _ = self.dyn_field_set(&obj, &i.to_string(), Value::Str(ch.to_string()));
                 }
-                let _ = self.dyn_field_set(&obj, "length", Value::Num(s.chars().count() as f64));
+                let _ = self.dyn_field_set(
+                    &obj,
+                    "length",
+                    Value::Num(anagama_interp::utf16_len(s) as f64),
+                );
                 obj
             }
             Some(Value::Num(n)) => {
@@ -19435,7 +19460,12 @@ impl<'m> DynVm<'m> {
                             None => String::new(),
                         };
                         let obj = self.empty_obj();
-                        for (i, ch) in s.chars().enumerate() {
+                        // D9: one own index per UTF-16 code unit; a
+                        // surrogate pair's trailing unit reads "" (a
+                        // lone half is unrepresentable, Node reads the
+                        // lone surrogate).
+                        for i in 0..anagama_interp::utf16_len(&s) {
+                            let ch = anagama_interp::utf16_char_at(&s, i).unwrap_or("");
                             let _ = self.dyn_field_set(
                                 &obj,
                                 &i.to_string(),
@@ -19445,7 +19475,7 @@ impl<'m> DynVm<'m> {
                         let _ = self.dyn_field_set(
                             &obj,
                             "length",
-                            Value::Num(s.chars().count() as f64),
+                            Value::Num(anagama_interp::utf16_len(&s) as f64),
                         );
                         // Batch PAF: link String.prototype (was
                         // missing — getPrototypeOf fell back to the
@@ -24484,6 +24514,101 @@ show('ctor-sloppy', function () { 'use strict'; var g = Function('var o = Object
                 "define-value:1",
                 "nested-inherit:CAUGHT:TypeError",
                 "ctor-sloppy:OK:1",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_utf16_remaining_string_surfaces() {
+        // D9 remainder in D0: substring/substr/lastIndexOf/includes/
+        // startsWith/endsWith/padStart/padEnd, string own-key
+        // enumeration (Object.keys/values/entries,
+        // getOwnPropertyNames, hasOwnProperty) and String wrappers
+        // all address UTF-16 code units. Lone surrogate halves are
+        // unrepresentable in the UTF-8-backed value type: where Node
+        // returns a lone half we return the whole scalar for a pair's
+        // leading unit and "" for its trailing unit (see
+        // anagama_interp::utf16_char_at), and pad fill stops at the
+        // last whole scalar. Everything asserted below is
+        // Node-verified except the final recorded-subset line.
+        let (_v, out) = run(r#"const s = "\u{1F600}a";
+console.log(s.length);
+console.log(s.substring(2));
+console.log(s.substring(0, 2) === "\u{1F600}");
+console.log("a\u{1F600}b".substring(1, 3) === "\u{1F600}");
+console.log("a\u{1F600}b".substring(3));
+console.log(s.substr(2));
+console.log(s.substr(0, 2) === "\u{1F600}");
+console.log(s.substr(-1));
+console.log("a\u{1F600}b".substr(1, 2) === "\u{1F600}");
+console.log("\u{1F600}a\u{1F600}".lastIndexOf("\u{1F600}"));
+console.log("\u{1F600}a\u{1F600}".lastIndexOf("\u{1F600}", 2));
+console.log("\u{1F600}a\u{1F600}".lastIndexOf("a"));
+console.log("\u{1F600}a".lastIndexOf("", 1));
+console.log("\u{1F600}a".lastIndexOf("a", 1));
+console.log(s.includes("a"), s.includes("a", 2), s.includes("a", 3));
+console.log(s.includes("\u{1F600}", 1));
+console.log(s.startsWith("\u{1F600}"), s.startsWith("a", 2), s.startsWith("a", 1));
+console.log(s.startsWith("\u{1F600}", 1), s.startsWith("", 1), s.startsWith("", 5));
+console.log(s.endsWith("a"), s.endsWith("\u{1F600}", 2), s.endsWith("\u{1F600}", 1));
+console.log(s.endsWith("a", 2), s.endsWith("", 1));
+console.log("a".padStart(3, "\u{1F600}") === "\u{1F600}a");
+console.log("a".padEnd(3, "\u{1F600}") === "a\u{1F600}");
+console.log("\u{1F600}".padStart(4, "ab"));
+console.log("\u{1F600}".padStart(3, "x"));
+console.log(Object.keys(s).join(","));
+console.log(Object.values(s).length, Object.values(s)[2]);
+console.log(Object.entries(s)[2][0], Object.entries(s)[2][1]);
+console.log(Object.getOwnPropertyNames(s).join(","));
+console.log(s.hasOwnProperty("1"), s.hasOwnProperty("2"), s.hasOwnProperty("3"));
+console.log("\u{1F600}".hasOwnProperty("1"), "\u{1F600}".hasOwnProperty("2"));
+const w = new String(s);
+console.log(w.length, Object.keys(w).join(","));
+console.log(w[2], Object.getOwnPropertyNames(w).join(","));
+console.log(Object.prototype.propertyIsEnumerable.call(s, "1"), Object.hasOwn(s, "2"), Object.hasOwn(s, "3"));
+console.log(Object.assign({}, s)[2]);
+console.log(w[0] === "\u{1F600}", w[1] === "");
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "3",
+                "a",
+                "true",
+                "true",
+                "b",
+                "a",
+                "true",
+                "a",
+                "true",
+                "3",
+                "0",
+                "2",
+                "1",
+                "-1",
+                "true true false",
+                "false",
+                "true true false",
+                "false true true",
+                "true true false",
+                "false true",
+                "true",
+                "true",
+                "ab\u{1F600}",
+                "x\u{1F600}",
+                "0,1,2",
+                "3 a",
+                "2 a",
+                "0,1,2,length",
+                "true true false",
+                "true false",
+                "3 0,1,2",
+                "a 0,1,2,length",
+                "true true false",
+                "a",
+                // Recorded subset: Node reads the two lone halves
+                // (false false); we read the scalar then "".
+                "true true",
             ]
         );
     }
