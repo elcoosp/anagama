@@ -166,6 +166,14 @@ pub enum ByteInst {
     /// Batch PAH: template substitution (string-hint ToString;
     /// Symbol operands throw — distinct from ToString builtin).
     ToStringHint,
+    /// Tagged-template object (Batch PAH48): pops the raw array,
+    /// then the cooked array, and pushes the per-site cached
+    /// template object. First evaluation sets `.raw`
+    /// (non-enumerable), freezes both arrays and caches the cooked
+    /// array by site id; later evaluations reuse it.
+    TemplateObject {
+        site: u32,
+    },
     /// Jump if popped value is undefined (Void) — default-param prologue.
     JumpIfUndefined(u32),
     /// Jump if popped value is nullish (Void/Tdz) — logical assign.
@@ -391,6 +399,9 @@ struct Lower {
     shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>>,
     templates: Rc<RefCell<Vec<(u32, DynFn)>>>,
     next_template: Rc<Cell<u32>>,
+    /// Next tagged-template site id (Batch PAH48): shared across all
+    /// functions of a module so cache slots stay unique.
+    next_template_site: Rc<Cell<u32>>,
     code: Vec<ByteInst>,
     locals: Vec<String>,
     /// Local names captured by nested closures (boxed as cells).
@@ -632,6 +643,7 @@ impl Lower {
             shape_kinds: self.shape_kinds.clone(),
             templates: self.templates.clone(),
             next_template: self.next_template.clone(),
+            next_template_site: self.next_template_site.clone(),
             code: Vec::new(),
             locals: sub_locals.clone(),
             cell_names: sub_cells,
@@ -1362,10 +1374,13 @@ impl Lower {
                     && spread_counts.is_none()
                     && args.len() == 2
                 {
+                    // Batch PAH48: one cached, frozen template object
+                    // per site (cooked array pushed first, raw second).
                     self.expr(&args[0]);
-                    self.emit(ByteInst::Dup);
                     self.expr(&args[1]);
-                    self.emit(ByteInst::FieldSetKeep("raw".to_string()));
+                    let site = self.next_template_site.get();
+                    self.next_template_site.set(site + 1);
+                    self.emit(ByteInst::TemplateObject { site });
                     return;
                 }
                 if let Expr::Member(obj, m) = &**callee {
@@ -2794,6 +2809,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         std::collections::HashMap::new();
     let templates: Rc<RefCell<Vec<(u32, DynFn)>>> = Rc::new(RefCell::new(Vec::new()));
     let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
+    let next_template_site: Rc<Cell<u32>> = Rc::new(Cell::new(0));
     let mut lower_one = |name: &str,
                          params: Vec<String>,
                          rest_index: Option<usize>,
@@ -2835,6 +2851,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             shape_kinds: all_shape_kinds.clone(),
             templates: templates.clone(),
             next_template: next_template.clone(),
+            next_template_site: next_template_site.clone(),
             code: Vec::new(),
             locals,
             cell_names,
@@ -3561,6 +3578,10 @@ pub struct DynVm<'m> {
     /// identity tokens (upgrade + ptr_eq) so recycled keys read as
     /// absent.
     non_extensible: std::collections::HashMap<usize, WeakKey>,
+    /// Batch PAH48: tagged-template objects by site id (one per
+    /// site per realm). Slots are reserved when a module is loaded
+    /// so ids from separate modules never alias.
+    template_objects: Vec<Option<Value>>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -5831,6 +5852,7 @@ impl<'m> DynVm<'m> {
             object_proto: None,
             prop_attrs: std::collections::HashMap::new(),
             non_extensible: std::collections::HashMap::new(),
+            template_objects: Vec::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -5870,6 +5892,19 @@ impl<'m> DynVm<'m> {
             next_set_id: 1,
             iter_states: std::collections::HashMap::new(),
         };
+        // Reserve the main module's template-object cache slots
+        // (Batch PAH48) before any require/eval can append its own.
+        let tcount = module
+            .functions
+            .iter()
+            .flat_map(|f| f.code.iter())
+            .filter_map(|inst| match inst {
+                ByteInst::TemplateObject { site } => Some(*site + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        vm.template_objects.resize(tcount as usize, None);
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
         vm.exports_cells.push(Rc::new(RefCell::new(o)));
@@ -7102,6 +7137,36 @@ impl<'m> DynVm<'m> {
             self.set_prop_attrs(target, &n, attrs);
         }
         self.prevent_extensions(target);
+    }
+
+    /// Batch PAH48: the tagged-template object for `site`. The first
+    /// evaluation installs `.raw` (non-enumerable), freezes both
+    /// arrays and caches the cooked array; later evaluations return
+    /// the same object (one per site per realm).
+    fn template_object(&mut self, site: u32, cooked: Value, raw: Value) -> Value {
+        let idx = site as usize;
+        if self.template_objects.len() <= idx {
+            self.template_objects.resize(idx + 1, None);
+        }
+        if let Some(v) = &self.template_objects[idx] {
+            return v.clone();
+        }
+        if let Value::Arr(a) = &cooked {
+            a.borrow_mut().set_prop("raw", raw.clone());
+        }
+        self.set_prop_attrs(
+            &cooked,
+            "raw",
+            PropAttrs {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        );
+        self.set_integrity(&raw, true);
+        self.set_integrity(&cooked, true);
+        self.template_objects[idx] = Some(cooked.clone());
+        cooked
     }
 
     /// Batch PAH46: Object.isFrozen/isSealed. Primitives are both
@@ -17224,6 +17289,21 @@ impl<'m> DynVm<'m> {
             self.exports_cells.push(Rc::new(RefCell::new(cell_obj)));
             self.exports_cells.len() - 1
         };
+        // Reserve template-object cache slots for this module's sites
+        // (Batch PAH48), so ids never alias between modules.
+        let tbase = self.template_objects.len() as u32;
+        let tcount = loaded
+            .functions
+            .iter()
+            .flat_map(|f| f.code.iter())
+            .filter_map(|inst| match inst {
+                ByteInst::TemplateObject { site } => Some(*site + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.template_objects
+            .resize((tbase + tcount) as usize, None);
         let mut main_tmpl: Option<DynFn> = None;
         for f in &loaded.functions {
             let mut nf = f.clone();
@@ -17238,6 +17318,7 @@ impl<'m> DynVm<'m> {
                     | ByteInst::StoreGlobal(gi)
                     | ByteInst::LoadGlobalCapture(gi) => *gi += gbase,
                     ByteInst::ObjectNew { shape } => *shape += sbase,
+                    ByteInst::TemplateObject { site } => *site += tbase,
                     _ => {}
                 }
             }
@@ -17314,12 +17395,31 @@ impl<'m> DynVm<'m> {
         }
         let dynm = lower_dyn(&out.module)
             .map_err(|e| self.throw_class_str(&format!("SyntaxError: {}", e.join("; "))))?;
-        let tmpl = dynm
+        let mut tmpl = dynm
             .functions
             .iter()
             .find(|f| f.name == fname)
             .ok_or_else(|| self.throw_class_str(&format!("SyntaxError: no function {fname}")))?
             .clone();
+        // Reserve template-object cache slots for runtime-compiled
+        // code (Batch PAH48): each eval/Function body has its own sites.
+        let tbase = self.template_objects.len() as u32;
+        let tcount = tmpl
+            .code
+            .iter()
+            .filter_map(|inst| match inst {
+                ByteInst::TemplateObject { site } => Some(*site + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.template_objects
+            .resize((tbase + tcount) as usize, None);
+        for inst in tmpl.code.iter_mut() {
+            if let ByteInst::TemplateObject { site } = inst {
+                *site += tbase;
+            }
+        }
         self.extra_fns.push(tmpl.clone());
         Ok(tmpl)
     }
@@ -22140,6 +22240,12 @@ impl<'m> DynVm<'m> {
                     }
                     stack.push(old);
                 }
+                ByteInst::TemplateObject { site } => {
+                    let raw = stack.pop().ok_or("D0 stack underflow")?;
+                    let cooked = stack.pop().ok_or("D0 stack underflow")?;
+                    let v = self.template_object(site, cooked, raw);
+                    stack.push(v);
+                }
             }
         }
     }
@@ -23037,6 +23143,25 @@ console.log(r.w);
     }
 
     #[test]
+    fn d0_tagged_template_sites_do_not_alias_across_modules() {
+        // Batch PAH48: a required module's site ids are rebased, so its
+        // template object is distinct from the main module's.
+        let out = anagama_syntax::parse_source(
+            "const m = require(\"./tagdep.js\");\nfunction tag(s) { return s; }\nfunction f() { return tag`a${1}b`; }\nconst a = f();\nconst b = m();\nconsole.log(a === b);\nconsole.log(Object.isFrozen(b));\nconsole.log(Object.keys(b).join(\",\"));\nconsole.log(m() === m());\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/tagdep.js",
+            "function tag(s) { return s; }\nmodule.exports = function() { return tag`a${1}b`; };\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["false", "true", "0,1", "true"]);
+    }
+
+    #[test]
     fn d0_import_declarations() {
         // Batch FU: named/default/namespace imports desugar onto
         // the require substrate in the converter.
@@ -23582,6 +23707,48 @@ console.log(String.raw`plain`);
                 r"true,\unicode",
                 "x5y",
                 "plain",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_tagged_template_object_cached_and_frozen() {
+        // Batch PAH48: one template object per site per realm, frozen,
+        // with a non-enumerable `.raw` (the raw array is frozen too).
+        // Expected output verified against Node 26.
+        let (_v, out) = run(r#"
+function tag(s) { return s; }
+function f() { return tag`x${1}y`; }
+const a = f();
+const b = f();
+console.log(a === b);
+console.log(Object.isFrozen(a));
+console.log(Object.isFrozen(a.raw));
+console.log(Object.keys(a).join(","));
+console.log(Object.keys(a.raw).join(","));
+console.log(a.raw === b.raw);
+console.log(a[0], a[1], a.raw[0], a.raw[1]);
+const d = Object.getOwnPropertyDescriptor(a, "raw");
+console.log(d.enumerable, d.writable, d.configurable);
+console.log(Object.isExtensible(a), Object.isExtensible(a.raw));
+function g() { return tag`x${1}y`; }
+console.log(f() === g());
+console.log(f() === f());
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "true",
+                "true",
+                "true",
+                "0,1",
+                "0,1",
+                "true",
+                "x y x y",
+                "false false false",
+                "false false",
+                "false",
+                "true",
             ]
         );
     }
