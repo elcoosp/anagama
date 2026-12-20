@@ -1719,6 +1719,77 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-buffer-view-sharing",
         "const b = Buffer.from([1, 2, 3, 4, 5]);\nconst v = b.subarray(1, 4);\nv[0] = 99;\nv[2] = 77;\nconsole.log(b[1]);\nconsole.log(b[3]);\nconsole.log(v.length);\nconsole.log(Array.from(v).join(\",\"));\nconsole.log(b.indexOf(99));\nconst w = b.slice(2);\nw[0] = 55;\nconsole.log(b[2]);\nconsole.log(w.length);\n",
     ),
+    // Batch PAH52 follow-up: dynamic-tier coverage for the PAH49-52
+    // surface (classes, Reflect, AggregateError, iterator prototypes,
+    // Map/Set -0, stable sort, replace patterns, matchAll, search,
+    // BigInt, Object.groupBy, try/finally in loops). The sealed tier
+    // still rejects these shapes, so they stay D0-only; nearest
+    // package.json ESM strictness is a module-loading concern and is
+    // out of scope here.
+    (
+        "d0-class-private-accessors",
+        "class A {\n  #x = 1;\n  static s;\n  static { A.s = 40; }\n  get v() { return this.#x + A.s; }\n  set v(n) { this.#x = n; }\n}\nconst a = new A();\nconsole.log(a.v);\na.v = 2;\nconsole.log(a.v);\nconsole.log(A.s);\n",
+    ),
+    (
+        "d0-class-static-block-accessors",
+        "class B {\n  static s = 40;\n  static { B.s = B.s + 1; }\n  static get v() { return B.s; }\n  static set v(n) { B.s = n; }\n}\nconsole.log(B.v);\nB.v = 5;\nconsole.log(B.v);\n",
+    ),
+    (
+        "d0-class-private-static-field",
+        "class C {\n  static #p = 2;\n  static get v() { return C.#p * 10; }\n}\nconsole.log(C.v);\n",
+    ),
+    (
+        "d0-reflect-apply-arguments",
+        "function add(a, b) { return a + b; }\nfunction g() { return Reflect.apply(add, null, arguments); }\nconsole.log(g(1, 2));\nconsole.log(Reflect.apply(add, null, [4, 5]));\nconsole.log(Reflect.apply(Math.max, null, [3, 9, 4]));\nconsole.log(Reflect.apply(function (x) { return this.base + x; }, { base: 10 }, [5]));\n",
+    ),
+    (
+        "d0-aggregate-error",
+        "const e = new AggregateError([new Error(\"a\"), new Error(\"b\")], \"agg\");\nconsole.log(e.name);\nconsole.log(e.message);\nconsole.log(e.errors.length);\nconsole.log(e.errors[0].message);\nconsole.log(e instanceof Error);\nconsole.log(e instanceof AggregateError);\nconsole.log(String(e));\n",
+    ),
+    (
+        "d0-array-iterator-prototype",
+        "const a = [10, 20];\nconst it = a[Symbol.iterator]();\nconsole.log(Object.prototype.toString.call(it));\nconsole.log(Object.getPrototypeOf(it) === Object.getPrototypeOf(a.values()));\nconsole.log(it[Symbol.iterator]() === it);\nconsole.log(typeof it.next);\nconst v = a.values();\nconsole.log(Object.prototype.toString.call(v));\nconst e = a.entries();\nconsole.log(Object.prototype.toString.call(e));\nconsole.log(Object.prototype.toString.call(a.keys()));\n",
+    ),
+    (
+        "d0-map-set-negzero-iteration",
+        "const m = new Map();\nm.set(-0, \"v\");\nconsole.log(m.has(0));\nfor (const k of m.keys()) { console.log(Object.is(k, 0)); }\nconst s = new Set([-0]);\nconsole.log(s.has(0));\nfor (const v of s) { console.log(Object.is(v, 0)); }\nconsole.log([...m.keys()][0] === 0);\n",
+    ),
+    (
+        "d0-sort-comparator-stability",
+        "const a = [];\nfor (let i = 0; i < 20; i++) { a.push({ k: i % 3, v: i }); }\na.sort((x, y) => x.k - y.k);\nconsole.log(a.map((e) => e.v).join(\",\"));\nconst b = [\"b1\", \"a1\", \"b2\", \"a2\", \"c1\", \"a3\"];\nb.sort((x, y) => x.charCodeAt(0) - y.charCodeAt(0));\nconsole.log(b.join(\",\"));\n",
+    ),
+    (
+        "d0-string-replace-dollar-patterns",
+        "console.log(\"x\".replace(/x/, \"$$\"));\nconsole.log(\"abc\".replace(\"b\", \"$&$&\"));\nconsole.log(\"abc\".replace(/b/, \"$`\"));\nconsole.log(\"abc\".replace(/b/, \"$'\"));\nconsole.log(\"abc\".replace(/b/, \"$1\"));\nconsole.log(\"abc\".replace(/(b)/, \"[$1]\"));\nconsole.log(\"abc\".replace(\"b\", \"$&-$&-\"));\n",
+    ),
+    (
+        "d0-string-replace-named-groups",
+        "console.log(\"abc\".replace(/(b)/, \"[$<x>]\"));\nconsole.log(\"2024-01\".replace(/(?<y>[0-9]{4})-(?<m>[0-9]{2})/, \"$<m>/$<y>\"));\n",
+    ),
+    (
+        "d0-string-matchall-forof",
+        "const it = \"a1b22\".matchAll(/[0-9]+/g);\nfor (const m of it) { console.log(m[0] + \":\" + m.index); }\nconsole.log([...\"a1b22\".matchAll(/[0-9]+/g)].length);\n",
+    ),
+    (
+        "d0-string-search-undefined",
+        "console.log(\"abc\".search(undefined));\nconsole.log(\"xundefined\".search(undefined));\nconsole.log(\"abc\".search());\nconsole.log(\"undefined\".search(\"undefined\"));\nconsole.log(\"abc\".search(/b/));\n",
+    ),
+    (
+        "d0-bigint-sign-edges",
+        "console.log((-5n) / 2n);\nconsole.log((-5n) % 2n);\nconsole.log(5n / -2n);\nconsole.log(5n % -2n);\nconsole.log((-1n) ** 3n);\nconsole.log(0n ** 0n);\nconsole.log(2n ** 0n);\n",
+    ),
+    (
+        "d0-bigint-shift-compare",
+        "console.log(1n << 70n);\nconsole.log(-1n >> 2n);\nconsole.log(1n < 2);\nconsole.log(BigInt(\"0x10\"));\nconsole.log(2n ** 64n);\nconsole.log(String(BigInt(-0)));\n",
+    ),
+    (
+        "d0-object-groupby-symbol",
+        "const s = Symbol(\"s\");\nconst arr = [{ k: \"a\" }, { k: s }, { k: \"a\" }];\nconst g = Object.groupBy(arr, (o) => o.k);\nconsole.log(g.a.length);\nconsole.log(Object.getOwnPropertySymbols(g).length);\nconsole.log(g[s].length);\nconsole.log(g[s][0].k === s);\nconsole.log(Object.keys(g).join(\",\"));\n",
+    ),
+    (
+        "d0-try-finally-loop",
+        "function f() {\n  let log = \"\";\n  for (let i = 0; i < 3; i++) {\n    try { if (i === 1) { continue; } log = log + \"t\" + i; } finally { log = log + \"f\" + i; }\n  }\n  return log;\n}\nconsole.log(f());\nfunction g() {\n  let log = \"\";\n  for (const v of [1, 2, 3]) {\n    try { if (v === 2) { break; } log = log + \"b\" + v; } finally { log = log + \"z\" + v; }\n  }\n  return log;\n}\nconsole.log(g());\nfunction h() {\n  let log = \"\";\n  for (let i = 0; i < 3; i++) {\n    try { if (i === 1) { return log + \"ret\"; } log = log + i; } finally { log = log + \"!\"; }\n  }\n  return log;\n}\nconsole.log(h());\n",
+    ),
 ];
 
 #[test]
