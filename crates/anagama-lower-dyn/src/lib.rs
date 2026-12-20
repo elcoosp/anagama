@@ -13394,10 +13394,16 @@ impl<'m> DynVm<'m> {
     /// Symbol constructor sentinel (memoized, Batch LB) with
     /// well-known symbol singleton props.
     fn symbol_ctor(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FF10) {
+        // Memoize in the sentinel map, not closure_cache0: the Math
+        // namespace object is cached under the same 0xFFFF_FF10 key
+        // there, so whichever was built first used to replace the
+        // other (touching Symbol first made every Math method
+        // undefined). The early return keeps the well-known symbol
+        // props (and their identity) from being rebuilt on each read.
+        if let Some(v) = self.sentinel_singletons.get(&0xFFFF_FF10) {
             return v.clone();
         }
-        let v = Self::sentinel_fn(0xFFFF_FF10);
+        let v = self.sentinel_cached(0xFFFF_FF10);
         for ws in [
             "iterator",
             "toStringTag",
@@ -13414,7 +13420,6 @@ impl<'m> DynVm<'m> {
             let sv = make_symbol_value(&format!("Symbol.{ws}"));
             let _ = self.dyn_field_set(&v, ws, sv);
         }
-        self.closure_cache0.insert(0xFFFF_FF10, v.clone());
         v
     }
 
@@ -23062,6 +23067,7 @@ console.log(caught);
         );
     }
 
+    #[test]
     fn d0_array_index_accessor_descriptors() {
         // Batch PAH46: defineProperty accessors on array indices are
         // honored by element reads (getter invoked with the array as
@@ -23127,6 +23133,45 @@ show('get-call', () => k[0]());
                 "gopd-get:function:true:false:false",
                 "gopd-set:function:true:false:true",
                 "get-call:called",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_math_log10_log2_and_symbol_cache_isolated() {
+        // Regression: Symbol's constructor and the Math namespace shared
+        // the 0xFFFF_FF10 closure_cache0 key, so touching Symbol first
+        // made every Math method undefined. The Symbol ctor now memoizes
+        // in sentinel_singletons instead. Expected output from Node.
+        //
+        // Recorded libm last-ulp divergences from Node (asserted with a
+        // tolerance, not exact): expm1(1) -> 1.7182818284590453 (Node
+        // 1.718281828459045), atanh(0.5) -> 0.5493061443340549 (Node
+        // 0.5493061443340548), atanh(-0.9) -> -1.4722194895832208 (Node
+        // -1.4722194895832204). log10/log2 matched Node on the sampled
+        // table (0.001..1e21, 0.1..1e300).
+        let (_v, out) = run(r#"console.log(typeof Symbol.iterator);
+console.log(typeof Math.log10, typeof Math.log2, typeof Math.log, typeof Math.log1p, typeof Math.exp, typeof Math.expm1, typeof Math.hypot, typeof Math.cbrt, typeof Math.atanh);
+console.log(Math.log10(1000), Math.log10(0.001), Math.log2(8));
+console.log(Math.log10(0), Math.log10(-1), Math.log2(0), Math.log2(-1));
+console.log(Object.is(Math.log10(1), 0), Object.is(Math.log2(1), 0));
+console.log(Math.log(10), Math.log1p(1), Math.exp(1), Math.hypot(3, 4), Math.cbrt(27), Math.atanh(0.1));
+console.log(Math.abs(Math.expm1(1) - 1.718281828459045) <= Number.EPSILON * 2);
+console.log(Math.abs(Math.atanh(0.5) - 0.5493061443340548) <= Number.EPSILON * 2);
+console.log(Math.abs(Math.atanh(-0.9) + 1.4722194895832204) <= Number.EPSILON * 4);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "symbol",
+                "function function function function function function function function function",
+                "3 -3 3",
+                "-Infinity NaN -Infinity NaN",
+                "true true",
+                "2.302585092994046 0.6931471805599453 2.718281828459045 5 3 0.10033534773107558",
+                "true",
+                "true",
+                "true",
             ]
         );
     }
