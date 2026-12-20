@@ -11399,7 +11399,13 @@ impl<'m> DynVm<'m> {
                 // Map.groupBy(items, cb) subset (Batch NP):
                 // raw Value keys (SameValueZero), insertion
                 // order = first-seen key order.
-                let items = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                let items = match self.iterable_elems(&src) {
+                    Ok(items) => items,
+                    // Non-iterable items throw catchably like Node.
+                    Err(DynFlow::Error(msg)) => return Err(self.throw_class_str(&msg)),
+                    Err(e) => return Err(e),
+                };
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 if !matches!(cb, Value::Fn(_)) {
                     return Err(
@@ -11411,7 +11417,12 @@ impl<'m> DynVm<'m> {
                     return Err(self.throw_class_str("TypeError: Map.groupBy internal"));
                 };
                 for (i, item) in items.into_iter().enumerate() {
-                    let key = self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?;
+                    // Map keys normalize -0 to +0.
+                    let key =
+                        match self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])? {
+                            Value::Num(n) if n == 0.0 => Value::Num(0.0),
+                            k => k,
+                        };
                     let entries = self.map_states.get_mut(&id).unwrap();
                     match entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
                         Some((_, v)) => {
@@ -11428,9 +11439,15 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FFA5 => {
                 // Object.groupBy(items, cb) subset (Batch NM):
-                // null-prototype result, string keys via host
-                // display coercion (symbol keys recorded subset).
-                let items = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
+                // null-prototype result, ToPropertyKey keys
+                // (symbols keep their synthesized __sym_N name).
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                let items = match self.iterable_elems(&src) {
+                    Ok(items) => items,
+                    // Non-iterable items throw catchably like Node.
+                    Err(DynFlow::Error(msg)) => return Err(self.throw_class_str(&msg)),
+                    Err(e) => return Err(e),
+                };
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 if !matches!(cb, Value::Fn(_)) {
                     return Err(self
@@ -11441,13 +11458,9 @@ impl<'m> DynVm<'m> {
                 self.set_proto_link(&o, marker);
                 for (i, item) in items.into_iter().enumerate() {
                     let key_v = self.call_fn_value(&cb, &[item.clone(), Value::Num(i as f64)])?;
-                    let key = match &key_v {
-                        Value::Str(s) => s.clone(),
-                        Value::Num(n) => anagama_interp::js_num_to_string(*n),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Null => "null".to_string(),
-                        Value::Void | Value::Tdz => "undefined".to_string(),
-                        other => other.to_display(),
+                    let key = match symbol_key(&key_v) {
+                        Some(k) => k,
+                        None => self.to_string_vm(&key_v)?,
                     };
                     match self.field_get_value(&o, &key) {
                         Value::Arr(a) => a.borrow_mut().elems.push(item),
@@ -26236,6 +26249,99 @@ console.log(s());
                 "s inner",
                 "2"
             ]
+        );
+    }
+
+    #[test]
+    fn d0_group_by_and_structured_clone() {
+        // Node-verified (v26.14.0): Object.groupBy/Map.groupBy key
+        // coercion, symbol keys, catchable errors, and the
+        // structuredClone value graph (cycles, shared refs, holes,
+        // Map/Set/Date/RegExp, DataCloneError throws).
+        let (_v, out) = run(r#"function show(label, fn) {
+  try { console.log(label + " => " + fn()); }
+  catch (e) { console.log(label + " THROW " + (e && e.name)); }
+}
+let g = Object.groupBy([1,2,3,4], x => x % 2 === 0 ? "even" : "odd");
+console.log("g " + Object.keys(g) + " " + g.even + " " + g.odd + " " + (Object.getPrototypeOf(g) === null));
+let gi = Object.groupBy([1,2], (x, i) => i);
+console.log("gi " + Object.keys(gi) + " " + gi[0] + " " + gi[1]);
+let sym = Symbol("s");
+let gs = Object.groupBy([1], x => sym);
+console.log("gs " + Object.keys(gs).length + " " + gs[sym]);
+let ko = { toString() { return "K"; } };
+let go = Object.groupBy([1], x => ko);
+console.log("go " + Object.keys(go) + " " + go.K);
+show("g bad cb", () => Object.groupBy([1], 5));
+show("g bad items", () => Object.groupBy(5, x => x));
+let mp = Map.groupBy([1,2,3,4], x => x % 2);
+console.log("mp " + mp.size + " " + mp.get(0) + " " + mp.get(1) + " " + (mp instanceof Map));
+let mz = Map.groupBy([1,2], (x, i) => i === 0 ? -0 : 0);
+console.log("mz " + mz.size + " " + (1 / [...mz.keys()][0]));
+show("m bad items", () => Map.groupBy(5, x => x));
+console.log("sc prim " + structuredClone(5) + " " + structuredClone("hi") + " " + structuredClone(null) + " " + structuredClone(undefined));
+let o = { a: 1, b: { c: 2 } };
+let oc = structuredClone(o);
+console.log("sc obj " + oc.a + " " + oc.b.c + " " + (oc.b !== o.b));
+let arr = [1, , 3];
+let ac = structuredClone(arr);
+console.log("sc arr " + ac.length + " " + (1 in ac) + " " + ac[0] + " " + ac[2]);
+let mm = new Map([["a", 1], ["b", { x: 2 }]]);
+let mc = structuredClone(mm);
+console.log("sc map " + mc.size + " " + mc.get("a") + " " + mc.get("b").x);
+let ss = new Set([1, 2]);
+let sc = structuredClone(ss);
+console.log("sc set " + sc.size + " " + sc.has(2));
+let dd = new Date(123456789);
+console.log("sc date " + structuredClone(dd).getTime() + " " + (structuredClone(dd) instanceof Date));
+let rc = structuredClone(/ab+c/gi);
+console.log("sc re " + rc.source + " " + rc.flags + " " + rc.test("ABBC"));
+let cyc = { name: "root" }; cyc.self = cyc;
+let cc = structuredClone(cyc);
+console.log("sc cycle " + (cc.self === cc) + " " + cc.name);
+let acyc = [1]; acyc.tag = "T"; acyc.push(acyc);
+let acc = structuredClone(acyc);
+console.log("sc arr cycle " + acc.length + " " + acc[1].tag + " " + acc[0]);
+let mcyc = new Map(); mcyc.set("self", mcyc);
+let mcc = structuredClone(mcyc);
+console.log("sc map cycle " + (mcc.get("self") === mcc));
+let scyc = new Set(); scyc.add(scyc);
+let scc = structuredClone(scyc);
+console.log("sc set cycle " + scc.has(scc));
+let shared = { v: 1 };
+let pc = structuredClone([shared, shared]);
+console.log("sc shared " + (pc[0] === pc[1]) + " " + pc[0].v);
+let symObj = { a: 1 }; symObj[Symbol("s")] = 2;
+let ws = structuredClone(symObj);
+console.log("sc sym prop " + Object.keys(ws).length + " " + ws.a);
+show("sc fn", () => structuredClone(function(){}));
+show("sc sym", () => structuredClone(Symbol("x")));"#);
+        assert_eq!(
+            out.join("\n"),
+            r#"g odd,even 2,4 1,3 true
+gi 0,1 1 2
+gs 0 1
+go K 1
+g bad cb THROW TypeError
+g bad items THROW TypeError
+mp 2 2,4 1,3 true
+mz 1 Infinity
+m bad items THROW TypeError
+sc prim 5 hi null undefined
+sc obj 1 2 true
+sc arr 3 false 1 3
+sc map 2 1 2
+sc set 2 true
+sc date 123456789 true
+sc re ab+c gi true
+sc cycle true root
+sc arr cycle 2 T 1
+sc map cycle true
+sc set cycle true
+sc shared true 1
+sc sym prop 1 1
+sc fn THROW DataCloneError
+sc sym THROW DataCloneError"#
         );
     }
 }
