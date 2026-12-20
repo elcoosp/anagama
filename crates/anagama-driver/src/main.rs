@@ -41,7 +41,7 @@ fn real_main() -> ExitCode {
         }
     };
     if cmd == "run" && flag("--tier").as_deref() == Some("d0") {
-        let outcome = anagama_syntax::parse_source(&source);
+        let outcome = anagama_syntax::parse_source_with_path(&source, std::path::Path::new(&file));
         let hard: Vec<&String> = outcome
             .errors
             .iter()
@@ -98,7 +98,7 @@ fn real_main() -> ExitCode {
     }
     if cmd == "run" && flag("--tier").as_deref() == Some("d1") {
         use anagama_cg::Backend as _;
-        let outcome = anagama_syntax::parse_source(&source);
+        let outcome = anagama_syntax::parse_source_with_path(&source, std::path::Path::new(&file));
         let hard: Vec<&String> = outcome
             .errors
             .iter()

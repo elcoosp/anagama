@@ -19334,7 +19334,7 @@ impl<'m> DynVm<'m> {
             self.require_cache.insert(resolved, v.clone());
             return Ok(v);
         }
-        let out = anagama_syntax::parse_source(&text);
+        let out = anagama_syntax::parse_source_with_path(&text, std::path::Path::new(&resolved));
         let hard: Vec<&String> = out
             .errors
             .iter()
@@ -25386,6 +25386,38 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "undef",
             ]
         );
+    }
+
+    #[test]
+    fn d0_esm_is_strict_by_default() {
+        // ESM module syntax makes the module strict: plain-call `this`
+        // is undefined and writes to frozen objects throw, including
+        // from functions that inherit the module strictness. CommonJS
+        // stays sloppy. Expected output verified with Node
+        // (.mjs vs .cjs).
+        let (_v, out) = run(
+            "export const x = 1;\nfunction f(){ return this === undefined }\nconsole.log(f());\nexport {};\ntry { Object.freeze({a:1}).a = 2 } catch(e){ console.log(e.name) }\n",
+        );
+        assert_eq!(out, vec!["true", "TypeError"]);
+
+        // Sloppy CommonJS: this is globalThis and frozen writes are silent.
+        let (_v, out) = run(
+            "function f(){ return this === globalThis }\nconsole.log(f());\nvar o = Object.freeze({a:1}); o.a = 2; console.log(o.a);\n",
+        );
+        assert_eq!(out, vec!["true", "1"]);
+
+        // A required .mjs file is ESM even without import/export.
+        let out = anagama_syntax::parse_source("require(\"./plain.mjs\");\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/plain.mjs",
+            "function f(){ return this === undefined }\nconsole.log(f());\ntry { Object.freeze({a:1}).a = 2; console.log(\"no-throw\"); } catch(e){ console.log(e.name); }\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["true", "TypeError"]);
     }
 
     #[test]

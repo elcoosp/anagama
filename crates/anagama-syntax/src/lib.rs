@@ -308,8 +308,8 @@ pub struct SyntaxModule {
     pub aliases: Vec<TypeAlias>,
     /// Top-level statements (lowered into synthetic `main`).
     pub toplevel: Vec<Stmt>,
-    /// Module toplevel is strict (`'use strict'` directive; ESM
-    /// source-type inference is not available at conversion time).
+    /// Module toplevel is strict (`'use strict'` directive, or ESM
+    /// source type inferred from module syntax).
     pub strict: bool,
 }
 
@@ -581,8 +581,22 @@ fn has_use_strict(directives: &[Directive<'_>]) -> bool {
 }
 
 pub fn parse_source(source: &str) -> ParseOutcome {
+    parse_source_with_type(source, SourceType::ts())
+}
+
+/// Parse a file whose module kind is implied by its path: `.mjs`/`.mts`
+/// are always modules (ESM is strict even without import/export). Other
+/// extensions keep oxc's unambiguous source-type inference.
+pub fn parse_source_with_path(source: &str, path: &std::path::Path) -> ParseOutcome {
+    let esm = matches!(
+        path.extension().and_then(std::ffi::OsStr::to_str),
+        Some("mjs" | "mts")
+    );
+    parse_source_with_type(source, SourceType::ts().with_module(esm))
+}
+
+fn parse_source_with_type(source: &str, source_type: SourceType) -> ParseOutcome {
     let allocator = Allocator::default();
-    let source_type = SourceType::ts();
     let ret = Parser::new(&allocator, source, source_type).parse();
     let mut ctx = Ctx {
         next_id: 0,
@@ -590,7 +604,10 @@ pub fn parse_source(source: &str) -> ParseOutcome {
         scopes: vec![Vec::new()],
         scope_seq: 0,
         depth: 0,
-        strict: has_use_strict(&ret.program.directives),
+        // ESM is strict by default: oxc resolves the source type to
+        // module when the text contains module syntax (import/export),
+        // so inheritance into functions starts from the module level.
+        strict: has_use_strict(&ret.program.directives) || ret.program.source_type.is_module(),
         class_stack: Vec::new(),
         super_calls: 0,
     };
@@ -5013,6 +5030,42 @@ mod tests {
         let out = parse_source("'use strict';\nfunction f() { return 1; }\n");
         assert!(out.module.strict);
         assert!(out.module.function("f").unwrap().strict);
+    }
+
+    #[test]
+    fn esm_module_syntax_is_strict_by_default() {
+        // Node treats files with ESM syntax as modules, and modules are
+        // strict even without a directive. oxc resolves the source type
+        // from module syntax; the strict flag must inherit into
+        // functions.
+        let out = parse_source("export const x = 1;\nfunction f() { return 1; }\n");
+        assert!(out.module.strict);
+        assert!(out.module.function("f").unwrap().strict);
+
+        let out = parse_source("import './x';\nfunction f() { return 1; }\n");
+        assert!(out.module.strict);
+        assert!(out.module.function("f").unwrap().strict);
+
+        // `export {}` alone is enough to mark a module.
+        assert!(parse_source("export {};\n").module.strict);
+
+        // CommonJS-style scripts stay sloppy unless directed.
+        let out = parse_source("var x = 1;\nfunction f() { return 1; }\n");
+        assert!(!out.module.strict);
+        assert!(!out.module.function("f").unwrap().strict);
+
+        // A file loaded as ESM is a module even without module syntax.
+        let out = parse_source_with_path(
+            "function f() { return 1; }\n",
+            std::path::Path::new("plain.mjs"),
+        );
+        assert!(out.module.strict);
+        assert!(out.module.function("f").unwrap().strict);
+        let out = parse_source_with_path(
+            "function f() { return 1; }\n",
+            std::path::Path::new("plain.js"),
+        );
+        assert!(!out.module.strict);
     }
 
     #[test]

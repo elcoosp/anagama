@@ -78,7 +78,7 @@ impl AnagamaNativeServer {
             .unwrap_or(false)
     }
     pub fn compile(&self, req: &CompileRequest<'_>) -> Result<CompileOutput, String> {
-        let outcome = anagama_syntax::parse_source(req.source);
+        let outcome = anagama_syntax::parse_source_with_path(req.source, req.path);
         if !outcome.errors.is_empty() {
             return Err(outcome.errors.join("; "));
         }
