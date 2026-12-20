@@ -4374,11 +4374,9 @@
         "undefined",
         "148"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "is not a function"
-      ],
-      "losses": "Load/call-time Err: TypeError undefined is not a function (catchable class since Batch PAH2; scouted earlier rounds)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch PAH46 (D0 object/property semantics): probe output matches Node exactly. Previously pinned Err at load/call time (TypeError undefined is not a function)."
     },
     {
       "name": "lodash.tonumber",
