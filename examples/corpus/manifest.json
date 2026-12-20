@@ -504,7 +504,7 @@
       ],
       "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "wrappy copies own enumerable props only (no .wrapped marker \u2014 matches upstream)."
+      "losses": "wrappy copies own enumerable props only (no .wrapped marker — matches upstream)."
     },
     {
       "name": "once",
@@ -3129,7 +3129,7 @@
       "entry_bytes": 8662,
       "entry_sha256": "80e699a179d9055ed1c44f26e4173da17837005a51441f58c8ceefc54352618c",
       "node_ext": "cjs",
-      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('d\u00e9j\u00e0 vu')));\nconsole.log(JSON.stringify(module.exports('\u00c6neid \u00f1and\u00fa \u0153uf')));\nconsole.log(JSON.stringify(module.exports('plain ascii 123')));\nconsole.log(JSON.stringify(module.exports('Cr\u00e8me br\u00fbl\u00e9e')));\n",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('déjà vu')));\nconsole.log(JSON.stringify(module.exports('Æneid ñandú œuf')));\nconsole.log(JSON.stringify(module.exports('plain ascii 123')));\nconsole.log(JSON.stringify(module.exports('Crème brûlée')));\n",
       "expected_node_output": [
         "\"deja vu\"",
         "\"Aeneid nandu oeuf\"",
@@ -3897,7 +3897,7 @@
       "node_ext": "cjs",
       "probe_suffix": "\nconst factory = __lib.default || __lib;\nconst re = factory();\nconsole.log(JSON.stringify('a\\u2764\\uFE0Fb'.match(re)));\nconsole.log(typeof factory);\n",
       "expected_node_output": [
-        "[\"\u2764\ufe0f\"]",
+        "[\"❤️\"]",
         "function"
       ],
       "expected_anagama": "run",
@@ -4812,7 +4812,7 @@
         "date:true"
       ],
       "expected_anagama": "run",
-      "losses": "Load-time Err: TypeError 'callee' is a poisoned accessor (strict) \u2014 execution now passes the former TDZ fatal via catchable TDZ throws (Batch PAH2) and reaches the poisoned-accessor site."
+      "losses": "Load-time Err: TypeError 'callee' is a poisoned accessor (strict) — execution now passes the former TDZ fatal via catchable TDZ throws (Batch PAH2) and reaches the poisoned-accessor site."
     },
     {
       "name": "is-integer",
@@ -5461,7 +5461,7 @@
       ],
       "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Function predicate over Object.prototype.toString tags (scouted round 23; generator/class inputs untested under Anagama \u2014 parse subset). Runs byte-identical in D0."
+      "losses": "Function predicate over Object.prototype.toString tags (scouted round 23; generator/class inputs untested under Anagama — parse subset). Runs byte-identical in D0."
     },
     {
       "name": "is-plain-obj",
@@ -5960,7 +5960,7 @@
       "entry_bytes": 1764,
       "entry_sha256": "1ca2641780f6e4124c5618864ba89b4d25f5d5d1d4c7f70cb2fd6c05cd25dadc",
       "node_ext": "cjs",
-      "probe_suffix": "const __lib = module.exports;\nconsole.log('leven:kitten-sitting:' + __lib('kitten', 'sitting'));\nconsole.log('leven:empty-abc:' + __lib('', 'abc'));\nconsole.log('leven:same:' + __lib('hello', 'hello'));\nconsole.log('leven:unicode:' + __lib('h\u00e9llo', 'hello'));\n",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('leven:kitten-sitting:' + __lib('kitten', 'sitting'));\nconsole.log('leven:empty-abc:' + __lib('', 'abc'));\nconsole.log('leven:same:' + __lib('hello', 'hello'));\nconsole.log('leven:unicode:' + __lib('héllo', 'hello'));\n",
       "expected_node_output": [
         "leven:kitten-sitting:3",
         "leven:empty-abc:3",
@@ -5998,7 +5998,7 @@
         "lp:zero:005",
         "lp:default:   abc",
         "lp:longer:abcdef",
-        "lp:unicode:\u2603\u2603x"
+        "lp:unicode:☃☃x"
       ],
       "expected_anagama": "run"
     },
@@ -6058,7 +6058,7 @@
       "entry_bytes": 3566,
       "entry_sha256": "8450a98f18b8a24ed088d07d64c5134896e54079757f783945054167a9d2e75e",
       "node_ext": "cjs",
-      "probe_suffix": "const __lib = module.exports;\nconsole.log('crc:str:' + __lib.str('hello'));\nconsole.log('crc:empty:' + __lib.str(''));\nconsole.log('crc:unicode:' + __lib.str('h\u00e9llo'));\n",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('crc:str:' + __lib.str('hello'));\nconsole.log('crc:empty:' + __lib.str(''));\nconsole.log('crc:unicode:' + __lib.str('héllo'));\n",
       "expected_node_output": [
         "crc:str:907060870",
         "crc:empty:0",
@@ -6111,8 +6111,8 @@
       "probe_suffix": "const __lib = module.exports;\nconst splitter = new __lib();\nconst s = 'a\\u0301b\\u{1F469}\\u200D\\u{1F469}\\u{1F3FB}c';\nconst graphemes = splitter.splitGraphemes(s);\nconsole.log('gs:count:' + graphemes.length);\nconsole.log('gs:items:' + JSON.stringify(graphemes));\nconst it = splitter.iterateGraphemes('e\\u0301\\u{1F1EB}\\u{1F1F7}');\nconst collected = [];\nlet step;\nwhile (!(step = it.next()).done) { collected.push(step.value); }\nconsole.log('gs:iterate:' + JSON.stringify(collected));\n",
       "expected_node_output": [
         "gs:count:4",
-        "gs:items:[\"a\u0301\",\"b\",\"\ud83d\udc69\u200d\ud83d\udc69\ud83c\udffb\",\"c\"]",
-        "gs:iterate:[\"e\u0301\",\"\ud83c\uddeb\ud83c\uddf7\"]"
+        "gs:items:[\"á\",\"b\",\"👩‍👩🏻\",\"c\"]",
+        "gs:iterate:[\"é\",\"🇫🇷\"]"
       ],
       "expected_anagama": "run"
     },
@@ -7397,7 +7397,7 @@
       "entry_bytes": 9191,
       "entry_sha256": "307d6f0a2edfcf258689d68af4eb8d4c270a28441cda20e5a35da28899d3cd65",
       "node_ext": "js",
-      "probe_suffix": "\nconsole.log(module.exports.remove(\"H\u00e9llo W\u00f6rld\"));\n",
+      "probe_suffix": "\nconsole.log(module.exports.remove(\"Héllo Wörld\"));\n",
       "expected_node_output": [
         "Hello World"
       ],
@@ -7504,7 +7504,7 @@
       "entry_bytes": 12229,
       "entry_sha256": "82cb2fa400c52c89608c52cafd338fc699c89d03ff050e5602b3ea2b14bdb101",
       "node_ext": "js",
-      "probe_suffix": "\nconst e = module.exports;\nconsole.log(e.eastAsianWidth(\"A\"));\nconsole.log(e.eastAsianWidth(\"\u3042\"));\n",
+      "probe_suffix": "\nconst e = module.exports;\nconsole.log(e.eastAsianWidth(\"A\"));\nconsole.log(e.eastAsianWidth(\"あ\"));\n",
       "expected_node_output": [
         "Na",
         "W"
@@ -7950,6 +7950,115 @@
         "[3,1,2]"
       ],
       "expected_anagama": "run"
+    },
+    {
+      "name": "is-windows",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-eXK1UInq2bPmjyX6e3VHIzMLobc4J94i4AWn+Hpq3OU5KkrRC96OAcR3PRJ/pGu6m8TRnBHP9dkXQVsT/COVIA==",
+      "entry": "vendor/is-windows/index.js",
+      "entry_bytes": 824,
+      "entry_sha256": "fd80f3a3431987b4c6d6b917735b0468ee15b78f414830c5018779cbbaafcaed",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports());\n",
+      "expected_node_output": [
+        "false"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Platform-dependent probe (macOS/darwin prints false); UMD factory takes the CommonJS exports branch."
+    },
+    {
+      "name": "shebang-regex",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-YSKeSljCliLkWidW84GWL1HCguI0iEqhnBOLhrVXw/fN9he9ngekCy8zqJ1jXTPYmJ3Xkf3gLuNDVHQWdRqinw==",
+      "entry": "vendor/shebang-regex/index.js",
+      "entry_bytes": 62,
+      "entry_sha256": "b48109f8a536fb8fa7280a37b1dcc2576a702527da33fd8cb0c15a643a3898ab",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(shebangRegex.test(\"#!/usr/bin/env node\"));\nconsole.log(shebangRegex.test(\"no shebang here\"));\n",
+      "expected_node_output": [
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry (export default regex); probe calls test() on the default export."
+    },
+    {
+      "name": "is-stream",
+      "version": "4.0.1",
+      "integrity_sha512": "sha512-Dnz92NInDqYckGEUJv689RbRiTSEHCQ7wOVeALbkOz999YpqT46yMRIGtSNl2iCL1waAZSx40+h59NV/EwzV/A==",
+      "entry": "vendor/is-stream/index.js",
+      "entry_bytes": 1328,
+      "entry_sha256": "954118ba7edb18fab0a2cf0f075e27470b2a5638ed6e14462a899bfafd912c41",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(isStream({writable: true, pipe: function() {}}));\nconsole.log(isStream(null));\nconsole.log(isWritableStream({writable: true, write: function() {}, end: function() {}, writableObjectMode: false, destroy: function() {}, destroyed: false, pipe: function() {}}));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported parameter pattern in isStream"
+      ],
+      "losses": "ESM named exports; default-parameter object destructuring ({checkOpen = true} = {}) is an unsupported parameter pattern."
+    },
+    {
+      "name": "pify",
+      "version": "6.1.0",
+      "integrity_sha512": "sha512-KocF8ve28eFjjuBKKGvzOBGzG8ew2OqOOSxTTZhirkzH7h3BI1vyzqlR0qbfcDBve1Yzo3FVlWUAtCRrbVN8Fw==",
+      "entry": "vendor/pify/index.js",
+      "entry_bytes": 2851,
+      "entry_sha256": "8f6afb020b2a1b9e96ea8aa5759a18645884a14f81e572ceac7203b04d097679",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconsole.log(typeof pify);\n",
+      "expected_node_output": [
+        "function"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry; load-only probe (typeof default export). Proxy/WeakMap/Reflect paths exercised only at call time, untested here."
+    },
+    {
+      "name": "function-bind",
+      "version": "1.1.2",
+      "integrity_sha512": "sha512-7XHNxH7qX9xG5mIwxkhumTox/MIRNcOgDrxWsMt2pAr23WHp6MrRlN7FBSFpCpr+oVO0F744iUgR82nJMfG2SA==",
+      "entry": "vendor/function-bind/index.js",
+      "entry_bytes": 126,
+      "entry_sha256": "12fa1b92429db25599f6fe118cbbb877f7f62b83cb9bfe2fc896b2d6a8110647",
+      "node_ext": "cjs",
+      "probe_suffix": "\nfunction f(a, b) { return [this && this.x, a, b]; }\nconst g = __lib.call(f, {x: 7}, 1);\nconsole.log(g(2).join(\",\"));\n",
+      "expected_node_output": [
+        "7,1,2"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "bind sentinel called without target"
+      ],
+      "losses": "Multi-file entry (index requires ./implementation). Function.prototype.bind is a host sentinel: invoking the bound function errors without a target.",
+      "multi_file": true
+    },
+    {
+      "name": "is-callable",
+      "version": "1.2.7",
+      "integrity_sha512": "sha512-1BC0BVFhS/p0qtw6enp8e+8OD0UrK0oFLztSjNzhcKA3WDuJxxAPXzPuPtKkjEY9UUoEWlX/8fgKeu2S8i9JTA==",
+      "entry": "vendor/is-callable/index.js",
+      "entry_bytes": 3224,
+      "entry_sha256": "6364203119a7e9d75d9bc481406d9840c35ee914227278dae7cd4bfc1832f4c8",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(function() {}));\nconsole.log(module.exports(class C {}));\nconsole.log(module.exports({}));\nconsole.log(module.exports(null));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported expression at span"
+      ],
+      "losses": "Class expression (class C {}) is an unsupported expression; probe spans the pristine entry + suffix."
     }
   ]
 }
