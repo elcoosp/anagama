@@ -2648,6 +2648,141 @@ fn define_hidden(ctx: &mut Ctx, target: Expr, key: &str, value: Expr) -> Stmt {
     )
 }
 
+/// A function expression that always throws a TypeError with `msg`.
+fn throwing_fn(ctx: &mut Ctx, msg: String, param: Option<String>) -> Expr {
+    let body = vec![throw_type_error(ctx, msg)];
+    Expr::FnExpr {
+        params: param.into_iter().collect(),
+        body,
+        rest: None,
+        defaults: Vec::new(),
+        arrow: false,
+        strict: true,
+        source: None,
+    }
+}
+
+/// Define or merge one hidden private accessor (`get #g` / `set #g`) on
+/// `target`. A half accessor gets a throwing counterpart so reads and
+/// writes fail like Node ("'#g' was defined without a getter/setter").
+fn define_hidden_accessor(
+    ctx: &mut Ctx,
+    target: Expr,
+    key: &str,
+    value: Expr,
+    is_get: bool,
+    label: &str,
+) -> Vec<Stmt> {
+    let name = if label.starts_with('#') {
+        label.to_string()
+    } else {
+        format!("#{label}")
+    };
+    let mut out = Vec::new();
+    let seq = ctx.id();
+    let desc = ctx.declare(&format!("__anagama_desc_{seq}"));
+    // let d = Object.getOwnPropertyDescriptor(target, key) || {};
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::VarDecl {
+            name: desc.clone(),
+            ty: None,
+            init: Expr::Logical {
+                and: false,
+                left: Box::new(Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("Object".to_string())),
+                        "getOwnPropertyDescriptor".to_string(),
+                    )),
+                    vec![target.clone(), Expr::Str(key.to_string())],
+                )),
+                right: Box::new(Expr::ObjectLit(Vec::new())),
+            },
+            is_var: false,
+        },
+    ));
+    // A data descriptor cannot become an accessor while it keeps
+    // value/writable (defineProperty would reject the mixed descriptor).
+    for field in ["value", "writable"] {
+        out.push(synth_stmt(
+            ctx,
+            StmtKind::ExprStmt(Expr::Delete(Box::new(Expr::Member(
+                Box::new(Expr::Ident(desc.clone())),
+                field.to_string(),
+            )))),
+        ));
+    }
+    let (own, other, other_msg) = if is_get {
+        (
+            "get",
+            "set",
+            format!("'{name}' was defined without a setter"),
+        )
+    } else {
+        (
+            "set",
+            "get",
+            format!("'{name}' was defined without a getter"),
+        )
+    };
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::Assign {
+            target: Expr::Member(Box::new(Expr::Ident(desc.clone())), own.to_string()),
+            value,
+        },
+    ));
+    // if (typeof d.<other> !== "function") d.<other> = function () { throw ... };
+    let missing = Expr::BinOp(
+        BinOpKind::Ne,
+        Box::new(Expr::Typeof(Box::new(Expr::Member(
+            Box::new(Expr::Ident(desc.clone())),
+            other.to_string(),
+        )))),
+        Box::new(Expr::Str("function".to_string())),
+    );
+    let param = if is_get { Some("v".to_string()) } else { None };
+    let stub = throwing_fn(ctx, other_msg, param);
+    let stub_assign = synth_stmt(
+        ctx,
+        StmtKind::Assign {
+            target: Expr::Member(Box::new(Expr::Ident(desc.clone())), other.to_string()),
+            value: stub,
+        },
+    );
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::If {
+            cond: missing,
+            then: vec![stub_assign],
+            els: Vec::new(),
+        },
+    ));
+    for (field, value) in [
+        ("configurable", Expr::Bool(true)),
+        ("enumerable", Expr::Bool(false)),
+    ] {
+        out.push(synth_stmt(
+            ctx,
+            StmtKind::Assign {
+                target: Expr::Member(Box::new(Expr::Ident(desc.clone())), field.to_string()),
+                value,
+            },
+        ));
+    }
+    out.push(synth_stmt(
+        ctx,
+        StmtKind::ExprStmt(Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Object".to_string())),
+                "defineProperty".to_string(),
+            )),
+            vec![target, Expr::Str(key.to_string()), Expr::Ident(desc)],
+        )),
+    ));
+    out
+}
+
 /// A generated arrow IIFE `(params) => { body }` applied to `args`.
 fn iife_arrow(_ctx: &mut Ctx, params: Vec<String>, body: Vec<Stmt>, args: Vec<Expr>) -> Expr {
     Expr::Call(
@@ -2729,6 +2864,117 @@ fn private_write(ctx: &mut Ctx, obj: Expr, value: Expr, key: &str, label: &str) 
     ];
     ctx.pop_scope();
     iife_arrow(ctx, vec![recv, val], body, vec![obj, value])
+}
+
+/// Shared shape for compound assignment / update on a private field
+/// (Batch PAH53): bind the receiver once, brand-check it, then run the
+/// ordinary member operation on the hidden slot. The member operation
+/// keeps Node's read-then-write order and its native operator
+/// semantics (BigInt, getter/setter pairs).
+fn private_op_shell<F>(ctx: &mut Ctx, obj: Expr, key: &str, label: &str, build: F) -> Option<Expr>
+where
+    F: FnOnce(&mut Ctx, Expr) -> Option<Expr>,
+{
+    let seq = ctx.id();
+    ctx.push_scope();
+    let recv = ctx.declare(&format!("__anagama_recv_{seq}"));
+    let missing = Expr::UnaryNot(Box::new(has_own(Expr::Ident(recv.clone()), key)));
+    let throw = throw_type_error(
+        ctx,
+        format!("Cannot read private member {label} from an object whose class did not declare it"),
+    );
+    let target = Expr::Member(Box::new(Expr::Ident(recv.clone())), key.to_string());
+    let Some(op) = build(ctx, target) else {
+        ctx.pop_scope();
+        return None;
+    };
+    let body = vec![
+        synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: missing,
+                then: vec![throw],
+                els: Vec::new(),
+            },
+        ),
+        synth_stmt(ctx, StmtKind::Return(Some(op))),
+    ];
+    ctx.pop_scope();
+    Some(iife_arrow(ctx, vec![recv], body, vec![obj]))
+}
+
+fn compound_binop(op: AssignmentOperator) -> Option<BinOpKind> {
+    Some(match op {
+        AssignmentOperator::Addition => BinOpKind::Add,
+        AssignmentOperator::Subtraction => BinOpKind::Sub,
+        AssignmentOperator::Multiplication => BinOpKind::Mul,
+        AssignmentOperator::Division => BinOpKind::Div,
+        AssignmentOperator::Remainder => BinOpKind::Rem,
+        AssignmentOperator::Exponential => BinOpKind::Pow,
+        AssignmentOperator::ShiftLeft => BinOpKind::Shl,
+        AssignmentOperator::ShiftRight => BinOpKind::Shr,
+        AssignmentOperator::ShiftRightZeroFill => BinOpKind::UShr,
+        AssignmentOperator::BitwiseOR => BinOpKind::BitOr,
+        AssignmentOperator::BitwiseXOR => BinOpKind::BitXor,
+        AssignmentOperator::BitwiseAnd => BinOpKind::BitAnd,
+        _ => return None,
+    })
+}
+
+fn logical_assign_op(op: AssignmentOperator) -> Option<LogAssignOp> {
+    Some(match op {
+        AssignmentOperator::LogicalAnd => LogAssignOp::And,
+        AssignmentOperator::LogicalOr => LogAssignOp::Or,
+        AssignmentOperator::LogicalNullish => LogAssignOp::Nullish,
+        _ => return None,
+    })
+}
+
+/// `this.#x op= rhs` / `this.#x &&= rhs` (Batch PAH53) as a value.
+fn private_compound(
+    ctx: &mut Ctx,
+    m: &PrivateFieldExpression<'_>,
+    operator: AssignmentOperator,
+    right: &Expression<'_>,
+) -> Option<Expr> {
+    let key = private_key_or_err(ctx, m.field.name.as_str())?;
+    let obj = convert_expr(ctx, &m.object)?;
+    let label = m.field.name.to_string();
+    private_op_shell(ctx, obj, &key, &label, |ctx, target| {
+        let rhs = convert_expr(ctx, right)?;
+        if let Some(op) = compound_binop(operator) {
+            let combined = Expr::BinOp(op, Box::new(target.clone()), Box::new(rhs));
+            Some(Expr::AssignVal(Box::new(target), Box::new(combined)))
+        } else {
+            let op = logical_assign_op(operator)?;
+            Some(Expr::LogicalAssign {
+                target: Box::new(target),
+                op,
+                value: Box::new(rhs),
+            })
+        }
+    })
+}
+
+/// `this.#x++` / `--this.#x` (Batch PAH53) as a value.
+fn private_update(
+    ctx: &mut Ctx,
+    m: &PrivateFieldExpression<'_>,
+    delta: f64,
+    prefix: bool,
+) -> Option<Expr> {
+    let key = private_key_or_err(ctx, m.field.name.as_str())?;
+    let obj = convert_expr(ctx, &m.object)?;
+    let label = m.field.name.to_string();
+    private_op_shell(ctx, obj, &key, &label, |_ctx, target| match target {
+        Expr::Member(o, f) => Some(Expr::IncDecMember {
+            obj: o,
+            key: MemberKey::Field(f),
+            delta,
+            prefix,
+        }),
+        _ => None,
+    })
 }
 
 /// `#x in obj` (Batch PAH52): an own-slot test. Like the `in`
@@ -3178,10 +3424,27 @@ fn private_method_inits(ctx: &mut Ctx, methods: &[&MethodDefinition<'_>]) -> Opt
             ctx.err("method decorators unsupported in subset");
             return None;
         }
+        let key = private_key_or_err(ctx, id.name.as_str())?;
+        let value = convert_class_method(ctx, &m.value, m.span)?;
         match m.kind {
-            MethodDefinitionKind::Method => {}
-            _ => {
-                ctx.err("private accessors unsupported in subset");
+            MethodDefinitionKind::Method => out.push(define_hidden(
+                ctx,
+                Expr::Ident("this".to_string()),
+                &key,
+                value,
+            )),
+            MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                out.extend(define_hidden_accessor(
+                    ctx,
+                    Expr::Ident("this".to_string()),
+                    &key,
+                    value,
+                    m.kind == MethodDefinitionKind::Get,
+                    id.name.as_str(),
+                ));
+            }
+            MethodDefinitionKind::Constructor => {
+                ctx.err("private constructor unsupported in subset");
                 return None;
             }
         }
@@ -3278,14 +3541,25 @@ fn build_class_constructor(
     } else if !derived {
         stmts.splice(0..0, setup);
     }
-    // Class constructors throw when [[Call]]ed without `new` (there is
-    // no new.target in D0; an instance check rejects every ordinary
-    // call while `new`, `Reflect.construct` and `super(...)` pass).
-    let not_instance = Expr::UnaryNot(Box::new(Expr::BinOp(
-        BinOpKind::Instanceof,
-        Box::new(Expr::Ident("this".to_string())),
-        Box::new(Expr::Ident(class_name.to_string())),
-    )));
+    // Class constructors throw when [[Call]]ed without `new`. There is
+    // no new.target in D0, so the runtime tags the fresh instance with a
+    // hidden marker for the duration of construction (Batch PAH53).
+    // Unlike `this instanceof A`, the marker rejects
+    // `A.call(Object.create(A.prototype))` and `A.call(existing)` while
+    // `new`, `Reflect.construct` and `super(...)` keep it.
+    let constructing = Expr::Logical {
+        and: true,
+        left: Box::new(Expr::Ident("this".to_string())),
+        right: Box::new(Expr::BinOp(
+            BinOpKind::Eq,
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("this".to_string())),
+                "__anagama_construct".to_string(),
+            )),
+            Box::new(Expr::Bool(true)),
+        )),
+    };
+    let not_instance = Expr::UnaryNot(Box::new(constructing));
     let throw = synth_stmt(
         ctx,
         StmtKind::Throw(Expr::New(
@@ -3492,32 +3766,147 @@ fn convert_class_inner(
                 value: Expr::Ident(inner.clone()),
             },
         ));
-        // Inherit static members: for (const k in S) A[k] = S[k];
-        // (D0 does not walk a function's own prototype chain for
-        // static lookup, so copy at definition time instead.)
-        let k = ctx.declare("__anagama_static_key");
-        let copy = synth_stmt(
-            ctx,
-            StmtKind::Assign {
-                target: Expr::Index(
-                    Box::new(Expr::Ident(inner.clone())),
-                    Box::new(Expr::Ident(k.clone())),
-                ),
-                value: Expr::Index(
-                    Box::new(Expr::Ident(sup.clone())),
-                    Box::new(Expr::Ident(k.clone())),
-                ),
-            },
-        );
-        body.push(synth_stmt(
-            ctx,
-            StmtKind::ForIn {
-                name: k,
-                is_var: false,
-                coll: Box::new(Expr::Ident(sup.clone())),
-                body: vec![copy],
-            },
-        ));
+        // Inherit static members by descriptor, not by enumerable
+        // for-in (Batch PAH53): class static accessors/methods are
+        // non-enumerable, so an enumerable copy loses them. Own names
+        // and symbols are copied except the constructor's own
+        // `prototype`/`name`/`length`, the class-source marker and
+        // hidden private slots (private names do not inherit).
+        for (list_fn, skip_own) in [
+            ("getOwnPropertyNames", true),
+            ("getOwnPropertySymbols", false),
+        ] {
+            let seq = ctx.id();
+            let list = ctx.declare(&format!("__anagama_static_{list_fn}_{seq}"));
+            body.push(synth_stmt(
+                ctx,
+                StmtKind::VarDecl {
+                    name: list.clone(),
+                    ty: None,
+                    init: Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident("Object".to_string())),
+                            list_fn.to_string(),
+                        )),
+                        vec![Expr::Ident(sup.clone())],
+                    ),
+                    is_var: false,
+                },
+            ));
+            let i = ctx.declare(&format!("__anagama_static_i_{seq}"));
+            let k = ctx.declare(&format!("__anagama_static_key_{seq}"));
+            let key = Expr::Ident(k.clone());
+            let mut skip: Option<Expr> = None;
+            if skip_own {
+                for name in ["prototype", "name", "length", "__sym_class"] {
+                    let cmp = Expr::BinOp(
+                        BinOpKind::Eq,
+                        Box::new(key.clone()),
+                        Box::new(Expr::Str(name.to_string())),
+                    );
+                    skip = Some(match skip {
+                        None => cmp,
+                        Some(prev) => Expr::Logical {
+                            and: false,
+                            left: Box::new(prev),
+                            right: Box::new(cmp),
+                        },
+                    });
+                }
+                let hidden = Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(key.clone()),
+                        "startsWith".to_string(),
+                    )),
+                    vec![Expr::Str("__anagama_priv_".to_string())],
+                );
+                skip = Some(match skip {
+                    None => hidden,
+                    Some(prev) => Expr::Logical {
+                        and: false,
+                        left: Box::new(prev),
+                        right: Box::new(hidden),
+                    },
+                });
+            }
+            let define = synth_stmt(
+                ctx,
+                StmtKind::ExprStmt(Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("Object".to_string())),
+                        "defineProperty".to_string(),
+                    )),
+                    vec![
+                        Expr::Ident(inner.clone()),
+                        Expr::Ident(k.clone()),
+                        Expr::Call(
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident("Object".to_string())),
+                                "getOwnPropertyDescriptor".to_string(),
+                            )),
+                            vec![Expr::Ident(sup.clone()), Expr::Ident(k.clone())],
+                        ),
+                    ],
+                )),
+            );
+            let guarded = synth_stmt(
+                ctx,
+                StmtKind::If {
+                    cond: match skip {
+                        Some(s) => Expr::UnaryNot(Box::new(s)),
+                        None => Expr::Bool(true),
+                    },
+                    then: vec![define],
+                    els: Vec::new(),
+                },
+            );
+            let init = synth_stmt(
+                ctx,
+                StmtKind::VarDecl {
+                    name: i.clone(),
+                    ty: None,
+                    init: Expr::Num(0.0),
+                    is_var: false,
+                },
+            );
+            let update = synth_stmt(
+                ctx,
+                StmtKind::ExprStmt(Expr::IncDec {
+                    name: i.clone(),
+                    delta: 1.0,
+                    prefix: false,
+                }),
+            );
+            let key_decl = synth_stmt(
+                ctx,
+                StmtKind::VarDecl {
+                    name: k.clone(),
+                    ty: None,
+                    init: Expr::Index(
+                        Box::new(Expr::Ident(list.clone())),
+                        Box::new(Expr::Ident(i.clone())),
+                    ),
+                    is_var: false,
+                },
+            );
+            let for_stmt = synth_stmt(
+                ctx,
+                StmtKind::For {
+                    init: Box::new(init),
+                    cond: Expr::BinOp(
+                        BinOpKind::Lt,
+                        Box::new(Expr::Ident(i)),
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident(list)),
+                            "length".to_string(),
+                        )),
+                    ),
+                    update: Box::new(update),
+                    body: vec![key_decl, guarded],
+                },
+            );
+            body.push(for_stmt);
+        }
     }
     for m in &methods {
         let base = if m.r#static {
@@ -3535,18 +3924,27 @@ fn convert_class_inner(
         let stmts: Option<Vec<Stmt>> = match &m.key {
             PropertyKey::PrivateIdentifier(id) => {
                 if m.r#static {
-                    match m.kind {
-                        MethodDefinitionKind::Method => private_key_or_err(ctx, id.name.as_str())
-                            .and_then(|key| {
-                                convert_class_method(ctx, &m.value, m.span).map(|v| {
-                                    vec![define_hidden(ctx, Expr::Ident(inner.clone()), &key, v)]
-                                })
-                            }),
-                        _ => {
-                            ctx.err("private accessors unsupported in subset");
-                            None
+                    let key = private_key_or_err(ctx, id.name.as_str())?;
+                    let value = convert_class_method(ctx, &m.value, m.span)?;
+                    Some(match m.kind {
+                        MethodDefinitionKind::Method => {
+                            vec![define_hidden(ctx, Expr::Ident(inner.clone()), &key, value)]
                         }
-                    }
+                        MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                            define_hidden_accessor(
+                                ctx,
+                                Expr::Ident(inner.clone()),
+                                &key,
+                                value,
+                                m.kind == MethodDefinitionKind::Get,
+                                id.name.as_str(),
+                            )
+                        }
+                        MethodDefinitionKind::Constructor => {
+                            ctx.err("private constructor unsupported in subset");
+                            return None;
+                        }
+                    })
                 } else {
                     // Installed per instance by the constructor.
                     Some(Vec::new())
@@ -3701,15 +4099,16 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         Box::new(convert_expr(ctx, &m.expression)?),
                     ),
                     AssignmentTarget::PrivateFieldExpression(m) => {
-                        // `this.#x = v;` as a statement (Batch PAH52).
-                        if a.operator != AssignmentOperator::Assign {
-                            ctx.err("compound assignment to private field unsupported in subset");
-                            return None;
-                        }
-                        let key = private_key_or_err(ctx, m.field.name.as_str())?;
-                        let obj = convert_expr(ctx, &m.object)?;
-                        let value = convert_expr(ctx, &a.right)?;
-                        let write = private_write(ctx, obj, value, &key, &m.field.name);
+                        // `this.#x = v;` / compound as a statement
+                        // (Batch PAH52/53).
+                        let write = if a.operator == AssignmentOperator::Assign {
+                            let key = private_key_or_err(ctx, m.field.name.as_str())?;
+                            let obj = convert_expr(ctx, &m.object)?;
+                            let value = convert_expr(ctx, &a.right)?;
+                            private_write(ctx, obj, value, &key, &m.field.name)
+                        } else {
+                            private_compound(ctx, m, a.operator, &a.right)?
+                        };
                         return Some(Stmt {
                             id,
                             kind: StmtKind::ExprStmt(write),
@@ -5246,6 +5645,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         prefix,
                     })
                 }
+                oxc_ast::ast::SimpleAssignmentTarget::PrivateFieldExpression(m) => {
+                    private_update(ctx, m, delta, prefix)
+                }
                 _ => {
                     ctx.err("unsupported update target");
                     None
@@ -5266,16 +5668,17 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     Box::new(convert_expr(ctx, &m.expression)?),
                 ),
                 AssignmentTarget::PrivateFieldExpression(m) => {
-                    // Node evaluates the RHS before the brand check
-                    // (PutValue), so both go through the helper IIFE.
-                    if a.operator != AssignmentOperator::Assign {
-                        ctx.err("compound assignment to private field unsupported in subset");
-                        return None;
+                    // Plain assignment: Node evaluates the RHS before
+                    // the brand check (PutValue), so both go through
+                    // the helper IIFE. Compound assignment reads the
+                    // field before the RHS (Batch PAH53).
+                    if a.operator == AssignmentOperator::Assign {
+                        let key = private_key_or_err(ctx, m.field.name.as_str())?;
+                        let obj = convert_expr(ctx, &m.object)?;
+                        let value = convert_expr(ctx, &a.right)?;
+                        return Some(private_write(ctx, obj, value, &key, &m.field.name));
                     }
-                    let key = private_key_or_err(ctx, m.field.name.as_str())?;
-                    let obj = convert_expr(ctx, &m.object)?;
-                    let value = convert_expr(ctx, &a.right)?;
-                    return Some(private_write(ctx, obj, value, &key, &m.field.name));
+                    return private_compound(ctx, m, a.operator, &a.right);
                 }
                 other => {
                     ctx.err(format!("unsupported assignment target {other:?}"));

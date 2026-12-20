@@ -286,10 +286,7 @@ pub type NamedGroups = Option<Vec<(String, Option<String>)>>;
 /// Named captures of the match result in `capture_names` order, or
 /// none when the pattern has no named groups (JS `groups` is then
 /// undefined).
-pub fn named_groups(
-    re: &regex::Regex,
-    caps: &regex::Captures<'_>,
-) -> NamedGroups {
+pub fn named_groups(re: &regex::Regex, caps: &regex::Captures<'_>) -> NamedGroups {
     let named: Vec<(String, Option<String>)> = re
         .capture_names()
         .skip(1)

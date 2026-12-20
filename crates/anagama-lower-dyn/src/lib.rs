@@ -3578,6 +3578,12 @@ struct WeakEntry {
 /// the seg0 trampoline (agent3 design option b). Past this,
 /// async seg0 execution defers to a microtask job instead of
 /// cascading synchronously through nested Promise executors.
+/// Hidden own slot the runtime sets on the fresh instance while a
+/// constructor runs (Batch PAH53). Class constructors check it instead
+/// of `this instanceof A`, which `A.call(Object.create(A.prototype))`
+/// could satisfy; it is removed when construction ends.
+pub const CONSTRUCT_MARKER: &str = "__anagama_construct";
+
 pub const MAX_SYNC_EXECUTOR_NESTING: usize = 32;
 /// Near the hard depth cliff, defer earlier (margin in frames).
 pub const EXECUTOR_DEPTH_MARGIN: usize = 16;
@@ -9242,6 +9248,8 @@ impl<'m> DynVm<'m> {
         };
         let obj = self.empty_obj();
         self.set_proto_link(&obj, proto);
+        // Batch PAH53: Reflect.construct is a [[Construct]] too.
+        self.mark_constructing(&obj);
         let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
         if tmpl.this_offset == 1 && !locals2.is_empty() {
             locals2[0] = obj.clone();
@@ -9263,6 +9271,7 @@ impl<'m> DynVm<'m> {
         self.depth += 1;
         let r = self.exec_prepared(&tmpl, locals2, args, Some(Value::Fn(cl.clone())));
         self.depth -= 1;
+        self.remove_construct_marker(&obj);
         match r {
             Ok(v)
                 if matches!(
@@ -9599,6 +9608,53 @@ impl<'m> DynVm<'m> {
             b.push(Value::Void);
         }
         b[idx] = val;
+    }
+
+    /// Batch PAH53: tag the fresh instance while its constructor runs.
+    /// Non-enumerable, so Object.keys/JSON inside the constructor do not
+    /// see it; the class guard only tests its identity.
+    fn mark_constructing(&mut self, obj: &Value) {
+        let Value::Obj { shape, fields } = obj else {
+            return;
+        };
+        self.obj_slot_set(shape, fields, CONSTRUCT_MARKER, Value::Bool(true));
+        self.set_prop_attrs(
+            obj,
+            CONSTRUCT_MARKER,
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+    }
+
+    /// Batch PAH53: drop the construction marker without going through
+    /// [[Delete]] (a constructor may have frozen `this`, and the marker
+    /// is runtime bookkeeping, never user-visible after the call).
+    fn remove_construct_marker(&mut self, obj: &Value) {
+        let Value::Obj { shape, fields } = obj else {
+            return;
+        };
+        let names = self.shape_names(shape.get());
+        let Some(idx) = names.iter().position(|n| n == CONSTRUCT_MARKER) else {
+            return;
+        };
+        let mut new_names = names;
+        new_names.remove(idx);
+        let id = {
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.iter().position(|s| *s == new_names) {
+                Some(i) => i as u32,
+                None => {
+                    shapes.push(new_names);
+                    (shapes.len() - 1) as u32
+                }
+            }
+        };
+        shape.set(id);
+        fields.borrow_mut().remove(idx);
+        self.remove_prop_attrs(obj, CONSTRUCT_MARKER);
     }
 
     /// Install a named property on a function value, bypassing
@@ -22459,6 +22515,9 @@ impl<'m> DynVm<'m> {
                     // constructor's prototype object.
                     let proto = self.ensure_proto(cl);
                     self.set_proto_link(&obj, proto);
+                    // Batch PAH53: construction marker for the class
+                    // constructor guard (removed after the call).
+                    self.mark_constructing(&obj);
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = obj.clone();
@@ -22480,6 +22539,7 @@ impl<'m> DynVm<'m> {
                     self.depth += 1;
                     let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
+                    self.remove_construct_marker(&obj);
                     match r {
                         Ok(v) => {
                             let is_obj = matches!(
@@ -29593,5 +29653,76 @@ console.log('merge64: ' + seq(a));
              try { A.probeWrite({}, () => { log.push(\"rhs\"); return 1 }) } catch (e) { console.log(\"write\", e.name, log.join(\",\")) }\n\
              console.log(A.probeCall(new A(), () => 9));\n");
         assert_eq!(out, vec!["call TypeError ", "write TypeError rhs", "9"]);
+    }
+
+    #[test]
+    fn d0_class_private_accessors_compound_static_inherit_guard() {
+        // Batch PAH53: private get/set accessors (instance and static),
+        // compound/`++`/`--` on private fields and accessors (native
+        // member ops keep BigInt and read-then-write order), inherited
+        // static accessors copied by descriptor, and the constructor
+        // guard rejecting `C.call(Object.create(C.prototype))`.
+        // Node 26-verified on the same source:
+        //   10 70 70 5 9 9
+        //   5 5 7 get,set:5,get,set:6,get,set:7
+        //   3n 3n
+        //   T m
+        //   TypeError Class constructor C cannot be invoked without 'new'
+        //   TypeError
+        //   true true true
+        // Recorded (still open): bare `super.x` accessor reads use the
+        // superclass receiver (Node uses `this`); `accessor x`
+        // auto-accessors (Node 26 rejects the syntax, no oracle); the
+        // marker guard still accepts `A.call(this)` from inside another
+        // constructor.
+        let (_v, out) = run("class A {\n\
+               #v = 1;\n\
+               get #g() { return this.#v * 10; }\n\
+               set #g(x) { this.#v = x; }\n\
+               read() { return this.#g; }\n\
+               write(x) { this.#g = x; return this.#g; }\n\
+               static #s = 5;\n\
+               static get #sg() { return this.#s; }\n\
+               static set #sg(v) { this.#s = v; }\n\
+               static readS() { return this.#sg; }\n\
+               static writeS(v) { this.#sg = v; return this.#sg; }\n\
+             }\n\
+             const a = new A();\n\
+             console.log(a.read(), a.write(7), a.read(), A.readS(), A.writeS(9), A.readS());\n\
+             class P {\n\
+               #v = 1;\n\
+               log = [];\n\
+               get #x() { this.log.push(\"get\"); return this.#v; }\n\
+               set #x(n) { this.log.push(\"set:\" + n); this.#v = n; }\n\
+               add(n) { this.#x += n; return this.#v; }\n\
+               post() { return this.#x++; }\n\
+               pre() { return ++this.#x; }\n\
+               logx() { return this.log.join(\",\"); }\n\
+             }\n\
+             const p = new P();\n\
+             console.log(p.add(4), p.post(), p.pre(), p.logx());\n\
+             class Q { #b = 1n; add() { this.#b += 2n; return this.#b; } inc() { return this.#b++; } }\n\
+             const q = new Q();\n\
+             console.log(q.add(), q.inc());\n\
+             class S { static get who() { return this.name; } static m() { return \"m\"; } }\n\
+             class T extends S {}\n\
+             console.log(T.who, T.m());\n\
+             class C {}\n\
+             try { C.call(Object.create(C.prototype)) } catch (e) { console.log(e.name, e.message) }\n\
+             try { C.call(new C()) } catch (e) { console.log(e.name) }\n\
+             class D extends C { constructor() { super(); } }\n\
+             console.log(new D() instanceof D, new D() instanceof C, Reflect.construct(C, []) instanceof C);\n");
+        assert_eq!(
+            out,
+            vec![
+                "10 70 70 5 9 9",
+                "5 5 7 get,set:5,get,set:6,get,set:7",
+                "3n 3n",
+                "T m",
+                "TypeError Class constructor C cannot be invoked without 'new'",
+                "TypeError",
+                "true true true",
+            ]
+        );
     }
 }
