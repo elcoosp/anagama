@@ -15434,6 +15434,20 @@ impl<'m> DynVm<'m> {
     /// WeakMap entry values are NOT traversed here — they are
     /// ephemeron edges collected into `pending` and only marked
     /// if their key turns out marked (fixpoint in the caller).
+    /// Batch PAH52: queue a monotone-id table key for the retention
+    /// fixpoint. The first reach keeps it and schedules its state
+    /// contents (values, reaction callbacks, derived promise ids)
+    /// to join the same mark pass.
+    fn promise_reach(
+        id: usize,
+        keep: &mut std::collections::HashSet<usize>,
+        queue: &mut Vec<usize>,
+    ) {
+        if keep.insert(id) {
+            queue.push(id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mark_traverse(
         &self,
@@ -15444,6 +15458,10 @@ impl<'m> DynVm<'m> {
         wm_holders: &mut std::collections::HashMap<usize, MarkId>,
         ws_holders: &mut std::collections::HashMap<usize, MarkId>,
         fr_holders: &mut std::collections::HashMap<usize, MarkId>,
+        map_holders: &mut std::collections::HashMap<usize, MarkId>,
+        set_holders: &mut std::collections::HashMap<usize, MarkId>,
+        promise_keep: &mut std::collections::HashSet<usize>,
+        promise_queue: &mut Vec<usize>,
     ) {
         match v {
             Value::Obj { fields, .. } => {
@@ -15535,36 +15553,29 @@ impl<'m> DynVm<'m> {
                 }
             }
         }
-        if let Some(id) = self.coll_key(v, "__anagama_map_id")
-            && let Some(es) = self.map_states.get(&id)
-        {
-            for (k, val) in es {
-                work.push(k.clone());
-                work.push(val.clone());
+        if let Some(id) = self.coll_key(v, "__anagama_map_id") {
+            if let Some(mid) = Self::mark_id_of(v) {
+                map_holders.insert(id, mid);
             }
-        }
-        if let Some(id) = self.coll_key(v, "__anagama_set_id")
-            && let Some(es) = self.set_states.get(&id)
-        {
-            work.extend(es.iter().cloned());
-        }
-        if let Some(pid) = self.promise_key(v) {
-            if let Some(st) = self.promises.get(&pid) {
-                work.push(st.value.clone());
-                for r in &st.reactions {
-                    work.push(r.on_fulfilled.clone());
-                    work.push(r.on_rejected.clone());
+            if let Some(es) = self.map_states.get(&id) {
+                for (k, val) in es {
+                    work.push(k.clone());
+                    work.push(val.clone());
                 }
             }
-            if let Some((_, results)) = self.promise_all.get(&pid) {
-                work.extend(results.iter().cloned());
+        }
+        if let Some(id) = self.coll_key(v, "__anagama_set_id") {
+            if let Some(mid) = Self::mark_id_of(v) {
+                set_holders.insert(id, mid);
             }
-            if let Some((_, results)) = self.promise_all_settled.get(&pid) {
-                work.extend(results.iter().cloned());
+            if let Some(es) = self.set_states.get(&id) {
+                work.extend(es.iter().cloned());
             }
-            if let Some((_, results)) = self.promise_any.get(&pid) {
-                work.extend(results.iter().cloned());
-            }
+        }
+        if let Some(pid) = self.promise_key(v) {
+            // Batch PAH52: the state is kept by the id closure below;
+            // its contents join the mark when the id is first kept.
+            Self::promise_reach(pid, promise_keep, promise_queue);
         }
     }
 
@@ -15590,6 +15601,13 @@ impl<'m> DynVm<'m> {
         let mut pending: Vec<(MarkId, Value)> = Vec::new();
         let mut pending_fr: Vec<(MarkId, Value, Value)> = Vec::new();
         let mut fr_holders: HashMap<usize, MarkId> = HashMap::new();
+        // Batch PAH52: monotone-id tables (Map/Set/Promise and the
+        // promise combinators) retain entries by holder mark; promise
+        // ids also need a closure over derived-promise edges.
+        let mut map_holders: HashMap<usize, MarkId> = HashMap::new();
+        let mut set_holders: HashMap<usize, MarkId> = HashMap::new();
+        let mut promise_keep: HashSet<usize> = HashSet::new();
+        let mut promise_queue: Vec<usize> = Vec::new();
         let mut work: Vec<Value> = Vec::new();
         work.extend(external_roots.iter().cloned());
         for v in &self.globals {
@@ -15619,14 +15637,33 @@ impl<'m> DynVm<'m> {
                     work.push(f.clone());
                     work.extend(args.iter().cloned());
                 }
-                Job::Reaction { cb, arg, .. } => {
+                Job::Reaction {
+                    derived_key,
+                    cb,
+                    arg,
+                    ..
+                } => {
+                    Self::promise_reach(*derived_key, &mut promise_keep, &mut promise_queue);
                     work.push(cb.clone());
                     work.push(arg.clone());
                 }
-                Job::AllStep { value, .. }
-                | Job::RaceStep { value, .. }
-                | Job::AllSettledStep { value, .. }
-                | Job::AnyStep { value, .. } => work.push(value.clone()),
+                Job::AllStep {
+                    derived_key, value, ..
+                }
+                | Job::RaceStep {
+                    derived_key, value, ..
+                }
+                | Job::AllSettledStep {
+                    derived_key, value, ..
+                }
+                | Job::AnyStep {
+                    derived_key, value, ..
+                } => {
+                    // The job settles this promise id, so its state is
+                    // needed even when the holder object is unreachable.
+                    Self::promise_reach(*derived_key, &mut promise_keep, &mut promise_queue);
+                    work.push(value.clone());
+                }
                 Job::StreamPump { key } => {
                     // Batch PAH50: the job holds only the table key,
                     // so the stream object it will pump (and its
@@ -15640,7 +15677,12 @@ impl<'m> DynVm<'m> {
                         }
                     }
                 }
-                Job::Thenable { thenable, then, .. } => {
+                Job::Thenable {
+                    key,
+                    thenable,
+                    then,
+                } => {
+                    Self::promise_reach(*key, &mut promise_keep, &mut promise_queue);
                     work.push(thenable.clone());
                     work.push(then.clone());
                 }
@@ -15649,11 +15691,12 @@ impl<'m> DynVm<'m> {
                     work.push(held.clone());
                 }
                 Job::PromiseExecutor {
+                    key,
                     exec,
                     resolve,
                     reject,
-                    ..
                 } => {
+                    Self::promise_reach(*key, &mut promise_keep, &mut promise_queue);
                     work.push(exec.clone());
                     work.push(resolve.clone());
                     work.push(reject.clone());
@@ -15688,9 +15731,43 @@ impl<'m> DynVm<'m> {
                     &mut wm_holders,
                     &mut ws_holders,
                     &mut fr_holders,
+                    &mut map_holders,
+                    &mut set_holders,
+                    &mut promise_keep,
+                    &mut promise_queue,
                 );
             }
             if aborted || work.is_empty() {
+                // Promise retention fixpoint (Batch PAH52): a kept id
+                // keeps its state contents and every promise its
+                // reactions will settle (derived ids), so chained
+                // thens run even when no holder object is reachable.
+                let mut promise_progress = false;
+                while !promise_queue.is_empty() {
+                    let pid = promise_queue.pop().unwrap();
+                    promise_progress = true;
+                    if let Some(st) = self.promises.get(&pid) {
+                        work.push(st.value.clone());
+                        for r in &st.reactions {
+                            work.push(r.on_fulfilled.clone());
+                            work.push(r.on_rejected.clone());
+                            Self::promise_reach(
+                                r.derived_key,
+                                &mut promise_keep,
+                                &mut promise_queue,
+                            );
+                        }
+                    }
+                    if let Some((_, results)) = self.promise_all.get(&pid) {
+                        work.extend(results.iter().cloned());
+                    }
+                    if let Some((_, results)) = self.promise_all_settled.get(&pid) {
+                        work.extend(results.iter().cloned());
+                    }
+                    if let Some((_, results)) = self.promise_any.get(&pid) {
+                        work.extend(results.iter().cloned());
+                    }
+                }
                 // Ephemeron fixpoint sweep: values whose keys are
                 // now marked join the worklist; repeat until stable.
                 let mut progress = false;
@@ -15717,7 +15794,7 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 pending_fr = still_fr;
-                if aborted || !(progress || fr_progress) {
+                if aborted || !(progress || fr_progress || promise_progress) {
                     break;
                 }
             }
@@ -15739,8 +15816,23 @@ impl<'m> DynVm<'m> {
             .retain(|_, (token, _)| Self::weak_key_alive(token));
         self.hash_states
             .retain(|_, (token, _)| Self::weak_key_alive(token));
-        self.emitter_listeners
-            .retain(|_, (token, _)| Self::weak_key_alive(token));
+        // Batch PAH52: a listener callback capturing its emitter kept the
+        // weak token alive forever (table value -> key cycle). The mark
+        // traverses listener callbacks only from a marked emitter, so an
+        // unmarked key means the table is the only thing keeping it alive:
+        // drop the entry and the cycle dies. A callback reachable from a
+        // real root marks its captured emitter and the entry survives.
+        self.emitter_listeners.retain(|_, (token, _)| {
+            Self::weak_key_alive(token)
+                && matches!(Self::weak_key_mark_id(token), Some(mid) if marked.contains(&mid))
+        });
+        self.map_states.retain(|id, _| map_holders.contains_key(id));
+        self.set_states.retain(|id, _| set_holders.contains_key(id));
+        self.promises.retain(|id, _| promise_keep.contains(id));
+        self.promise_all.retain(|id, _| promise_keep.contains(id));
+        self.promise_all_settled
+            .retain(|id, _| promise_keep.contains(id));
+        self.promise_any.retain(|id, _| promise_keep.contains(id));
         self.weakmap_states.retain(|id, es| {
             if !wm_holders.contains_key(id) {
                 return false;
@@ -19054,6 +19146,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_map_id;
         self.next_map_id += 1;
+        self.side_ops_since_prune += 1;
         self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_map_id", Value::Num(id as f64));
         self.map_states.insert(id, Vec::new());
@@ -19120,6 +19213,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_set_id;
         self.next_set_id += 1;
+        self.side_ops_since_prune += 1;
         self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_set_id", Value::Num(id as f64));
         self.set_states.insert(id, Vec::new());
@@ -19250,6 +19344,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let id = self.next_promise_id;
         self.next_promise_id += 1;
+        self.side_ops_since_prune += 1;
         self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__promise_id", Value::Num(id as f64));
         self.promises.insert(
@@ -19435,7 +19530,10 @@ impl<'m> DynVm<'m> {
                         || !self.weakrefs.is_empty()
                         || !self.fr_states.is_empty()
                         || !self.iter_states.is_empty()
-                        || !self.stream_states.is_empty())
+                        || !self.stream_states.is_empty()
+                        || !self.map_states.is_empty()
+                        || !self.set_states.is_empty()
+                        || !self.promises.is_empty())
                 {
                     self.weak_mark_prune(external_roots);
                 }
@@ -26659,6 +26757,149 @@ console.log(r.w);
         vm.call("main", &[]).unwrap();
         let total: usize = vm.weakmap_states.values().map(|es| es.len()).sum();
         assert_eq!(total, 1, "only the live-key entry survives mark-prune");
+    }
+
+    #[test]
+    fn d0_monotone_id_tables_bounded_under_churn() {
+        // Batch PAH52: map_states/set_states/promises and the promise
+        // combinator accumulators are keyed by monotone ids and used
+        // to grow without bound. At the quiescent checkpoint entries
+        // whose holder is unreachable from real roots are dropped;
+        // holders reachable from a VM root survive, including one
+        // reachable only through another retained table entry.
+        let out = anagama_syntax::parse_source("1;\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        for i in 0..5000 {
+            let map = vm.new_map(None).unwrap();
+            let id = vm.coll_key(&map, "__anagama_map_id").unwrap();
+            vm.map_states
+                .get_mut(&id)
+                .unwrap()
+                .push((Value::Num(i as f64), Value::Num(1.0)));
+            drop(map);
+            let set = vm.new_set(None).unwrap();
+            let sid = vm.coll_key(&set, "__anagama_set_id").unwrap();
+            vm.set_states
+                .get_mut(&sid)
+                .unwrap()
+                .push(Value::Num(i as f64));
+            drop(set);
+            let p = vm.new_promise();
+            let pid = vm.promise_key(&p).unwrap();
+            vm.promises.get_mut(&pid).unwrap().value = Value::Num(i as f64);
+            vm.promise_all.insert(pid, (1, vec![Value::Num(i as f64)]));
+            vm.promise_all_settled
+                .insert(pid, (1, vec![Value::Num(i as f64)]));
+            vm.promise_any.insert(pid, (1, vec![Value::Num(i as f64)]));
+            drop(p);
+        }
+        assert_eq!(vm.map_states.len(), 5000, "growth recorded under churn");
+        assert_eq!(vm.set_states.len(), 5000, "growth recorded under churn");
+        assert_eq!(vm.promises.len(), 5000, "growth recorded under churn");
+        assert_eq!(vm.promise_all.len(), 5000);
+        assert_eq!(vm.promise_all_settled.len(), 5000);
+        assert_eq!(vm.promise_any.len(), 5000);
+        // Rooted holders: the inner map is reachable ONLY through the
+        // outer map's stored value, not from any VM root directly.
+        let live_map = vm.new_map(None).unwrap();
+        let live_map_id = vm.coll_key(&live_map, "__anagama_map_id").unwrap();
+        let inner = vm.new_map(None).unwrap();
+        let inner_id = vm.coll_key(&inner, "__anagama_map_id").unwrap();
+        vm.map_states
+            .get_mut(&live_map_id)
+            .unwrap()
+            .push((Value::Str("inner".into()), inner));
+        vm.map_states
+            .get_mut(&inner_id)
+            .unwrap()
+            .push((Value::Str("k".into()), Value::Num(9.0)));
+        vm.globals.push(live_map);
+        let live_set = vm.new_set(None).unwrap();
+        let live_set_id = vm.coll_key(&live_set, "__anagama_set_id").unwrap();
+        vm.globals.push(live_set);
+        let live_p = vm.new_promise();
+        let live_pid = vm.promise_key(&live_p).unwrap();
+        vm.globals.push(live_p);
+        vm.promise_all.insert(live_pid, (1, vec![Value::Num(7.0)]));
+        vm.weak_mark_prune(&[]);
+        assert_eq!(vm.map_states.len(), 2, "outer map + value-reachable inner");
+        assert_eq!(vm.set_states.len(), 1);
+        assert_eq!(vm.promises.len(), 1);
+        assert_eq!(vm.promise_all.len(), 1);
+        assert!(vm.promise_all_settled.is_empty());
+        assert!(vm.promise_any.is_empty());
+        assert!(vm.map_states.contains_key(&live_map_id));
+        assert!(
+            vm.map_states.contains_key(&inner_id),
+            "inner map is reachable only through the outer map's entry"
+        );
+        assert!(vm.set_states.contains_key(&live_set_id));
+        // Dropping the roots lets the next checkpoint collect the rest.
+        vm.globals.clear();
+        vm.weak_mark_prune(&[]);
+        assert!(vm.map_states.is_empty());
+        assert!(vm.set_states.is_empty());
+        assert!(vm.promises.is_empty());
+        assert!(vm.promise_all.is_empty());
+    }
+
+    #[test]
+    fn d0_emitter_listener_key_cycle_collected() {
+        // Batch PAH52: a listener callback capturing its emitter keeps
+        // the weak token alive, so Stage-1 pruning never drops the
+        // entry (table value -> key cycle). The mark traverses listener
+        // callbacks only from a marked emitter, so the unmarked key's
+        // entry is dropped; a rooted emitter keeps its listeners.
+        let out = anagama_syntax::parse_source("1;\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let emitter = vm.empty_obj();
+        let cb = DynVm::fn_with_captures(0xFFFF_FF00, vec![emitter.clone()]);
+        vm.emitter_push(&emitter, ("x".into(), cb.clone(), cb, false));
+        assert_eq!(vm.emitter_listeners.len(), 1);
+        drop(emitter);
+        vm.weak_mark_prune(&[]);
+        assert!(
+            vm.emitter_listeners.is_empty(),
+            "table-only key cycle is collected"
+        );
+        let rooted = vm.empty_obj();
+        let cb = DynVm::fn_with_captures(0xFFFF_FF00, vec![rooted.clone()]);
+        vm.emitter_push(&rooted, ("y".into(), cb.clone(), cb, false));
+        vm.globals.push(rooted);
+        vm.weak_mark_prune(&[]);
+        assert_eq!(
+            vm.emitter_listeners.len(),
+            1,
+            "rooted emitter keeps its listener entry"
+        );
+    }
+
+    #[test]
+    fn d0_promise_chain_and_collections_survive_prune() {
+        // The intermediate promise in `p.then(f).then(g)` is reachable
+        // only through the promise table (reaction derived_key), so the
+        // retention closure must keep it across a checkpoint that runs
+        // while the source promise is still pending -- otherwise `g`
+        // never runs. A Map kept in a global keeps its nested entries
+        // across heavy churn.
+        let (_v, out) = run("const p1 = new Promise(r => setTimeout(() => r(1), 0));\n\
+             p1.then(x => x + 1).then(x => console.log('chain', x));\n\
+             Promise.resolve(1).then(x => x + 1).then(x => console.log('now', x));\n\
+             const kept = new Map();\n\
+             kept.set('inner', new Map([['k', 7]]));\n\
+             const keptSet = new Set([1, 2]);\n\
+             globalThis.kept = kept;\n\
+             globalThis.keptSet = keptSet;\n\
+             for (let i = 0; i < 3000; i++) {\n\
+               new Map([[i, i]]);\n\
+               new Set([i]);\n\
+               Promise.resolve(i);\n\
+             }\n\
+             console.log(kept.get('inner').get('k'));\n\
+             console.log(keptSet.has(2));\n");
+        assert_eq!(out, vec!["7", "true", "now 2", "chain 2"]);
     }
 
     #[test]
