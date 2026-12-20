@@ -10732,46 +10732,7 @@ impl<'m> DynVm<'m> {
                 // Iterator.next() (A3): recv-prefixed; advances the
                 // side-table cursor and returns {value, done}.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                let Some(key) = Self::obj_key(&recv) else {
-                    return Err(
-                        self.throw_class_str("TypeError: next called on incompatible receiver")
-                    );
-                };
-                let identity_ok = self
-                    .iter_states
-                    .get(&key)
-                    .map(|st| dyn_eq(&st.owner, &recv))
-                    .unwrap_or(false);
-                if !identity_ok {
-                    return Err(
-                        self.throw_class_str("TypeError: next called on incompatible receiver")
-                    );
-                }
-                let (value, done) = {
-                    let st = self.iter_states.get_mut(&key).expect("identity checked");
-                    let array_src = st.array.as_ref().map(|s| (s.target.clone(), s.kind));
-                    if let Some((target, kind)) = array_src {
-                        let len = Self::array_iter_len(&target);
-                        if st.index < len {
-                            let src = ArrayIterSource { target, kind };
-                            let v = Self::array_iter_step(&src, st.index);
-                            st.index += 1;
-                            (v, false)
-                        } else {
-                            // Spec: an exhausted array iterator drops
-                            // its target and stays done even if the
-                            // array grows later.
-                            st.array = None;
-                            (Value::Void, true)
-                        }
-                    } else if st.index < st.items.len() {
-                        let v = st.items[st.index].clone();
-                        st.index += 1;
-                        (v, false)
-                    } else {
-                        (Value::Void, true)
-                    }
-                };
+                let (value, done) = self.iter_next_step(&recv)?;
                 let out = self.empty_obj();
                 let _ = self.dyn_field_set(&out, "value", value);
                 let _ = self.dyn_field_set(&out, "done", Value::Bool(done));
@@ -16882,6 +16843,64 @@ impl<'m> DynVm<'m> {
         Some((st.index, st.items.len().saturating_sub(st.index)))
     }
 
+    /// One `next()` step of an iterator object (PAH50): returns
+    /// `(value, done)` and advances the cursor. Shared by the
+    /// `Iterator.next` sentinel and the for-of index loop so both
+    /// drive the same protocol.
+    fn iter_next_step(&mut self, recv: &Value) -> Result<(Value, bool), DynFlow> {
+        let Some(key) = Self::obj_key(recv) else {
+            return Err(self.throw_class_str("TypeError: next called on incompatible receiver"));
+        };
+        let identity_ok = self
+            .iter_states
+            .get(&key)
+            .map(|st| dyn_eq(&st.owner, recv))
+            .unwrap_or(false);
+        if !identity_ok {
+            return Err(self.throw_class_str("TypeError: next called on incompatible receiver"));
+        }
+        let st = self.iter_states.get_mut(&key).expect("identity checked");
+        let array_src = st.array.as_ref().map(|s| (s.target.clone(), s.kind));
+        let step = if let Some((target, kind)) = array_src {
+            let len = Self::array_iter_len(&target);
+            if st.index < len {
+                let src = ArrayIterSource { target, kind };
+                let v = Self::array_iter_step(&src, st.index);
+                st.index += 1;
+                (v, false)
+            } else {
+                // Spec: an exhausted array iterator drops its target
+                // and stays done even if the array grows later.
+                st.array = None;
+                (Value::Void, true)
+            }
+        } else if st.index < st.items.len() {
+            let v = st.items[st.index].clone();
+            st.index += 1;
+            (v, false)
+        } else {
+            (Value::Void, true)
+        };
+        Ok(step)
+    }
+
+    /// Length the for-of index loop must see for an iterator object
+    /// (A3/PAH48/PAH50): `remaining + index` while items remain, else
+    /// 0. The loop's index starts at 0 and grows by one per iteration
+    /// while each numeric-index read drives one `next()` step (see
+    /// `ArrayGet`), so this keeps the condition true for exactly the
+    /// remaining items even when the loop starts mid-iterator or a
+    /// previous loop broke early. Recorded divergence: JS reads
+    /// `undefined` for `it.length` (the shim is still visible).
+    fn iter_loop_len(&self, v: &Value) -> Option<usize> {
+        let (index, remaining) = self.iter_state_pos(v)?;
+        Some(if remaining == 0 {
+            0
+        } else {
+            remaining.saturating_add(index)
+        })
+    }
+
     /// Drain an iterator object (PAH49): return the remaining items
     /// and advance the cursor to done, matching Node where spread,
     /// Array.from, Map/Set init and Object.fromEntries consume the
@@ -16910,22 +16929,6 @@ impl<'m> DynVm<'m> {
         let items = st.items[start..].to_vec();
         st.index = st.items.len();
         Some(items)
-    }
-
-    /// Item `n` past an iterator object's cursor without advancing it
-    /// (for-of index-loop shim; see the `MemberGet` numeric-index path).
-    /// Recorded subset (PAH49): for-of over an iterator object therefore
-    /// does not consume it, unlike Node's iterator-protocol loop.
-    fn iter_peek(&self, v: &Value, n: usize) -> Option<Value> {
-        let key = Self::obj_key(v)?;
-        let st = self.iter_states.get(&key)?;
-        if !dyn_eq(&st.owner, v) {
-            return None;
-        }
-        if let Some(src) = &st.array {
-            return Some(Self::array_iter_step(src, st.index + n));
-        }
-        st.items.get(st.index + n).cloned()
     }
 
     /// Current length of a live array-iterator target (holes count).
@@ -21742,20 +21745,21 @@ impl<'m> DynVm<'m> {
                         stack.push(ch);
                         continue;
                     }
-                    // A3: numeric index on an iterator object peeks
-                    // the remaining items (for-of index-loop shim;
-                    // recorded divergence: it[i] is undefined in JS).
-                    if let Some((_, remaining)) = self.iter_state_pos(&arr) {
-                        // Only length/numeric indices use the for-of
-                        // index-loop shim; other keys (e.g. the
-                        // @@iterator symbol) fall through to normal
-                        // object property lookup below.
+                    // A3/PAH50: the for-of index loop over an iterator
+                    // object. Each canonical numeric read drives one
+                    // `next()` step (so the loop consumes the iterator,
+                    // as Node's for-of does) and `length` is the loop
+                    // length above. Other keys (e.g. the @@iterator
+                    // symbol) fall through to normal lookup.
+                    if let Some((index, remaining)) = self.iter_state_pos(&arr) {
                         let v = match &idx {
-                            Value::Str(s) if s == "length" => Some(Value::Num(remaining as f64)),
-                            Value::Num(n)
-                                if *n >= 0.0 && *n == n.trunc() && (*n as usize) < remaining =>
-                            {
-                                Some(self.iter_peek(&arr, *n as usize).unwrap_or(Value::Void))
+                            Value::Str(s) if s == "length" => Some(Value::Num(if remaining == 0 {
+                                0.0
+                            } else {
+                                remaining.saturating_add(index) as f64
+                            })),
+                            Value::Num(n) if *n >= 0.0 && *n == n.trunc() => {
+                                Some(self.iter_next_step(&arr)?.0)
                             }
                             _ => None,
                         };
@@ -22124,11 +22128,12 @@ impl<'m> DynVm<'m> {
                             stack.push(Value::Num(anagama_interp::utf16_len(s) as f64))
                         }
                         Value::Obj { shape, fields } => {
-                            // A3: iterator .length reads the remaining
-                            // count (for-of index-loop shim; JS reads
-                            // undefined — recorded divergence).
-                            if let Some((_, remaining)) = self.iter_state_pos(&v) {
-                                stack.push(Value::Num(remaining as f64));
+                            // A3/PAH50: iterator .length is the
+                            // for-of loop length (see iter_loop_len;
+                            // JS reads undefined — recorded
+                            // divergence, shim is still visible).
+                            if let Some(n) = self.iter_loop_len(&v) {
+                                stack.push(Value::Num(n as f64));
                                 continue;
                             }
                             // Batch HE: Map/Set .length reads size
@@ -24335,7 +24340,8 @@ mod tests {
         // iterator objects (empty-shaped Obj + Map/Set Iterator proto
         // with next/@@iterator); spread, Array.from,
         // Object.fromEntries and Map/Set init drain them (PAH49;
-        // for-of uses the non-consuming index shim, recorded).
+        // for-of drives and consumes them through the index shim,
+        // PAH50).
         // Expected output verified against Node.
         let (_v, out) = run(
             "const m = new Map([['a', 1], ['b', 2]]);\nconsole.log(typeof m.entries().next);\nconsole.log(typeof m[Symbol.iterator]);\nconsole.log(m[Symbol.iterator] === m.entries);\nconsole.log(JSON.stringify(m.entries()));\nconsole.log(JSON.stringify(Object.keys(m.entries())));\nconst it = m.entries();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify([...m.keys()]));\nconsole.log(JSON.stringify([...new Set([1, 2]).values()]));\nfor (const e of m.entries()) { console.log(JSON.stringify(e)); }\nconsole.log(JSON.stringify(Array.from(m.values())));\nconsole.log(JSON.stringify(Object.fromEntries(m.entries())));\nconsole.log(JSON.stringify([...new Map(m.entries())]));\nconsole.log(JSON.stringify([...new Set(m.values())]));\n",
@@ -24371,8 +24377,10 @@ mod tests {
         // (pushes/truncations between calls are observed, holes read
         // undefined) and an exhausted iterator stays done even if the
         // array grows again. Spread and Array.from consume the same
-        // objects; for-of uses the non-consuming index shim (PAH49
-        // recorded subset).
+        // objects; for-of drives the iterator through the index shim
+        // (PAH50), consuming it. Recorded divergence: iterator objects
+        // still expose the length/numeric-index shim (JS reads
+        // undefined; the loop itself needs the shim).
         // Expected output verified against Node.
         let (_v, out) = run(
             "const a = [10, 20, 30];\nconst it = a.values();\nconsole.log(JSON.stringify(it.next()));\na.push(40);\nconsole.log(JSON.stringify(it.next()));\na.length = 1;\nconsole.log(JSON.stringify(it.next()));\na.push(50, 60, 70);\nconsole.log(JSON.stringify(it.next()));\nconst k = [7, 8].keys();\nconsole.log(JSON.stringify(k.next()));\nconsole.log(JSON.stringify(k.next()));\nconsole.log(JSON.stringify(k.next()));\nconst e = [1, , 3].entries();\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(typeof it.next, it[Symbol.iterator]() === it, JSON.stringify(it), JSON.stringify(Object.keys(it)));\nconsole.log(JSON.stringify([...[4, 5].values()]));\nconsole.log(JSON.stringify(Array.from([6, 7].keys())));\nfor (const x of [8, 9].entries()) { console.log(JSON.stringify(x)); }\nfor (const x of [8, 9].values()) { console.log(x); }\n",
@@ -24435,6 +24443,62 @@ mod tests {
                 "false",
                 "true",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_for_of_iterator_consumes() {
+        // PAH50: for-of over an iterator object drives the iterator
+        // protocol through the index-loop shim (each numeric read is
+        // one next()), so the iterator is consumed: a second loop is
+        // empty, a loop after `next()`/`continue`/`break` resumes at
+        // the cursor, and Map/Set/array iterators all advance. Direct
+        // for-of over Map/Set keeps its index shim. Expected output
+        // verified with Node.
+        let (_v, out) = run(r#"var it = [1, 2, 3].values();
+var out = [];
+for (var v of it) out.push(v);
+for (var v of it) out.push(v);
+console.log(out.join(","));
+var m = new Map([["a", 1], ["b", 2]]);
+for (var e of m.entries()) console.log(e[0] + ":" + e[1]);
+const pairs = [];
+for (const [k, v] of m.entries()) pairs.push(k + "=" + v);
+console.log(pairs.join(","));
+const half = [4, 5, 6].values();
+half.next();
+const rest = [];
+for (const v of half) rest.push(v);
+console.log(rest.join(","));
+const skip = [];
+for (const v of [1, 2, 3, 4].values()) { if (v % 2) continue; skip.push(v); }
+console.log(skip.join(","));
+const brk = [7, 8, 9, 10].values();
+for (const v of brk) { if (v === 8) break; }
+const after = [];
+for (const v of brk) after.push(v);
+console.log(after.join(","));
+const setOut = [];
+for (const v of new Set([11, 12]).values()) setOut.push(v);
+console.log(setOut.join(","));
+const mapOut = [];
+for (const e of new Map([["x", 1], ["y", 2]])) mapOut.push(e[0] + e[1]);
+console.log(mapOut.join(","));
+const setDirect = [];
+for (const v of new Set([13, 14])) setDirect.push(v);
+console.log(setDirect.join(","));
+const drained = [15, 16].values();
+const snap = [...drained];
+const afterDrain = [];
+for (const v of drained) afterDrain.push(v);
+console.log(snap.join(",") + "|" + afterDrain.join(","));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "1,2,3", "a:1", "b:2", "a=1,b=2", "5,6", "2,4", "9,10", "11,12", "x1,y2", "13,14",
+                "15,16|",
             ]
         );
     }
