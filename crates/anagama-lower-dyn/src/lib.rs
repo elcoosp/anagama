@@ -5530,6 +5530,18 @@ fn arr_hof_code(name: &str) -> Option<u32> {
     (0xFFFF_FE60..=0xFFFF_FE6F).find(|code| arr_hof_method(*code) == Some(name))
 }
 
+/// Batch PAH55: array-like receiver view for HOF dispatch. Real
+/// arrays stay live (index reads at visit time, holes absent);
+/// strings expose their UTF-16 code units; other objects follow
+/// ToLength(length) + per-index Get; remaining primitives are empty
+/// wrappers (ToObject gives them no length).
+enum HofSource {
+    Live(Rc<RefCell<anagama_interp::ArrVal>>),
+    Units(Vec<String>),
+    Object(Value),
+    Empty,
+}
+
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
 fn arr_method_value(
@@ -20004,6 +20016,64 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Batch PAH55: classify a HOF receiver. null/undefined throw the
+    /// TypeError Array.prototype methods raise for a nullish `this`;
+    /// everything else becomes an array-like view.
+    fn hof_source(&mut self, recv: &Value, method: &str) -> Result<HofSource, DynFlow> {
+        Ok(match recv {
+            Value::Arr(a) => HofSource::Live(a.clone()),
+            Value::Str(s) => HofSource::Units(
+                s.encode_utf16()
+                    .map(|u| String::from_utf16_lossy(&[u]))
+                    .collect(),
+            ),
+            Value::Obj { .. } => HofSource::Object(recv.clone()),
+            Value::Null | Value::Void => {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: Array.prototype.{method} called on null or undefined"
+                )));
+            }
+            _ => HofSource::Empty,
+        })
+    }
+
+    /// Batch PAH55: ToLength of the receiver's length, captured once
+    /// at HOF entry.
+    fn hof_length(&mut self, src: &HofSource) -> Result<usize, DynFlow> {
+        let len = match src {
+            HofSource::Live(a) => a.borrow().elems.len() as f64,
+            HofSource::Units(u) => u.len() as f64,
+            HofSource::Object(o) => {
+                let v = self.get_method(o, "length")?.unwrap_or(Value::Void);
+                if matches!(v, Value::Void) {
+                    0.0
+                } else {
+                    self.to_number_vm(&v)?
+                }
+            }
+            HofSource::Empty => 0.0,
+        };
+        // ToLength: NaN and non-positive clamp to 0, the rest to 2^53-1.
+        let n = if len.is_nan() || len <= 0.0 {
+            0.0
+        } else {
+            len.min(9007199254740991.0)
+        };
+        Ok(n as usize)
+    }
+
+    /// Batch PAH55: index Get at visit time; None = absent (hole), so
+    /// holes follow HasProperty semantics while present undefined is
+    /// still visited.
+    fn hof_get(&mut self, src: &HofSource, i: usize) -> Result<Option<Value>, DynFlow> {
+        Ok(match src {
+            HofSource::Live(a) => Self::arr_index_live(a, i),
+            HofSource::Units(u) => u.get(i).map(|s| Value::Str(s.clone())),
+            HofSource::Object(o) => self.get_method(o, &i.to_string())?,
+            HofSource::Empty => None,
+        })
+    }
+
     /// The global object singleton (Batch HN): `global` /
     /// `globalThis` and the `Function('return this')()` idiom.
     /// Fields: Object, global, globalThis (self-refs).
@@ -22866,18 +22936,16 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 filter on non-array".into());
-                };
+                let src = self.hof_source(&recv, "filter")?;
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
                 // index live (holes/deleted indices are skipped)
                 // and keep the pre-callback element value.
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 let mut kept: Vec<Value> = Vec::new();
                 for i in 0..len {
-                    let Some(el) = Self::arr_index_live(a, i) else {
+                    let Some(el) = self.hof_get(&src, i)? else {
                         continue;
                     };
                     let r = self.call_fn_value_this(
@@ -22944,14 +23012,12 @@ impl<'m> DynVm<'m> {
                     stack.push(r);
                     continue;
                 }
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 forEach on non-array".into());
-                };
+                let src = self.hof_source(&recv, "forEach")?;
                 // Batch HOF: capture the length once; read each
                 // index live (holes/deleted indices are skipped).
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 for i in 0..len {
-                    let Some(el) = Self::arr_index_live(a, i) else {
+                    let Some(el) = self.hof_get(&src, i)? else {
                         continue;
                     };
                     self.call_fn_value_this(
@@ -23143,17 +23209,15 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 flatMap on non-array".into());
-                };
+                let src = self.hof_source(&recv, "flatMap")?;
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
                 // index live (hole sources are skipped).
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 let mut out: Vec<Value> = Vec::new();
                 for i in 0..len {
-                    let Some(el) = Self::arr_index_live(a, i) else {
+                    let Some(el) = self.hof_get(&src, i)? else {
                         continue;
                     };
                     let r = self.call_fn_value_this(
@@ -23186,9 +23250,7 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err(format!("D0 {method} on non-array").into());
-                };
+                let src = self.hof_source(&recv, &method)?;
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 let backwards = method == "reduceRight";
@@ -23196,7 +23258,7 @@ impl<'m> DynVm<'m> {
                 // index live. Absent indices are skipped with
                 // `continue` (never `break`); indices appended
                 // past the captured length are never visited.
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 let mut order: Box<dyn Iterator<Item = usize>> = if backwards {
                     Box::new((0..len).rev())
                 } else {
@@ -23210,7 +23272,7 @@ impl<'m> DynVm<'m> {
                         // scanned live.
                         let mut seed = None;
                         for i in order.by_ref() {
-                            if let Some(v) = Self::arr_index_live(a, i) {
+                            if let Some(v) = self.hof_get(&src, i)? {
                                 seed = Some(v);
                                 break;
                             }
@@ -23237,7 +23299,7 @@ impl<'m> DynVm<'m> {
                     }
                 };
                 for i in order {
-                    let Some(v) = Self::arr_index_live(a, i) else {
+                    let Some(v) = self.hof_get(&src, i)? else {
                         continue;
                     };
                     acc = self.call_fn_value(&cb, &[acc, v, Value::Num(i as f64), recv.clone()])?;
@@ -23253,18 +23315,16 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err(format!("D0 {method} on non-array").into());
-                };
+                let src = self.hof_source(&recv, &method)?;
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
                 // index live (holes/deleted indices are skipped).
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 let is_some = method == "some";
                 let mut result = !is_some;
                 for i in 0..len {
-                    let Some(el) = Self::arr_index_live(a, i) else {
+                    let Some(el) = self.hof_get(&src, i)? else {
                         continue;
                     };
                     let r = self.call_fn_value_this(
@@ -23292,16 +23352,14 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err(format!("D0 {method} on non-array").into());
-                };
+                let src = self.hof_source(&recv, &method)?;
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
                 // index live. Unlike the other HOFs, find visits
                 // absent indices as undefined and returns the
                 // pre-callback value.
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 let backwards = method.ends_with("Last") || method.ends_with("LastIndex");
                 let order: Box<dyn Iterator<Item = usize>> = if backwards {
                     Box::new((0..len).rev())
@@ -23310,7 +23368,7 @@ impl<'m> DynVm<'m> {
                 };
                 let mut found: Option<(usize, Value)> = None;
                 for i in order {
-                    let el = Self::arr_index_live(a, i).unwrap_or(Value::Void);
+                    let el = self.hof_get(&src, i)?.unwrap_or(Value::Void);
                     let r = self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
@@ -23339,20 +23397,18 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 map on non-array".into());
-                };
+                let src = self.hof_source(&recv, "map")?;
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
                 // index live. Holes/deleted indices stay holes in
                 // the pre-sized result; only visited indices
                 // assign.
-                let len = a.borrow().elems.len();
+                let len = self.hof_length(&src)?;
                 let mut mapped: Vec<Value> = vec![Value::Hole; len];
                 #[allow(clippy::needless_range_loop)] // index is the cb arg + live read
                 for i in 0..len {
-                    let Some(el) = Self::arr_index_live(a, i) else {
+                    let Some(el) = self.hof_get(&src, i)? else {
                         continue;
                     };
                     let r = self.call_fn_value_this(
@@ -27096,7 +27152,15 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 ByteInst::ArrCall { method, argc } => {
-                    self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc)?;
+                    // Batch PAH55: a Throw raised inside HOF dispatch
+                    // (nullish receiver, throwing length/index getter,
+                    // callback) routes to the active handlers instead
+                    // of escaping as a fatal error.
+                    match self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::ArrCallSpread { method, counts } => {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
@@ -27106,7 +27170,11 @@ impl<'m> DynVm<'m> {
                     // calls share ArrCall's dispatch (HOFs included).
                     stack.push(recv);
                     stack.extend(argv);
-                    self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc)?;
+                    match self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::ObjectNew { shape } => {
                     // Runtime shape table (Batch FU): required
@@ -33052,6 +33120,62 @@ console.log('merge64: ' + seq(a));
                 "gpo TypeError",
                 "ctor TypeError",
                 "0 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_hof_array_like_receivers() {
+        // Batch PAH55: Array HOFs invoked through `.call` accept
+        // array-like receivers (ToLength length, per-index Get, holes =
+        // absent) in addition to real arrays, and null/undefined throw
+        // the catchable TypeError. Expected output Node-verified on the
+        // same source:
+        //   ["A","B"] / ["a","c"] / 3 / 0 p / 1 q / skip 0 p / true /
+        //   5 / TypeError / TypeError / ["x",null,"z"] / true / cba /
+        //   2 / ["a","aa","b","bb"] / ["p",null] / ["inherited"] / []
+        let (_v, out) = run(
+            r#"console.log(JSON.stringify(Array.prototype.map.call({0:'a',1:'b',length:2}, x => x.toUpperCase())));
+console.log(JSON.stringify(Array.prototype.filter.call("abc", c => c !== "b")));
+console.log(Array.prototype.reduce.call({0:1,1:2,length:2}, (a,b)=>a+b));
+Array.prototype.forEach.call({0:'p',1:'q',length:2}, function(v,i){ console.log(i, v) });
+Array.prototype.forEach.call({0:'p',length:2}, function(v,i){ console.log('skip', i, v) });
+console.log(Array.prototype.some.call("abc", c => c === "b"));
+console.log(Array.prototype.find.call({0:5,length:1}, x=>x===5));
+try { [].map.call(null) } catch (e) { console.log(e.name) }
+try { Array.prototype.reduce.call(undefined, (a,b)=>a+b) } catch (e) { console.log(e.name) }
+console.log(JSON.stringify(Array.prototype.map.call({0:'x',2:'z',length:3}, v => v)));
+console.log(Array.prototype.every.call("aaa", c => c === "a"));
+console.log(Array.prototype.reduceRight.call("abc", (a,b)=>a+b));
+console.log(Array.prototype.findIndex.call("abc", c => c === "c"));
+console.log(JSON.stringify(Array.prototype.flatMap.call({0:'a',1:'b',length:2}, x => [x, x+x])));
+console.log(JSON.stringify(Array.prototype.map.call({length: "2", 0: "p"}, x => x)));
+const proto = {0: "inherited"}; const obj = Object.create(proto); obj.length = 1;
+console.log(JSON.stringify(Array.prototype.map.call(obj, x => x)));
+console.log(JSON.stringify(Array.prototype.filter.call({0: 1, length: 2}, (x, i) => i === 1)));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                r#"["A","B"]"#,
+                r#"["a","c"]"#,
+                "3",
+                "0 p",
+                "1 q",
+                "skip 0 p",
+                "true",
+                "5",
+                "TypeError",
+                "TypeError",
+                r#"["x",null,"z"]"#,
+                "true",
+                "cba",
+                "2",
+                r#"["a","aa","b","bb"]"#,
+                r#"["p",null]"#,
+                r#"["inherited"]"#,
+                "[]",
             ]
         );
     }
