@@ -281,6 +281,19 @@ const CASES: &[Case] = &[
         name: "member-incdec-typed",
         ts: "export function calc(): number { const a: number[] = [10, 20, 30]; const old = a[1]++; const nw = ++a[1]; a[2]--; --a[0]; const o: {x: number} = {x: 5}; const ox = o.x++; return old + nw + a[0] + a[1] + a[2] + ox + o.x; }\nconsole.log(calc());\n",
     },
+    // Batch PAH49: UTF-16 code-unit length, split on an astral
+    // separator and indexOf of an astral substring. Indexing INSIDE
+    // a surrogate pair is not pinned: T0/Clif/D0 disagree on
+    // lone-surrogate reads. indexOf of ASCII AFTER an astral prefix
+    // is also left out: T0 returns a byte offset there.
+    Case {
+        name: "utf16-split-typed",
+        ts: "export function calc(): number { const s: string = \"a🙂b🙂c\"; const parts = s.split(\"🙂\"); return s.length * 1000 + s.indexOf(\"🙂\") * 10 + parts.length; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "utf16-split-count-typed",
+        ts: "export function calc(): number { const s: string = \"a🙂b🙂c\"; const p = s.split(\"🙂\"); return s.length * 100 + p.length; }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {
@@ -1560,6 +1573,59 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-missing-promises",
         "Promise.allSettled([Promise.resolve(1), Promise.reject(new Error(\"x\")), 3]).then((v) => {\n  for (const e of v) { console.log(e.status + \":\" + (e.status === \"fulfilled\" ? e.value : e.reason.message)); }\n});\nPromise.any([Promise.reject(1), Promise.resolve(2)]).then((v) => console.log(\"any:\" + v));\nPromise.any([Promise.reject(1), Promise.reject(new Error(\"b\"))]).catch((e) => { console.log(e.message); console.log(e.errors.length); });\nPromise.any([]).catch((e) => console.log(e.message));\nconsole.log(\"sync\");\n",
+    ),
+    // Batch PAH49: the typed/sealed tier at this HEAD rejects most of
+    // these features explicitly (Object integrity statics are
+    // T0-only, Symbol/tagged templates/iterators/promises/try-catch
+    // are D0-only, RegExp split is D0-only), so they are pinned here
+    // against Node on the dynamic tier instead.
+    (
+        "d0-object-integrity-defines",
+        "const o = {x: 0, y: 0};\nObject.defineProperties(o, { x: { value: 10, enumerable: true }, y: { value: 32 } });\nObject.freeze(o);\nconsole.log(o.x + o.y);\nconsole.log(Object.isFrozen(o));\nconsole.log(Object.isSealed(o));\nconsole.log(Object.isExtensible(o));\nconst p = {a: 1};\nObject.seal(p);\nconsole.log(Object.isSealed(p));\nconsole.log(Object.isFrozen(p));\nObject.preventExtensions(p);\nconsole.log(Object.isExtensible(p));\n",
+    ),
+    (
+        "d0-array-index-accessor",
+        "const a = [1, 2, 3];\nlet gets = 0;\nObject.defineProperty(a, \"1\", { get: function () { gets = gets + 1; return 20; } });\nconsole.log(a[1]);\nconsole.log(gets);\nconsole.log(a.length);\nconsole.log(a[1] + a[2]);\nconsole.log(gets);\n",
+    ),
+    (
+        "d0-symbol-math-coexist",
+        "const s = Symbol(\"tag\");\nconst o = {};\no[s] = 41;\nconsole.log(o[s] + 1);\nconsole.log(typeof s);\nconsole.log(String(s));\nconsole.log(Math.max(1, 9, 4) + Math.min(3, 7));\nconst a = [1, 2];\nconsole.log(typeof a[Symbol.iterator]);\nconsole.log(Math.abs(-5) + Math.floor(3.9));\n",
+    ),
+    (
+        "d0-loop-capture-var-let",
+        "function capVar() {\n  const fs = [];\n  for (var i = 0; i < 3; i++) { fs.push(function () { return i; }); }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nfunction capLet() {\n  const fs = [];\n  for (let j = 0; j < 3; j++) { fs.push(function () { return j; }); }\n  return fs[0]() * 100 + fs[1]() * 10 + fs[2]();\n}\nfunction capForInVar() {\n  const fs = [];\n  const o = {a: 1, b: 2};\n  for (var k in o) { fs.push(function () { return k; }); }\n  return fs[0]() + fs[1]();\n}\nfunction capForInLet() {\n  const fs = [];\n  const o = {a: 1, b: 2};\n  for (let k in o) { fs.push(function () { return k; }); }\n  return fs[0]() + fs[1]();\n}\nfunction capForOfConst() {\n  const fs = [];\n  for (const v of [10, 20]) { fs.push(function () { return v; }); }\n  return fs[0]() + fs[1]();\n}\nfunction capForOfVar() {\n  const fs = [];\n  for (var v of [10, 20]) { fs.push(function () { return v; }); }\n  return fs[0]() + fs[1]();\n}\nconsole.log(capVar());\nconsole.log(capLet());\nconsole.log(capForInVar());\nconsole.log(capForInLet());\nconsole.log(capForOfConst());\nconsole.log(capForOfVar());\n",
+    ),
+    (
+        "d0-buffer-subarray-view",
+        "const b = Buffer.from([1, 2, 3, 4, 5]);\nconst v = b.subarray(1, 4);\nconsole.log(v.length);\nv[0] = 99;\nconsole.log(b[1]);\nconsole.log(b.indexOf(99));\nconsole.log(v.indexOf(4));\nconst u = new Uint8Array([10, 20, 30, 40]);\nconst w = u.subarray(1, 3);\nw[1] = 77;\nconsole.log(u[2]);\nconsole.log(u.indexOf(77));\nconsole.log(Array.from(w).join(\",\"));\n",
+    ),
+    (
+        "d0-utf16-split",
+        "const s = \"a🙂b🙂c\";\nconsole.log(s.length);\nconsole.log(s.indexOf(\"🙂\"));\nconsole.log(s.split(\"🙂\").length);\nconsole.log(s.split(\"🙂\").join(\"|\"));\nconsole.log(\"a🙂b\".split(\"\").length);\nconsole.log(s.charCodeAt(0));\nconsole.log(s.charCodeAt(1));\n",
+    ),
+    (
+        "d0-json-gap-truncation",
+        "console.log(JSON.stringify({a: 1}, null, \"0123456789ABCDEF\"));\nconsole.log(JSON.stringify([1], null, 20));\nconsole.log(JSON.stringify({a: 1, b: 2}, null, \"\"));\nconsole.log(JSON.stringify({a: 1}, null, 0));\nconsole.log(JSON.stringify({a: 1}, null, \"\\t\").length);\nconsole.log(JSON.stringify([1, 2], null, \"--\"));\n",
+    ),
+    (
+        "d0-tagged-template-identity",
+        "function tag(s) { return s; }\nfunction f(v) { return tag`x${v}y`; }\nconst a = f(1);\nconst b = f(2);\nconsole.log(a === b);\nconsole.log(a.raw === b.raw);\nconsole.log(a[0] + a[1] + a[2]);\nconsole.log(a.raw[1]);\nfunction g() { return tag`plain`; }\nconsole.log(g() === g());\nconst c = tag`plain`;\nconst d = tag`plain`;\nconsole.log(c === d);\n",
+    ),
+    (
+        "d0-array-iterator-objects",
+        "const a = [10, 20, 30];\nconst v = a.values();\nconsole.log(v.next().value);\nconsole.log(v.next().value);\nconsole.log(v.next().done);\nconst k = a.keys();\nconsole.log(k.next().value);\nconst e = a.entries();\nconst first = e.next().value;\nconsole.log(first[0] + \":\" + first[1]);\nconsole.log(typeof a[Symbol.iterator]);\nconsole.log(typeof a.values);\nlet sum = 0;\nfor (const x of a.values()) { sum = sum + x; }\nconsole.log(sum);\n",
+    ),
+    (
+        "d0-promise-all-set",
+        "Promise.all(new Set([Promise.resolve(1), 2, Promise.resolve(3)])).then((v) => { console.log(v.join(\",\")); });\nPromise.all(new Set()).then((v) => { console.log(v.length); });\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-string-split-regexp",
+        "const parts = \"a1b22c333d\".split(/[0-9]+/);\nconsole.log(parts.length);\nconsole.log(parts.join(\"|\"));\nconsole.log(\"x--y--z\".split(/-+/).join(\",\"));\nconsole.log(\"a1b2\".split(/([0-9])/).join(\",\"));\nconsole.log(\"a,b,c,d\".split(\",\", 2).join(\";\"));\nconsole.log(\"abc\".split(/x/).length);\n",
+    ),
+    (
+        "d0-try-catch-rich",
+        "function f(x) {\n  try {\n    if (x < 0) { throw new Error(\"neg\"); }\n    return \"ok\" + x;\n  } catch (e) {\n    return \"caught:\" + e.message;\n  }\n}\nconsole.log(f(1));\nconsole.log(f(-1));\nlet n = 0;\ntry { throw 41; } catch (e) { n = e + 1; }\nconsole.log(n);\ntry { JSON.parse(\"{\"); } catch (e) { console.log(e.name); }\nconsole.log(\"after\");\n",
     ),
 ];
 
