@@ -4651,10 +4651,21 @@ fn live_elems(v: &Value) -> Vec<Value> {
 /// Direct-call string methods (ByteInst::StrCall on a Str receiver).
 /// JS semantics for the ASCII/common cases; arity/type errors are Errs.
 fn arr_method_value(
+    vm: &mut DynVm<'_>,
     a: &std::rc::Rc<std::cell::RefCell<anagama_interp::ArrVal>>,
     method: &str,
     args: &[Value],
-) -> Result<Value, String> {
+) -> Result<Value, DynFlow> {
+    // PAH49: mutators on an array carrying integrity constraints take
+    // the checked (throwing) path; ordinary arrays keep the fast path.
+    let arr = Value::Arr(a.clone());
+    if matches!(
+        method,
+        "push" | "pop" | "shift" | "unshift" | "splice" | "reverse"
+    ) && vm.arr_has_mutation_constraints(&arr)
+    {
+        return vm.arr_mutate_checked(&arr, method, args);
+    }
     match method {
         "push" => {
             // JS push is variadic: push(...items) appends all.
@@ -4963,7 +4974,7 @@ fn arr_method_value(
             a.borrow_mut().elems.reverse();
             Ok(Value::Arr(a.clone()))
         }
-        other => Err(format!("D0 unsupported array method {other}")),
+        other => Err(format!("D0 unsupported array method {other}").into()),
     }
 }
 
@@ -7016,14 +7027,9 @@ impl<'m> DynVm<'m> {
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                     return Err(self.throw_class_str("RangeError: Invalid array length"));
                 }
-                if !self.prop_attrs_of(arr, "length").writable {
-                    self.reject_mutation(
-                        "Cannot assign to read only property 'length'".to_string(),
-                    )?;
-                    return Ok(());
-                }
-                // Batch PAF: length-extension writes holes.
-                a.borrow_mut().elems.resize(n as usize, Value::Hole);
+                // PAH49: length writes honor a frozen length and
+                // non-configurable trailing indices.
+                self.arr_set_length_checked(arr, n as usize, false)?;
                 return Ok(());
             }
             // Batch PAH9: canonical index strings (for-in keys,
@@ -7108,6 +7114,330 @@ impl<'m> DynVm<'m> {
         b.elems[i] = val;
         Ok(())
     }
+
+    /// PAH49: does `arr` carry an integrity constraint (non-extensible,
+    /// non-writable length, or a non-writable/non-configurable index)
+    /// that a builtin array mutator has to honor? Ordinary arrays are
+    /// unconstrained and keep the fast mutator path.
+    fn arr_has_mutation_constraints(&self, arr: &Value) -> bool {
+        if !self.is_extensible(arr) {
+            return true;
+        }
+        if !self.prop_attrs_of(arr, "length").writable {
+            return true;
+        }
+        let Some(k) = Self::obj_key(arr) else {
+            return false;
+        };
+        self.prop_attrs.iter().any(|((ok, name), (token, attrs))| {
+            *ok == k
+                && Self::weak_key_matches(token, arr)
+                && (!attrs.writable || !attrs.configurable)
+                && anagama_interp::array_index_of(&Value::Str(name.clone())).is_some()
+        })
+    }
+
+    /// PAH49: [[Set]] for an index write made by a builtin array
+    /// mutator. Builtins pass Throw=true, so a rejection is always the
+    /// catchable platform TypeError (even from sloppy code).
+    fn arr_mut_set_index(&mut self, arr: &Value, i: usize, val: Value) -> Result<(), DynFlow> {
+        let Value::Arr(a) = arr else {
+            return Err("D0 array mutator on non-array".into());
+        };
+        let existing = a.borrow().elems.get(i).cloned().unwrap_or(Value::Hole);
+        if let Some((_, setter)) = accessor_parts(&existing) {
+            if matches!(setter, Value::Fn(_)) {
+                self.call_accessor(&setter, arr, std::slice::from_ref(&val))?;
+                return Ok(());
+            }
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Cannot set property {i} of [object Array] which has only a getter"
+            )));
+        }
+        if !self.prop_attrs_of(arr, &i.to_string()).writable {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Cannot assign to read only property '{i}' of object '[object Array]'"
+            )));
+        }
+        let len = a.borrow().elems.len();
+        if i >= len {
+            if !self.is_extensible(arr) {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: Cannot add property {i}, object is not extensible"
+                )));
+            }
+            if !self.prop_attrs_of(arr, "length").writable {
+                return Err(self.throw_class_str(
+                    "TypeError: Cannot assign to read only property 'length' of object '[object Array]'",
+                ));
+            }
+        }
+        let mut b = a.borrow_mut();
+        if i >= b.elems.len() {
+            b.elems.resize(i + 1, Value::Hole);
+        }
+        b.elems[i] = val;
+        Ok(())
+    }
+
+    /// PAH49: [[Delete]] for an index removed by a builtin array
+    /// mutator (Throw=true: non-configurable indices throw).
+    fn arr_mut_delete_index(&mut self, arr: &Value, i: usize) -> Result<(), DynFlow> {
+        let Value::Arr(a) = arr else {
+            return Err("D0 array mutator on non-array".into());
+        };
+        if !self.prop_attrs_of(arr, &i.to_string()).configurable {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Cannot delete property '{i}' of [object Array]"
+            )));
+        }
+        {
+            let mut b = a.borrow_mut();
+            if i < b.elems.len() {
+                b.elems[i] = Value::Hole;
+            }
+        }
+        self.remove_prop_attrs(arr, &i.to_string());
+        Ok(())
+    }
+
+    /// PAH49: [[Set]] of an array's "length", honoring a non-writable
+    /// length and non-configurable trailing indices. `builtin` selects
+    /// the always-throw behavior of builtin mutators; ordinary
+    /// assignments keep PAH48's strict/sloppy split. Returns false only
+    /// when a sloppy assignment was silently rejected.
+    fn arr_set_length_checked(
+        &mut self,
+        arr: &Value,
+        n: usize,
+        builtin: bool,
+    ) -> Result<bool, DynFlow> {
+        let Value::Arr(a) = arr else {
+            return Ok(false);
+        };
+        if !self.prop_attrs_of(arr, "length").writable {
+            let msg = "Cannot assign to read only property 'length' of object '[object Array]'"
+                .to_string();
+            if builtin {
+                return Err(self.throw_class_str(&format!("TypeError: {msg}")));
+            }
+            self.reject_mutation(msg)?;
+            return Ok(false);
+        }
+        let old = a.borrow().elems.len();
+        if n < old {
+            for k in (n..old).rev() {
+                if !self.prop_attrs_of(arr, &k.to_string()).configurable {
+                    // ArraySetLength restores length to k+1, keeping
+                    // the higher (already deleted) indices gone.
+                    a.borrow_mut().elems.truncate(k + 1);
+                    for j in (k + 1)..old {
+                        self.remove_prop_attrs(arr, &j.to_string());
+                    }
+                    let msg = format!("Cannot delete property '{k}' of [object Array]");
+                    if builtin {
+                        return Err(self.throw_class_str(&format!("TypeError: {msg}")));
+                    }
+                    self.reject_mutation(msg)?;
+                    return Ok(false);
+                }
+            }
+            a.borrow_mut().elems.truncate(n);
+            for j in n..old {
+                self.remove_prop_attrs(arr, &j.to_string());
+            }
+        } else if n > old {
+            a.borrow_mut().elems.resize(n, Value::Hole);
+        }
+        Ok(true)
+    }
+
+    /// PAH49: spec-shaped mutators for arrays carrying integrity
+    /// constraints. Writes go through the checked [[Set]]/[[Delete]]
+    /// primitives, so a blocked write throws the platform TypeError
+    /// and earlier writes keep the platform's partial state.
+    fn arr_mutate_checked(
+        &mut self,
+        arr: &Value,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let Value::Arr(a) = arr else {
+            return Err("D0 array mutator on non-array".into());
+        };
+        match method {
+            "push" => {
+                let len = a.borrow().elems.len();
+                for (k, v) in args.iter().enumerate() {
+                    self.arr_mut_set_index(arr, len + k, v.clone())?;
+                }
+                self.arr_set_length_checked(arr, len + args.len(), true)?;
+                Ok(Value::Num((len + args.len()) as f64))
+            }
+            "pop" => {
+                let len = a.borrow().elems.len();
+                if len == 0 {
+                    self.arr_set_length_checked(arr, 0, true)?;
+                    return Ok(Value::Void);
+                }
+                let v = a.borrow().elems[len - 1].clone();
+                self.arr_mut_delete_index(arr, len - 1)?;
+                self.arr_set_length_checked(arr, len - 1, true)?;
+                Ok(match v {
+                    Value::Hole => Value::Void,
+                    v => v,
+                })
+            }
+            "shift" => {
+                let len = a.borrow().elems.len();
+                if len == 0 {
+                    self.arr_set_length_checked(arr, 0, true)?;
+                    return Ok(Value::Void);
+                }
+                let first = a.borrow().elems[0].clone();
+                for k in 1..len {
+                    let v = a.borrow().elems[k].clone();
+                    if matches!(v, Value::Hole) {
+                        self.arr_mut_delete_index(arr, k - 1)?;
+                    } else {
+                        self.arr_mut_set_index(arr, k - 1, v)?;
+                    }
+                }
+                self.arr_mut_delete_index(arr, len - 1)?;
+                self.arr_set_length_checked(arr, len - 1, true)?;
+                Ok(match first {
+                    Value::Hole => Value::Void,
+                    v => v,
+                })
+            }
+            "unshift" => {
+                let len = a.borrow().elems.len();
+                let argc = args.len();
+                if argc == 0 {
+                    // V8 reports the length rejection first for this
+                    // no-op form; the spec loop would write each index
+                    // to itself instead.
+                    self.arr_set_length_checked(arr, len, true)?;
+                    return Ok(Value::Num(len as f64));
+                }
+                for k in (0..len).rev() {
+                    let v = a.borrow().elems[k].clone();
+                    if matches!(v, Value::Hole) {
+                        self.arr_mut_delete_index(arr, k + argc)?;
+                    } else {
+                        self.arr_mut_set_index(arr, k + argc, v)?;
+                    }
+                }
+                for (j, v) in args.iter().enumerate() {
+                    self.arr_mut_set_index(arr, j, v.clone())?;
+                }
+                self.arr_set_length_checked(arr, len + argc, true)?;
+                Ok(Value::Num((len + argc) as f64))
+            }
+            "reverse" => {
+                let len = a.borrow().elems.len();
+                let mut lower = 0usize;
+                let mut upper = len.saturating_sub(1);
+                while lower < upper {
+                    let lower_v = a.borrow().elems[lower].clone();
+                    let upper_v = a.borrow().elems[upper].clone();
+                    match (
+                        !matches!(lower_v, Value::Hole),
+                        !matches!(upper_v, Value::Hole),
+                    ) {
+                        (true, true) => {
+                            self.arr_mut_set_index(arr, lower, upper_v)?;
+                            self.arr_mut_set_index(arr, upper, lower_v)?;
+                        }
+                        (false, true) => {
+                            self.arr_mut_set_index(arr, lower, upper_v)?;
+                            self.arr_mut_delete_index(arr, upper)?;
+                        }
+                        (true, false) => {
+                            self.arr_mut_delete_index(arr, lower)?;
+                            self.arr_mut_set_index(arr, upper, lower_v)?;
+                        }
+                        (false, false) => {}
+                    }
+                    lower += 1;
+                    upper -= 1;
+                }
+                Ok(Value::Arr(a.clone()))
+            }
+            "splice" => {
+                let len = a.borrow().elems.len();
+                let start = match args.first() {
+                    None => 0,
+                    Some(v) => {
+                        let s = to_number_js(v) as i64;
+                        if s < 0 {
+                            (len as i64 + s).max(0)
+                        } else {
+                            s.min(len as i64)
+                        }
+                    }
+                } as usize;
+                let delete_count = match args.get(1) {
+                    None => {
+                        if args.is_empty() {
+                            0
+                        } else {
+                            len - start
+                        }
+                    }
+                    Some(v) => {
+                        (to_number_js(v) as i64).clamp(0, len as i64 - start as i64) as usize
+                    }
+                };
+                let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
+                let item_count = items.len();
+                let mut removed: Vec<Value> = Vec::with_capacity(delete_count);
+                for k in 0..delete_count {
+                    removed.push(match a.borrow().elems.get(start + k).cloned() {
+                        Some(Value::Hole) | None => Value::Void,
+                        Some(v) => v,
+                    });
+                }
+                if item_count < delete_count {
+                    for k in start..(len - delete_count) {
+                        let from = k + delete_count;
+                        let to = k + item_count;
+                        let v = a.borrow().elems.get(from).cloned().unwrap_or(Value::Hole);
+                        if matches!(v, Value::Hole) {
+                            self.arr_mut_delete_index(arr, to)?;
+                        } else {
+                            self.arr_mut_set_index(arr, to, v)?;
+                        }
+                    }
+                    for k in ((len - delete_count + item_count)..len).rev() {
+                        self.arr_mut_delete_index(arr, k)?;
+                    }
+                } else if item_count > delete_count {
+                    let mut k = len - delete_count;
+                    while k > start {
+                        let from = k + delete_count - 1;
+                        let to = k + item_count - 1;
+                        let v = a.borrow().elems.get(from).cloned().unwrap_or(Value::Hole);
+                        if matches!(v, Value::Hole) {
+                            self.arr_mut_delete_index(arr, to)?;
+                        } else {
+                            self.arr_mut_set_index(arr, to, v)?;
+                        }
+                        k -= 1;
+                    }
+                }
+                for (j, item) in items.iter().enumerate() {
+                    self.arr_mut_set_index(arr, start + j, item.clone())?;
+                }
+                self.arr_set_length_checked(arr, len - delete_count + item_count, true)?;
+                Ok(Value::Arr(Rc::new(RefCell::new(
+                    anagama_interp::ArrVal::new(removed),
+                ))))
+            }
+            other => Err(format!("D0 unsupported array mutator {other}").into()),
+        }
+    }
+
     /// [[Set]] accessor lookup (Batch IB): walks own field then
     /// the prototype chain; returns the setter value (Fn, or
     /// Void for get-only) when an accessor owns the property.
@@ -7623,14 +7953,9 @@ impl<'m> DynVm<'m> {
                 if n < 0.0 || n != n.trunc() || n > 4_294_967_295.0 {
                     return Err(self.throw_class_str("RangeError: Invalid array length"));
                 }
-                if !self.prop_attrs_of(obj, "length").writable {
-                    self.reject_mutation(
-                        "Cannot assign to read only property 'length'".to_string(),
-                    )?;
-                    return Ok(());
-                }
-                // Batch PAF: length-extension writes holes.
-                a.borrow_mut().elems.resize(n as usize, Value::Hole);
+                // PAH49: length writes honor a frozen length and
+                // non-configurable trailing indices.
+                self.arr_set_length_checked(obj, n as usize, false)?;
                 return Ok(());
             }
             a.borrow_mut().set_prop(name, val);
@@ -8628,7 +8953,7 @@ impl<'m> DynVm<'m> {
                 {
                     let elems: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
                     let av = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems)));
-                    return Ok(arr_method_value(&av, "slice", &argv[1..])?);
+                    return Ok(arr_method_value(self, &av, "slice", &argv[1..])?);
                 }
                 let Value::Arr(a) = &recv else {
                     return Err(self.throw_class_str("TypeError: array method on non-array"));
@@ -8642,7 +8967,7 @@ impl<'m> DynVm<'m> {
                     _ => "reverse",
                 };
                 let rest: Vec<Value> = argv.iter().skip(1).cloned().collect();
-                return Ok(arr_method_value(&a, method, &rest)?);
+                return Ok(arr_method_value(self, &a, method, &rest)?);
             }
             0xFFFF_FE36 => {
                 // String.raw(template, ...subs): join raw segments with
@@ -9930,6 +10255,19 @@ impl<'m> DynVm<'m> {
                         let val = argv.get(1).cloned().unwrap_or(Value::Void);
                         let start = rel(argv.get(2), 0);
                         let end = rel(argv.get(3), len as i64);
+                        // PAH49: fill on a constrained array writes
+                        // through checked [[Set]] (frozen indices throw).
+                        if self.arr_has_mutation_constraints(&recv) {
+                            let val = if Self::byte_view_root(&recv).is_some() {
+                                Value::Num(to_uint8(&val) as f64)
+                            } else {
+                                val
+                            };
+                            for i in start..end {
+                                self.arr_mut_set_index(&recv, i, val.clone())?;
+                            }
+                            return Ok(recv);
+                        }
                         // Batch PAH46: byte views fill through to the
                         // backing store.
                         if Self::byte_view_root(&recv).is_some() {
@@ -9956,6 +10294,27 @@ impl<'m> DynVm<'m> {
                         } else {
                             0
                         };
+                        // PAH49: copyWithin on a constrained array
+                        // writes through checked [[Set]]/[[Delete]].
+                        if self.arr_has_mutation_constraints(&recv) {
+                            let forward = start >= target;
+                            let range: Vec<usize> = if forward {
+                                (0..count).collect()
+                            } else {
+                                (0..count).rev().collect()
+                            };
+                            for k in range {
+                                let from = start + k;
+                                let to = target + k;
+                                let v = a.borrow().elems.get(from).cloned().unwrap_or(Value::Hole);
+                                if matches!(v, Value::Hole) {
+                                    self.arr_mut_delete_index(&recv, to)?;
+                                } else {
+                                    self.arr_mut_set_index(&recv, to, v)?;
+                                }
+                            }
+                            return Ok(recv);
+                        }
                         let src: Vec<Value> = a.borrow().elems[start..start + count].to_vec();
                         let mut b = a.borrow_mut();
                         for (i, v) in src.into_iter().enumerate() {
@@ -21191,7 +21550,7 @@ impl<'m> DynVm<'m> {
                                 || method == "slice"
                                 || method == "at" =>
                         {
-                            stack.push(arr_method_value(a, &method, &argv)?);
+                            stack.push(arr_method_value(self, a, &method, &argv)?);
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
@@ -21415,7 +21774,7 @@ impl<'m> DynVm<'m> {
                                 || method == "slice"
                                 || method == "at" =>
                         {
-                            stack.push(arr_method_value(a, &method, &argv)?);
+                            stack.push(arr_method_value(self, a, &method, &argv)?);
                         }
                         Value::Obj { shape, fields } => {
                             invoke_obj_method!(
@@ -21566,7 +21925,7 @@ impl<'m> DynVm<'m> {
                         } else {
                             let rc =
                                 Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems.clone())));
-                            let _ = arr_method_value(&rc, "splice", &argv0)?;
+                            let _ = arr_method_value(self, &rc, "splice", &argv0)?;
                             elems = rc.borrow().elems.clone();
                         }
                         stack.push(Self::arr_value(elems));
@@ -21636,6 +21995,7 @@ impl<'m> DynVm<'m> {
                         // holes; comparator and default key see
                         // defined values only.
                         let orig = a.borrow().elems.clone();
+                        let sort_len = orig.len();
                         let undef_n = orig.iter().filter(|v| matches!(v, Value::Void)).count();
                         let hole_n = orig.iter().filter(|v| matches!(v, Value::Hole)).count();
                         let mut elems: Vec<Value> = orig
@@ -21673,7 +22033,33 @@ impl<'m> DynVm<'m> {
                         // captured at entry; a length change during the
                         // comparator (push/splice/length=) leaves the tail
                         // untouched instead of being discarded.
-                        {
+                        // PAH49: len < 2 performs no writes (spec), so
+                        // even a frozen one-element array sorts fine.
+                        if sort_len > 1 && self.arr_has_mutation_constraints(&recv) {
+                            // PAH49: sort writes through checked
+                            // [[Set]]/[[Delete]], so frozen indices
+                            // throw the platform TypeError.
+                            let mut pending: Option<Value> = None;
+                            for (i, v) in elems.into_iter().enumerate() {
+                                let r = if matches!(v, Value::Hole) {
+                                    self.arr_mut_delete_index(&recv, i)
+                                } else {
+                                    self.arr_mut_set_index(&recv, i, v)
+                                };
+                                match r {
+                                    Ok(()) => {}
+                                    Err(DynFlow::Throw(tv)) => {
+                                        pending = Some(tv);
+                                        break;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if let Some(tv) = pending {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                        } else {
                             let mut cur = a.borrow_mut();
                             for (i, v) in elems.into_iter().enumerate() {
                                 if i < cur.elems.len() {
@@ -21955,9 +22341,14 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     match &recv {
-                        Value::Arr(a) => {
-                            stack.push(arr_method_value(a, &method, &argv)?);
-                        }
+                        Value::Arr(a) => match arr_method_value(self, a, &method, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                         Value::Str(s) if method == "includes" => {
                             stack.push(str_method_value(s, &method, &argv)?);
                         }
@@ -22010,9 +22401,14 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     match &recv {
-                        Value::Arr(a) => {
-                            stack.push(arr_method_value(a, &method, &argv)?);
-                        }
+                        Value::Arr(a) => match arr_method_value(self, a, &method, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                         Value::Str(s) if method == "indexOf" => {
                             if !(1..=2).contains(&argv.len()) {
                                 return Err("D0 string indexOf bad arity".into());
@@ -24894,6 +25290,76 @@ show('ctor-sloppy', function () { 'use strict'; var g = Function('var o = Object
                 "define-value:1",
                 "nested-inherit:CAUGHT:TypeError",
                 "ctor-sloppy:OK:1",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_array_mutator_integrity_matrix() {
+        // PAH49: array builtin mutators honor frozen/sealed indices,
+        // non-extensible arrays and a frozen length, throwing the
+        // catchable platform TypeError even from sloppy code. Expected
+        // output verified against Node 26.
+        let (_v, out) = run(r#"function show(label, fn) {
+  try { console.log(label + ':OK:' + String(fn())); }
+  catch (e) { console.log(label + ':CAUGHT:' + e.name); }
+}
+var a = Object.freeze([1]);
+show('frozen-push', function(){ return a.push(2); });
+console.log('frozen-push-len:' + a.length + ':' + a[0]);
+show('frozen-pop', function(){ return a.pop(); });
+show('frozen-shift', function(){ return a.shift(); });
+show('frozen-unshift', function(){ return a.unshift(0); });
+show('frozen-splice', function(){ return a.splice(0, 1, 9); });
+show('frozen-sort', function(){ var c = Object.freeze([3,1,2]); return c.sort().join(','); });
+show('frozen-sort1', function(){ var c = Object.freeze([3]); return c.sort().join(','); });
+show('frozen-reverse', function(){ var c = Object.freeze([1,2]); return c.reverse().join(','); });
+show('frozen-reverse1', function(){ var c = Object.freeze([1]); return c.reverse().join(','); });
+show('frozen-fill', function(){ var c = Object.freeze([1,2]); return c.fill(9).join(','); });
+show('frozen-copyWithin', function(){ var c = Object.freeze([1,2]); return c.copyWithin(0,1).join(','); });
+show('frozen-copyWithin1', function(){ var c = Object.freeze([1]); return c.copyWithin(0,1).join(','); });
+var s = Object.seal([1,2]);
+show('sealed-push', function(){ return s.push(3); });
+show('sealed-pop', function(){ return s.pop(); });
+show('sealed-shift', function(){ return s.shift(); });
+show('sealed-splice-eq', function(){ return s.splice(0,1,9).join(','); });
+show('sealed-sort', function(){ var c = Object.seal([3,1,2]); return c.sort().join(','); });
+show('sealed-reverse', function(){ var c = Object.seal([1,2]); return c.reverse().join(','); });
+show('sealed-fill', function(){ var c = Object.seal([1,2]); return c.fill(9).join(','); });
+show('sealed-copyWithin', function(){ var c = Object.seal([1,2]); return c.copyWithin(0,1).join(','); });
+var t = Object.seal([1,2]);
+t.length = 0;
+console.log('sealed-length:' + t.length + ':' + t[0]);
+var fr = Object.freeze([1,2]);
+fr.length = 0;
+console.log('frozen-length:' + fr.length);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "frozen-push:CAUGHT:TypeError",
+                "frozen-push-len:1:1",
+                "frozen-pop:CAUGHT:TypeError",
+                "frozen-shift:CAUGHT:TypeError",
+                "frozen-unshift:CAUGHT:TypeError",
+                "frozen-splice:CAUGHT:TypeError",
+                "frozen-sort:CAUGHT:TypeError",
+                "frozen-sort1:OK:3",
+                "frozen-reverse:CAUGHT:TypeError",
+                "frozen-reverse1:OK:1",
+                "frozen-fill:CAUGHT:TypeError",
+                "frozen-copyWithin:CAUGHT:TypeError",
+                "frozen-copyWithin1:OK:1",
+                "sealed-push:CAUGHT:TypeError",
+                "sealed-pop:CAUGHT:TypeError",
+                "sealed-shift:CAUGHT:TypeError",
+                "sealed-splice-eq:OK:2",
+                "sealed-sort:OK:1,2,3",
+                "sealed-reverse:OK:2,1",
+                "sealed-fill:OK:9,9",
+                "sealed-copyWithin:OK:2,2",
+                "sealed-length:2:1",
+                "frozen-length:2",
             ]
         );
     }
