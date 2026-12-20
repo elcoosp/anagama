@@ -2516,6 +2516,7 @@ impl Lower {
                     self.emit(ByteInst::ReboxLocal(vi));
                 }
                 self.emit(ByteInst::StoreLocalDecl(vi));
+                self.rebox_body_declared(body);
                 self.stmts(body);
                 let cont_target = self.code.len();
                 self.emit(ByteInst::LoadLocal(ii));
@@ -23306,6 +23307,29 @@ console.log(j({ a: 1, b: 2 }));
             out,
             vec!["undefined", "b,b", "a,b", "E:ReferenceError", "b,b|b"]
         );
+    }
+
+    #[test]
+    fn d0_for_in_body_let_per_iteration() {
+        // A `let`/`const` declared in a for-in body is re-bound each
+        // iteration, so closures capture that iteration's value (a,b).
+        // A body `var` stays function-scoped and shared (b,b). The same
+        // holds for a `let` head and for declarations nested in
+        // if/else blocks. Expectations verified with Node.
+        let (_v, out) = run(
+            r#"function a() { var fs = []; for (var k in { a: 1, b: 2 }) { let v = k; fs.push(() => v); } return fs.map(f => f()).join(','); }
+console.log(a());
+function b() { var fs = []; for (var k in { a: 1, b: 2 }) { const v = k; fs.push(() => v); } return fs.map(f => f()).join(','); }
+console.log(b());
+function c() { var fs = []; for (var k in { a: 1, b: 2 }) { var v = k; fs.push(() => v); } return fs.map(f => f()).join(','); }
+console.log(c());
+function d() { var fs = []; for (let k in { a: 1, b: 2 }) { let v = k; fs.push(() => v); } return fs.map(f => f()).join(','); }
+console.log(d());
+function e() { var fs = []; for (var k in { a: 1, b: 2 }) { if (k === 'a') { let v = k; fs.push(() => v); } else { let v = k; fs.push(() => v); } } return fs.map(f => f()).join(','); }
+console.log(e());
+"#,
+        );
+        assert_eq!(out, vec!["a,b", "a,b", "b,b", "a,b", "a,b"]);
     }
 
     #[test]
