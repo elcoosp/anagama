@@ -21711,7 +21711,7 @@ impl<'m> DynVm<'m> {
                     ) {
                         Ok(r) => r,
                         Err(DynFlow::Throw(tv)) => {
-                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            unwind(handlers, stack, pc, tv)?;
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -21730,7 +21730,7 @@ impl<'m> DynVm<'m> {
                     ) {
                         Ok(r) => r,
                         Err(DynFlow::Throw(tv)) => {
-                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            unwind(handlers, stack, pc, tv)?;
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -21912,7 +21912,7 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     if let Some(tv) = pending {
-                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        unwind(handlers, stack, pc, tv)?;
                         continue;
                     }
                 } else {
@@ -22014,9 +22014,9 @@ impl<'m> DynVm<'m> {
                             None => {
                                 // Batch PAH3: catchable TypeError.
                                 unwind(
-                                    &mut handlers,
-                                    &mut stack,
-                                    &mut pc,
+                                    handlers,
+                                    stack,
+                                    pc,
                                     self.make_error(
                                         0xFFFF_FF91,
                                         &[Value::Str(
@@ -22173,7 +22173,7 @@ impl<'m> DynVm<'m> {
                 let r = match self.builtin_dispatch(0xFFFF_FF9A, &argv) {
                     Ok(r) => r,
                     Err(DynFlow::Throw(tv)) => {
-                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        unwind(handlers, stack, pc, tv)?;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -22189,7 +22189,7 @@ impl<'m> DynVm<'m> {
                 match self.buffer_search(&recv, &method, &argv) {
                     Ok(r) => stack.push(r),
                     Err(DynFlow::Throw(tv)) => {
-                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        unwind(handlers, stack, pc, tv)?;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -22200,14 +22200,14 @@ impl<'m> DynVm<'m> {
                 Value::Arr(a) => match arr_method_value(self, a, &method, &argv) {
                     Ok(v) => stack.push(v),
                     Err(DynFlow::Throw(tv)) => {
-                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        unwind(handlers, stack, pc, tv)?;
                         continue;
                     }
                     Err(e) => return Err(e),
                 },
                 Value::Str(s) if method == "includes" => {
                     let r = str_method_value(self, s, &method, &argv);
-                    self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
+                    self.push_str_result(stack, handlers, pc, r)?;
                 }
                 Value::Str(s) if method == "indexOf" => {
                     if !(1..=2).contains(&argv.len()) {

@@ -5374,6 +5374,9 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
 /// become their JS property-key string (numeric keys stay numeric and
 /// coerce at the index write), computed keys convert their expression.
 fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
+    if let Some(k) = t0_symbol_iterator_key(ctx, key) {
+        return Some(Expr::Str(k));
+    }
     match key {
         PropertyKey::StaticIdentifier(id) => Some(Expr::Str(id.name.to_string())),
         PropertyKey::StaticStringLiteral(s) => {
@@ -5392,7 +5395,7 @@ fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
 
 /// Convert an object-literal method/get/set function to a function
 /// expression (Batch HT/PAH53). Non-arrow so `this` binds at call sites.
-fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
+fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> Option<Expr> {
     if f.generator {
         ctx.err("generator method in object literal unsupported");
         return None;
@@ -5431,7 +5434,7 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>) -> Option<Expr> {
         defaults,
         arrow: false,
         strict,
-        source: ctx.span_text(f.span),
+        source: ctx.span_text(span),
     })
 }
 
@@ -5904,14 +5907,18 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // Sealed/D1 tiers reject the FnExpr/AssignVal desugar cleanly.
             let needs_desugar = o.properties.iter().any(|p| match p {
                 ObjectPropertyKind::SpreadProperty(_) => true,
-                ObjectPropertyKind::ObjectProperty(prop) => !matches!(
-                    prop.key,
-                    PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-                ),
-                ObjectPropertyKind::MethodProperty(prop) => !matches!(
-                    prop.key,
-                    PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-                ),
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    !matches!(
+                        prop.key,
+                        PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                    ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+                }
+                ObjectPropertyKind::MethodProperty(prop) => {
+                    !matches!(
+                        prop.key,
+                        PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                    ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+                }
             });
             if needs_desugar {
                 ctx.push_scope();
@@ -5956,7 +5963,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                                 }
                                 _ => None,
                             };
-                            let Some(fn_expr) = convert_method_fn(ctx, &prop.value) else {
+                            let Some(fn_expr) = convert_method_fn(ctx, &prop.value, prop.span)
+                            else {
                                 ctx.pop_scope();
                                 return None;
                             };
@@ -6061,14 +6069,15 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             PropertyKey::StaticStringLiteral(s) => {
                                 s.value.as_str().unwrap_or("").to_string()
                             }
+                            k if t0_symbol_iterator_key(ctx, k).is_some() => {
+                                t0_symbol_iterator_key(ctx, k).unwrap()
+                            }
                             _ => {
                                 ctx.err("unsupported object literal method key");
                                 return None;
                             }
                         };
-                        let Some(fn_expr) = convert_method_fn(ctx, &prop.value) else {
-                            return None;
-                        };
+                        let fn_expr = convert_method_fn(ctx, &prop.value, prop.span)?;
                         match acc_kind {
                             oxc_ast::ast::ObjectMethodKind::Method => {
                                 fields.push((key, fn_expr));
