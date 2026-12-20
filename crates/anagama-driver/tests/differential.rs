@@ -332,7 +332,9 @@ struct WasmHarness {
 fn d1_executes_on_wasm() {
     use std::sync::{Arc, Mutex};
     fn d1_wasm(src: &str) -> (Vec<u8>, Arc<Mutex<String>>) {
-        let out = anagama_syntax::parse_source(src);
+        // D1/LIR keeps the legacy index-loop for-of desugar (PAH51).
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         let dynm = anagama_lower_dyn::lower_dyn(&out.module).unwrap();
         let lir = anagama_lower_dyn::d1::lower_dyn_to_lir(&dynm).unwrap();
         let bytes = anagama_cg_patch::compile_wasm(&lir).unwrap();

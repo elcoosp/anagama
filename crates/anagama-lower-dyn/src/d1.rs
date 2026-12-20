@@ -10259,7 +10259,8 @@ f();
         // D0 executes it, D1 lowers the resulting checked gets.
         let src =
             "function f() { const a = [10, 20, 30]; for (const v of a) { console.log(v); } }\n";
-        let out = anagama_syntax::parse_source(src);
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         let hard: Vec<&String> = out
             .errors
             .iter()
@@ -10300,7 +10301,8 @@ f();
         // for-of over a string: desugared index loop yields IdxStr
         // values in D1 (char-at per iteration).
         let src = "function f() { const s = \"route\"; for (const c of s) { console.log(c); } }\n";
-        let out = anagama_syntax::parse_source(src);
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         let hard: Vec<&String> = out
             .errors
             .iter()
@@ -10697,7 +10699,8 @@ f();
         // Shadow-renamed locals flow D0 -> D1 bytecode faithfully:
         // block shadow + for-of loop-var shadow on all backends.
         let src = "function f() { let x = 1; { let x = 2; console.log(x); } console.log(x); let v = 9; for (const v of [1, 2]) { console.log(v); } console.log(v); }\n";
-        let out = anagama_syntax::parse_source(src);
+        let out =
+            anagama_syntax::parse_source_with_for_of(src, anagama_syntax::ForOfLowering::IndexLoop);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("f", &[]).unwrap();

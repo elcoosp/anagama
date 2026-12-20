@@ -367,8 +367,19 @@ pub struct ParseOutcome {
     pub errors: Vec<String>,
 }
 
+/// How `for-of` is desugared. D0 runs the iterator protocol
+/// (`Symbol.iterator`/`next`/`done`/`value`, with IteratorClose);
+/// the D1/LIR subset still lowers the legacy index loop (PAH51).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForOfLowering {
+    #[default]
+    IteratorProtocol,
+    IndexLoop,
+}
+
 struct Ctx {
     next_id: u32,
+    for_of: ForOfLowering,
     /// Converter recursion depth (Batch DY): deeply nested
     /// expressions/statements (e.g. 3000-term binop chains)
     /// overflowed the native stack before this guard existed.
@@ -581,25 +592,46 @@ fn has_use_strict(directives: &[Directive<'_>]) -> bool {
 }
 
 pub fn parse_source(source: &str) -> ParseOutcome {
-    parse_source_with_type(source, SourceType::ts())
+    parse_source_with_for_of(source, ForOfLowering::IteratorProtocol)
+}
+
+/// Parse with an explicit `for-of` desugar flavor (PAH51): the D1/LIR
+/// subset passes [`ForOfLowering::IndexLoop`] to keep the legacy index
+/// loop it can lower.
+pub fn parse_source_with_for_of(source: &str, for_of: ForOfLowering) -> ParseOutcome {
+    parse_source_with_type(source, SourceType::ts(), for_of)
 }
 
 /// Parse a file whose module kind is implied by its path: `.mjs`/`.mts`
 /// are always modules (ESM is strict even without import/export). Other
 /// extensions keep oxc's unambiguous source-type inference.
 pub fn parse_source_with_path(source: &str, path: &std::path::Path) -> ParseOutcome {
+    parse_source_with_path_for_of(source, path, ForOfLowering::IteratorProtocol)
+}
+
+/// Path-implied source type plus an explicit `for-of` desugar flavor.
+pub fn parse_source_with_path_for_of(
+    source: &str,
+    path: &std::path::Path,
+    for_of: ForOfLowering,
+) -> ParseOutcome {
     let esm = matches!(
         path.extension().and_then(std::ffi::OsStr::to_str),
         Some("mjs" | "mts")
     );
-    parse_source_with_type(source, SourceType::ts().with_module(esm))
+    parse_source_with_type(source, SourceType::ts().with_module(esm), for_of)
 }
 
-fn parse_source_with_type(source: &str, source_type: SourceType) -> ParseOutcome {
+fn parse_source_with_type(
+    source: &str,
+    source_type: SourceType,
+    for_of: ForOfLowering,
+) -> ParseOutcome {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, source_type).parse();
     let mut ctx = Ctx {
         next_id: 0,
+        for_of,
         errors: Vec::new(),
         scopes: vec![Vec::new()],
         scope_seq: 0,
@@ -3298,15 +3330,31 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 ctx.err("for-await-of unsupported in subset");
                 return None;
             }
-            // Desugar to an index loop over a temp collection local:
-            // for (const v of coll) body
-            //   => for (let $coll = coll, $idx = 0; $idx < $coll.length; $idx++)
-            //        { const v = $coll[$idx]; body }
-            // A binding pattern binds the item to a temp first, then
-            // reuses the declaration destructuring desugar:
-            //   for (const [k, v] of pairs)
-            //     => ... { const $item = $coll[$idx];
-            //              const $tmp = $item; const k = $tmp[0]; ... }
+            if ctx.for_of == ForOfLowering::IndexLoop {
+                return convert_for_of_index(ctx, f).map(|kind| Stmt { id, kind });
+            }
+            // Desugar to the iterator protocol (PAH51):
+            //   for (const v of coll) body
+            //     => {
+            //          let $iter = coll[Symbol.iterator]();
+            //          let $done = false;
+            //          try {
+            //            while (true) {
+            //              const $step = $iter.next();
+            //              if ($step.done) { $done = true; break; }
+            //              const v = $step.value; body
+            //            }
+            //          } finally {
+            //            if (!$done) {
+            //              const $ret = $iter.return;
+            //              if (typeof $ret === "function") $ret.call($iter);
+            //            }
+            //          }
+            //        }
+            // The finally closes the iterator on `break`, `return` and
+            // throw (Node calls `iterator.return()` there). A binding
+            // pattern binds the item to a temp first, then reuses the
+            // declaration destructuring desugar.
             let coll_expr = convert_expr(ctx, &f.right)?;
             ctx.push_scope();
             let r: Option<StmtKind> = (|| {
@@ -3329,11 +3377,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     _ => None,
                 };
                 let uid = ctx.id();
-                let idx_name = format!("__forof_idx_{uid}");
-                let coll_name = format!("__forof_coll_{uid}");
-                let item_expr = Expr::Index(
-                    Box::new(Expr::Ident(coll_name.clone())),
-                    Box::new(Expr::Ident(idx_name.clone())),
+                let iter_name = format!("__forof_iter_{uid}");
+                let step_name = format!("__forof_step_{uid}");
+                let done_name = format!("__forof_done_{uid}");
+                let ret_name = format!("__forof_ret_{uid}");
+                let item_expr = Expr::Member(
+                    Box::new(Expr::Ident(step_name.clone())),
+                    "value".to_string(),
                 );
                 let mut body: Vec<Stmt> = Vec::new();
                 let item_name = match ident_name {
@@ -3364,51 +3414,6 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         item_name
                     }
                 };
-                // D9: `.length` counts UTF-16 code units while string indexing
-                // is scalar (char) based, so an astral string iterates past its
-                // last char. Out-of-range indexing yields "" on T0/RefVm/Clif
-                // and "undefined" on D1; skip those iterations. The typeof
-                // test leaves arrays (which may legitimately hold either
-                // string) untouched.
-                body.push(Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::If {
-                        cond: Expr::Logical {
-                            and: true,
-                            left: Box::new(Expr::BinOp(
-                                BinOpKind::Eq,
-                                Box::new(Expr::Typeof(Box::new(Expr::Ident(coll_name.clone())))),
-                                Box::new(Expr::Str("string".to_string())),
-                            )),
-                            right: Box::new(Expr::Logical {
-                                and: false,
-                                left: Box::new(Expr::BinOp(
-                                    BinOpKind::Eq,
-                                    Box::new(Expr::BinOp(
-                                        BinOpKind::Add,
-                                        Box::new(Expr::Ident(item_name.clone())),
-                                        Box::new(Expr::Str(String::new())),
-                                    )),
-                                    Box::new(Expr::Str(String::new())),
-                                )),
-                                right: Box::new(Expr::BinOp(
-                                    BinOpKind::Eq,
-                                    Box::new(Expr::BinOp(
-                                        BinOpKind::Add,
-                                        Box::new(Expr::Ident(item_name.clone())),
-                                        Box::new(Expr::Str(String::new())),
-                                    )),
-                                    Box::new(Expr::Str("undefined".to_string())),
-                                )),
-                            }),
-                        },
-                        then: vec![Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::Continue,
-                        }],
-                        els: vec![],
-                    },
-                });
                 if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
                     body.extend(desugar_binding_pattern(
                         ctx,
@@ -3418,48 +3423,137 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     )?);
                 }
                 body.extend(stmt_as_block(ctx, &f.body));
-                Some(StmtKind::For {
-                    init: Box::new(Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Block(vec![
+                let step_next = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: step_name.clone(),
+                        ty: None,
+                        init: Expr::Call(
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident(iter_name.clone())),
+                                "next".to_string(),
+                            )),
+                            vec![],
+                        ),
+                    },
+                };
+                let done_check = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::If {
+                        cond: Expr::Member(
+                            Box::new(Expr::Ident(step_name.clone())),
+                            "done".to_string(),
+                        ),
+                        then: vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Block(vec![
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Assign {
+                                        target: Expr::Ident(done_name.clone()),
+                                        value: Expr::Bool(true),
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Break,
+                                },
+                            ]),
+                        }],
+                        els: vec![],
+                    },
+                };
+                let mut loop_body = vec![step_next, done_check];
+                loop_body.extend(body);
+                let loop_stmt = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::While {
+                        cond: Expr::Bool(true),
+                        body: loop_body,
+                    },
+                };
+                let close_iter = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::If {
+                        cond: Expr::UnaryNot(Box::new(Expr::Ident(done_name.clone()))),
+                        then: vec![
                             Stmt {
                                 id: ctx.id(),
                                 kind: StmtKind::VarDecl {
                                     is_var: false,
-                                    name: coll_name.clone(),
+                                    name: ret_name.clone(),
                                     ty: None,
-                                    init: coll_expr,
+                                    init: Expr::Member(
+                                        Box::new(Expr::Ident(iter_name.clone())),
+                                        "return".to_string(),
+                                    ),
                                 },
                             },
                             Stmt {
                                 id: ctx.id(),
-                                kind: StmtKind::VarDecl {
-                                    is_var: false,
-                                    name: idx_name.clone(),
-                                    ty: None,
-                                    init: Expr::Num(0.0),
+                                kind: StmtKind::If {
+                                    cond: Expr::BinOp(
+                                        BinOpKind::Eq,
+                                        Box::new(Expr::Typeof(Box::new(Expr::Ident(
+                                            ret_name.clone(),
+                                        )))),
+                                        Box::new(Expr::Str("function".to_string())),
+                                    ),
+                                    then: vec![Stmt {
+                                        id: ctx.id(),
+                                        kind: StmtKind::ExprStmt(Expr::Call(
+                                            Box::new(Expr::Member(
+                                                Box::new(Expr::Ident(ret_name.clone())),
+                                                "call".to_string(),
+                                            )),
+                                            vec![Expr::Ident(iter_name.clone())],
+                                        )),
+                                    }],
+                                    els: vec![],
                                 },
                             },
-                        ]),
-                    }),
-                    cond: Expr::BinOp(
-                        BinOpKind::Lt,
-                        Box::new(Expr::Ident(idx_name.clone())),
+                        ],
+                        els: vec![],
+                    },
+                };
+                let iter_init = Expr::Call(
+                    Box::new(Expr::Index(
+                        Box::new(coll_expr),
                         Box::new(Expr::Member(
-                            Box::new(Expr::Ident(coll_name.clone())),
-                            "length".to_string(),
+                            Box::new(Expr::Ident(ctx.resolve("Symbol"))),
+                            "iterator".to_string(),
                         )),
-                    ),
-                    update: Box::new(Stmt {
+                    )),
+                    vec![],
+                );
+                Some(StmtKind::Block(vec![
+                    Stmt {
                         id: ctx.id(),
-                        kind: StmtKind::ExprStmt(Expr::IncDec {
-                            name: idx_name,
-                            delta: 1.0,
-                            prefix: false,
-                        }),
-                    }),
-                    body,
-                })
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: iter_name.clone(),
+                            ty: None,
+                            init: iter_init,
+                        },
+                    },
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: done_name.clone(),
+                            ty: None,
+                            init: Expr::Bool(false),
+                        },
+                    },
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::TryFinally {
+                            body: vec![loop_stmt],
+                            finalizer: vec![close_iter],
+                        },
+                    },
+                ]))
             })();
             ctx.pop_scope();
             r?
@@ -3775,6 +3869,176 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         }
     };
     Some(Stmt { id, kind })
+}
+
+/// Legacy `for-of` desugar to an index loop (PAH51: kept for the
+/// D1/LIR subset, which cannot lower the iterator protocol yet).
+fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKind> {
+    // Desugar to an index loop over a temp collection local:
+    // for (const v of coll) body
+    //   => for (let $coll = coll, $idx = 0; $idx < $coll.length; $idx++)
+    //        { const v = $coll[$idx]; body }
+    // A binding pattern binds the item to a temp first, then
+    // reuses the declaration destructuring desugar:
+    //   for (const [k, v] of pairs)
+    //     => ... { const $item = $coll[$idx];
+    //              const $tmp = $item; const k = $tmp[0]; ... }
+    let coll_expr = convert_expr(ctx, &f.right)?;
+    ctx.push_scope();
+    let r: Option<StmtKind> = (|| {
+        let pattern = match &f.left {
+            ForStatementLeft::VariableDeclaration(v) => &v.declarations.first()?.id,
+            _ => {
+                ctx.err("unsupported for-of left (only a binding declaration)");
+                return None;
+            }
+        };
+        // `var` head: one function-scoped binding (shared capture);
+        // `let`/`const`: per-iteration binding.
+        let head_is_var = matches!(
+            &f.left,
+            ForStatementLeft::VariableDeclaration(v)
+                if v.kind == VariableDeclarationKind::Var
+        );
+        let ident_name = match pattern {
+            BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
+            _ => None,
+        };
+        let uid = ctx.id();
+        let idx_name = format!("__forof_idx_{uid}");
+        let coll_name = format!("__forof_coll_{uid}");
+        let item_expr = Expr::Index(
+            Box::new(Expr::Ident(coll_name.clone())),
+            Box::new(Expr::Ident(idx_name.clone())),
+        );
+        let mut body: Vec<Stmt> = Vec::new();
+        let item_name = match ident_name {
+            Some(name) => {
+                let bound = name.clone();
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: head_is_var,
+                        name,
+                        ty: None,
+                        init: item_expr,
+                    },
+                });
+                bound
+            }
+            None => {
+                let item_name = format!("__forof_item_{uid}");
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: item_name.clone(),
+                        ty: None,
+                        init: item_expr,
+                    },
+                });
+                item_name
+            }
+        };
+        // D9: `.length` counts UTF-16 code units while string indexing
+        // is scalar (char) based, so an astral string iterates past its
+        // last char. Out-of-range indexing yields "" on T0/RefVm/Clif
+        // and "undefined" on D1; skip those iterations. The typeof
+        // test leaves arrays (which may legitimately hold either
+        // string) untouched.
+        body.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: Expr::Logical {
+                    and: true,
+                    left: Box::new(Expr::BinOp(
+                        BinOpKind::Eq,
+                        Box::new(Expr::Typeof(Box::new(Expr::Ident(coll_name.clone())))),
+                        Box::new(Expr::Str("string".to_string())),
+                    )),
+                    right: Box::new(Expr::Logical {
+                        and: false,
+                        left: Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(Expr::BinOp(
+                                BinOpKind::Add,
+                                Box::new(Expr::Ident(item_name.clone())),
+                                Box::new(Expr::Str(String::new())),
+                            )),
+                            Box::new(Expr::Str(String::new())),
+                        )),
+                        right: Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(Expr::BinOp(
+                                BinOpKind::Add,
+                                Box::new(Expr::Ident(item_name.clone())),
+                                Box::new(Expr::Str(String::new())),
+                            )),
+                            Box::new(Expr::Str("undefined".to_string())),
+                        )),
+                    }),
+                },
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Continue,
+                }],
+                els: vec![],
+            },
+        });
+        if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+            body.extend(desugar_binding_pattern(
+                ctx,
+                pattern,
+                Expr::Ident(item_name),
+                head_is_var,
+            )?);
+        }
+        body.extend(stmt_as_block(ctx, &f.body));
+        Some(StmtKind::For {
+            init: Box::new(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::Block(vec![
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: coll_name.clone(),
+                            ty: None,
+                            init: coll_expr,
+                        },
+                    },
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: idx_name.clone(),
+                            ty: None,
+                            init: Expr::Num(0.0),
+                        },
+                    },
+                ]),
+            }),
+            cond: Expr::BinOp(
+                BinOpKind::Lt,
+                Box::new(Expr::Ident(idx_name.clone())),
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident(coll_name.clone())),
+                    "length".to_string(),
+                )),
+            ),
+            update: Box::new(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::ExprStmt(Expr::IncDec {
+                    name: idx_name,
+                    delta: 1.0,
+                    prefix: false,
+                }),
+            }),
+            body,
+        })
+    })();
+    ctx.pop_scope();
+    r
 }
 
 fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {

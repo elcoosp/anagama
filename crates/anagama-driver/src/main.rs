@@ -98,7 +98,13 @@ fn real_main() -> ExitCode {
     }
     if cmd == "run" && flag("--tier").as_deref() == Some("d1") {
         use anagama_cg::Backend as _;
-        let outcome = anagama_syntax::parse_source_with_path(&source, std::path::Path::new(&file));
+        // D1/LIR cannot lower the iterator-protocol for-of yet, so it
+        // keeps the legacy index-loop desugar (PAH51).
+        let outcome = anagama_syntax::parse_source_with_path_for_of(
+            &source,
+            std::path::Path::new(&file),
+            anagama_syntax::ForOfLowering::IndexLoop,
+        );
         let hard: Vec<&String> = outcome
             .errors
             .iter()
