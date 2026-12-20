@@ -2090,6 +2090,7 @@ fn desugar_object_pattern(
     ctx: &mut Ctx,
     op: &ObjectPattern<'_>,
     init_expr: Expr,
+    is_var: bool,
 ) -> Option<Vec<Stmt>> {
     let tmp = format!("__destr_{}", ctx.id());
     let mut out_stmts: Vec<Stmt> = vec![Stmt {
@@ -2115,7 +2116,7 @@ fn desugar_object_pattern(
             pat @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
                 // Nested pattern: destructure the member value.
                 let member = Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name);
-                out_stmts.extend(desugar_binding_pattern(ctx, pat, member)?);
+                out_stmts.extend(desugar_binding_pattern(ctx, pat, member, is_var)?);
                 continue;
             }
             _ => {
@@ -2127,7 +2128,7 @@ fn desugar_object_pattern(
         out_stmts.push(Stmt {
             id: ctx.id(),
             kind: StmtKind::VarDecl {
-                is_var: false,
+                is_var,
                 name: local,
                 ty: None,
                 init: Expr::Member(Box::new(Expr::Ident(tmp.clone())), key_name),
@@ -2144,6 +2145,7 @@ fn desugar_array_pattern(
     ctx: &mut Ctx,
     ap: &ArrayPattern<'_>,
     init_expr: Expr,
+    is_var: bool,
 ) -> Option<Vec<Stmt>> {
     let tmp = format!("__destr_{}", ctx.id());
     let mut out_stmts: Vec<Stmt> = vec![Stmt {
@@ -2169,7 +2171,7 @@ fn desugar_array_pattern(
                 out_stmts.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
-                        is_var: false,
+                        is_var,
                         name: local,
                         ty: None,
                         init: idx,
@@ -2194,7 +2196,7 @@ fn desugar_array_pattern(
                 out_stmts.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
-                        is_var: false,
+                        is_var,
                         name: local,
                         ty: None,
                         init,
@@ -2203,7 +2205,7 @@ fn desugar_array_pattern(
             }
             pat @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
                 // Nested pattern: destructure the element value.
-                out_stmts.extend(desugar_binding_pattern(ctx, pat, idx)?);
+                out_stmts.extend(desugar_binding_pattern(ctx, pat, idx, is_var)?);
             }
         }
     }
@@ -2215,6 +2217,7 @@ fn desugar_binding_pattern(
     ctx: &mut Ctx,
     pat: &BindingPattern<'_>,
     init_expr: Expr,
+    is_var: bool,
 ) -> Option<Vec<Stmt>> {
     match pat {
         BindingPattern::BindingIdentifier(mi) => {
@@ -2222,15 +2225,15 @@ fn desugar_binding_pattern(
             Some(vec![Stmt {
                 id: ctx.id(),
                 kind: StmtKind::VarDecl {
-                    is_var: false,
+                    is_var,
                     name,
                     ty: None,
                     init: init_expr,
                 },
             }])
         }
-        BindingPattern::ObjectPattern(op) => desugar_object_pattern(ctx, op, init_expr),
-        BindingPattern::ArrayPattern(ap) => desugar_array_pattern(ctx, ap, init_expr),
+        BindingPattern::ObjectPattern(op) => desugar_object_pattern(ctx, op, init_expr, is_var),
+        BindingPattern::ArrayPattern(ap) => desugar_array_pattern(ctx, ap, init_expr, is_var),
         _ => {
             ctx.err("unsupported binding pattern");
             None
@@ -2465,7 +2468,12 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Some(e) => convert_expr(ctx, e)?,
                     None => Expr::Ident("undefined".to_string()),
                 };
-                let out_stmts = desugar_object_pattern(ctx, op, init_expr)?;
+                let out_stmts = desugar_object_pattern(
+                    ctx,
+                    op,
+                    init_expr,
+                    v.kind == VariableDeclarationKind::Var,
+                )?;
                 return Some(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::Block(out_stmts),
@@ -2483,7 +2491,12 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Some(e) => convert_expr(ctx, e)?,
                     None => Expr::Ident("undefined".to_string()),
                 };
-                let out_stmts = desugar_array_pattern(ctx, ap, init_expr)?;
+                let out_stmts = desugar_array_pattern(
+                    ctx,
+                    ap,
+                    init_expr,
+                    v.kind == VariableDeclarationKind::Var,
+                )?;
                 return Some(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::Block(out_stmts),
@@ -2661,6 +2674,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         return None;
                     }
                 };
+                // `var` head: one function-scoped binding (shared capture);
+                // `let`/`const`: per-iteration binding.
+                let head_is_var = matches!(
+                    &f.left,
+                    ForStatementLeft::VariableDeclaration(v)
+                        if v.kind == VariableDeclarationKind::Var
+                );
                 let ident_name = match pattern {
                     BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
                     _ => None,
@@ -2679,7 +2699,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         body.push(Stmt {
                             id: ctx.id(),
                             kind: StmtKind::VarDecl {
-                                is_var: false,
+                                is_var: head_is_var,
                                 name,
                                 ty: None,
                                 init: item_expr,
@@ -2751,6 +2771,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         ctx,
                         pattern,
                         Expr::Ident(item_name),
+                        head_is_var,
                     )?);
                 }
                 body.extend(stmt_as_block(ctx, &f.body));
@@ -2826,25 +2847,27 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     }
                 };
                 let coll_e = convert_expr(ctx, &f.right)?;
+                let head_is_var = match &f.left {
+                    ForStatementLeft::VariableDeclaration(v) => {
+                        v.kind == VariableDeclarationKind::Var
+                    }
+                    // Existing binding assigned each iteration:
+                    // no per-iteration binding.
+                    _ => true,
+                };
                 let mut body_s: Vec<Stmt> = Vec::new();
                 if let Some(pat) = pattern {
                     body_s.extend(desugar_binding_pattern(
                         ctx,
                         pat,
                         Expr::Ident(name.clone()),
+                        head_is_var,
                     )?);
                 }
                 body_s.extend(stmt_as_block(ctx, &f.body));
                 Some(StmtKind::ForIn {
                     name,
-                    is_var: match &f.left {
-                        ForStatementLeft::VariableDeclaration(v) => {
-                            v.kind == VariableDeclarationKind::Var
-                        }
-                        // Existing binding assigned each iteration:
-                        // no per-iteration binding.
-                        _ => true,
-                    },
+                    is_var: head_is_var,
                     coll: Box::new(coll_e),
                     body: body_s,
                 })

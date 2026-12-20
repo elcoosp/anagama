@@ -23294,6 +23294,29 @@ console.log(j({ a: 1, b: 2 }));
     }
 
     #[test]
+    fn d0_for_of_var_shared_let_per_iteration() {
+        // for-of desugars to a For over an index: a `var` head is one
+        // function-scoped binding (closures see 3,3,3, destructured
+        // names too, and a pre-loop read is undefined), while
+        // `let`/`const` heads keep per-iteration bindings (1,2,3).
+        // Expectations verified with Node.
+        let (_v, out) = run(
+            r#"function a() { var fs = []; for (var x of [1, 2, 3]) fs.push(() => x); return fs.map(g => g()).join(','); }
+console.log(a());
+function b() { var fs = []; for (let x of [1, 2, 3]) fs.push(() => x); return fs.map(g => g()).join(','); }
+console.log(b());
+function c() { var fs = []; for (const x of [1, 2, 3]) fs.push(() => x); return fs.map(g => g()).join(','); }
+console.log(c());
+function d() { var fs = []; for (var [p, q] of [[1, 2], [3, 4]]) fs.push(() => p + ':' + q); return fs.map(g => g()).join(','); }
+console.log(d());
+function e() { var r = x; for (var x of [1]) {} return String(r); }
+console.log(e());
+"#,
+        );
+        assert_eq!(out, vec!["3,3,3", "1,2,3", "1,2,3", "3:4,3:4", "undefined"]);
+    }
+
+    #[test]
     fn d0_regexp_sticky_and_flags() {
         // Sticky `y` anchors at lastIndex; flags are validated and
         // normalized to canonical order. Expected output from Node.
