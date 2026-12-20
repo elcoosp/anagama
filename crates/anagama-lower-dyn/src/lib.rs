@@ -6785,10 +6785,12 @@ impl<'m> DynVm<'m> {
                 true
             }
             Value::Arr(a) => {
+                // Batch PAH50: array length is non-configurable, so a
+                // sloppy delete returns false without throwing; strict
+                // code throws.
                 if name == "length" {
-                    return Err(
-                        self.throw_class_str("TypeError: Cannot delete property 'length' of array")
-                    );
+                    self.reject_mutation("Cannot delete property 'length' of array".to_string())?;
+                    return Ok(false);
                 }
                 a.borrow_mut().props.retain(|(n, _)| n != name);
                 true
@@ -6817,10 +6819,11 @@ impl<'m> DynVm<'m> {
                 Ok(true)
             }
             (Value::Arr(a), Value::Str(name)) => {
+                // Batch PAH50: same sloppy/strict split as the field
+                // delete path for the non-configurable length.
                 if name == "length" {
-                    return Err(
-                        self.throw_class_str("TypeError: Cannot delete property 'length' of array")
-                    );
+                    self.reject_mutation("Cannot delete property 'length' of array".to_string())?;
+                    return Ok(false);
                 }
                 if !self.prop_attrs_of(obj, name).configurable {
                     self.reject_mutation(format!("Cannot delete property '{name}'"))?;
@@ -7731,6 +7734,36 @@ impl<'m> DynVm<'m> {
         None
     }
 
+    /// Batch PAH50: [[Set]] override lookup on the prototype chain.
+    /// Returns the rejection message when an inherited property forbids
+    /// the write: a non-writable data property, or an accessor with no
+    /// setter. An inherited accessor with a setter (or a writable data
+    /// property) returns None, so the caller invokes the setter or
+    /// creates an own property as usual.
+    fn inherited_set_reject(&mut self, obj: &Value, name: &str) -> Option<String> {
+        let mut cur = self.proto_link_of(obj)?;
+        for _ in 0..16 {
+            if let Some(v) = self.own_prop_value(&cur, name) {
+                if let Some((_, setter)) = accessor_parts(&v) {
+                    return if matches!(setter, Value::Fn(_)) {
+                        None
+                    } else {
+                        Some(format!(
+                            "Cannot set property {name} which has only a getter"
+                        ))
+                    };
+                }
+                return if self.prop_attrs_of(&cur, name).writable {
+                    None
+                } else {
+                    Some(format!("Cannot assign to read only property '{name}'"))
+                };
+            }
+            cur = self.proto_link_of(&cur)?;
+        }
+        None
+    }
+
     /// D0 PAH46: array element read honoring an accessor descriptor
     /// installed via defineProperty. The accessor pair lives in the
     /// element slot (tagged `__anagama_accessor`); invoke its getter
@@ -8195,12 +8228,22 @@ impl<'m> DynVm<'m> {
                     let _ = self.dyn_delete_field(target, k);
                 }
             }
-            if matches!(target, Value::Arr(_))
-                && anagama_interp::array_index_of(&Value::Str(k.to_string())).is_some()
-            {
-                self.dyn_array_set(target, &Value::Str(k.to_string()), val)?;
-            } else {
-                self.dyn_field_set(target, k, val)?;
+            match target {
+                // Length keeps its range/truncation semantics.
+                Value::Arr(_) if k == "length" => {
+                    self.dyn_field_set(target, k, val)?;
+                }
+                Value::Arr(_)
+                    if anagama_interp::array_index_of(&Value::Str(k.to_string())).is_some() =>
+                {
+                    self.dyn_array_set(target, &Value::Str(k.to_string()), val)?;
+                }
+                Value::Arr(a) => a.borrow_mut().set_prop(k, val),
+                // Own-slot install: [[DefineOwnProperty]] is not
+                // subject to the prototype chain's [[Set]] overrides.
+                Value::Obj { shape, fields } => self.obj_slot_set(shape, fields, k, val),
+                Value::Fn(cl) => self.fn_slot_set(cl, k, val),
+                _ => self.dyn_field_set(target, k, val)?,
             }
         }
         self.set_prop_attrs(target, k, attrs);
@@ -8216,6 +8259,13 @@ impl<'m> DynVm<'m> {
         // (sloppy ignores; strict throws).
         if !self.prop_attrs_of(obj, name).writable {
             self.reject_mutation(format!("Cannot assign to read only property '{name}'"))?;
+            return Ok(());
+        }
+        // Batch PAH50: an inherited non-writable data property or
+        // getter-only accessor rejects the write before an own
+        // property is created.
+        if let Some(msg) = self.inherited_set_reject(obj, name) {
+            self.reject_mutation(msg)?;
             return Ok(());
         }
         // Batch PAH46: adding a new property to a non-extensible
@@ -8247,23 +8297,26 @@ impl<'m> DynVm<'m> {
             return Ok(());
         }
         if let Value::Fn(cl) = obj {
-            if name == "prototype" {
-                *cl.proto.borrow_mut() = Some(val);
-            } else {
-                let mut props = cl.props.borrow_mut();
-                match props.iter_mut().find(|(n, _)| n == name) {
-                    Some(slot) => slot.1 = val,
-                    None => props.push((name.to_string(), val)),
-                }
-            }
+            self.fn_slot_set(cl, name, val);
             return Ok(());
         }
         // JS [[Set]] on primitives: sloppy-mode assignment to a
-        // number/boolean/string receiver is silently ignored
-        // (strictness is not tracked; recorded); null/undefined
-        // throw catchable TypeErrors.
+        // number/boolean/string receiver is silently ignored;
+        // strict code throws (a wrapper's property is not
+        // propagated back). null/undefined throw in both modes.
         match obj {
-            Value::Num(_) | Value::Bool(_) | Value::Str(_) => return Ok(()),
+            Value::Num(_) | Value::Bool(_) | Value::Str(_) => {
+                let word = match obj {
+                    Value::Num(n) => {
+                        format!("number '{}'", anagama_interp::js_num_to_string(*n))
+                    }
+                    Value::Bool(b) => format!("boolean '{b}'"),
+                    Value::Str(s) => format!("string '{s}'"),
+                    _ => unreachable!(),
+                };
+                self.reject_mutation(format!("Cannot create property '{name}' on {word}"))?;
+                return Ok(());
+            }
             Value::Null | Value::Void | Value::Tdz => {
                 let word = if matches!(obj, Value::Null) {
                     "null"
@@ -8288,9 +8341,27 @@ impl<'m> DynVm<'m> {
         if let Some(setter) = self.find_accessor_setter(obj, name) {
             if matches!(setter, Value::Fn(_)) {
                 self.call_accessor(&setter, obj, std::slice::from_ref(&val))?;
+            } else {
+                self.reject_mutation(format!(
+                    "Cannot set property {name} which has only a getter"
+                ))?;
             }
             return Ok(());
         }
+        self.obj_slot_set(shape, fields, name, val);
+        Ok(())
+    }
+
+    /// Install `name` in an object's shape table (creating the shape
+    /// when needed), bypassing [[Set]] semantics. Shared by the
+    /// ordinary assignment path and [[DefineOwnProperty]].
+    fn obj_slot_set(
+        &mut self,
+        shape: &Rc<Cell<u32>>,
+        fields: &Rc<RefCell<Vec<Value>>>,
+        name: &str,
+        val: Value,
+    ) {
         let idx = {
             let mut shapes = self.shapes.borrow_mut();
             let cur = shape.get() as usize;
@@ -8317,7 +8388,20 @@ impl<'m> DynVm<'m> {
             b.push(Value::Void);
         }
         b[idx] = val;
-        Ok(())
+    }
+
+    /// Install a named property on a function value, bypassing
+    /// [[Set]] semantics (shared with [[DefineOwnProperty]]).
+    fn fn_slot_set(&mut self, cl: &Rc<anagama_interp::ClosureVal>, name: &str, val: Value) {
+        if name == "prototype" {
+            *cl.proto.borrow_mut() = Some(val);
+        } else {
+            let mut props = cl.props.borrow_mut();
+            match props.iter_mut().find(|(n, _)| n == name) {
+                Some(slot) => slot.1 = val,
+                None => props.push((name.to_string(), val)),
+            }
+        }
     }
 
     fn shape_names(&self, shape: u32) -> Vec<String> {
@@ -23401,8 +23485,7 @@ impl<'m> DynVm<'m> {
                                 Err(e) => return Err(e),
                             }
                         }
-                        Some(_) => {}
-                        None => match self.dyn_field_set(&obj, &name, val.clone()) {
+                        _ => match self.dyn_field_set(&obj, &name, val.clone()) {
                             Ok(()) => {}
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -23443,8 +23526,7 @@ impl<'m> DynVm<'m> {
                                 Err(e) => return Err(e),
                             }
                         }
-                        Some(_) => {}
-                        None => match self.dyn_field_set(&obj, &name, val) {
+                        _ => match self.dyn_field_set(&obj, &name, val) {
                             Ok(()) => {}
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -23494,8 +23576,7 @@ impl<'m> DynVm<'m> {
                                 Err(e) => return Err(e),
                             }
                         }
-                        Some(_) => {}
-                        None => match self.dyn_field_set(&obj, &name, val) {
+                        _ => match self.dyn_field_set(&obj, &name, val) {
                             Ok(()) => {}
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -24002,7 +24083,7 @@ console.log("sdesclen:" + dl.value + ":" + dl.writable + ":" + dl.enumerable + "
                 "replbad:OK:123aa",
                 "wm-initbad:CAUGHT:TypeError",
                 "ws-initbad:CAUGHT:TypeError",
-                "del-len:CAUGHT:TypeError",
+                "del-len:OK:false",
                 "nested-assign:CAUGHT:TypeError",
                 "nested-arrlen:CAUGHT:RangeError",
                 "arrow-require-type:OK:TypeError",
@@ -26342,6 +26423,67 @@ sc shared true 1
 sc sym prop 1 1
 sc fn THROW DataCloneError
 sc sym THROW DataCloneError"#
+        );
+    }
+
+    #[test]
+    fn d0_mutation_edge_subsets() {
+        // Batch PAH50: the remaining [[Set]]/[[Delete]]/
+        // [[DefineOwnProperty]] edge subsets after the strict-mode
+        // integrity batch. Each case is bracketed by a sloppy and a
+        // strict variant; expected output verified against Node 26:
+        //   1. delete arr.length: sloppy -> false, length kept;
+        //      strict -> TypeError.
+        //   2. inherited non-writable data property: sloppy ignored
+        //      (no own property); strict -> TypeError.
+        //   3. inherited getter-only accessor: sloppy ignored; strict
+        //      -> TypeError.
+        //   4. primitive receiver: sloppy ignored; strict ->
+        //      TypeError.
+        //   5. defineProperty on a non-configurable property: same
+        //      descriptor allowed; changed value/writable -> TypeError.
+        let (_v, out) = run(r#"function show(label, fn) {
+  try { console.log(label + ':OK:' + String(fn())); }
+  catch (e) { console.log(label + ':CAUGHT:' + e.name); }
+}
+show('del-len-sloppy', function () { var a = [1,2,3]; var r = delete a.length; return r + ',' + a.length; });
+show('del-len-strict', function () { 'use strict'; var a = [1,2,3]; var r = delete a.length; return r + ',' + a.length; });
+function mkin() { var p = {}; Object.defineProperty(p, 'x', { value: 1, writable: false, configurable: true }); return Object.create(p); }
+show('inh-ro-sloppy', function () { var o = mkin(); o.x = 2; return o.x + ',' + o.hasOwnProperty('x'); });
+show('inh-ro-strict', function () { 'use strict'; var o = mkin(); o.x = 2; return o.x + ',' + o.hasOwnProperty('x'); });
+function mkget() { var p = { get x() { return 1; } }; return Object.create(p); }
+show('inh-get-sloppy', function () { var o = mkget(); o.x = 2; return o.x + ',' + o.hasOwnProperty('x'); });
+show('inh-get-strict', function () { 'use strict'; var o = mkget(); o.x = 2; return o.x + ',' + o.hasOwnProperty('x'); });
+show('prim-sloppy', function () { (5).x = 1; return 'ok'; });
+show('prim-strict', function () { 'use strict'; (5).x = 1; return 'ok'; });
+show('def-same', function () { var o = {}; Object.defineProperty(o, 'x', { value: 1, writable: false, configurable: false, enumerable: true }); Object.defineProperty(o, 'x', { value: 1, writable: false, configurable: false, enumerable: true }); return o.x; });
+show('def-value', function () { var o = {}; Object.defineProperty(o, 'x', { value: 1, writable: false, configurable: false }); Object.defineProperty(o, 'x', { value: 2 }); return o.x; });
+show('def-writable', function () { var o = {}; Object.defineProperty(o, 'x', { value: 1, writable: false, configurable: false }); Object.defineProperty(o, 'x', { writable: true }); return o.x; });
+var p3 = { set x(v) { this.y = v; } };
+show('def-over-ro', function () { var o = mkin(); Object.defineProperty(o, 'x', { value: 2 }); return o.x + ',' + o.hasOwnProperty('x'); });
+show('def-over-get', function () { var o = mkget(); Object.defineProperty(o, 'x', { value: 2 }); return o.x + ',' + o.hasOwnProperty('x'); });
+show('def-over-set', function () { var o = Object.create(p3); Object.defineProperty(o, 'x', { value: 2 }); return o.x + ',' + o.hasOwnProperty('x') + ',' + o.y; });
+show('def-over-ro-strict', function () { 'use strict'; var o = mkin(); Object.defineProperty(o, 'x', { value: 3 }); return o.x + ',' + o.hasOwnProperty('x'); });
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "del-len-sloppy:OK:false,3",
+                "del-len-strict:CAUGHT:TypeError",
+                "inh-ro-sloppy:OK:1,false",
+                "inh-ro-strict:CAUGHT:TypeError",
+                "inh-get-sloppy:OK:1,false",
+                "inh-get-strict:CAUGHT:TypeError",
+                "prim-sloppy:OK:ok",
+                "prim-strict:CAUGHT:TypeError",
+                "def-same:OK:1",
+                "def-value:CAUGHT:TypeError",
+                "def-writable:CAUGHT:TypeError",
+                "def-over-ro:OK:2,true",
+                "def-over-get:OK:2,true",
+                "def-over-set:OK:2,true,undefined",
+                "def-over-ro-strict:OK:3,true",
+            ]
         );
     }
 }
