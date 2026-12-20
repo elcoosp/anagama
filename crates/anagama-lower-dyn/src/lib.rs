@@ -10784,6 +10784,7 @@ impl<'m> DynVm<'m> {
                     Value::Str(_) => ("[object String]", false),
                     Value::Num(_) => ("[object Number]", false),
                     Value::Bool(_) => ("[object Boolean]", false),
+                    Value::BigInt(_) => ("[object BigInt]", false),
                     Value::Null => ("[object Null]", false),
                     _ => ("[object Undefined]", false),
                 };
@@ -11099,14 +11100,17 @@ impl<'m> DynVm<'m> {
                 });
             }
             0xFFFF_FF1E => {
-                // Symbol.prototype.valueOf (Batch LE).
+                // Symbol.prototype.valueOf (Batch LE), shared with
+                // BigInt.prototype.valueOf: unbox Object(1n) too.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                if symbol_desc(&recv).is_none() {
-                    return Err(self.throw_class_str(
-                        "TypeError: Symbol.prototype.valueOf called on non-Symbol",
-                    ));
+                if symbol_desc(&recv).is_some() {
+                    return Ok(recv);
                 }
-                return Ok(recv);
+                if let Some(b) = self.bigint_this(&recv) {
+                    return Ok(Value::BigInt(Rc::new(b)));
+                }
+                return Err(self
+                    .throw_class_str("TypeError: Symbol.prototype.valueOf called on non-Symbol"));
             }
             0xFFFF_FF10 => {
                 // Symbol(desc) (Batch IY): unique tagged Arr
@@ -14435,6 +14439,22 @@ impl<'m> DynVm<'m> {
                 // (undefined -> 10; NaN truncates to 0, which is
                 // out of range unless no radix was given).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
+                // BigInt.prototype.toString/toLocaleString: radix
+                // defaults to 10 (explicit undefined included) and must
+                // be 2..36 after ToIntegerOrInfinity.
+                if let Some(b) = self.bigint_this(&recv) {
+                    let radix = match argv.get(1) {
+                        None | Some(Value::Void) => 10.0,
+                        Some(v) => to_number_js(v),
+                    };
+                    let r = radix.trunc();
+                    if !(2.0..=36.0).contains(&r) {
+                        return Err(self.throw_class_str(
+                            "RangeError: toString() radix argument must be between 2 and 36",
+                        ));
+                    }
+                    return Ok(Value::Str(b.to_string_radix(r as u32)));
+                }
                 let s = match &recv {
                     Value::Str(s) => s.clone(),
                     Value::Bool(b) => {
@@ -17083,6 +17103,51 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    /// BigInt.prototype (memoized in closure_cache0): toString/
+    /// toLocaleString/valueOf sentinels plus @@toStringTag. Chains to
+    /// the shared Object.prototype anchor via ensure_proto, which also
+    /// installs `constructor`.
+    fn bigint_proto_value(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FE74;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let ctor = self.bigint_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => unreachable!("bigint_ctor returns a sentinel Fn"),
+        };
+        let ts = self.sentinel_cached(0xFFFF_FFC5);
+        let _ = self.dyn_field_set(&proto, "toString", ts.clone());
+        let _ = self.dyn_field_set(&proto, "toLocaleString", ts);
+        let vo = self.sentinel_cached(0xFFFF_FF1E);
+        let _ = self.dyn_field_set(&proto, "valueOf", vo);
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(key) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&proto, &key, Value::Str("BigInt".to_string()));
+        }
+        self.closure_cache0.insert(KEY, proto.clone());
+        proto
+    }
+
+    /// The BigInt primitive behind a BigInt receiver: the primitive
+    /// itself, or an Object(1n) wrapper's hidden slot.
+    fn bigint_this(&self, recv: &Value) -> Option<anagama_interp::BigIntVal> {
+        match recv {
+            Value::BigInt(b) => Some((**b).clone()),
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let idx = names.iter().position(|n| n == "__anagama_bigint")?;
+                match fields.borrow().get(idx).cloned() {
+                    Some(Value::BigInt(b)) => Some((*b).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// ToBigInt (spec 7.1.14): the BigInt() constructor conversion.
     #[allow(clippy::wrong_self_convention)]
     fn to_bigint_vm(&mut self, v: &Value) -> Result<anagama_interp::BigIntVal, DynFlow> {
@@ -18128,11 +18193,14 @@ impl<'m> DynVm<'m> {
                 let _ = self.dyn_field_set(&obj, "__anagama_bool", Value::Bool(*b));
                 obj
             }
-            // Recorded subset: the BigInt wrapper carries its primitive
-            // under a hidden slot; there is no BigInt.prototype yet.
+            // BigInt wrapper: primitive under a hidden slot, chained
+            // to BigInt.prototype (typeof is "object", valueOf gives
+            // the primitive back).
             Some(Value::BigInt(b)) => {
                 let obj = self.empty_obj();
                 let _ = self.dyn_field_set(&obj, "__anagama_bigint", Value::BigInt(b.clone()));
+                let proto = self.bigint_proto_value();
+                self.set_proto_link(&obj, proto);
                 obj
             }
             Some(Value::Cell(c)) => {
@@ -26047,6 +26115,32 @@ impl<'m> DynVm<'m> {
                         stack.push(v);
                         continue;
                     }
+                    // BigInt boxes to BigInt.prototype on computed
+                    // reads (mirrors FieldGet): 1n[Symbol.toStringTag].
+                    if matches!(arr, Value::BigInt(_)) {
+                        let name_owned: String;
+                        let name: &str = match &idx {
+                            Value::Str(s) => s.as_str(),
+                            Value::Num(n) => {
+                                name_owned = anagama_interp::js_num_to_string(*n);
+                                &name_owned
+                            }
+                            other => match symbol_key(other) {
+                                Some(k) => {
+                                    name_owned = k;
+                                    &name_owned
+                                }
+                                None => return Err("D0 bigint index with non-string key".into()),
+                            },
+                        };
+                        let proto = self.bigint_proto_value();
+                        let mut v = self.field_get_value(&proto, name);
+                        if matches!(v, Value::Void) {
+                            v = self.obj_anchor_fallback(&proto, name).unwrap_or(v);
+                        }
+                        stack.push(v);
+                        continue;
+                    }
                     let Value::Arr(a) = &arr else {
                         // Batch PAH2: null/undefined index reads throw.
                         if matches!(arr, Value::Null | Value::Void | Value::Tdz) {
@@ -27294,6 +27388,18 @@ impl<'m> DynVm<'m> {
                         } else {
                             v
                         };
+                        stack.push(v);
+                        continue;
+                    }
+                    // BigInt boxes to BigInt.prototype on property
+                    // reads: methods/@@toStringTag live there, and the
+                    // Object.prototype anchor is still reachable.
+                    if matches!(obj, Value::BigInt(_)) {
+                        let proto = self.bigint_proto_value();
+                        let mut v = self.field_get_value(&proto, &name);
+                        if matches!(v, Value::Void) {
+                            v = self.obj_anchor_fallback(&proto, &name).unwrap_or(v);
+                        }
                         stack.push(v);
                         continue;
                     }
@@ -32371,6 +32477,76 @@ show('9007199254740993n > 9007199254740992', () => 9007199254740993n > 900719925
                 "typeof BigInt => function (string)",
                 "9007199254740993n == 9007199254740992 => false (boolean)",
                 "9007199254740993n > 9007199254740992 => true (boolean)",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_bigint_prototype_surface() {
+        // BigInt.prototype: toString(radix)/valueOf/toLocaleString,
+        // @@toStringTag, Object(1n) wrapper behavior and
+        // Object.prototype.toString tags. Every expected line is Node
+        // v26.14.0 output for the same source.
+        //
+        // Recorded subsets: the shared primitive toString/valueOf
+        // sentinels also accept a BigInt receiver reached through
+        // Number.prototype.toString.call / Symbol.prototype.valueOf.call
+        // (Node throws there); BigInt.prototype property descriptors
+        // are the ordinary writable defaults.
+        let (_v, out) = run(r#"function show(label, f) {
+  try {
+    const v = f();
+    console.log(label + ' => ' + (typeof v === 'bigint' ? String(v) + 'n' : String(v)) + ' (' + typeof v + ')');
+  } catch (e) {
+    console.log(label + ' => THROW ' + e.name + ': ' + e.message);
+  }
+}
+show('255n.toString(16)', () => 255n.toString(16));
+show('255n.toString(2)', () => 255n.toString(2));
+show('(1n<<64n).toString()', () => (1n << 64n).toString());
+show('1n.valueOf()', () => 1n.valueOf());
+show('Object.prototype.toString.call(1n)', () => Object.prototype.toString.call(1n));
+show('Object.prototype.toString.call(Object(1n))', () => Object.prototype.toString.call(Object(1n)));
+show('typeof Object(1n)', () => typeof Object(1n));
+show('10n.toString(1)', () => 10n.toString(1));
+show('1n.toString(37)', () => 1n.toString(37));
+show('1n.toString(undefined)', () => 1n.toString(undefined));
+show('1n.toString(NaN)', () => 1n.toString(NaN));
+show('1n.toLocaleString()', () => 1n.toLocaleString());
+show('1n[Symbol.toStringTag]', () => 1n[Symbol.toStringTag]);
+show('BigInt.prototype[Symbol.toStringTag]', () => BigInt.prototype[Symbol.toStringTag]);
+show('1n.toString===BigInt.prototype.toString', () => 1n.toString === BigInt.prototype.toString);
+show('Object(1n).valueOf()', () => Object(1n).valueOf());
+show('Object(1n).toString()', () => Object(1n).toString());
+show('Object(1n)[Symbol.toStringTag]', () => Object(1n)[Symbol.toStringTag]);
+show('BigInt.prototype.constructor===BigInt', () => BigInt.prototype.constructor === BigInt);
+show('-255n toString(16)', () => (-255n).toString(16));
+show('123456789012345678901234567890n.toString(36)', () => 123456789012345678901234567890n.toString(36));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "255n.toString(16) => ff (string)",
+                "255n.toString(2) => 11111111 (string)",
+                "(1n<<64n).toString() => 18446744073709551616 (string)",
+                "1n.valueOf() => 1n (bigint)",
+                "Object.prototype.toString.call(1n) => [object BigInt] (string)",
+                "Object.prototype.toString.call(Object(1n)) => [object BigInt] (string)",
+                "typeof Object(1n) => object (string)",
+                "10n.toString(1) => THROW RangeError: toString() radix argument must be between 2 and 36",
+                "1n.toString(37) => THROW RangeError: toString() radix argument must be between 2 and 36",
+                "1n.toString(undefined) => 1 (string)",
+                "1n.toString(NaN) => THROW RangeError: toString() radix argument must be between 2 and 36",
+                "1n.toLocaleString() => 1 (string)",
+                "1n[Symbol.toStringTag] => BigInt (string)",
+                "BigInt.prototype[Symbol.toStringTag] => BigInt (string)",
+                "1n.toString===BigInt.prototype.toString => true (boolean)",
+                "Object(1n).valueOf() => 1n (bigint)",
+                "Object(1n).toString() => 1 (string)",
+                "Object(1n)[Symbol.toStringTag] => BigInt (string)",
+                "BigInt.prototype.constructor===BigInt => true (boolean)",
+                "-255n toString(16) => -ff (string)",
+                "123456789012345678901234567890n.toString(36) => byw97um9s91dlz68tsi (string)",
             ]
         );
     }

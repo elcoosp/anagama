@@ -349,6 +349,34 @@ impl BigIntVal {
         s
     }
 
+    /// Positional string in `radix` (2..=36), lowercase digits, with a
+    /// leading `-` for negative values. Radix 10 reuses the chunked
+    /// decimal path; other radices divide the magnitude by the radix.
+    pub fn to_string_radix(&self, radix: u32) -> String {
+        debug_assert!((2..=36).contains(&radix));
+        if radix == 10 {
+            return self.to_decimal_string();
+        }
+        if self.is_zero() {
+            return "0".to_string();
+        }
+        let mut mag = self.mag.clone();
+        let mut digits = Vec::new();
+        while !mag.is_empty() {
+            let (q, r) = divrem_small(&mag, radix);
+            digits.push(r);
+            mag = q;
+        }
+        let mut s = String::new();
+        if self.neg {
+            s.push('-');
+        }
+        for &d in digits.iter().rev() {
+            s.push(std::char::from_digit(d, radix).expect("digit below radix"));
+        }
+        s
+    }
+
     /// Parse the BigInt(string) grammar: optional whitespace and
     /// sign, then decimal digits or a 0x/0o/0b radix prefix.
     pub fn parse(s: &str) -> Option<Self> {
@@ -635,6 +663,18 @@ mod tests {
         );
         assert_eq!(bi("-7").div(&bi("3")).unwrap().to_decimal_string(), "-2");
         assert_eq!(bi("-7").rem(&bi("3")).unwrap().to_decimal_string(), "-1");
+    }
+
+    #[test]
+    fn string_radix() {
+        assert_eq!(bi("255").to_string_radix(16), "ff");
+        assert_eq!(bi("-255").to_string_radix(2), "-11111111");
+        assert_eq!(bi("0").to_string_radix(36), "0");
+        assert_eq!(bi("35").to_string_radix(36), "z");
+        assert_eq!(
+            bi("123456789012345678901234567890").to_string_radix(36),
+            "byw97um9s91dlz68tsi"
+        );
     }
 
     #[test]
