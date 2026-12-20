@@ -657,7 +657,16 @@ impl Lower {
             declared: {
                 let mut d: Vec<String> = tmpl_params.clone();
                 for n in &sub_locals {
-                    if !self.global_index.contains_key(n) && !d.contains(n) {
+                    // A capture arriving as a cell (the enclosing
+                    // binding is a per-iteration reboxed local) must
+                    // resolve to the capture slot inside the template
+                    // even when a top-level global shares the name:
+                    // reads then see the iteration's cell, not the
+                    // shared global.
+                    let cell_capture = captures.contains(n)
+                        && self.cell_names.contains(n)
+                        && self.global_slot(n).is_none();
+                    if (!self.global_index.contains_key(n) || cell_capture) && !d.contains(n) {
                         d.push(n.clone());
                     }
                 }
@@ -2181,46 +2190,72 @@ impl Lower {
             }
         }
     }
-    /// Emit per-iteration re-boxing for cell locals declared
-    /// directly in a loop body (JS let/const-per-iteration for
-    /// body bindings; the loop variable itself stays shared —
-    /// pinned divergence, see STATUS Batch BE). `var` body
-    /// declarations are function-scoped: one shared binding, no
-    /// re-boxing.
-    fn rebox_body_declared(&mut self, body: &[Stmt]) {
-        fn collect(ss: &[Stmt], out: &mut Vec<String>) {
-            for s in ss {
-                match &s.kind {
-                    StmtKind::VarDecl {
-                        name,
-                        is_var: false,
-                        ..
-                    }
-                    | StmtKind::FnDecl { name, .. } => {
-                        if !out.contains(name) {
-                            out.push(name.clone());
-                        }
-                    }
-                    StmtKind::Block(inner) => collect(inner, out),
-                    StmtKind::If { then, els, .. } => {
-                        collect(then, out);
-                        collect(els, out);
-                    }
-                    StmtKind::TryCatch {
-                        body, catch_body, ..
-                    } => {
-                        collect(body, out);
-                        collect(catch_body, out);
-                    }
-                    StmtKind::Labeled { body, .. } => {
-                        collect(std::slice::from_ref(body.as_ref()), out)
-                    }
-                    _ => {}
+    /// Names bound by loop-scoped `let`/`const` declarations
+    /// (or block-scoped FnDecls) directly in a loop body.
+    fn collect_loop_decls(ss: &[Stmt], out: &mut Vec<String>) {
+        for s in ss {
+            match &s.kind {
+                StmtKind::VarDecl {
+                    name,
+                    is_var: false,
+                    ..
                 }
+                | StmtKind::FnDecl { name, .. } => {
+                    if !out.contains(name) {
+                        out.push(name.clone());
+                    }
+                }
+                StmtKind::Block(inner) => Self::collect_loop_decls(inner, out),
+                StmtKind::If { then, els, .. } => {
+                    Self::collect_loop_decls(then, out);
+                    Self::collect_loop_decls(els, out);
+                }
+                StmtKind::TryCatch {
+                    body, catch_body, ..
+                } => {
+                    Self::collect_loop_decls(body, out);
+                    Self::collect_loop_decls(catch_body, out);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    Self::collect_loop_decls(std::slice::from_ref(body.as_ref()), out)
+                }
+                _ => {}
             }
         }
+    }
+    /// Shadow global-backed loop-scoped cells with frame locals for
+    /// the duration of one loop's lowering. Top-level `let`/`const`
+    /// are module globals in D0, but a loop binding is per-iteration:
+    /// resolving it as a local lets the existing rebox paths give
+    /// each iteration a fresh cell that closures keep.
+    fn push_loop_scope(&mut self, init: Option<&Stmt>, body: &[Stmt]) -> usize {
+        let saved = self.declared.len();
         let mut names = Vec::new();
-        collect(body, &mut names);
+        if let Some(s) = init
+            && let StmtKind::VarDecl {
+                name,
+                is_var: false,
+                ..
+            } = &s.kind
+        {
+            names.push(name.clone());
+        }
+        Self::collect_loop_decls(body, &mut names);
+        for n in names {
+            if self.cell_names.contains(&n) && self.global_slot(&n).is_some() {
+                self.declared.push(n);
+            }
+        }
+        saved
+    }
+    /// Emit per-iteration re-boxing for cell locals declared
+    /// directly in a loop body (JS let/const-per-iteration for
+    /// body bindings; a `var` loop variable stays shared).
+    /// `var` body declarations are function-scoped: one shared
+    /// binding, no re-boxing.
+    fn rebox_body_declared(&mut self, body: &[Stmt]) {
+        let mut names = Vec::new();
+        Self::collect_loop_decls(body, &mut names);
         for name in &names {
             if self.cell_names.contains(name) {
                 let i = self.local(name);
@@ -2412,6 +2447,7 @@ impl Lower {
                 }
             }
             StmtKind::While { cond, body } => {
+                let saved_declared = self.push_loop_scope(None, body);
                 let start = self.code.len();
                 self.loops.push(LoopCtx {
                     start,
@@ -2435,6 +2471,7 @@ impl Lower {
                 for c in ctx.continues {
                     self.code[c] = ByteInst::Jump(start as u32);
                 }
+                self.declared.truncate(saved_declared);
             }
             StmtKind::For {
                 init,
@@ -2442,6 +2479,7 @@ impl Lower {
                 update,
                 body,
             } => {
+                let saved_declared = self.push_loop_scope(Some(init), body);
                 self.stmt(init);
                 // Per-iteration loop-variable binding (when the init
                 // declares a captured `let`/`const`): fresh cell
@@ -2488,6 +2526,7 @@ impl Lower {
                 for c in ctx.continues {
                     self.code[c] = ByteInst::Jump(cont_target as u32);
                 }
+                self.declared.truncate(saved_declared);
             }
             StmtKind::ForIn {
                 name,
@@ -23689,6 +23728,26 @@ console.log(k());
 "#,
         );
         assert_eq!(out, vec!["3,3,3", "0,1,2", "2,2,2", "0,1,2"]);
+    }
+
+    #[test]
+    fn d0_toplevel_let_loop_per_iteration() {
+        // Top-level `let`/`const` are module globals in D0, but a loop
+        // binding is still per-iteration in JS: closures from earlier
+        // iterations keep their own binding. Node-verified (node -e):
+        //   var fs=[]; for (let j=0;j<3;j++) fs.push(()=>j); fs.map(f=>f()).join(',')
+        //   => 0,1,2
+        //   var gs=[]; for (var q=0;q<3;q++){ let w=q; gs.push(()=>w); } ...
+        //   => 0,1,2
+        //   var i=0,ws=[]; while(i<3){ let w=i; ws.push(()=>w); i++; } ...
+        //   => 0,1,2
+        let (_v, out) = run(
+            r#"var fs = []; for (let j = 0; j < 3; j++) fs.push(() => j); console.log(fs.map(f => f()).join(','));
+var gs = []; for (var q = 0; q < 3; q++) { let w = q; gs.push(() => w); } console.log(gs.map(f => f()).join(','));
+var i = 0, ws = []; while (i < 3) { let w = i; ws.push(() => w); i++; } console.log(ws.map(f => f()).join(','));
+"#,
+        );
+        assert_eq!(out, vec!["0,1,2", "0,1,2", "0,1,2"]);
     }
 
     #[test]
