@@ -2468,7 +2468,15 @@ impl<'m> RefVm<'m> {
             op::STR_INCLUDES => {
                 let s = self.str_of(get(vals, inst.a));
                 let needle = self.str_of(get(vals, inst.b));
-                set(vals, inst, if s.contains(&needle) { 1 } else { 0 });
+                set(
+                    vals,
+                    inst,
+                    if anagama_interp::utf16_includes(&s, &needle, 0) {
+                        1
+                    } else {
+                        0
+                    },
+                );
             }
             op::INT_TO_STR => {
                 let n = get(vals, inst.a);
@@ -2530,33 +2538,16 @@ impl<'m> RefVm<'m> {
                 let s = self.str_of(get(vals, inst.a));
                 let needle = self.str_of(get(vals, inst.b));
                 let pos = get(vals, inst.c);
-                // D9: indexOf searches and reports UTF-16 code units.
-                // lastIndexOf/startsWith/endsWith remain byte-indexed
-                // (recorded subset, same class as STR_INCLUDES).
-                let r: i64 = if inst.op == op::STR_INDEX_OF {
-                    anagama_interp::utf16_index_of(&s, &needle, pos.max(0) as usize)
-                } else {
-                    let hay = s.as_bytes();
-                    let ndl = needle.as_bytes();
-                    let p = pos.clamp(0, hay.len() as i64) as usize;
-                    match inst.op {
-                        op::STR_LAST_INDEX_OF => {
-                            if ndl.is_empty() {
-                                p as i64
-                            } else if hay.len() < ndl.len() {
-                                -1
-                            } else {
-                                let max_start = p.min(hay.len() - ndl.len());
-                                (0..=max_start)
-                                    .rev()
-                                    .find(|&i| &hay[i..i + ndl.len()] == ndl)
-                                    .map(|i| i as i64)
-                                    .unwrap_or(-1)
-                            }
-                        }
-                        op::STR_STARTS_WITH => (p <= hay.len() && hay[p..].starts_with(ndl)) as i64,
-                        _ => hay[..p].ends_with(ndl) as i64,
-                    }
+                // D9: every position and result is a UTF-16 code unit.
+                // JS clamps a negative position to 0 and one past the end
+                // to the length (i64::MAX is the "to the end" sentinel).
+                let len = anagama_interp::utf16_len(&s) as i64;
+                let p = pos.clamp(0, len) as usize;
+                let r: i64 = match inst.op {
+                    op::STR_INDEX_OF => anagama_interp::utf16_index_of(&s, &needle, p),
+                    op::STR_LAST_INDEX_OF => anagama_interp::utf16_last_index_of(&s, &needle, p),
+                    op::STR_STARTS_WITH => anagama_interp::utf16_starts_with(&s, &needle, p) as i64,
+                    _ => anagama_interp::utf16_ends_with(&s, &needle, p) as i64,
                 };
                 set(vals, inst, r);
             }
@@ -2684,10 +2675,11 @@ impl<'m> RefVm<'m> {
                 let s = self.str_of(get(vals, inst.a));
                 let x = get(vals, inst.b);
                 let y = get(vals, inst.c);
+                // D9: positions are UTF-16 code units.
                 let out = if inst.aux == 1 {
-                    anagama_interp::str_substr(&s, x, y)
+                    anagama_interp::utf16_substr(&s, x, y)
                 } else {
-                    anagama_interp::str_substring(&s, x, y)
+                    anagama_interp::utf16_substring(&s, x, y)
                 };
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
@@ -2720,7 +2712,8 @@ impl<'m> RefVm<'m> {
                 let s = self.str_of(get(vals, inst.a));
                 let target = get(vals, inst.b);
                 let pad = self.str_of(get(vals, inst.c));
-                let out = anagama_interp::pad_str(&s, target, &pad, inst.aux == 0);
+                // D9: target length is in UTF-16 code units.
+                let out = anagama_interp::utf16_pad(&s, target, &pad, inst.aux == 0);
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
             }
@@ -3122,6 +3115,34 @@ pub fn utf16_slice(s: &str, start: usize, end: usize) -> &str {
 
 pub fn utf16_index_of(s: &str, needle: &str, from: usize) -> i64 {
     anagama_interp::utf16_index_of(s, needle, from)
+}
+
+pub fn utf16_last_index_of(s: &str, needle: &str, pos: usize) -> i64 {
+    anagama_interp::utf16_last_index_of(s, needle, pos)
+}
+
+pub fn utf16_starts_with(s: &str, needle: &str, pos: usize) -> bool {
+    anagama_interp::utf16_starts_with(s, needle, pos)
+}
+
+pub fn utf16_ends_with(s: &str, needle: &str, end: usize) -> bool {
+    anagama_interp::utf16_ends_with(s, needle, end)
+}
+
+pub fn utf16_includes(s: &str, needle: &str, from: usize) -> bool {
+    anagama_interp::utf16_includes(s, needle, from)
+}
+
+pub fn utf16_substring(s: &str, a: i64, b: i64) -> String {
+    anagama_interp::utf16_substring(s, a, b)
+}
+
+pub fn utf16_substr(s: &str, start: i64, len: i64) -> String {
+    anagama_interp::utf16_substr(s, start, len)
+}
+
+pub fn utf16_pad(s: &str, target: i64, pad: &str, start: bool) -> String {
+    anagama_interp::utf16_pad(s, target, pad, start)
 }
 
 /// Batch PI: str_replace delegation (canonical in interp).

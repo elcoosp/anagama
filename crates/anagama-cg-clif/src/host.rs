@@ -191,7 +191,8 @@ pub extern "C" fn anagama_str_includes(a: i64, b: i64) -> i64 {
     let bb = unsafe { str_bytes(b) };
     let sa = String::from_utf8_lossy(&ba);
     let sb = String::from_utf8_lossy(&bb);
-    sa.contains(sb.as_ref()) as i64
+    // D9: search in UTF-16 code-unit space (from 0).
+    anagama_lir::utf16_includes(&sa, &sb, 0) as i64
 }
 
 /// Slice semantics shared with RefVm/D0: negative indices count from
@@ -233,35 +234,33 @@ pub extern "C" fn anagama_str_index_of(a: i64, b: i64, pos: i64) -> i64 {
 pub extern "C" fn anagama_str_last_index_of(a: i64, b: i64, pos: i64) -> i64 {
     let hay = unsafe { str_bytes(a) };
     let ndl = unsafe { str_bytes(b) };
-    let p = pos.clamp(0, hay.len() as i64) as usize;
-    if ndl.is_empty() {
-        return p as i64;
-    }
-    if hay.len() < ndl.len() {
-        return -1;
-    }
-    let max_start = p.min(hay.len() - ndl.len());
-    (0..=max_start)
-        .rev()
-        .find(|&i| &hay[i..i + ndl.len()] == ndl.as_slice())
-        .map(|i| i as i64)
-        .unwrap_or(-1)
+    let hay = String::from_utf8_lossy(&hay);
+    let ndl = String::from_utf8_lossy(&ndl);
+    // D9: positions are UTF-16 code units (i64::MAX = to the end).
+    let len = anagama_lir::utf16_len(&hay) as i64;
+    anagama_lir::utf16_last_index_of(&hay, &ndl, pos.clamp(0, len) as usize)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_starts_with(a: i64, b: i64, pos: i64) -> i64 {
     let hay = unsafe { str_bytes(a) };
     let ndl = unsafe { str_bytes(b) };
-    let p = pos.clamp(0, hay.len() as i64) as usize;
-    hay[p..].starts_with(ndl.as_slice()) as i64
+    let hay = String::from_utf8_lossy(&hay);
+    let ndl = String::from_utf8_lossy(&ndl);
+    // D9: position is a UTF-16 code unit (negative clamps to 0).
+    let len = anagama_lir::utf16_len(&hay) as i64;
+    anagama_lir::utf16_starts_with(&hay, &ndl, pos.clamp(0, len) as usize) as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_ends_with(a: i64, b: i64, pos: i64) -> i64 {
     let hay = unsafe { str_bytes(a) };
     let ndl = unsafe { str_bytes(b) };
-    let p = pos.clamp(0, hay.len() as i64) as usize;
-    hay[..p].ends_with(ndl.as_slice()) as i64
+    let hay = String::from_utf8_lossy(&hay);
+    let ndl = String::from_utf8_lossy(&ndl);
+    // D9: end position is a UTF-16 code unit (negative clamps to 0).
+    let len = anagama_lir::utf16_len(&hay) as i64;
+    anagama_lir::utf16_ends_with(&hay, &ndl, pos.clamp(0, len) as usize) as i64
 }
 
 /// Batch PF: charAt. D9: UTF-16 code-unit index (a trailing surrogate
@@ -387,15 +386,16 @@ pub extern "C" fn anagama_arr_join(arr: i64, sep: i64, _unused: i64, aux: i64) -
     alloc_str_bytes(s.as_bytes())
 }
 
-/// Batch PO: substring/substr (mode 1 = substr).
+/// Batch PO: substring/substr (mode 1 = substr). D9: both index and
+/// result are UTF-16 code units.
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_substring(ptr: i64, a: i64, b: i64, mode: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
     let out = if mode == 1 {
-        anagama_lir::str_substr(&s, a, b)
+        anagama_lir::utf16_substr(&s, a, b)
     } else {
-        anagama_lir::str_substring(&s, a, b)
+        anagama_lir::utf16_substring(&s, a, b)
     };
     alloc_str_bytes(out.as_bytes())
 }
@@ -428,14 +428,15 @@ pub extern "C" fn anagama_str_replace(ptr: i64, needle: i64, repl: i64, mode: i6
     alloc_str_bytes(anagama_lir::str_replace(&s, &n, &r, mode == 1).as_bytes())
 }
 
-/// Batch PA: padStart/padEnd (mode 0 start, 1 end).
+/// Batch PA: padStart/padEnd (mode 0 start, 1 end). D9: target length
+/// is in UTF-16 code units.
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_pad(ptr: i64, target: i64, pad: i64, mode: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
     let pbytes = unsafe { str_bytes(pad) };
     let p = String::from_utf8_lossy(&pbytes);
-    alloc_str_bytes(anagama_lir::pad_str(&s, target, &p, mode == 0).as_bytes())
+    alloc_str_bytes(anagama_lir::utf16_pad(&s, target, &p, mode == 0).as_bytes())
 }
 
 /// Batch OW/PV4: charCodeAt and repeat on the shared interp

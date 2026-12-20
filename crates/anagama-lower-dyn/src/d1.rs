@@ -7917,6 +7917,110 @@ mod tests {
         assert_eq!(captured.lock().unwrap().as_str(), expect);
     }
 
+    /// Run a string-method program on every D1 backend (LIR reference VM,
+    /// Cranelift, Patch) and require Node-verified output from each.
+    fn d1_string_backends(src: &str, expect: &str) {
+        use anagama_cg::Backend as _;
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        let got: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(got.join("\n") + "\n", expect, "RefVm");
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect, "Clif");
+        drop(_guard);
+        register_stencil_hosts();
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+        let _ = c.call("main", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), expect, "Patch");
+    }
+
+    #[test]
+    fn d1_utf16_search_methods() {
+        // D9 remainder in D1: lastIndexOf/startsWith/endsWith/includes
+        // positions and results are UTF-16 code units (PAH49).
+        let src = "const s = \"\\u{1F600}a\";
+console.log(\"\\u{1F600}a\\u{1F600}\".lastIndexOf(\"\\u{1F600}\"));
+console.log(\"\\u{1F600}a\\u{1F600}\".lastIndexOf(\"\\u{1F600}\", 2));
+console.log(\"\\u{1F600}a\\u{1F600}\".lastIndexOf(\"a\"));
+console.log(\"\\u{1F600}a\".lastIndexOf(\"\", 1));
+console.log(\"\\u{1F600}a\".lastIndexOf(\"a\", 1));
+console.log(s.includes(\"a\"));
+console.log(s.includes(\"a\", 2));
+console.log(s.includes(\"a\", 3));
+console.log(s.includes(\"\\u{1F600}\", 1));
+console.log(s.startsWith(\"\\u{1F600}\"));
+console.log(s.startsWith(\"a\", 2));
+console.log(s.startsWith(\"a\", 1));
+console.log(s.startsWith(\"\\u{1F600}\", 1));
+console.log(s.startsWith(\"\", 1));
+console.log(s.startsWith(\"\", 5));
+console.log(s.endsWith(\"a\"));
+console.log(s.endsWith(\"\\u{1F600}\", 2));
+console.log(s.endsWith(\"\\u{1F600}\", 1));
+console.log(s.endsWith(\"a\", 2));
+console.log(s.endsWith(\"\", 1));
+console.log(s.startsWith(\"a\", -5));
+console.log(s.includes(\"a\", -5));
+";
+        d1_string_backends(
+            src,
+            "3\n0\n2\n1\n-1\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\n",
+        );
+    }
+
+    #[test]
+    fn d1_utf16_substring_substr() {
+        // D9 remainder in D1: substring/substr index UTF-16 code units;
+        // a boundary that cuts a surrogate pair rounds up (the lone half
+        // is unrepresentable, recorded).
+        let src = "const s = \"\\u{1F600}a\";
+console.log(s.substring(2));
+console.log(s.substring(0, 2) === \"\\u{1F600}\");
+console.log(\"a\\u{1F600}b\".substring(1, 3) === \"\\u{1F600}\");
+console.log(\"a\\u{1F600}b\".substring(3));
+console.log(s.substr(2));
+console.log(s.substr(0, 2) === \"\\u{1F600}\");
+console.log(s.substr(-1));
+console.log(\"a\\u{1F600}b\".substr(1, 2) === \"\\u{1F600}\");
+console.log(\"a\\u{1F600}b\".substring(3, 1));
+console.log(\"a\\u{1F600}b\".substr(-1));
+";
+        d1_string_backends(src, "a\ntrue\ntrue\nb\na\ntrue\na\ntrue\n\u{1F600}\nb\n");
+    }
+
+    #[test]
+    fn d1_utf16_pad_and_split() {
+        // D9 remainder in D1: padStart/padEnd target length is UTF-16
+        // code units (fill stops at the last whole scalar); split on the
+        // empty separator yields one element per code unit, with the
+        // lone-half contents unrepresentable (recorded).
+        let src = "console.log(\"a\".padStart(3, \"\\u{1F600}\") === \"\\u{1F600}a\");
+console.log(\"a\".padEnd(3, \"\\u{1F600}\") === \"a\\u{1F600}\");
+console.log(\"\\u{1F600}\".padStart(4, \"ab\"));
+console.log(\"\\u{1F600}\".padStart(3, \"x\"));
+console.log(\"a\\u{1F600}b\".split(\"\\u{1F600}\").length);
+console.log(\"a\\u{1F600}b\".split(\"\\u{1F600}\")[1]);
+console.log(\"a\\u{1F600}b\".split(\"\").length);
+console.log(\"a\\u{1F600}b\".split(\"\", 3).length);
+console.log(\"a\\u{1F600}b\".split(\"\").join(\"\") === \"a\\u{1F600}b\");
+";
+        d1_string_backends(
+            src,
+            "true\ntrue\nab\u{1F600}\nx\u{1F600}\n2\nb\n4\n3\ntrue\n",
+        );
+    }
+
     #[test]
     fn d1_utf16_char_code_and_code_point() {
         use anagama_cg::Backend as _;
@@ -8179,6 +8283,27 @@ f();
             (
                 "anagama_str_index_of",
                 h::anagama_str_index_of as *const () as usize,
+            ),
+            (
+                "anagama_str_last_index_of",
+                h::anagama_str_last_index_of as *const () as usize,
+            ),
+            (
+                "anagama_str_starts_with",
+                h::anagama_str_starts_with as *const () as usize,
+            ),
+            (
+                "anagama_str_ends_with",
+                h::anagama_str_ends_with as *const () as usize,
+            ),
+            ("anagama_str_pad", h::anagama_str_pad as *const () as usize),
+            (
+                "anagama_str_substring",
+                h::anagama_str_substring as *const () as usize,
+            ),
+            (
+                "anagama_str_split",
+                h::anagama_str_split as *const () as usize,
             ),
             (
                 "anagama_str_char",

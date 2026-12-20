@@ -404,6 +404,72 @@ pub fn utf16_split_units(s: &str) -> Vec<String> {
     out
 }
 
+/// D9: JavaScript `String.prototype.substring` in UTF-16 code-unit
+/// space (negative/NaN clamp to 0, beyond-end to len, start > end
+/// swaps). A boundary inside a surrogate pair rounds up to the next
+/// scalar start (see `utf16_slice`).
+pub fn utf16_substring(s: &str, a: i64, b: i64) -> String {
+    let len = utf16_len(s) as i64;
+    let norm = |v: i64| v.clamp(0, len) as usize;
+    let (mut lo, mut hi) = (norm(a), norm(b));
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    utf16_slice(s, lo, hi).to_string()
+}
+
+/// D9: legacy `String.prototype.substr` in UTF-16 code-unit space
+/// (negative start counts from the end; non-positive length is empty).
+pub fn utf16_substr(s: &str, start: i64, len: i64) -> String {
+    let total = utf16_len(s) as i64;
+    let st = if start < 0 {
+        (total + start).max(0)
+    } else {
+        start.min(total)
+    };
+    if len <= 0 {
+        return String::new();
+    }
+    let end = st.saturating_add(len).min(total);
+    if st >= end {
+        String::new()
+    } else {
+        utf16_slice(s, st as usize, end as usize).to_string()
+    }
+}
+
+/// D9: JavaScript `padStart`/`padEnd` in UTF-16 code-unit space. The
+/// fill stops at the last whole scalar that fits: a lone surrogate
+/// half is unrepresentable, so an odd remaining unit is left unfilled
+/// (Node would emit the half).
+pub fn utf16_pad(s: &str, target: i64, pad: &str, start: bool) -> String {
+    let cur = utf16_len(s) as i64;
+    if target <= cur || pad.is_empty() {
+        return s.to_string();
+    }
+    let need = (target - cur) as usize;
+    let mut fill = String::new();
+    let mut units = 0usize;
+    'fill: loop {
+        for c in pad.chars() {
+            let n = c.len_utf16();
+            if units + n > need {
+                break 'fill;
+            }
+            fill.push(c);
+            units += n;
+            if units == need {
+                break 'fill;
+            }
+        }
+    }
+    if start {
+        format!("{fill}{s}")
+    } else {
+        format!("{s}{fill}")
+    }
+}
+
 /// Canonical array index (Batch NF): integer-valued,
 /// 0 <= n < 2^32-1, for Num values or canonical numeric
 /// strings ("0", "12"; not "01", "-1", "1.5").
