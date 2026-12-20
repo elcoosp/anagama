@@ -311,6 +311,9 @@ impl<'m> Emitter<'m> {
                                 .ok_or("bad host io kind")?;
                             needed.push(n.to_string());
                         }
+                        op::REGEX_OP => {
+                            needed.push(crate::regex_host_name(inst.aux)?.to_string());
+                        }
                         op::CALL_INDIRECT => {
                             let callee = &self.module.functions[inst.aux as usize];
                             let (_, _, t) = self.sig_ty(callee);
@@ -466,7 +469,35 @@ impl<'m> Emitter<'m> {
                         _ => (vec![ValType::F64, ValType::F64], vec![ValType::F64]),
                     }
                 }
-                _ => (vec![], vec![]),
+                // PAH52 RegExp hosts: string/object handles are i32 wasm
+                // pointers; results are i32 handles except test/search (f64).
+                "anagama_regex_test" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                    vec![ValType::F64],
+                ),
+                "anagama_regex_exec" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                    vec![ValType::I32],
+                ),
+                "anagama_regex_match" | "anagama_regex_search" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32],
+                    vec![if name == "anagama_regex_search" {
+                        ValType::F64
+                    } else {
+                        ValType::I32
+                    }],
+                ),
+                "anagama_regex_split" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32, ValType::I64],
+                    vec![ValType::I32],
+                ),
+                "anagama_regex_replace" | "anagama_regex_replace_all" => (
+                    vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                    vec![ValType::I32],
+                ),
+                _ => {
+                    return Err(format!("wasm v0: no import signature for host fn {name}"));
+                }
             };
             self.import(name, params, results);
         }
@@ -710,16 +741,14 @@ impl<'m> Emitter<'m> {
                 LTerm::Return(Some(v)) => {
                     insts.extend([Instruction::LocalGet(ctx.locals[v]), Instruction::Return]);
                 }
-                LTerm::Return(None) => {
-                    if f.ret != LTy::Void {
-                        insts.extend([
-                            Instruction::F64Const(wasm_encoder::Ieee64::from(0.0)),
-                            Instruction::Return,
-                        ]);
-                    } else {
-                        insts.extend([Instruction::Return]);
-                    }
-                }
+                LTerm::Return(None) => match f.ret {
+                    LTy::F64 => insts.extend([
+                        Instruction::F64Const(wasm_encoder::Ieee64::from(0.0)),
+                        Instruction::Return,
+                    ]),
+                    LTy::Void => insts.extend([Instruction::Return]),
+                    _ => insts.extend([Instruction::I64Const(0), Instruction::Return]),
+                },
                 _ => return Err("wasm v0: single-block function with non-return terminator".into()),
             }
         } else {
@@ -780,13 +809,15 @@ impl<'m> Emitter<'m> {
             LTerm::Return(v) => {
                 if let Some(id) = v {
                     insts.extend([Instruction::LocalGet(ctx.locals[id]), Instruction::Return]);
-                } else if f.ret != LTy::Void {
-                    insts.extend([
-                        Instruction::F64Const(wasm_encoder::Ieee64::from(0.0)),
-                        Instruction::Return,
-                    ]);
                 } else {
-                    insts.extend([Instruction::Return]);
+                    match f.ret {
+                        LTy::F64 => insts.extend([
+                            Instruction::F64Const(wasm_encoder::Ieee64::from(0.0)),
+                            Instruction::Return,
+                        ]),
+                        LTy::Void => insts.extend([Instruction::Return]),
+                        _ => insts.extend([Instruction::I64Const(0), Instruction::Return]),
+                    }
                 }
             }
             LTerm::Branch { block, args } => {
@@ -1195,12 +1226,16 @@ impl<'m> Emitter<'m> {
                 set_dst!();
             }
             op::STR_AT => {
+                // at() returns the Ptr undefined sentinel (-1) out of range,
+                // not text. Sign-extend the i32 host result so -1 stays -1;
+                // real string handles are first-page addresses, so the sign
+                // bit is never set for them.
                 insts.extend([
                     get!(inst.a),
                     Instruction::I32WrapI64,
                     get!(inst.b),
                     Instruction::Call(self.import_map["anagama_str_at"]),
-                    Instruction::I64ExtendI32U,
+                    Instruction::I64ExtendI32S,
                 ]);
                 set_dst!();
             }
@@ -1614,6 +1649,42 @@ impl<'m> Emitter<'m> {
                         ]);
                     }
                     _ => return Err("wasm v0: bad host io kind".into()),
+                }
+                set_dst!();
+            }
+            op::REGEX_OP => {
+                // PAH52: pool args are [pattern, flags, subject(, extra)]
+                // with extra = lastIndex cell (test/exec), limit (split) or
+                // replacement (replace). String/object handles become i32
+                // pointers; the split limit stays i64.
+                let host = crate::regex_host_name(inst.aux)?;
+                let start = inst.imm as usize;
+                let n = inst.c as usize;
+                let args = f.arg_pool.get(start..start + n).ok_or_else(|| {
+                    format!("wasm v0: REGEX_OP arg pool out of range in {}", f.name)
+                })?;
+                let expect = match inst.aux {
+                    0 | 1 | 4 | 5 | 6 => 4,
+                    2 | 3 => 3,
+                    other => return Err(format!("wasm v0: bad REGEX_OP aux {other}")),
+                };
+                if n != expect {
+                    return Err(format!(
+                        "wasm v0: REGEX_OP aux {} expects {expect} args, got {n} in {}",
+                        inst.aux, f.name
+                    ));
+                }
+                for a in &args[..3] {
+                    insts.extend([get!(*a), Instruction::I32WrapI64]);
+                }
+                match inst.aux {
+                    0 | 1 | 5 | 6 => insts.extend([get!(args[3]), Instruction::I32WrapI64]),
+                    4 => insts.extend([get!(args[3])]),
+                    _ => {}
+                }
+                insts.push(Instruction::Call(self.import_map[host]));
+                if inst.ty() != LTy::F64 {
+                    insts.push(Instruction::I64ExtendI32U);
                 }
                 set_dst!();
             }
@@ -3181,5 +3252,365 @@ mod wasm_json_tests {
         assert_eq!(f3.call(&mut store, ()).unwrap(), 1.0);
         let g = instance.get_typed_func::<(), f64>(&mut store, "g").unwrap();
         assert_eq!(g.call(&mut store, ()).unwrap(), 13.0);
+    }
+}
+
+/// Byte-structure tests: the artifact must emit and be structurally
+/// well-formed even where wasm execution (wasmtime) is unavailable on the
+/// host. This module deliberately needs no `wasm-e2e` feature: it decodes
+/// the container (magic, section order/sizes, types, imports, function and
+/// code bodies) itself. Full instruction validation is left to wasmtime
+/// under `wasm-e2e`.
+#[cfg(test)]
+mod wasm_structure_tests {
+    use super::compile_wasm;
+    use anagama_lir::{Inst, LBlock, LTerm, LTy, LirFunction, LirModule, op};
+
+    const I32: u8 = 0x7f;
+    const I64: u8 = 0x7e;
+    const F64: u8 = 0x7c;
+
+    fn read_leb(b: &[u8], p: &mut usize) -> u32 {
+        let mut out = 0u32;
+        let mut shift = 0;
+        loop {
+            let byte = b[*p];
+            *p += 1;
+            out |= ((byte & 0x7f) as u32) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        out
+    }
+
+    #[derive(Default)]
+    struct Parsed {
+        types: Vec<(Vec<u8>, Vec<u8>)>,
+        imports: Vec<(String, String, u32)>,
+        funcs: Vec<u32>,
+        bodies: Vec<Vec<u8>>,
+    }
+
+    impl Parsed {
+        fn import_sig(&self, name: &str) -> &(Vec<u8>, Vec<u8>) {
+            let (_, _, t) = self
+                .imports
+                .iter()
+                .find(|(_, n, _)| n == name)
+                .unwrap_or_else(|| panic!("import {name} not emitted"));
+            &self.types[*t as usize]
+        }
+    }
+
+    fn parse_wasm(bytes: &[u8]) -> Parsed {
+        assert_eq!(&bytes[..4], b"\0asm", "wasm magic");
+        assert_eq!(&bytes[4..8], &[1, 0, 0, 0], "wasm version");
+        let mut p = 8usize;
+        let mut out = Parsed::default();
+        let mut last_section = 0u8;
+        let mut code_count = None;
+        while p < bytes.len() {
+            let id = bytes[p];
+            p += 1;
+            let size = read_leb(bytes, &mut p) as usize;
+            let end = p + size;
+            assert!(end <= bytes.len(), "section {id} overruns the file");
+            if id != 0 {
+                assert!(id >= last_section, "section order {last_section} -> {id}");
+                last_section = id;
+            }
+            let payload = &bytes[p..end];
+            let mut q = 0usize;
+            match id {
+                1 => {
+                    let n = read_leb(payload, &mut q);
+                    for _ in 0..n {
+                        assert_eq!(payload[q], 0x60, "func type prefix");
+                        q += 1;
+                        let np = read_leb(payload, &mut q) as usize;
+                        let params = payload[q..q + np].to_vec();
+                        q += np;
+                        let nr = read_leb(payload, &mut q) as usize;
+                        let results = payload[q..q + nr].to_vec();
+                        q += nr;
+                        out.types.push((params, results));
+                    }
+                    assert_eq!(q, size, "type section not fully consumed");
+                }
+                2 => {
+                    let n = read_leb(payload, &mut q);
+                    for _ in 0..n {
+                        let ml = read_leb(payload, &mut q) as usize;
+                        let m = String::from_utf8(payload[q..q + ml].to_vec()).unwrap();
+                        q += ml;
+                        let fl = read_leb(payload, &mut q) as usize;
+                        let f = String::from_utf8(payload[q..q + fl].to_vec()).unwrap();
+                        q += fl;
+                        let kind = payload[q];
+                        q += 1;
+                        assert_eq!(kind, 0, "only function imports expected");
+                        let t = read_leb(payload, &mut q);
+                        out.imports.push((m, f, t));
+                    }
+                    assert_eq!(q, size, "import section not fully consumed");
+                }
+                3 => {
+                    let n = read_leb(payload, &mut q);
+                    for _ in 0..n {
+                        out.funcs.push(read_leb(payload, &mut q));
+                    }
+                    assert_eq!(q, size, "function section not fully consumed");
+                }
+                10 => {
+                    let n = read_leb(payload, &mut q);
+                    for _ in 0..n {
+                        let sz = read_leb(payload, &mut q) as usize;
+                        let body = &payload[q..q + sz];
+                        q += sz;
+                        let mut bp = 0usize;
+                        let decls = read_leb(body, &mut bp);
+                        for _ in 0..decls {
+                            let _count = read_leb(body, &mut bp);
+                            let _t = body[bp];
+                            bp += 1;
+                        }
+                        out.bodies.push(body[bp..].to_vec());
+                    }
+                    assert_eq!(q, size, "code section not fully consumed");
+                    code_count = Some(n);
+                }
+                _ => {}
+            }
+            p = end;
+        }
+        assert_eq!(
+            code_count,
+            Some(out.funcs.len() as u32),
+            "code body count must match function section"
+        );
+        out
+    }
+
+    fn one_fn(
+        params: Vec<LTy>,
+        ret: LTy,
+        consts: Vec<f64>,
+        arg_pool: Vec<u32>,
+        insts: Vec<Inst>,
+        ret_val: Option<u32>,
+    ) -> LirModule {
+        LirModule {
+            shapes: vec![],
+            functions: vec![LirFunction {
+                name: "f".into(),
+                params,
+                ret,
+                blocks: vec![LBlock {
+                    param_tys: vec![],
+                    param_ids: vec![],
+                    insts,
+                    term: LTerm::Return(ret_val),
+                }],
+                consts,
+                strings: vec![],
+                arg_pool,
+                value_count: 16,
+            }],
+        }
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// PAH52/ConstUndef audit: `undefined` is the Ptr sentinel -1 carried
+    /// through CONST_INT, so the wasm encoding is i64.const -1 (0x42 0x7f).
+    #[test]
+    fn const_undef_sentinel_encodes_i64_minus_one() {
+        let m = one_fn(
+            vec![],
+            LTy::Ptr,
+            vec![],
+            vec![],
+            vec![Inst::new(op::CONST_INT, LTy::I64, 0, 0, 0, 0, -1, 0)],
+            Some(0),
+        );
+        let bytes = compile_wasm(&m).unwrap();
+        let parsed = parse_wasm(&bytes);
+        assert!(contains(&parsed.bodies[0], &[0x42, 0x7f]), "i64.const -1");
+    }
+
+    /// STR_AT must return the real undefined sentinel: the i32 host result
+    /// is sign-extended (0xAC), never zero-extended (0xAD), so -1 stays -1.
+    #[test]
+    fn str_at_sign_extends_undef_sentinel() {
+        let m = one_fn(
+            vec![LTy::Ptr, LTy::I64],
+            LTy::Ptr,
+            vec![],
+            vec![],
+            vec![Inst::new(op::STR_AT, LTy::Ptr, 2, 0, 1, 0, 0, 0)],
+            Some(2),
+        );
+        let bytes = compile_wasm(&m).unwrap();
+        let parsed = parse_wasm(&bytes);
+        let sig = parsed.import_sig("anagama_str_at");
+        assert_eq!(sig.0, vec![I32, I64]);
+        assert_eq!(sig.1, vec![I32]);
+        let body = &parsed.bodies[0];
+        assert!(
+            contains(body, &[0x10, 0x00, 0xAC]),
+            "call then i64.extend_i32_s"
+        );
+        assert!(!body.contains(&0xAD), "must not zero-extend the sentinel");
+    }
+
+    /// STR_CHAR_CODE aux selects charCodeAt/codePointAt semantics; the mode
+    /// is passed as the third host argument (i64.const aux).
+    #[test]
+    fn str_char_code_passes_aux_modes() {
+        let m = one_fn(
+            vec![LTy::Ptr, LTy::I64],
+            LTy::F64,
+            vec![],
+            vec![],
+            vec![
+                Inst::new(op::STR_CHAR_CODE, LTy::F64, 2, 0, 1, 0, 0, 0),
+                Inst::new(op::STR_CHAR_CODE, LTy::F64, 3, 0, 1, 0, 0, 1),
+                Inst::new(op::STR_CHAR_CODE, LTy::F64, 4, 0, 1, 0, 0, 2),
+            ],
+            Some(4),
+        );
+        let bytes = compile_wasm(&m).unwrap();
+        let parsed = parse_wasm(&bytes);
+        let sig = parsed.import_sig("anagama_str_char_code");
+        assert_eq!(sig.0, vec![I32, I64, I64]);
+        assert_eq!(sig.1, vec![F64]);
+        let body = &parsed.bodies[0];
+        for mode in [0u8, 1, 2] {
+            assert!(contains(body, &[0x42, mode]), "i64.const mode {mode}");
+        }
+        assert_eq!(
+            body.iter().filter(|b| **b == 0x10).count(),
+            3,
+            "three calls"
+        );
+    }
+
+    fn regex_module(aux: u32) -> LirModule {
+        let (params, ret, pool) = match aux {
+            0 => (vec![LTy::Ptr; 4], LTy::F64, vec![0, 1, 2, 3]),
+            1 => (vec![LTy::Ptr; 4], LTy::Ptr, vec![0, 1, 2, 3]),
+            2 | 3 => (
+                vec![LTy::Ptr; 3],
+                if aux == 3 { LTy::F64 } else { LTy::Ptr },
+                vec![0, 1, 2],
+            ),
+            4 => {
+                let mut p = vec![LTy::Ptr; 3];
+                p.push(LTy::I64);
+                (p, LTy::Ptr, vec![0, 1, 2, 3])
+            }
+            _ => (vec![LTy::Ptr; 4], LTy::Ptr, vec![0, 1, 2, 3]),
+        };
+        let dst = params.len() as u32;
+        let argc = pool.len() as u32;
+        one_fn(
+            params,
+            ret,
+            vec![],
+            pool,
+            vec![Inst::new(op::REGEX_OP, ret, dst, 0, 0, argc, 0, aux)],
+            Some(dst),
+        )
+    }
+
+    /// PAH52: every REGEX_OP aux maps to its host import with the right
+    /// wasm signature and emits a well-formed body.
+    #[test]
+    fn regex_op_emits_host_import_per_aux() {
+        let expected: [(&str, Vec<u8>, Vec<u8>); 7] = [
+            ("anagama_regex_test", vec![I32, I32, I32, I32], vec![F64]),
+            ("anagama_regex_exec", vec![I32, I32, I32, I32], vec![I32]),
+            ("anagama_regex_match", vec![I32, I32, I32], vec![I32]),
+            ("anagama_regex_search", vec![I32, I32, I32], vec![F64]),
+            ("anagama_regex_split", vec![I32, I32, I32, I64], vec![I32]),
+            ("anagama_regex_replace", vec![I32, I32, I32, I32], vec![I32]),
+            (
+                "anagama_regex_replace_all",
+                vec![I32, I32, I32, I32],
+                vec![I32],
+            ),
+        ];
+        for (aux, (name, params, results)) in expected.into_iter().enumerate() {
+            let bytes = compile_wasm(&regex_module(aux as u32))
+                .unwrap_or_else(|e| panic!("aux {aux}: {e}"));
+            let parsed = parse_wasm(&bytes);
+            let sig = parsed.import_sig(name);
+            assert_eq!(sig.0, params, "aux {aux} params");
+            assert_eq!(sig.1, results, "aux {aux} results");
+        }
+    }
+
+    #[test]
+    fn regex_op_bad_aux_is_explicit_error() {
+        let err = compile_wasm(&regex_module(9)).unwrap_err();
+        assert!(err.contains("bad REGEX_OP aux 9"), "{err}");
+    }
+
+    /// D1 Void|Num pair: flag (i64) and payload (f64) share an array slot
+    /// pair, so the store/load widths must follow the value types.
+    #[test]
+    fn voidnum_pair_ops_use_f64_slot_width() {
+        let m = one_fn(
+            vec![LTy::Ptr],
+            LTy::F64,
+            vec![0.0],
+            vec![],
+            vec![
+                Inst::new(op::ALLOC_ARR, LTy::Ptr, 1, 0, 0, 0, 0, 4),
+                Inst::new(op::CONST_INT, LTy::I64, 2, 0, 0, 0, 0, 0),
+                Inst::new(op::CONST_NUM, LTy::F64, 3, 0, 0, 0, 0, 0),
+                Inst::new(op::STORE_ARR, LTy::Void, u32::MAX, 1, 2, 3, 0, 0),
+                Inst::new(op::LOAD_ARR, LTy::F64, 4, 1, 2, 0, 0, 0),
+                Inst::new(op::PRINT_PHIBOOL, LTy::Void, u32::MAX, 2, 4, 0, 0, 0),
+            ],
+            Some(4),
+        );
+        let bytes = compile_wasm(&m).unwrap();
+        let parsed = parse_wasm(&bytes);
+        let body = &parsed.bodies[0];
+        assert!(body.contains(&0x39), "f64.store for the pair payload");
+        assert!(body.contains(&0x2b), "f64.load for the pair payload");
+        let sig = parsed.import_sig("anagama_print_phibool");
+        assert_eq!(sig.0, vec![I64, F64]);
+    }
+
+    /// Anything outside the implemented set must be an explicit Err, never a
+    /// silently emitted wrong instruction.
+    #[test]
+    fn unknown_op_is_explicit_error() {
+        let m = one_fn(
+            vec![],
+            LTy::I64,
+            vec![],
+            vec![],
+            vec![Inst::new(200, LTy::I64, 0, 0, 0, 0, 0, 0)],
+            Some(0),
+        );
+        let err = compile_wasm(&m).unwrap_err();
+        assert!(err.contains("unsupported op 200"), "{err}");
+    }
+
+    /// Return(None) on a non-f64 result must yield a value of the declared
+    /// type (i64 0), not an f64 constant.
+    #[test]
+    fn empty_return_matches_result_type() {
+        let m = one_fn(vec![], LTy::Ptr, vec![], vec![], vec![], None);
+        let bytes = compile_wasm(&m).unwrap();
+        let parsed = parse_wasm(&bytes);
+        assert!(contains(&parsed.bodies[0], &[0x42, 0x00]), "i64.const 0");
     }
 }
