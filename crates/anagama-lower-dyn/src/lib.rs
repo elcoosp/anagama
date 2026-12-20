@@ -3471,6 +3471,16 @@ enum ArrayIterKind {
     Entries,
 }
 
+/// Iterator prototype flavor (PAH49): Node exposes distinct
+/// %ArrayIteratorPrototype% / %MapIteratorPrototype% /
+/// %SetIteratorPrototype% objects, each with its own @@toStringTag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IterProtoKind {
+    Array,
+    Map,
+    Set,
+}
+
 /// Live array source of an iterator object (PAH48). While set,
 /// `IterState::items` is empty and every step re-reads the array's
 /// current length, so pushes/truncations between `next()` calls are
@@ -3678,7 +3688,7 @@ fn truthy(v: &Value) -> bool {
 /// Pop after-args, the spread array/string, and before-args;
 /// return the flattened argv in order.
 fn expand_spread_counts(
-    vm: &DynVm,
+    vm: &mut DynVm,
     stack: &mut Vec<Value>,
     counts: &[u32],
 ) -> Result<Vec<Value>, String> {
@@ -6578,7 +6588,7 @@ impl<'m> DynVm<'m> {
     }
     /// Iterable elements for spread (Batch NK): arrays,
     /// strings (chars), Map entries, Set values.
-    fn iterable_elems(&self, v: &Value) -> Result<Vec<Value>, DynFlow> {
+    fn iterable_elems(&mut self, v: &Value) -> Result<Vec<Value>, DynFlow> {
         match v {
             // Batch PAF: iteration materializes holes to undefined.
             Value::Arr(a) => Ok(a
@@ -6599,8 +6609,9 @@ impl<'m> DynVm<'m> {
                 self.iterable_elems(&inner)
             }
             _ => {
-                // A3: iterator objects yield their remaining items.
-                if let Some(items) = self.iter_remaining(v) {
+                // A3/PAH49: iterator objects yield (and consume) their
+                // remaining items.
+                if let Some(items) = self.iter_drain(v) {
                     return Ok(items);
                 }
                 if let Some(id) = self.coll_key(v, "__anagama_map_id") {
@@ -10060,7 +10071,7 @@ impl<'m> DynVm<'m> {
                         .map(|(k, v)| Self::arr_value(vec![k, v]))
                         .collect(),
                 };
-                return Ok(self.new_iter(elems));
+                return Ok(self.new_iter(elems, IterProtoKind::Map));
             }
             0xFFFF_FFF5 => {
                 // Map.forEach(cb[, thisArg]): cb(value, key, map) over the
@@ -10178,7 +10189,7 @@ impl<'m> DynVm<'m> {
                         .map(|v| Self::arr_value(vec![v.clone(), v]))
                         .collect()
                 };
-                return Ok(self.new_iter(elems));
+                return Ok(self.new_iter(elems, IterProtoKind::Set));
             }
             0xFFFF_FFFC => {
                 // Set.forEach(cb[, thisArg]): cb(value, value, set) over the
@@ -11145,8 +11156,8 @@ impl<'m> DynVm<'m> {
                         .collect()
                 } else if let Value::Arr(a) = &src {
                     a.borrow().elems.clone()
-                } else if let Some(items) = self.iter_remaining(&src) {
-                    // A3: iterator objects (e.g. m.entries()).
+                } else if let Some(items) = self.iter_drain(&src) {
+                    // A3/PAH49: iterator objects (e.g. m.entries()).
                     items
                 } else {
                     return Err(self.throw_class_str(
@@ -11427,8 +11438,8 @@ impl<'m> DynVm<'m> {
                         .collect();
                 } else if let Some(id) = self.coll_key(&src, "__anagama_set_id") {
                     elems = self.set_states.get(&id).cloned().unwrap_or_default();
-                } else if let Some(items) = self.iter_remaining(&src) {
-                    // A3: iterator objects (Map/Set keys/values/entries).
+                } else if let Some(items) = self.iter_drain(&src) {
+                    // A3/PAH49: iterator objects (Map/Set keys/values/entries).
                     elems = items;
                 } else {
                     match &src {
@@ -15983,28 +15994,40 @@ impl<'m> DynVm<'m> {
         Some((st.index, st.items.len().saturating_sub(st.index)))
     }
 
-    /// Remaining items of an iterator object without advancing it
-    /// (read-only helper used by spread/from/constructor paths;
-    /// consuming them twice is a recorded divergence).
-    fn iter_remaining(&self, v: &Value) -> Option<Vec<Value>> {
+    /// Drain an iterator object (PAH49): return the remaining items
+    /// and advance the cursor to done, matching Node where spread,
+    /// Array.from, Map/Set init and Object.fromEntries consume the
+    /// iterator (a second consumption is empty). A live array iterator
+    /// drops its target once drained, so it stays done even if the
+    /// array grows later.
+    fn iter_drain(&mut self, v: &Value) -> Option<Vec<Value>> {
         let key = Self::obj_key(v)?;
-        let st = self.iter_states.get(&key)?;
+        let st = self.iter_states.get_mut(&key)?;
         if !dyn_eq(&st.owner, v) {
             return None;
         }
-        if let Some(src) = &st.array {
+        if let Some(src) = st.array.take() {
             let len = Self::array_iter_len(&src.target);
-            return Some(
-                (st.index..len)
-                    .map(|i| Self::array_iter_step(src, i))
-                    .collect(),
-            );
+            let items: Vec<Value> = (st.index..len)
+                .map(|i| Self::array_iter_step(&src, i))
+                .collect();
+            // A drained array iterator becomes an empty, done snapshot:
+            // it cannot be revived by later array growth, and repeated
+            // drains see no items.
+            st.index = 0;
+            st.items = Vec::new();
+            return Some(items);
         }
-        Some(st.items[st.index..].to_vec())
+        let start = st.index.min(st.items.len());
+        let items = st.items[start..].to_vec();
+        st.index = st.items.len();
+        Some(items)
     }
 
     /// Item `n` past an iterator object's cursor without advancing it
     /// (for-of index-loop shim; see the `MemberGet` numeric-index path).
+    /// Recorded subset (PAH49): for-of over an iterator object therefore
+    /// does not consume it, unlike Node's iterator-protocol loop.
     fn iter_peek(&self, v: &Value, n: usize) -> Option<Value> {
         let key = Self::obj_key(v)?;
         let st = self.iter_states.get(&key)?;
@@ -16047,10 +16070,18 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// Shared prototype for Map/Set iterator objects: `next` and
-    /// `@@iterator` (returns this).
-    fn iter_proto(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE45) {
+    /// Prototype for iterator objects of one flavor (PAH49): `next`,
+    /// `@@iterator` (returns this) and a distinct @@toStringTag.
+    /// Separate objects per flavor match Node's Array/Map/Set Iterator
+    /// prototypes (`Object.getPrototypeOf([].values())` differs from a
+    /// Map iterator's).
+    fn iter_proto(&mut self, kind: IterProtoKind) -> Value {
+        let cache_key = match kind {
+            IterProtoKind::Array => 0xFFFF_FE45,
+            IterProtoKind::Map => 0xFFFF_FE55,
+            IterProtoKind::Set => 0xFFFF_FE56,
+        };
+        if let Some(v) = self.closure_cache0.get(&cache_key) {
             return v.clone();
         }
         let p = self.empty_obj();
@@ -16058,12 +16089,22 @@ impl<'m> DynVm<'m> {
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
             let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
         }
-        self.closure_cache0.insert(0xFFFF_FE45, p.clone());
+        let tag = match kind {
+            IterProtoKind::Array => "Array Iterator",
+            IterProtoKind::Map => "Map Iterator",
+            IterProtoKind::Set => "Set Iterator",
+        };
+        let ctor = self.symbol_ctor();
+        let tt = self.field_get_value(&ctor, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&p, &tk, Value::Str(tag.to_string()));
+        }
+        self.closure_cache0.insert(cache_key, p.clone());
         p
     }
 
     /// Allocate an iterator object over a snapshot of `items`.
-    fn new_iter(&mut self, items: Vec<Value>) -> Value {
+    fn new_iter(&mut self, items: Vec<Value>, kind: IterProtoKind) -> Value {
         let obj = self.empty_obj();
         if let Some(key) = Self::obj_key(&obj) {
             self.iter_states.insert(
@@ -16076,7 +16117,7 @@ impl<'m> DynVm<'m> {
                 },
             );
         }
-        let proto = self.iter_proto();
+        let proto = self.iter_proto(kind);
         self.set_proto_link(&obj, proto);
         obj
     }
@@ -16095,7 +16136,7 @@ impl<'m> DynVm<'m> {
                 },
             );
         }
-        let proto = self.iter_proto();
+        let proto = self.iter_proto(IterProtoKind::Array);
         self.set_proto_link(&obj, proto);
         obj
     }
@@ -17182,8 +17223,8 @@ impl<'m> DynVm<'m> {
                 out
             }
             Some(other) => {
-                if let Some(items) = self.iter_remaining(other) {
-                    // A3: Map(iterator) drains the iterator snapshot.
+                if let Some(items) = self.iter_drain(other) {
+                    // A3/PAH49: Map(iterator) drains the iterator.
                     let mut out = Vec::new();
                     for e in &items {
                         let Value::Arr(pa) = e else {
@@ -17234,8 +17275,8 @@ impl<'m> DynVm<'m> {
             Some(Value::Arr(a)) => a.borrow().elems.clone(),
             Some(Value::Str(s)) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
             Some(other) => {
-                if let Some(items) = self.iter_remaining(other) {
-                    // A3: Set(iterator) drains the iterator snapshot.
+                if let Some(items) = self.iter_drain(other) {
+                    // A3/PAH49: Set(iterator) drains the iterator.
                     items
                 } else if let Some(src_id) = self.coll_key(other, "__anagama_set_id") {
                     self.set_states.get(&src_id).cloned().unwrap_or_default()
@@ -23294,9 +23335,10 @@ mod tests {
     #[test]
     fn d0_map_set_iterator_objects() {
         // A3: Map/Set keys()/values()/entries() return real
-        // iterator objects (empty-shaped Obj + shared proto with
-        // next/@@iterator); spread, for-of, Array.from,
-        // Object.fromEntries and Map/Set init drain them.
+        // iterator objects (empty-shaped Obj + Map/Set Iterator proto
+        // with next/@@iterator); spread, Array.from,
+        // Object.fromEntries and Map/Set init drain them (PAH49;
+        // for-of uses the non-consuming index shim, recorded).
         // Expected output verified against Node.
         let (_v, out) = run(
             "const m = new Map([['a', 1], ['b', 2]]);\nconsole.log(typeof m.entries().next);\nconsole.log(typeof m[Symbol.iterator]);\nconsole.log(m[Symbol.iterator] === m.entries);\nconsole.log(JSON.stringify(m.entries()));\nconsole.log(JSON.stringify(Object.keys(m.entries())));\nconst it = m.entries();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify([...m.keys()]));\nconsole.log(JSON.stringify([...new Set([1, 2]).values()]));\nfor (const e of m.entries()) { console.log(JSON.stringify(e)); }\nconsole.log(JSON.stringify(Array.from(m.values())));\nconsole.log(JSON.stringify(Object.fromEntries(m.entries())));\nconsole.log(JSON.stringify([...new Map(m.entries())]));\nconsole.log(JSON.stringify([...new Set(m.values())]));\n",
@@ -23327,11 +23369,13 @@ mod tests {
     #[test]
     fn d0_array_iterator_objects() {
         // PAH48: array keys()/values()/entries() return live iterator
-        // objects on the shared iterator prototype. `next()` re-reads
-        // the array's current length (pushes/truncations between calls
-        // are observed, holes read undefined) and an exhausted iterator
-        // stays done even if the array grows again. Spread, Array.from
-        // and the for-of index shim consume the same objects.
+        // objects on the Array Iterator prototype (PAH49: distinct per
+        // flavor). `next()` re-reads the array's current length
+        // (pushes/truncations between calls are observed, holes read
+        // undefined) and an exhausted iterator stays done even if the
+        // array grows again. Spread and Array.from consume the same
+        // objects; for-of uses the non-consuming index shim (PAH49
+        // recorded subset).
         // Expected output verified against Node.
         let (_v, out) = run(
             "const a = [10, 20, 30];\nconst it = a.values();\nconsole.log(JSON.stringify(it.next()));\na.push(40);\nconsole.log(JSON.stringify(it.next()));\na.length = 1;\nconsole.log(JSON.stringify(it.next()));\na.push(50, 60, 70);\nconsole.log(JSON.stringify(it.next()));\nconst k = [7, 8].keys();\nconsole.log(JSON.stringify(k.next()));\nconsole.log(JSON.stringify(k.next()));\nconsole.log(JSON.stringify(k.next()));\nconst e = [1, , 3].entries();\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(JSON.stringify(e.next()));\nconsole.log(typeof it.next, it[Symbol.iterator]() === it, JSON.stringify(it), JSON.stringify(Object.keys(it)));\nconsole.log(JSON.stringify([...[4, 5].values()]));\nconsole.log(JSON.stringify(Array.from([6, 7].keys())));\nfor (const x of [8, 9].entries()) { console.log(JSON.stringify(x)); }\nfor (const x of [8, 9].values()) { console.log(x); }\n",
@@ -23357,6 +23401,43 @@ mod tests {
                 "[1,9]",
                 "8",
                 "9",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_iterator_consumption_and_prototypes() {
+        // PAH49: consuming an iterator advances it to done, so a second
+        // spread/Array.from/Object.fromEntries/Map/Set init is empty
+        // (Node: `[...it]` twice yields items then []). A drained live
+        // array iterator stays done even if the array grows. Iterator
+        // objects also get distinct Array/Map/Set Iterator prototypes
+        // with their own @@toStringTag. Expected output verified with
+        // Node.
+        let (_v, out) = run(
+            "const it = [1, 2, 3].values();\nconsole.log(JSON.stringify([...it]), JSON.stringify([...it]));\nconst it2 = [1, 2].values();\nconsole.log(JSON.stringify(Array.from(it2)), JSON.stringify(Array.from(it2)));\nconst it3 = [1, 2, 3].values();\nit3.next();\nconsole.log(JSON.stringify([...it3]));\nconst a = [1];\nconst it4 = a.values();\nconsole.log(JSON.stringify([...it4]));\na.push(2);\nconsole.log(JSON.stringify([...it4]));\nconsole.log(JSON.stringify(it4.next()));\nconst m = new Map([['a', 1], ['b', 2]]);\nconst mi = m.entries();\nconsole.log(JSON.stringify([...mi]), JSON.stringify([...mi]));\nconst ei = m.entries();\nconsole.log(JSON.stringify(Object.fromEntries(ei)), JSON.stringify(Object.fromEntries(ei)));\nconst mi2 = m.entries();\nconsole.log(JSON.stringify([...new Map(mi2)]), JSON.stringify([...new Map(mi2)]));\nconst si = new Set([1, 2]).values();\nconsole.log(JSON.stringify([...new Set(si)]), JSON.stringify([...new Set(si)]));\nconst av = [].values(), mv = new Map().values(), sv = new Set().values();\nconsole.log(Object.prototype.toString.call(av));\nconsole.log(Object.prototype.toString.call(mv));\nconsole.log(Object.prototype.toString.call(sv));\nconsole.log(av[Symbol.toStringTag], mv[Symbol.toStringTag], sv[Symbol.toStringTag]);\nconsole.log(Object.getPrototypeOf(av) === Object.getPrototypeOf(mv));\nconsole.log(Object.getPrototypeOf(mv) === Object.getPrototypeOf(sv));\nconsole.log(Object.getPrototypeOf([].keys()) === Object.getPrototypeOf([].entries()));\nconsole.log(Object.getPrototypeOf(new Map().keys()) === Object.getPrototypeOf(new Map().entries()));\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "[1,2,3] []",
+                "[1,2] []",
+                "[2,3]",
+                "[1]",
+                "[]",
+                "{\"done\":true}",
+                "[[\"a\",1],[\"b\",2]] []",
+                "{\"a\":1,\"b\":2} {}",
+                "[[\"a\",1],[\"b\",2]] []",
+                "[1,2] []",
+                "[object Array Iterator]",
+                "[object Map Iterator]",
+                "[object Set Iterator]",
+                "Array Iterator Map Iterator Set Iterator",
+                "false",
+                "false",
+                "true",
+                "true",
             ]
         );
     }
