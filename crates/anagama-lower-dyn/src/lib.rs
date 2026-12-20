@@ -8058,11 +8058,295 @@ impl<'m> DynVm<'m> {
                         Some(Value::Hole) | None => None,
                         Some(v) => Some(v.clone()),
                     }
+                } else if k == "length" {
+                    Some(Value::Num(a.borrow().elems.len() as f64))
                 } else {
                     a.borrow().prop(k)
                 }
             }
+            // D9/PAH50: string primitives coerced by Object's
+            // descriptor operations expose UTF-16 indices and length.
+            Value::Str(s) => {
+                if k == "length" {
+                    Some(Value::Num(anagama_interp::utf16_len(s) as f64))
+                } else if let Ok(i) = k.parse::<usize>()
+                    && i < anagama_interp::utf16_len(s)
+                {
+                    Some(Value::Str(
+                        anagama_interp::utf16_char_at(s, i)
+                            .unwrap_or("")
+                            .to_string(),
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
+        }
+    }
+
+    /// PAH50: a JS object target. Symbols are tagged as arrays
+    /// internally but are primitives for Reflect.
+    fn is_object_value(v: &Value) -> bool {
+        matches!(v, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) && symbol_desc(v).is_none()
+    }
+
+    /// ToPropertyKey for the Reflect/descriptor subsets (same coercion
+    /// as the `in` operator: symbol keys map to their stored names).
+    fn property_key_name(&mut self, key: &Value) -> Result<String, DynFlow> {
+        Ok(match key {
+            Value::Str(s) => s.clone(),
+            Value::Num(n) => anagama_interp::js_num_to_string(*n),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".to_string(),
+            Value::Void | Value::Tdz => "undefined".to_string(),
+            other => match symbol_key(other) {
+                Some(k) => k,
+                None => self.to_string_vm(other)?,
+            },
+        })
+    }
+
+    /// PAH50: [[GetOwnProperty]] descriptor object shared by
+    /// Object.getOwnPropertyDescriptor (after coercion) and
+    /// Reflect.getOwnPropertyDescriptor (object targets only).
+    fn own_desc_value(&mut self, target: &Value, key: &Value) -> Result<Value, DynFlow> {
+        let k = self.property_key_name(key)?;
+        let Some(v) = self.own_prop_value(target, &k) else {
+            return Ok(Value::Void);
+        };
+        let mut attrs = self.prop_attrs_of(target, &k);
+        match target {
+            // length/name on fns are non-enumerable;
+            // prototype is non-enumerable/non-configurable.
+            Value::Fn(_) if k == "prototype" => {
+                attrs = PropAttrs {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                }
+            }
+            Value::Fn(_) if k == "length" || k == "name" => {
+                attrs = PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                }
+            }
+            // Array `length` is a writable, non-enumerable,
+            // non-configurable own property.
+            Value::Arr(_) if k == "length" => {
+                attrs = PropAttrs {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                }
+            }
+            _ => {}
+        }
+        // String primitives and String wrappers: indices are
+        // read-only, enumerable, non-configurable; `length` is
+        // read-only, non-enumerable, non-configurable.
+        if let Value::Str(s) = target {
+            if k == "length" {
+                attrs = PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                };
+            } else if let Ok(i) = k.parse::<usize>()
+                && i < anagama_interp::utf16_len(s)
+            {
+                attrs = PropAttrs {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                };
+            }
+        }
+        if let Some(len) = self.string_wrapper_len(target) {
+            if k == "length" {
+                attrs = PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                };
+            } else if let Ok(i) = k.parse::<usize>()
+                && i < len
+            {
+                attrs = PropAttrs {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                };
+            }
+        }
+        let accessor = accessor_parts(&v).is_some();
+        let desc = self.empty_obj();
+        self.fill_own_desc(&desc, v, attrs, accessor);
+        Ok(desc)
+    }
+
+    /// PAH50: Reflect.get target/key validation plus receiver-aware
+    /// accessor invocation.
+    fn reflect_get_value(
+        &mut self,
+        target: &Value,
+        key: &Value,
+        receiver: Option<Value>,
+    ) -> Result<Value, DynFlow> {
+        if !Self::is_object_value(target) {
+            return Err(self.throw_class_str("TypeError: Reflect.get called on non-object"));
+        }
+        let name = self.property_key_name(key)?;
+        let recv = receiver.unwrap_or_else(|| target.clone());
+        let v = match self.own_prop_value(target, &name) {
+            Some(v) => v,
+            None => {
+                let p = self.proto_lookup(target, &name, 0);
+                if matches!(p, Value::Void) {
+                    self.obj_anchor_fallback(target, &name).unwrap_or(p)
+                } else {
+                    p
+                }
+            }
+        };
+        match accessor_parts(&v) {
+            Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                self.call_accessor(&getter, &recv, &[])
+            }
+            Some(_) => Ok(Value::Void),
+            None => Ok(v),
+        }
+    }
+
+    /// PAH50: Reflect.set returns a boolean instead of a strict-mode
+    /// throw for ordinary objects.
+    fn reflect_set_value(
+        &mut self,
+        target: &Value,
+        key: &Value,
+        val: &Value,
+        receiver: Option<Value>,
+    ) -> Result<bool, DynFlow> {
+        if !Self::is_object_value(target) {
+            return Err(self.throw_class_str("TypeError: Reflect.set called on non-object"));
+        }
+        let name = self.property_key_name(key)?;
+        let recv = receiver.unwrap_or_else(|| target.clone());
+        if self.own_prop_exists(target, &name) {
+            let attrs = self.prop_attrs_of(target, &name);
+            let old = self.own_prop_value(target, &name).unwrap_or(Value::Void);
+            if let Some((_, setter)) = accessor_parts(&old) {
+                if matches!(setter, Value::Fn(_)) {
+                    self.call_accessor(&setter, &recv, std::slice::from_ref(val))?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if !attrs.writable {
+                return Ok(false);
+            }
+        } else if let Some(setter) = self.find_accessor_setter(target, &name) {
+            if matches!(setter, Value::Fn(_)) {
+                self.call_accessor(&setter, &recv, std::slice::from_ref(val))?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let dst = if Self::is_object_value(&recv) {
+            recv
+        } else {
+            target.clone()
+        };
+        if matches!(&dst, Value::Arr(_))
+            && anagama_interp::array_index_of(&Value::Str(name.clone())).is_some()
+        {
+            self.dyn_array_set(&dst, &Value::Str(name), val.clone())?;
+        } else {
+            if !self.is_extensible(&dst) && !self.own_prop_exists(&dst, &name) {
+                return Ok(false);
+            }
+            self.dyn_field_set(&dst, &name, val.clone())?;
+        }
+        Ok(true)
+    }
+
+    /// PAH50: Reflect.construct subset. Builtin constructors reuse
+    /// their call arms; user templates get an instance whose
+    /// prototype comes from newTarget (so `instanceof newTarget`
+    /// holds, not target).
+    fn reflect_construct(
+        &mut self,
+        target: &Value,
+        args: &[Value],
+        new_target: &Value,
+    ) -> Result<Value, DynFlow> {
+        let Value::Fn(cl) = target else {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: {} is not a constructor",
+                target.to_display()
+            )));
+        };
+        match cl.func {
+            0xFFFF_FF11 => return self.builtin_dispatch(0xFFFF_FF11, args),
+            u32::MAX => return Ok(self.object_call(args)),
+            0xFFFF_FF90..=0xFFFF_FF95 => return Ok(self.make_error(cl.func, args)),
+            0xFFFF_FFEB => return self.new_map(args.first()),
+            0xFFFF_FFEC => return self.new_set(args.first()),
+            0xFFFF_FF4F => {
+                let ms = Self::date_ctor_ms(self, args);
+                return Ok(self.make_date(ms));
+            }
+            _ => {}
+        }
+        let Some(tmpl) = self.tmpl_by_idx(cl.func) else {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: {} is not a constructor",
+                target.to_display()
+            )));
+        };
+        if tmpl.non_constructible {
+            return Err(self.throw_class_str("TypeError: arrow function is not a constructor"));
+        }
+        let proto = match new_target {
+            Value::Fn(nt) => self.ensure_proto(nt),
+            _ => self.object_proto_value(),
+        };
+        let obj = self.empty_obj();
+        self.set_proto_link(&obj, proto);
+        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        if tmpl.this_offset == 1 && !locals2.is_empty() {
+            locals2[0] = obj.clone();
+        }
+        let ncopy = args
+            .len()
+            .min(tmpl.params.len().saturating_sub(tmpl.this_offset));
+        for i in 0..ncopy {
+            locals2[tmpl.this_offset + i] = args[i].clone();
+        }
+        for (k, c) in cl.captures.borrow().iter().enumerate() {
+            if tmpl.params.len() + k < locals2.len() {
+                locals2[tmpl.params.len() + k] = c.clone();
+            }
+        }
+        if self.depth > self.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&tmpl, locals2, args, Some(Value::Fn(cl.clone())));
+        self.depth -= 1;
+        match r {
+            Ok(v)
+                if matches!(
+                    v,
+                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                ) =>
+            {
+                Ok(v)
+            }
+            Ok(_) => Ok(obj),
+            Err(e) => Err(e),
         }
     }
 
@@ -9707,76 +9991,207 @@ impl<'m> DynVm<'m> {
                 return Ok(Self::arr_value(elems));
             }
             0xFFFF_FF05 => {
-                // Reflect.getOwnPropertyDescriptor(t, k) (D0
-                // sweep-v3): accessors report {get, set, enumerable,
-                // configurable}; data properties report recorded
-                // attributes; arrays report element/named props.
+                // Object.getOwnPropertyDescriptor(t, k) (D0
+                // sweep-v3): primitives coerce (ToObject) except
+                // null/undefined, which throw. Reflect's own arm
+                // (FE5B) rejects every primitive instead.
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
-                let Value::Str(k) = &key else {
-                    return Err(self.throw_class_str("TypeError: property key must be a string"));
-                };
-                let desc = self.empty_obj();
-                let mut found = false;
-                if let Some(v) = self.own_prop_value(&target, k) {
-                    let mut attrs = self.prop_attrs_of(&target, k);
-                    match &target {
-                        // length/name on fns are non-enumerable;
-                        // prototype is non-enumerable/non-configurable.
-                        Value::Fn(_) if k == "prototype" => {
-                            attrs = PropAttrs {
-                                writable: true,
-                                enumerable: false,
-                                configurable: false,
-                            }
-                        }
-                        Value::Fn(_) if k == "length" || k == "name" => {
-                            attrs = PropAttrs {
-                                writable: false,
-                                enumerable: false,
-                                configurable: true,
-                            }
-                        }
-                        _ => {}
+                match &target {
+                    Value::Null | Value::Void => {
+                        return Err(self.throw_class_str(
+                            "TypeError: Cannot convert undefined or null to object",
+                        ));
                     }
-                    // String-wrapper indices are read-only,
-                    // enumerable, non-configurable; `length` is
-                    // read-only, non-enumerable, non-configurable.
-                    if let Some(len) = self.string_wrapper_len(&target) {
-                        if k == "length" {
-                            attrs = PropAttrs {
-                                writable: false,
-                                enumerable: false,
-                                configurable: false,
-                            };
-                        } else if let Ok(i) = k.parse::<usize>()
-                            && i < len
-                        {
-                            attrs = PropAttrs {
-                                writable: false,
-                                enumerable: true,
-                                configurable: false,
-                            };
-                        }
-                    }
-                    let accessor = accessor_parts(&v).is_some();
-                    self.fill_own_desc(&desc, v, attrs, accessor);
-                    found = true;
+                    // Boxed number/boolean/symbol wrappers have no own
+                    // properties in this subset.
+                    Value::Num(_) | Value::Bool(_) => return Ok(Value::Void),
+                    _ if symbol_desc(&target).is_some() => return Ok(Value::Void),
+                    _ => {}
                 }
-                return Ok(if found { desc } else { Value::Void });
+                return self.own_desc_value(&target, &key);
             }
             0xFFFF_FF06 => {
-                // Reflect.defineProperty(t, k, desc) (D0 sweep-v3):
-                // shared [[DefineOwnProperty]] subset; returns Bool
-                // instead of throwing on failure.
+                // Reflect.defineProperty(t, k, desc) (D0 sweep-v3,
+                // PAH50): returns Bool instead of throwing on an
+                // ordinary-object redefinition failure; primitive
+                // targets and non-object descriptors still throw.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.defineProperty called on non-object",
+                    ));
+                }
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let k = self.property_key_name(&key)?;
+                let desc = argv.get(2).cloned().unwrap_or(Value::Void);
+                if !matches!(desc, Value::Obj { .. }) {
+                    return Err(
+                        self.throw_class_str("TypeError: Property description must be an object")
+                    );
+                }
+                let ok = self.define_own_property(&target, &k, &desc, false)?;
+                return Ok(Value::Bool(ok));
+            }
+            0xFFFF_FE57 => {
+                // Reflect.get(target, key[, receiver]) (PAH50).
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
-                let Value::Str(k) = &key else {
-                    return Err(self.throw_class_str("TypeError: property key must be a string"));
+                let receiver = argv.get(2).cloned();
+                return self.reflect_get_value(&target, &key, receiver);
+            }
+            0xFFFF_FE58 => {
+                // Reflect.set(target, key, value[, receiver]).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let val = argv.get(2).cloned().unwrap_or(Value::Void);
+                let receiver = argv.get(3).cloned();
+                return self
+                    .reflect_set_value(&target, &key, &val, receiver)
+                    .map(Value::Bool);
+            }
+            0xFFFF_FE59 => {
+                // Reflect.has(target, key) = key in target.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str("TypeError: Reflect.has called on non-object"));
+                }
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(self.in_op(&key, &target)?));
+            }
+            0xFFFF_FE5A => {
+                // Reflect.deleteProperty(target, key): boolean, no
+                // strict-mode throw for non-configurable properties.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.deleteProperty called on non-object",
+                    ));
+                }
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let name = self.property_key_name(&key)?;
+                if matches!(&target, Value::Arr(_)) && name == "length" {
+                    return Ok(Value::Bool(false));
+                }
+                if self.own_prop_exists(&target, &name)
+                    && !self.prop_attrs_of(&target, &name).configurable
+                {
+                    return Ok(Value::Bool(false));
+                }
+                let ok = if matches!(&target, Value::Arr(_)) {
+                    self.dyn_delete_index(&target, &Value::Str(name))?
+                } else {
+                    self.dyn_delete_field(&target, &name)?
                 };
-                let desc = argv.get(2).cloned().unwrap_or(Value::Void);
-                let ok = self.define_own_property(&target, k, &desc, false)?;
                 return Ok(Value::Bool(ok));
+            }
+            0xFFFF_FE5B => {
+                // Reflect.getOwnPropertyDescriptor(target, key): all
+                // primitives (symbols included) are TypeErrors.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.getOwnPropertyDescriptor called on non-object",
+                    ));
+                }
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                return self.own_desc_value(&target, &key);
+            }
+            0xFFFF_FE5C => {
+                // Reflect.getPrototypeOf(target): primitives throw.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.getPrototypeOf called on non-object",
+                    ));
+                }
+                return self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&target));
+            }
+            0xFFFF_FE5D => {
+                // Reflect.setPrototypeOf(target, proto): boolean; the
+                // ordinary-object checks (extensible, cycle) answer
+                // false instead of throwing.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let proto = argv.get(1).cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.setPrototypeOf called on non-object",
+                    ));
+                }
+                if !(Self::is_object_value(&proto) || matches!(proto, Value::Null)) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Object prototype may only be an Object or null",
+                    ));
+                }
+                let cur = self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&target))?;
+                if dyn_eq(&cur, &proto) {
+                    return Ok(Value::Bool(true));
+                }
+                if !self.is_extensible(&target) {
+                    return Ok(Value::Bool(false));
+                }
+                let mut p = proto.clone();
+                for _ in 0..64 {
+                    if dyn_eq(&p, &target) {
+                        return Ok(Value::Bool(false));
+                    }
+                    let Some(np) = self.proto_link_of(&p) else {
+                        break;
+                    };
+                    if matches!(np, Value::Null) {
+                        break;
+                    }
+                    p = np;
+                }
+                self.set_proto_link(&target, proto);
+                return Ok(Value::Bool(true));
+            }
+            0xFFFF_FE5E => {
+                // Reflect.apply(target, thisArg, argumentsList).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(target, Value::Fn(_)) {
+                    return Err(
+                        self.throw_class_str("TypeError: Reflect.apply target is not a function")
+                    );
+                }
+                let this_arg = argv.get(1).cloned().unwrap_or(Value::Void);
+                let args = argv.get(2).cloned().unwrap_or(Value::Void);
+                let Value::Arr(a) = args else {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.apply arguments list must be an array-like object",
+                    ));
+                };
+                let list: Vec<Value> = a
+                    .borrow()
+                    .elems
+                    .iter()
+                    .map(|v| match v {
+                        Value::Hole => Value::Void,
+                        v => v.clone(),
+                    })
+                    .collect();
+                return self.call_fn_value_this(&target, &this_arg, &list);
+            }
+            0xFFFF_FE5F => {
+                // Reflect.construct(target, argumentsList[, newTarget]).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let args = argv.get(1).cloned().unwrap_or(Value::Void);
+                let new_target = argv.get(2).cloned().unwrap_or_else(|| target.clone());
+                let Value::Arr(a) = args else {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reflect.construct arguments list must be an array-like object",
+                    ));
+                };
+                let list: Vec<Value> = a
+                    .borrow()
+                    .elems
+                    .iter()
+                    .map(|v| match v {
+                        Value::Hole => Value::Void,
+                        v => v.clone(),
+                    })
+                    .collect();
+                return self.reflect_construct(&target, &list, &new_target);
             }
             0xFFFF_FF4F => {
                 // Date() plain call: current-date string (UTC
@@ -17512,7 +17927,9 @@ impl<'m> DynVm<'m> {
 
     /// Reflect namespace sentinel (memoized, Batch HK):
     /// ownKeys/getOwnPropertyDescriptor/defineProperty statics
-    /// for the mimic-fn copy idiom.
+    /// for the mimic-fn copy idiom, plus the PAH50 edge-semantics
+    /// surface (get/set/has/deleteProperty/getPrototypeOf/
+    /// setPrototypeOf/apply/construct).
     fn builtin_reflect(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF07) {
             return v.clone();
@@ -17520,8 +17937,16 @@ impl<'m> DynVm<'m> {
         let v = Self::sentinel_fn(0xFFFF_FF07);
         for (name, code) in [
             ("ownKeys", 0xFFFF_FF04u32),
-            ("getOwnPropertyDescriptor", 0xFFFF_FF05),
+            ("getOwnPropertyDescriptor", 0xFFFF_FE5B),
             ("defineProperty", 0xFFFF_FF06),
+            ("get", 0xFFFF_FE57),
+            ("set", 0xFFFF_FE58),
+            ("has", 0xFFFF_FE59),
+            ("deleteProperty", 0xFFFF_FE5A),
+            ("getPrototypeOf", 0xFFFF_FE5C),
+            ("setPrototypeOf", 0xFFFF_FE5D),
+            ("apply", 0xFFFF_FE5E),
+            ("construct", 0xFFFF_FE5F),
         ] {
             let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
         }
@@ -23227,6 +23652,22 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if let Value::Fn(cl) = &obj {
+                        // PAH50: the Reflect namespace owns its method
+                        // table, so name-based Function/Object dispatch
+                        // (apply, getOwnPropertyDescriptor, ...) must not
+                        // shadow it.
+                        if cl.func == 0xFFFF_FF07 {
+                            let v = cl
+                                .props
+                                .borrow()
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n == &name)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or(Value::Void);
+                            stack.push(v);
+                            continue;
+                        }
                         if name == "prototype" {
                             let p = self.ensure_proto(cl);
                             stack.push(p);
@@ -23977,6 +24418,112 @@ console.log("sdesclen:" + dl.value + ":" + dl.writable + ":" + dl.enumerable + "
                 "sidx:a",
                 "sdesc1:b:false:true:false",
                 "sdesclen:2:false:false:false",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_reflect_edge_semantics() {
+        // PAH50: Reflect has its own method dispatch (not Object's).
+        // getOwnPropertyDescriptor rejects primitives while Object
+        // coerces them; defineProperty answers a boolean; get/set/
+        // has/deleteProperty/getPrototypeOf/setPrototypeOf/apply/
+        // construct match Node on primitives, missing keys and
+        // non-callable targets. Expected output verified with Node 26.
+        let (_v, out) = run(r#"function show(label, fn) {
+  try { console.log(label + ":" + JSON.stringify(fn())); }
+  catch (e) { console.log(label + ":THROW:" + e.name); }
+}
+show("rgopd-str", () => Reflect.getOwnPropertyDescriptor("abc", "0"));
+show("rgopd-obj", () => Reflect.getOwnPropertyDescriptor({a: 1}, "a"));
+show("rgopd-miss", () => Reflect.getOwnPropertyDescriptor({a: 1}, "b"));
+show("ogopd-str", () => Object.getOwnPropertyDescriptor("abc", "0"));
+show("ogopd-num", () => Object.getOwnPropertyDescriptor(1, "x"));
+show("ogopd-null", () => Object.getOwnPropertyDescriptor(null, "x"));
+show("rdef-new", () => { const o = {}; const r = Reflect.defineProperty(o, "x", {value: 5}); return [r, o.x]; });
+show("rdef-nonconf", () => { const o = {}; Object.defineProperty(o, "x", {value: 1, configurable: false, writable: false}); const r = Reflect.defineProperty(o, "x", {value: 2}); return [r, o.x]; });
+show("rdef-prim", () => Reflect.defineProperty(1, "x", {}));
+show("rdef-numkey", () => { const o = {}; const r = Reflect.defineProperty(o, 1, {value: 7}); return [r, o[1]]; });
+show("rdef-baddesc", () => { const o = {}; return Reflect.defineProperty(o, "x", 5); });
+show("rget-obj", () => Reflect.get({a: 1}, "a"));
+show("rget-miss", () => Reflect.get({a: 1}, "b"));
+show("rget-prim", () => Reflect.get("abc", "0"));
+show("rget-recv", () => Reflect.get({get a() { return this.z; }}, "a", {z: 9}));
+show("rset-obj", () => { const o = {}; const r = Reflect.set(o, "a", 3); return [r, o.a]; });
+show("rset-nonwrit", () => { const o = {}; Object.defineProperty(o, "x", {value: 1, writable: false}); const r = Reflect.set(o, "x", 2); return [r, o.x]; });
+show("rset-prim", () => Reflect.set("abc", "0", "z"));
+show("rhas-obj", () => Reflect.has({a: 1}, "a"));
+show("rhas-miss", () => Reflect.has({a: 1}, "b"));
+show("rhas-proto", () => Reflect.has(Object.create({p: 1}), "p"));
+show("rhas-prim", () => Reflect.has("abc", "0"));
+show("rdel-obj", () => { const o = {a: 1}; const r = Reflect.deleteProperty(o, "a"); return [r, "a" in o]; });
+show("rdel-miss", () => Reflect.deleteProperty({}, "a"));
+show("rdel-nonconf", () => { const o = {}; Object.defineProperty(o, "x", {value: 1, configurable: false}); return Reflect.deleteProperty(o, "x"); });
+show("rdel-prim", () => Reflect.deleteProperty("abc", "0"));
+show("rget-arrlen", () => Reflect.get([1, 2], "length"));
+show("rgopd-arrlen", () => Reflect.getOwnPropertyDescriptor([1, 2], "length"));
+show("rhas-arrlen", () => Reflect.has([1, 2], "length"));
+show("ogopd-arrlen", () => Object.getOwnPropertyDescriptor([1, 2], "length"));
+show("rgpo-obj", () => Reflect.getPrototypeOf({}) === Object.prototype);
+show("rgpo-prim", () => Reflect.getPrototypeOf("abc"));
+show("rspo-obj", () => { const o = {}; const p = {q: 1}; const r = Reflect.setPrototypeOf(o, p); return [r, Object.getPrototypeOf(o) === p]; });
+show("rspo-prim", () => Reflect.setPrototypeOf("abc", null));
+show("rspo-nonext", () => { const o = {}; Object.preventExtensions(o); return Reflect.setPrototypeOf(o, {q: 1}); });
+show("rspo-same-nonext", () => { const o = {}; Object.preventExtensions(o); return Reflect.setPrototypeOf(o, Object.getPrototypeOf(o)); });
+show("rconstruct-arrow", () => Reflect.construct(() => {}, []));
+show("rapply-ok", () => Reflect.apply(Math.max, null, [1, 5, 3]));
+show("rapply-this", () => Reflect.apply(function () { return this.v; }, {v: 4}, []));
+show("rapply-noncall", () => Reflect.apply(1, null, []));
+show("rconstruct-arr", () => Reflect.construct(Array, [1, 2]));
+show("rconstruct-newtarget", () => { function A() { this.a = 1; } function B() { this.b = 2; } const o = Reflect.construct(A, [], B); return [o.a, o instanceof B, o instanceof A]; });
+show("rconstruct-noncall", () => Reflect.construct(1, []));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "rgopd-str:THROW:TypeError",
+                "rgopd-obj:{\"value\":1,\"writable\":true,\"enumerable\":true,\"configurable\":true}",
+                "rgopd-miss:undefined",
+                "ogopd-str:{\"value\":\"a\",\"writable\":false,\"enumerable\":true,\"configurable\":false}",
+                "ogopd-num:undefined",
+                "ogopd-null:THROW:TypeError",
+                "rdef-new:[true,5]",
+                "rdef-nonconf:[false,1]",
+                "rdef-prim:THROW:TypeError",
+                "rdef-numkey:[true,7]",
+                "rdef-baddesc:THROW:TypeError",
+                "rget-obj:1",
+                "rget-miss:undefined",
+                "rget-prim:THROW:TypeError",
+                "rget-recv:9",
+                "rset-obj:[true,3]",
+                "rset-nonwrit:[false,1]",
+                "rset-prim:THROW:TypeError",
+                "rhas-obj:true",
+                "rhas-miss:false",
+                "rhas-proto:true",
+                "rhas-prim:THROW:TypeError",
+                "rdel-obj:[true,false]",
+                "rdel-miss:true",
+                "rdel-nonconf:false",
+                "rdel-prim:THROW:TypeError",
+                "rget-arrlen:2",
+                "rgopd-arrlen:{\"value\":2,\"writable\":true,\"enumerable\":false,\"configurable\":false}",
+                "rhas-arrlen:true",
+                "ogopd-arrlen:{\"value\":2,\"writable\":true,\"enumerable\":false,\"configurable\":false}",
+                "rgpo-obj:true",
+                "rgpo-prim:THROW:TypeError",
+                "rspo-obj:[true,true]",
+                "rspo-prim:THROW:TypeError",
+                "rspo-nonext:false",
+                "rspo-same-nonext:true",
+                "rconstruct-arrow:THROW:TypeError",
+                "rapply-ok:5",
+                "rapply-this:4",
+                "rapply-noncall:THROW:TypeError",
+                "rconstruct-arr:[1,2]",
+                "rconstruct-newtarget:[1,true,false]",
+                "rconstruct-noncall:THROW:TypeError",
             ]
         );
     }
