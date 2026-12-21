@@ -2800,6 +2800,14 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
 fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let name = f.id.as_ref().map(|i| i.name.to_string())?;
     if f.generator && f.r#async {
+        // Recorded PAH58: an async generator needs await-suspension
+        // inside the resumable generator frame. `await` is desugared
+        // here into promise-chain segments (async_desugar), while a
+        // generator suspends only at Yield; a yield inside a desugared
+        // segment would land in a nested arrow and lose the frame.
+        // Composing both state machines (plus the AsyncGenerator
+        // request queue and `for await`) is a driver redesign, not a
+        // subset extension.
         ctx.err("async generator functions unsupported in subset");
         return None;
     }
@@ -3109,9 +3117,147 @@ fn desugar_object_pattern(
 }
 
 /// Desugar an array binding pattern (Batch PAH13 shape, shared with
-/// for-of/for-in heads): elisions skip, identifiers bind, defaults
-/// apply only to undefined. Rest elements are unsupported.
+/// for-of/for-in heads): identifiers bind and defaults apply only to
+/// undefined. Under IteratorProtocol (D0) the source goes through
+/// @@iterator (PAH58), so generators and other iterables work and
+/// elisions advance the iterator. T0/T1 keep the legacy index reads
+/// (they have no Symbol/method-call surface). Rest elements are
+/// unsupported.
 fn desugar_array_pattern(
+    ctx: &mut Ctx,
+    ap: &ArrayPattern<'_>,
+    init_expr: Expr,
+    is_var: bool,
+) -> Option<Vec<Stmt>> {
+    if ctx.for_of != ForOfLowering::IteratorProtocol {
+        return desugar_array_pattern_indexed(ctx, ap, init_expr, is_var);
+    }
+    // PAH58: destructure through the iterator protocol (the same shape
+    // for-of uses), so generator objects work and the source is consumed
+    // lazily. Elisions still advance the iterator; each element binds the
+    // `value` of one next() result.
+    let uid = ctx.id();
+    let src = ctx.declare(&format!("__destr_src_{uid}"));
+    let method = ctx.declare(&format!("__destr_m_{uid}"));
+    let iter = ctx.declare(&format!("__destr_iter_{uid}"));
+    let mut out_stmts: Vec<Stmt> = vec![
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: src.clone(),
+                ty: None,
+                init: init_expr,
+            },
+        },
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: method.clone(),
+                ty: None,
+                init: Expr::Index(
+                    Box::new(Expr::Ident(src.clone())),
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident(ctx.resolve("Symbol"))),
+                        "iterator".to_string(),
+                    )),
+                ),
+            },
+        },
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: iter.clone(),
+                ty: None,
+                init: Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident(method)),
+                        "call".to_string(),
+                    )),
+                    vec![Expr::Ident(src)],
+                ),
+            },
+        },
+    ];
+    for (i, el) in ap.elements.iter().enumerate() {
+        let step = Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident(iter.clone())),
+                "next".to_string(),
+            )),
+            vec![],
+        );
+        let Some(pat) = el.as_binding_pattern() else {
+            // Elision: advance the iterator, discard the value.
+            out_stmts.push(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::ExprStmt(step),
+            });
+            continue;
+        };
+        let val_name = ctx.declare(&format!("__destr_val_{uid}_{i}"));
+        out_stmts.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: val_name.clone(),
+                ty: None,
+                init: Expr::Member(Box::new(step), "value".to_string()),
+            },
+        });
+        let idx = Expr::Ident(val_name);
+        match pat {
+            BindingPattern::BindingIdentifier(mi) => {
+                let local = ctx.declare(&mi.name);
+                out_stmts.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var,
+                        name: local,
+                        ty: None,
+                        init: idx,
+                    },
+                });
+            }
+            BindingPattern::AssignmentPattern(asg) => {
+                let BindingPattern::BindingIdentifier(mi) = &asg.left else {
+                    ctx.err("unsupported destructuring binding pattern");
+                    return None;
+                };
+                let def = convert_expr(ctx, &asg.right)?;
+                // default applies only to undefined
+                // (strict eq; null keeps null).
+                let is_undef = Expr::BinOp(
+                    BinOpKind::Eq,
+                    Box::new(idx.clone()),
+                    Box::new(Expr::Ident("undefined".to_string())),
+                );
+                let init = Expr::Ternary(Box::new(is_undef), Box::new(def), Box::new(idx));
+                let local = ctx.declare(&mi.name);
+                out_stmts.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var,
+                        name: local,
+                        ty: None,
+                        init,
+                    },
+                });
+            }
+            pat @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
+                // Nested pattern: destructure the element value.
+                out_stmts.extend(desugar_binding_pattern(ctx, pat, idx, is_var)?);
+            }
+        }
+    }
+    Some(out_stmts)
+}
+
+/// Legacy index-read array destructuring for the tiers without the
+/// iterator-protocol surface (T0 native protocol, D1 index loop).
+fn desugar_array_pattern_indexed(
     ctx: &mut Ctx,
     ap: &ArrayPattern<'_>,
     init_expr: Expr,
@@ -3776,10 +3922,16 @@ fn call_with_receiver(method: Expr, receiver: Expr, args: Vec<Expr>) -> Expr {
 
 /// Name a converted function expression (Function.prototype.name).
 fn name_fn(mut e: Expr, name: Option<String>) -> Expr {
-    if let Some(n) = name
-        && let Expr::FnExpr { name: slot, .. } = &mut e
-    {
-        *slot = Some(n);
+    if let Some(n) = name {
+        match &mut e {
+            Expr::FnExpr { name: slot, .. } => *slot = Some(n),
+            Expr::GeneratorFnExpr(inner) => {
+                if let Expr::FnExpr { name: slot, .. } = &mut **inner {
+                    *slot = Some(n);
+                }
+            }
+            _ => {}
+        }
     }
     e
 }
@@ -4402,8 +4554,8 @@ fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
 /// Convert one class method body into a function expression (Batch
 /// PAH51). Class bodies are always strict code.
 fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> Option<Expr> {
-    if f.generator {
-        ctx.err("generator class methods unsupported in subset");
+    if f.generator && f.r#async {
+        ctx.err("async generator class methods unsupported in subset");
         return None;
     }
     let outer_strict = ctx.strict;
@@ -4426,7 +4578,7 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
     ctx.pop_scope();
     ctx.strict = outer_strict;
     let source = ctx.span_text(span);
-    Some(Expr::FnExpr {
+    let fe = Expr::FnExpr {
         params,
         body,
         rest,
@@ -4435,6 +4587,11 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
         name: None,
         strict: true,
         source,
+    };
+    Some(if f.generator {
+        Expr::GeneratorFnExpr(Box::new(fe))
+    } else {
+        fe
     })
 }
 
@@ -5627,6 +5784,12 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         }
         Statement::ForOfStatement(f) => {
             if f.r#await {
+                // Recorded PAH58: `for await` drives @@asyncIterator
+                // (or awaits each sync-iterator step) and must await
+                // next()/return(); with async generators recorded out
+                // there is no in-engine producer of async iterables, so
+                // this stays an explicit error rather than a
+                // sync-only lookalike.
                 ctx.err("for-await-of unsupported in subset");
                 return None;
             }
@@ -8464,6 +8627,27 @@ mod tests {
             f.body
                 .iter()
                 .any(|s| matches!(s.kind, StmtKind::FnDecl { .. }))
+        );
+    }
+
+    #[test]
+    fn class_generator_methods_convert() {
+        // PAH58: `*m()` class methods (instance, static, private) wrap
+        // their function expression in the generator marker; async
+        // generators stay an explicit error.
+        let out = parse_source(
+            "class A { *g(): number { yield 1; } static *s(): number { yield 2; } }\n",
+        );
+        assert!(
+            !out.errors.iter().any(|e| e.contains("generator")),
+            "{:?}",
+            out.errors
+        );
+        let out = parse_source("class A { async *g(): number { yield 1; } }\n");
+        assert!(
+            out.errors.iter().any(|e| e.contains("async generator")),
+            "{:?}",
+            out.errors
         );
     }
 

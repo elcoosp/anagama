@@ -8603,6 +8603,20 @@ impl<'m> DynVm<'m> {
                 self.iterable_elems(&inner)
             }
             _ => {
+                // PAH58: a generator object is iterable - drive its frame
+                // through next() until done, consuming it like Node's
+                // spread/destructuring/call-spread do.
+                if self.coll_key(v, "__anagama_gen_id").is_some() {
+                    let mut out = Vec::new();
+                    loop {
+                        let res = self.gen_step(v, GenIncoming::Next(Value::Void))?;
+                        if truthy(&self.field_get_value(&res, "done")) {
+                            break;
+                        }
+                        out.push(self.field_get_value(&res, "value"));
+                    }
+                    return Ok(out);
+                }
                 // A3/PAH49: iterator objects yield (and consume) their
                 // remaining items.
                 if let Some(items) = self.iter_drain(v)? {
@@ -31702,6 +31716,76 @@ console.log(JSON.stringify(nv.next()));
                 "closed",
                 "{\"value\":5,\"done\":true}",
                 "{\"done\":true}",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_generator_spread_destructuring_and_class_methods() {
+        // PAH58: generator objects are iterable through the spread /
+        // call-spread / array-destructuring helpers, and class generator
+        // methods (instance, static, `this`) convert like other methods.
+        // Expected output verified with Node.
+        let (_v, out) = run(r#"function* g(){ yield 1; yield 2; }
+console.log("spread:" + [...g()].join(","));
+console.log("max:" + Math.max(...g()));
+function* h(){ yield 7; yield 8; yield 9; }
+const [a, b] = h();
+console.log("destr:" + a + "," + b);
+class A { *g(){ yield 3 } }
+console.log("class:" + [...new A().g()].join(","));
+class B { constructor(){ this.n = 4 } *g(){ yield this.n; yield this.n + 1 } static *s(){ yield "s" } }
+const bb = new B();
+console.log("this:" + [...bb.g()].join(","));
+console.log("static:" + [...B.s()].join(","));
+const obj = { *m(){ yield 10; } };
+console.log("obj:" + [...obj.m()].join(","));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "spread:1,2",
+                "max:2",
+                "destr:7,8",
+                "class:3",
+                "this:4,5",
+                "static:s",
+                "obj:10",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_generator_yield_in_try_finally_return_throw_break() {
+        // PAH58: a yield suspended inside try/finally keeps its handler
+        // stack across resume, so return()/throw()/for-of break all run
+        // the finalizer exactly once through the generator frame.
+        // Expected output verified with Node.
+        let (_v, out) = run(
+            r#"function* fin(){ try { yield 1 } finally { console.log("fin") } }
+const it = fin();
+console.log(JSON.stringify(it.next()));
+console.log(JSON.stringify(it.return(5)));
+function* fin2(){ try { yield 1 } finally { console.log("fin2") } }
+const it2 = fin2();
+it2.next();
+try { it2.throw("boom") } catch(e){ console.log("threw:" + e) }
+function* fin3(){ try { yield 1; yield 2 } finally { console.log("fin3") } }
+const out = [];
+for (const v of fin3()) { out.push(v); if (v === 1) break; }
+console.log("break:" + out.join(","));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "{\"value\":1,\"done\":false}",
+                "fin",
+                "{\"value\":5,\"done\":true}",
+                "fin2",
+                "threw:boom",
+                "fin3",
+                "break:1",
             ]
         );
     }
