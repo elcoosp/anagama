@@ -3496,6 +3496,44 @@ fn class_element_name(key: &PropertyKey<'_>, accessor: Option<bool>) -> Option<S
     })
 }
 
+/// Set a function's `name` from a runtime property key (Batch PAH57):
+/// Node runs SetFunctionName when a computed-key class element is
+/// installed, so the name only exists at run time. `accessor` adds the
+/// `get `/`set ` prefix. The key is already a side-effect-free local.
+fn define_fn_name(ctx: &mut Ctx, f: Expr, key: Expr, accessor: Option<bool>) -> Stmt {
+    let key = Expr::Call(Box::new(Expr::Ident("String".to_string())), vec![key]);
+    let name = match accessor {
+        Some(true) => Expr::BinOp(
+            BinOpKind::Add,
+            Box::new(Expr::Str("get ".to_string())),
+            Box::new(key),
+        ),
+        Some(false) => Expr::BinOp(
+            BinOpKind::Add,
+            Box::new(Expr::Str("set ".to_string())),
+            Box::new(key),
+        ),
+        None => key,
+    };
+    synth_stmt(
+        ctx,
+        StmtKind::ExprStmt(Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Object".to_string())),
+                "defineProperty".to_string(),
+            )),
+            vec![
+                f,
+                Expr::Str("name".to_string()),
+                Expr::ObjectLit(vec![
+                    ("value".to_string(), name),
+                    ("configurable".to_string(), Expr::Bool(true)),
+                ]),
+            ],
+        )),
+    )
+}
+
 /// One `get`/`set` accessor emitted as a descriptor merge (Batch
 /// PAH52). There is no per-element class op, so the accessor is
 /// installed with Object.defineProperty while keeping a paired
@@ -3542,7 +3580,31 @@ fn convert_class_accessor(
             Expr::Ident(tmp)
         }
     };
-    let value = name_fn(convert_class_method(ctx, f, span)?, fn_name);
+    let raw = convert_class_method(ctx, f, span)?;
+    let value = match fn_name {
+        Some(n) => name_fn(raw, Some(n)),
+        // Computed key: Node names the function from the key value.
+        None => {
+            let seq = ctx.id();
+            let fname = ctx.declare(&format!("__anagama_fn_{seq}"));
+            out.push(synth_stmt(
+                ctx,
+                StmtKind::VarDecl {
+                    name: fname.clone(),
+                    ty: None,
+                    init: raw,
+                    is_var: false,
+                },
+            ));
+            out.push(define_fn_name(
+                ctx,
+                Expr::Ident(fname.clone()),
+                key.clone(),
+                Some(is_get),
+            ));
+            Expr::Ident(fname)
+        }
+    };
     let seq = ctx.id();
     let desc = ctx.declare(&format!("__anagama_desc_{seq}"));
     // let d = Object.getOwnPropertyDescriptor(base, key) || {};
@@ -3799,6 +3861,176 @@ fn super_set(
         }),
         vec![key, value],
     ))
+}
+
+/// `Reflect.<method>(...)` (Batch PAH57).
+fn reflect_call(method: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("Reflect".to_string())),
+            method.to_string(),
+        )),
+        args,
+    )
+}
+
+/// `super.k ||= v` / `&&=` / `??=` (Batch PAH57): Get, then Set only
+/// when the operator assigns - both with the current `this` as
+/// receiver, so a superclass accessor sees the derived instance and a
+/// short-circuited result never invokes the setter. The key evaluates
+/// once and the RHS only in the assigning arm.
+fn super_logical(
+    ctx: &mut Ctx,
+    name: Option<String>,
+    index: Option<Expr>,
+    op: LogAssignOp,
+    right: &Expression<'_>,
+) -> Option<Expr> {
+    let base = super_base(ctx)?;
+    let key = match (name, index) {
+        (Some(n), _) => Expr::Str(n),
+        (None, Some(i)) => i,
+        (None, None) => {
+            ctx.err("'super' without a member");
+            return None;
+        }
+    };
+    ctx.push_scope();
+    let k = ctx.declare("__k");
+    let old = ctx.declare("__o");
+    let v = ctx.declare("__v");
+    let this = || Expr::Ident("this".to_string());
+    let get = reflect_call("get", vec![base.clone(), Expr::Ident(k.clone()), this()]);
+    let set = reflect_call(
+        "set",
+        vec![base, Expr::Ident(k.clone()), Expr::Ident(v.clone()), this()],
+    );
+    let cond = match op {
+        LogAssignOp::And => Expr::Ident(old.clone()),
+        LogAssignOp::Or => Expr::UnaryNot(Box::new(Expr::Ident(old.clone()))),
+        // `old == null` is exactly null/undefined (loose equality
+        // never coerces an object or a primitive against null).
+        LogAssignOp::Nullish => Expr::BinOp(
+            BinOpKind::LooseEq,
+            Box::new(Expr::Ident(old.clone())),
+            Box::new(Expr::Ident("null".to_string())),
+        ),
+    };
+    let Some(rhs) = convert_expr(ctx, right) else {
+        ctx.pop_scope();
+        return None;
+    };
+    let old_decl = synth_stmt(
+        ctx,
+        StmtKind::VarDecl {
+            name: old.clone(),
+            ty: None,
+            init: get,
+            is_var: false,
+        },
+    );
+    let v_decl = synth_stmt(
+        ctx,
+        StmtKind::VarDecl {
+            name: v.clone(),
+            ty: None,
+            init: rhs,
+            is_var: false,
+        },
+    );
+    let set_stmt = synth_stmt(ctx, StmtKind::ExprStmt(set));
+    let ret_v = synth_stmt(ctx, StmtKind::Return(Some(Expr::Ident(v))));
+    let assign_arm = synth_stmt(
+        ctx,
+        StmtKind::If {
+            cond,
+            then: vec![v_decl, set_stmt, ret_v],
+            els: Vec::new(),
+        },
+    );
+    let ret_old = synth_stmt(ctx, StmtKind::Return(Some(Expr::Ident(old))));
+    ctx.pop_scope();
+    Some(iife_arrow(
+        ctx,
+        vec![k],
+        vec![old_decl, assign_arm, ret_old],
+        vec![key],
+    ))
+}
+
+/// `super.k++` / `--super.k` (Batch PAH57): Get then Set with `this` as
+/// receiver, yielding the old (postfix) or new (prefix) value. The
+/// increment goes through a local so BigInt keeps its exact value.
+fn super_update(
+    ctx: &mut Ctx,
+    name: Option<String>,
+    index: Option<Expr>,
+    delta: f64,
+    prefix: bool,
+) -> Option<Expr> {
+    let base = super_base(ctx)?;
+    let key = match (name, index) {
+        (Some(n), _) => Expr::Str(n),
+        (None, Some(i)) => i,
+        (None, None) => {
+            ctx.err("'super' without a member");
+            return None;
+        }
+    };
+    ctx.push_scope();
+    let k = ctx.declare("__k");
+    let old = ctx.declare("__o");
+    let new = ctx.declare("__n");
+    let this = || Expr::Ident("this".to_string());
+    let get = reflect_call("get", vec![base.clone(), Expr::Ident(k.clone()), this()]);
+    let set = reflect_call(
+        "set",
+        vec![
+            base,
+            Expr::Ident(k.clone()),
+            Expr::Ident(new.clone()),
+            this(),
+        ],
+    );
+    let body = vec![
+        synth_stmt(
+            ctx,
+            StmtKind::VarDecl {
+                name: old.clone(),
+                ty: None,
+                init: get,
+                is_var: false,
+            },
+        ),
+        synth_stmt(
+            ctx,
+            StmtKind::VarDecl {
+                name: new.clone(),
+                ty: None,
+                init: Expr::Ident(old.clone()),
+                is_var: false,
+            },
+        ),
+        synth_stmt(
+            ctx,
+            StmtKind::ExprStmt(Expr::IncDec {
+                name: new.clone(),
+                delta,
+                prefix: true,
+            }),
+        ),
+        synth_stmt(ctx, StmtKind::ExprStmt(set)),
+        synth_stmt(
+            ctx,
+            StmtKind::Return(Some(if prefix {
+                Expr::Ident(new)
+            } else {
+                Expr::Ident(old)
+            })),
+        ),
+    ];
+    ctx.pop_scope();
+    Some(iife_arrow(ctx, vec![k], body, vec![key]))
 }
 
 /// `super.m(args)` / `super[k](args)` -> `meth.call(this, args...)`.
@@ -4518,12 +4750,63 @@ fn convert_class_inner(
                     m.span,
                     m.kind == MethodDefinitionKind::Get,
                 ),
-                _ => class_key_expr(ctx, base, key).and_then(|target| {
-                    convert_class_method(ctx, &m.value, m.span).map(|value| {
-                        let value = name_fn(value, class_element_name(key, None));
-                        vec![synth_stmt(ctx, StmtKind::Assign { target, value })]
-                    })
-                }),
+                _ => match class_element_name(key, None) {
+                    Some(name) => class_key_expr(ctx, base, key).and_then(|target| {
+                        convert_class_method(ctx, &m.value, m.span).map(|value| {
+                            let value = name_fn(value, Some(name));
+                            vec![synth_stmt(ctx, StmtKind::Assign { target, value })]
+                        })
+                    }),
+                    None => match key.as_expression() {
+                        // Computed key: bind it once, install the
+                        // method, then apply Node's runtime
+                        // SetFunctionName to the installed function.
+                        Some(ke) => {
+                            let key_expr = convert_expr(ctx, ke)?;
+                            let seq = ctx.id();
+                            let ktmp = ctx.declare(&format!("__anagama_key_{seq}"));
+                            let ftmp = ctx.declare(&format!("__anagama_fn_{seq}"));
+                            let value = convert_class_method(ctx, &m.value, m.span)?;
+                            Some(vec![
+                                synth_stmt(
+                                    ctx,
+                                    StmtKind::VarDecl {
+                                        name: ktmp.clone(),
+                                        ty: None,
+                                        init: key_expr,
+                                        is_var: false,
+                                    },
+                                ),
+                                synth_stmt(
+                                    ctx,
+                                    StmtKind::VarDecl {
+                                        name: ftmp.clone(),
+                                        ty: None,
+                                        init: value,
+                                        is_var: false,
+                                    },
+                                ),
+                                synth_stmt(
+                                    ctx,
+                                    StmtKind::Assign {
+                                        target: Expr::Index(
+                                            Box::new(base),
+                                            Box::new(Expr::Ident(ktmp.clone())),
+                                        ),
+                                        value: Expr::Ident(ftmp.clone()),
+                                    },
+                                ),
+                                define_fn_name(ctx, Expr::Ident(ftmp), Expr::Ident(ktmp), None),
+                            ])
+                        }
+                        // BigInt keys are rejected explicitly.
+                        None => class_key_expr(ctx, base, key).and_then(|target| {
+                            convert_class_method(ctx, &m.value, m.span).map(|value| {
+                                vec![synth_stmt(ctx, StmtKind::Assign { target, value })]
+                            })
+                        }),
+                    },
+                },
             },
         };
         ctx.class_stack.pop();
@@ -6485,12 +6768,15 @@ fn convert_super_assignment(ctx: &mut Ctx, a: &AssignmentExpression<'_>) -> Opti
         }
         _ => unreachable!("only called for super member targets"),
     };
-    let Some(op) = super_assign_op(a.operator) else {
-        ctx.err("logical assignment to 'super' member unsupported in subset");
-        return None;
-    };
-    let value = convert_expr(ctx, &a.right)?;
-    super_set(ctx, name, index, op, value)
+    if let Some(op) = super_assign_op(a.operator) {
+        let value = convert_expr(ctx, &a.right)?;
+        return super_set(ctx, name, index, op, value);
+    }
+    if let Some(op) = logical_assign_op(a.operator) {
+        return super_logical(ctx, name, index, op, &a.right);
+    }
+    ctx.err("unsupported assignment to 'super' member");
+    None
 }
 
 /// Is this assignment target a `super` member expression?
@@ -6763,6 +7049,15 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     })
                 }
                 oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                    if matches!(m.object, Expression::Super(_)) {
+                        return super_update(
+                            ctx,
+                            Some(m.property.name.to_string()),
+                            None,
+                            delta,
+                            prefix,
+                        );
+                    }
                     let obj = convert_expr(ctx, &m.object)?;
                     Some(Expr::IncDecMember {
                         obj: Box::new(obj),
@@ -6772,6 +7067,10 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     })
                 }
                 oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                    if matches!(m.object, Expression::Super(_)) {
+                        let idx = convert_expr(ctx, &m.expression)?;
+                        return super_update(ctx, None, Some(idx), delta, prefix);
+                    }
                     let obj = convert_expr(ctx, &m.object)?;
                     let idx = convert_expr(ctx, &m.expression)?;
                     Some(Expr::IncDecMember {

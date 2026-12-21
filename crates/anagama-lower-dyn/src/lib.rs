@@ -9730,6 +9730,11 @@ impl<'m> DynVm<'m> {
                         .unwrap_or(0);
                     Some(Value::Num(n as f64))
                 } else if k == "name" {
+                    // A runtime rename (computed-key class elements)
+                    // is an own slot and wins over the template name.
+                    if let Some((_, v)) = cl.props.borrow().iter().rev().find(|(n, _)| n == k) {
+                        return Some(v.clone());
+                    }
                     let n = self
                         .tmpl_by_idx(cl.func)
                         .map(|t| t.name.clone())
@@ -28090,11 +28095,20 @@ impl<'m> DynVm<'m> {
                                     .unwrap_or(0) as f64,
                             )
                         } else if name == "name" {
-                            Value::Str(
-                                self.tmpl_by_idx(cl.func)
-                                    .map(|t| t.name.clone())
-                                    .unwrap_or_default(),
-                            )
+                            // Runtime renames are own slots.
+                            cl.props
+                                .borrow()
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n == "name")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_else(|| {
+                                    Value::Str(
+                                        self.tmpl_by_idx(cl.func)
+                                            .map(|t| t.name.clone())
+                                            .unwrap_or_default(),
+                                    )
+                                })
                         } else {
                             cl.props
                                 .borrow()
@@ -29532,11 +29546,24 @@ impl<'m> DynVm<'m> {
                             stack.push(v);
                             continue;
                         }
-                        if name == "name"
-                            && let Some(nm) = self.fn_display_name(&obj)
-                        {
-                            stack.push(Value::Str(nm));
-                            continue;
+                        if name == "name" {
+                            // A runtime rename (computed-key class
+                            // elements) shadows the template name.
+                            let own = cl
+                                .props
+                                .borrow()
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n == &name)
+                                .map(|(_, v)| v.clone());
+                            if let Some(v) = own {
+                                stack.push(v);
+                                continue;
+                            }
+                            if let Some(nm) = self.fn_display_name(&obj) {
+                                stack.push(Value::Str(nm));
+                                continue;
+                            }
                         }
                         if name == "groupBy" && cl.func == 0xFFFF_FFEB {
                             // Batch NP: Map.groupBy static.
@@ -35412,6 +35439,79 @@ console.log('merge64: ' + seq(a));
                 "TypeError Class constructor C cannot be invoked without 'new'",
                 "TypeError",
                 "true true true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_class_super_logical_update_and_computed_names() {
+        // Batch PAH57: `super.x` logical assignment reads and writes with
+        // `this` as receiver and short-circuits without invoking the
+        // setter; `super.x++`/`--super.x` read then write through the
+        // accessor; computed-key methods/accessors get Node's runtime
+        // SetFunctionName; inherited static accessors arrive through the
+        // round-4 descriptor copy. Expected output verified against
+        // Node 26 on the same source.
+        // Recorded subsets (not asserted here): `accessor x`
+        // auto-accessors keep the explicit conversion error because
+        // Node 26 rejects the syntax too (no oracle); symbol-keyed
+        // computed elements name as `String(key)` ("Symbol(d)") rather
+        // than Node's "[d]"; an `await` RHS inside a super assignment is
+        // outside D0's straight-line async desugar (unchanged).
+        let (_v, out) = run(r#"class A {
+  _x = 1;
+  get x() { console.log("get", this._x); return this._x; }
+  set x(v) { console.log("set", v); this._x = v; }
+}
+class B extends A {
+  or1() { return super.x ||= 5; }
+  and1() { return super.x &&= 2; }
+  null1() { super._x = null; return super.x ??= 7; }
+  comp() { super._x = 0; return super["x"] ||= 9; }
+  post() { return super.x++; }
+  pre() { return --super.x; }
+}
+const b = new B();
+console.log("or", b.or1());
+console.log("and", b.and1());
+console.log("null", b.null1());
+console.log("comp", b.comp());
+console.log("post", b.post());
+console.log("pre", b.pre());
+class N {
+  ["m" + 1]() {}
+  get ["g" + 1]() { return 1 }
+  set ["g" + 1](v) {}
+  static ["s" + 1]() {}
+}
+console.log(N.prototype.m1.name, Object.getOwnPropertyDescriptor(N.prototype, "g1").get.name, Object.getOwnPropertyDescriptor(N.prototype, "g1").set.name, N.s1.name);
+class S { static get who() { return "who:" + this.name; } static set val(v) { this._v = v * 2; } static get val() { return this._v; } }
+class T extends S {}
+T.val = 4;
+console.log(T.who, T.val);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "get 1",
+                "or 1",
+                "get 1",
+                "set 2",
+                "and 2",
+                "get null",
+                "set 7",
+                "null 7",
+                "get 0",
+                "set 9",
+                "comp 9",
+                "get 9",
+                "set 10",
+                "post 9",
+                "get 10",
+                "set 9",
+                "pre 9",
+                "m1 get g1 set g1 s1",
+                "who:T 8",
             ]
         );
     }
