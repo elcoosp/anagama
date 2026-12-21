@@ -4068,6 +4068,13 @@ pub struct DynVm<'m> {
     /// construction text, so a user overwrite before the first read
     /// wins and a recycled key cannot inherit a dead entry.
     lazy_stacks: std::collections::HashMap<usize, (WeakKey, String)>,
+    /// Objects carrying the [[ErrorData]] internal slot, keyed by
+    /// allocation identity with a weak identity token. Only objects
+    /// created through an Error-family constructor are inserted, so
+    /// `Object.create(Error.prototype)` (and proxies over errors) stay
+    /// out, matching Node's `Error.isError` and the
+    /// Object.prototype.toString brand check.
+    error_objects: std::collections::HashMap<usize, WeakKey>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -7879,6 +7886,7 @@ impl<'m> DynVm<'m> {
             template_objects: Vec::new(),
             proxy_states: std::collections::HashMap::new(),
             lazy_stacks: std::collections::HashMap::new(),
+            error_objects: std::collections::HashMap::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -11175,44 +11183,34 @@ impl<'m> DynVm<'m> {
         v
     }
 
-    /// True when `v` is an Error instance: its prototype chain
-    /// reaches Error.prototype. Error prototype objects themselves
-    /// are excluded (Node: Object.prototype.toString.call(
-    /// Error.prototype) is "[object Object]", not "[object Error]").
+    /// Mark `obj` as carrying the [[ErrorData]] internal slot. Errors
+    /// are ordinary objects on the outside, so the slot lives in a
+    /// weak side table keyed by allocation identity (same pattern as
+    /// the other allocation-keyed tables).
+    fn register_error_object(&mut self, obj: &Value) {
+        let Some(key) = Self::obj_key(obj) else {
+            return;
+        };
+        let Some(token) = Self::weak_key_of(obj) else {
+            return;
+        };
+        self.error_objects.insert(key, token);
+    }
+
+    /// True when `v` carries the [[ErrorData]] internal slot. This is
+    /// an own-slot brand, not a prototype-chain test: Node returns
+    /// false for `Object.create(Error.prototype)`, error prototypes
+    /// and proxies over errors, and true for every Error-family
+    /// instance (including AggregateError) regardless of later
+    /// prototype changes.
     fn is_error_object(&self, v: &Value) -> bool {
-        let Some(Value::Fn(ecl)) = self.closure_cache0.get(&0xFFFF_FF90) else {
+        let Some(key) = Self::obj_key(v) else {
             return false;
         };
-        let Some(ep) = ecl.proto.borrow().clone() else {
-            return false;
-        };
-        let ek = Self::obj_key(&ep);
-        let vk = Self::obj_key(v);
-        for code in [
-            0xFFFF_FF90u32,
-            0xFFFF_FF91,
-            0xFFFF_FF92,
-            0xFFFF_FF93,
-            0xFFFF_FF94,
-            0xFFFF_FF95,
-            0xFFFF_FE54,
-        ] {
-            if let Some(Value::Fn(cl)) = self.closure_cache0.get(&code)
-                && let Some(p) = cl.proto.borrow().as_ref()
-                && Self::obj_key(p) == vk
-            {
-                return false;
-            }
+        match self.error_objects.get(&key) {
+            Some(token) => Self::weak_key_matches(token, v),
+            None => false,
         }
-        let mut cur = self.proto_link_of(v);
-        for _ in 0..16 {
-            let Some(p) = cur else { return false };
-            if Self::obj_key(&p) == ek {
-                return true;
-            }
-            cur = self.proto_link_of(&p);
-        }
-        false
     }
 
     /// The null-prototype marker object (created on demand).
@@ -15337,6 +15335,12 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF90..=0xFFFF_FF95 => {
                 return Ok(self.make_error(code, argv));
             }
+            0xFFFF_FE7D => {
+                // Error.isError(value): the ES2025 [[ErrorData]] brand
+                // check (own internal slot, not the prototype chain).
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(self.is_error_object(&v)));
+            }
             0xFFFF_FE54 => {
                 return self.make_aggregate_error_value(argv);
             }
@@ -17106,9 +17110,26 @@ impl<'m> DynVm<'m> {
     fn error_ctor(&mut self, idx: u8) -> Value {
         let code = 0xFFFF_FF90 + idx as u32;
         if let Some(v) = self.closure_cache0.get(&code) {
-            return v.clone();
+            let v = v.clone();
+            // The sentinel can also be cached by make_error's fallback
+            // before the global Error value is first loaded; keep the
+            // ES2025 static present whichever path created it.
+            let has_is_error = match &v {
+                Value::Fn(cl) => cl.props.borrow().iter().any(|(n, _)| n == "isError"),
+                _ => true,
+            };
+            if idx == 0 && !has_is_error {
+                self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE7D));
+            }
+            return v;
         }
         let v = Self::sentinel_fn(code);
+        if idx == 0 {
+            // ES2025 Error.isError (own, non-enumerable static; the
+            // other error constructors inherit it through their
+            // function [[Prototype]] chain in Node).
+            self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE7D));
+        }
         self.closure_cache0.insert(code, v.clone());
         v
     }
@@ -17196,6 +17217,7 @@ impl<'m> DynVm<'m> {
         let stack = Self::stack_string(name, &msg);
         self.set_hidden_field(obj, "stack", Value::Str(stack.clone()));
         self.register_lazy_stack(obj, &stack);
+        self.register_error_object(obj);
     }
 
     /// Remember that `stack` was written eagerly but its head must be
@@ -17414,6 +17436,7 @@ impl<'m> DynVm<'m> {
         let stack = Self::stack_string("AggregateError", &msg);
         self.set_hidden_field(&obj, "stack", Value::Str(stack.clone()));
         self.register_lazy_stack(&obj, &stack);
+        self.register_error_object(&obj);
         obj
     }
 
@@ -18398,6 +18421,8 @@ impl<'m> DynVm<'m> {
             .retain(|_, (token, _)| Self::weak_key_alive(token));
         self.lazy_stacks
             .retain(|_, (token, _)| Self::weak_key_alive(token));
+        self.error_objects
+            .retain(|_, token| Self::weak_key_alive(token));
         self.non_extensible
             .retain(|_, token| Self::weak_key_alive(token));
         self.proto_links
@@ -18872,6 +18897,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
             0xFFFF_FE54 => "AggregateError",
+            0xFFFF_FE7D => "isError",
             0xFFFF_FFAF => "Buffer",
             0xFFFF_FFC8 => "Promise",
             0xFFFF_FFEB => "Map",
@@ -19060,6 +19086,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF93 => "SyntaxError",
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
+            0xFFFF_FE7D => "isError",
             0xFFFF_FF98 => "alloc",
             0xFFFF_FF99 => "from",
             0xFFFF_FF9A => "concat",
@@ -33382,6 +33409,63 @@ console.log("sub-str:" + m.toString());
                 "sub-tag:[object Error]",
                 "sub-msg:m",
                 "sub-str:Error: m",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_error_is_error_brand() {
+        // ES2025 Error.isError is an own [[ErrorData]] slot check, not
+        // a prototype-chain test: true for every Error-family
+        // instance (AggregateError and subclasses included, even
+        // after setPrototypeOf detaches it), false for look-alikes,
+        // Object.create(Error.prototype), error prototypes, proxies
+        // over errors and primitives. The same brand drives
+        // Object.prototype.toString's "[object Error]" fallback
+        // (a Symbol.toStringTag still wins). Expected output verified
+        // against Node 26 on the same source (types stripped).
+        // Recorded subsets: sentinel functions expose no `length`
+        // (Error.isError.length is undefined) and constructor
+        // [[Prototype]] chains are not modeled (TypeError.isError is
+        // undefined; Node inherits the static). The static is own and
+        // non-enumerable like Node.
+        let (_v, out) = run(r#"const show = (l, v) => console.log(l + ":" + v);
+const isE = Error.isError;
+show("err", isE(new Error("x")));
+show("type", isE(new TypeError("x")));
+show("agg", isE(new AggregateError([], "m")));
+show("fake", isE({name: "Error", message: "x"}));
+show("create", isE(Object.create(Error.prototype)));
+show("proto", isE(Error.prototype));
+show("sub", isE(new (class MyErr extends Error {})("x")));
+show("prim", isE(1) + "," + isE("Error") + "," + isE(null) + "," + isE(undefined) + "," + isE());
+show("proxy", isE(new Proxy(new Error("x"), {})));
+const e = new Error("x"); Object.setPrototypeOf(e, null);
+show("retag", isE(e) + ":" + Object.prototype.toString.call(e));
+const t = new Error("x"); t[Symbol.toStringTag] = "Custom";
+show("tag", Object.prototype.toString.call(t) + ":" + isE(t));
+show("objtag", Object.prototype.toString.call(Object.create(Error.prototype)));
+show("ts", new Error("m").toString() + "|" + Error.prototype.toString.call({name: "", message: ""}) + "|" + Error.prototype.toString.call({}) + "|" + Error.prototype.toString.call({name: "N", message: "M"}));
+const a = new AggregateError([1, 2], "agg"); const acc = []; for (const x of a.errors) acc.push(x);
+show("aggerr", a.name + "|" + a.message + "|" + acc.join(",") + "|" + Array.isArray(a.errors));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "err:true",
+                "type:true",
+                "agg:true",
+                "fake:false",
+                "create:false",
+                "proto:false",
+                "sub:true",
+                "prim:false,false,false,false,false",
+                "proxy:false",
+                "retag:true:[object Error]",
+                "tag:[object Custom]:true",
+                "objtag:[object Object]",
+                "ts:Error: m||Error|N: M",
+                "aggerr:AggregateError|agg|1,2|true",
             ]
         );
     }
