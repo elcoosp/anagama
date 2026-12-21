@@ -3985,6 +3985,8 @@ pub struct DynVm<'m> {
     /// Promise.any accumulators: derived key ->
     /// (remaining rejections, rejection reasons by index).
     promise_any: std::collections::HashMap<usize, (usize, Vec<Value>)>,
+    /// Array.fromAsync states keyed by result promise id (PAH59).
+    from_async: std::collections::HashMap<usize, FromAsyncState>,
     /// Stream states by instance key (Batch GR). Batch PAH50: pruned
     /// at the quiescent checkpoint when the stream object is no
     /// longer reachable from the VM roots.
@@ -7573,6 +7575,11 @@ enum Job {
         resolve: Value,
         reject: Value,
     },
+    /// Array.fromAsync progress step (PAH59): advance the state keyed
+    /// by the result promise id.
+    FromAsyncStep {
+        key: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -7609,6 +7616,37 @@ struct PromiseState {
     status: u8, // 0 pending, 1 fulfilled, 2 rejected
     value: Value,
     reactions: Vec<PromiseReaction>,
+}
+
+/// Array.fromAsync progress (PAH59): the result promise id keys one
+/// state; elements are awaited one at a time through promise reactions.
+#[derive(Debug, Clone)]
+struct FromAsyncState {
+    derived: Value,
+    out: Vec<Value>,
+    map_fn: Value,
+    this_arg: Value,
+    mode: FromAsyncMode,
+}
+
+#[derive(Debug, Clone)]
+enum FromAsyncMode {
+    /// Sync iterable or array-like already materialized.
+    Elems { elems: Vec<Value>, index: usize },
+    /// Async iterable: drive `next()` and await each step.
+    AsyncIter {
+        iterator: Value,
+        state: AsyncIterState,
+        last: Option<Value>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncIterState {
+    NeedNext,
+    AwaitNext,
+    NeedValue,
+    AwaitValue,
 }
 
 /// Internal control flow: thrown values unwind to the nearest handler;
@@ -7933,6 +7971,7 @@ impl<'m> DynVm<'m> {
             promise_all: std::collections::HashMap::new(),
             promise_all_settled: std::collections::HashMap::new(),
             promise_any: std::collections::HashMap::new(),
+            from_async: std::collections::HashMap::new(),
             map_states: std::collections::HashMap::new(),
             set_states: std::collections::HashMap::new(),
             next_map_id: 1,
@@ -14166,7 +14205,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(derived);
             }
-            0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 => {
+            0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 | 0xFFFF_FE7E => {
                 return Err(
                     self.throw_class_str("TypeError: internal promise sentinel called directly")
                 );
@@ -15039,6 +15078,14 @@ impl<'m> DynVm<'m> {
                     elems = out;
                 }
                 return Ok(Self::arr_value(elems));
+            }
+            0xFFFF_FE7D => {
+                // Array.fromAsync(source[, mapFn[, thisArg]]) (PAH59):
+                // always returns a promise. Sync iterables/array-likes
+                // and async iterables are consumed; each value is
+                // awaited (thenables assimilated) and mapFn is applied
+                // with thisArg. Errors reject the result promise.
+                return self.array_from_async(argv);
             }
             0xFFFF_FF8C => {
                 // hasOwnProperty subset (Batch GV): recv-prefixed.
@@ -18456,6 +18503,28 @@ impl<'m> DynVm<'m> {
                     work.push(resolve.clone());
                     work.push(reject.clone());
                 }
+                Job::FromAsyncStep { key } => {
+                    // The queued step will settle the result promise and
+                    // still needs its state (source items, mapFn, ...).
+                    Self::promise_reach(*key, &mut promise_keep, &mut promise_queue);
+                    if let Some(st) = self.from_async.get(key) {
+                        work.push(st.derived.clone());
+                        work.push(st.map_fn.clone());
+                        work.push(st.this_arg.clone());
+                        work.extend(st.out.iter().cloned());
+                        match &st.mode {
+                            FromAsyncMode::Elems { elems, .. } => {
+                                work.extend(elems.iter().cloned())
+                            }
+                            FromAsyncMode::AsyncIter { iterator, last, .. } => {
+                                work.push(iterator.clone());
+                                if let Some(v) = last {
+                                    work.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         for t in &self.timers {
@@ -18591,6 +18660,7 @@ impl<'m> DynVm<'m> {
         self.promise_all_settled
             .retain(|id, _| promise_keep.contains(id));
         self.promise_any.retain(|id, _| promise_keep.contains(id));
+        self.from_async.retain(|id, _| promise_keep.contains(id));
         self.weakmap_states.retain(|id, es| {
             if !wm_holders.contains_key(id) {
                 return false;
@@ -19309,6 +19379,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE83 => "isDisjointFrom",
             0xFFFF_FFFD => "WeakMap",
             0xFFFF_FFFE => "WeakSet",
+            0xFFFF_FE7D => "fromAsync",
             _ => return None,
         })
     }
@@ -22683,6 +22754,291 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Array.fromAsync (PAH59): always returns a promise. A bad mapFn,
+    /// a null/undefined source or a failing iterator rejects it; the
+    /// returned array collects awaited (thenable-assimilated) values.
+    /// Recorded subsets: the source list is materialized eagerly (Node
+    /// pulls one item per await), and only native iterators plus the
+    /// array-like `length` path are recognized for sync sources.
+    fn array_from_async(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let src = argv.first().cloned().unwrap_or(Value::Void);
+        let map_fn = argv.get(1).cloned().unwrap_or(Value::Void);
+        let this_arg = argv.get(2).cloned().unwrap_or(Value::Void);
+        let derived = self.new_promise();
+        let key = self.promise_key(&derived).unwrap_or(0);
+        // Spec order: the mapFn check precedes the source method read.
+        if !matches!(map_fn, Value::Void | Value::Fn(_)) {
+            let e = self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(format!(
+                    "{} is not a function",
+                    map_fn.to_display()
+                ))],
+            );
+            self.reject_promise(key, e);
+            return Ok(derived);
+        }
+        if matches!(src, Value::Null | Value::Void) {
+            // Node reads @@asyncIterator off the source first.
+            let what = if matches!(src, Value::Null) {
+                "null"
+            } else {
+                "undefined"
+            };
+            let e = self.make_error(
+                0xFFFF_FF91,
+                &[Value::Str(format!(
+                    "Cannot read properties of {what} (reading 'Symbol(Symbol.asyncIterator)')"
+                ))],
+            );
+            self.reject_promise(key, e);
+            return Ok(derived);
+        }
+        // Async iteration is checked before the sync iterator.
+        let sym_ctor = self.symbol_ctor();
+        if let Some(sym) = symbol_key(&self.field_get_value(&sym_ctor, "asyncIterator")) {
+            let method = self.field_get_value(&src, &sym);
+            if !matches!(method, Value::Void) {
+                if !matches!(method, Value::Fn(_)) {
+                    let e = self.make_error(
+                        0xFFFF_FF91,
+                        &[Value::Str(format!(
+                            "{} is not a function",
+                            method.to_display()
+                        ))],
+                    );
+                    self.reject_promise(key, e);
+                    return Ok(derived);
+                }
+                match self.call_fn_value_this(&method, &src, &[]) {
+                    Ok(iterator) => {
+                        self.from_async.insert(
+                            key,
+                            FromAsyncState {
+                                derived: derived.clone(),
+                                out: Vec::new(),
+                                map_fn,
+                                this_arg,
+                                mode: FromAsyncMode::AsyncIter {
+                                    iterator,
+                                    state: AsyncIterState::NeedNext,
+                                    last: None,
+                                },
+                            },
+                        );
+                        self.microtasks.push_back(Job::FromAsyncStep { key });
+                    }
+                    Err(DynFlow::Throw(e)) => self.reject_promise(key, e),
+                    Err(e) => return Err(e),
+                }
+                return Ok(derived);
+            }
+        }
+        let elems = match self.from_async_elems(&src) {
+            Ok(v) => v,
+            Err(DynFlow::Throw(e)) => {
+                self.reject_promise(key, e);
+                return Ok(derived);
+            }
+            Err(e) => return Err(e),
+        };
+        self.from_async.insert(
+            key,
+            FromAsyncState {
+                derived: derived.clone(),
+                out: Vec::new(),
+                map_fn,
+                this_arg,
+                mode: FromAsyncMode::Elems { elems, index: 0 },
+            },
+        );
+        self.microtasks.push_back(Job::FromAsyncStep { key });
+        Ok(derived)
+    }
+
+    /// Materialize a sync source: known iterables first, then a custom
+    /// @@iterator, then the array-like `length` path.
+    fn from_async_elems(&mut self, src: &Value) -> Result<Vec<Value>, DynFlow> {
+        match self.iterable_elems(src) {
+            Ok(v) => return Ok(v),
+            Err(DynFlow::Error(_)) => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(items) = self.array_from_iter(src, None, &Value::Void)? {
+            return Ok(items);
+        }
+        let len_f = to_number_js(&self.field_get_value(src, "length"));
+        let len = if len_f.is_nan() || len_f < 0.0 {
+            0
+        } else {
+            len_f.trunc() as usize
+        };
+        if len > 1_000_000 {
+            return Err(
+                self.throw_class_str("RangeError: Array.fromAsync length too large (subset cap)")
+            );
+        }
+        Ok((0..len)
+            .map(|i| self.field_get_value(src, &i.to_string()))
+            .collect())
+    }
+
+    /// One Array.fromAsync step: pull the next element, await the next()
+    /// result, or finish.
+    fn array_from_async_step(&mut self, key: usize) -> Result<(), DynFlow> {
+        enum Step {
+            Finish,
+            Pull(Value),
+            StartNext,
+            Consume(Value),
+            Idle,
+        }
+        let Some(st) = self.from_async.get(&key) else {
+            return Ok(());
+        };
+        let step = match &st.mode {
+            FromAsyncMode::Elems { elems, index } => match elems.get(*index) {
+                Some(v) => Step::Pull(v.clone()),
+                None => Step::Finish,
+            },
+            FromAsyncMode::AsyncIter { state, last, .. } => match state {
+                AsyncIterState::NeedNext => Step::StartNext,
+                AsyncIterState::NeedValue => Step::Consume(last.clone().unwrap_or(Value::Void)),
+                AsyncIterState::AwaitNext | AsyncIterState::AwaitValue => Step::Idle,
+            },
+        };
+        match step {
+            Step::Idle => {}
+            Step::Finish => self.from_async_finish(key),
+            Step::Pull(el) => {
+                if let Some(st) = self.from_async.get_mut(&key)
+                    && let FromAsyncMode::Elems { index, .. } = &mut st.mode
+                {
+                    *index += 1;
+                }
+                self.from_async_deliver(key, el)?;
+            }
+            Step::StartNext => {
+                let iterator = match self.from_async.get(&key).map(|s| s.mode.clone()) {
+                    Some(FromAsyncMode::AsyncIter { iterator, .. }) => iterator,
+                    _ => return Ok(()),
+                };
+                let next = self.field_get_value(&iterator, "next");
+                if !matches!(next, Value::Fn(_)) {
+                    let e = self.make_error(
+                        0xFFFF_FF91,
+                        &[Value::Str(format!(
+                            "{} is not a function",
+                            next.to_display()
+                        ))],
+                    );
+                    self.from_async_fail(key, e);
+                    return Ok(());
+                }
+                match self.call_fn_value_this(&next, &iterator, &[]) {
+                    Ok(res) => {
+                        if let Some(st) = self.from_async.get_mut(&key)
+                            && let FromAsyncMode::AsyncIter { state, .. } = &mut st.mode
+                        {
+                            *state = AsyncIterState::AwaitNext;
+                        }
+                        self.from_async_await(res, key, 1)?;
+                    }
+                    Err(DynFlow::Throw(e)) => self.from_async_fail(key, e),
+                    Err(e) => return Err(e),
+                }
+            }
+            Step::Consume(res) => {
+                let done = truthy(&self.field_get_value(&res, "done"));
+                if done {
+                    self.from_async_finish(key);
+                } else {
+                    let value = self.field_get_value(&res, "value");
+                    self.from_async_deliver(key, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply mapFn (if any) then await the mapped value.
+    fn from_async_deliver(&mut self, key: usize, value: Value) -> Result<(), DynFlow> {
+        let (map_fn, this_arg, index) = match self.from_async.get(&key) {
+            Some(st) => (st.map_fn.clone(), st.this_arg.clone(), st.out.len()),
+            None => return Ok(()),
+        };
+        let mapped = if matches!(map_fn, Value::Void) {
+            value
+        } else {
+            match self.call_fn_value_this(&map_fn, &this_arg, &[value, Value::Num(index as f64)]) {
+                Ok(v) => v,
+                Err(DynFlow::Throw(e)) => {
+                    self.from_async_fail(key, e);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(st) = self.from_async.get_mut(&key)
+            && let FromAsyncMode::AsyncIter { state, .. } = &mut st.mode
+        {
+            *state = AsyncIterState::AwaitValue;
+        }
+        self.from_async_await(mapped, key, 0)
+    }
+
+    /// Await one value for a fromAsync state: route it through a fresh
+    /// promise (thenable assimilation included) and continue in a
+    /// reaction job. `phase` 0 stores the value, 1 stores a next()
+    /// result.
+    fn from_async_await(&mut self, value: Value, key: usize, phase: u8) -> Result<(), DynFlow> {
+        let Some(derived) = self.from_async.get(&key).map(|s| s.derived.clone()) else {
+            return Ok(());
+        };
+        let p = self.new_promise();
+        let Some(pk) = self.promise_key(&p) else {
+            return Ok(());
+        };
+        self.resolve_promise(pk, value);
+        let step = Self::fn_with_captures(
+            0xFFFF_FE7E,
+            vec![derived, Value::Num(key as f64), Value::Num(phase as f64)],
+        );
+        let reaction = PromiseReaction {
+            derived_key: key,
+            on_fulfilled: step.clone(),
+            on_rejected: step.clone(),
+        };
+        let settled = match self.promises.get_mut(&pk) {
+            Some(st) if st.status == 0 => {
+                st.reactions.push(reaction);
+                None
+            }
+            Some(st) => Some((st.status == 1, st.value.clone())),
+            None => None,
+        };
+        if let Some((fulfilled, v)) = settled {
+            self.microtasks.push_back(Job::Reaction {
+                derived_key: key,
+                cb: step,
+                arg: v,
+                fulfilled,
+            });
+        }
+        Ok(())
+    }
+
+    fn from_async_finish(&mut self, key: usize) {
+        if let Some(st) = self.from_async.remove(&key) {
+            self.resolve_promise(key, Self::arr_value(st.out));
+        }
+    }
+
+    fn from_async_fail(&mut self, key: usize, error: Value) {
+        self.from_async.remove(&key);
+        self.reject_promise(key, error);
+    }
+
     /// Current length of a live array-iterator target (holes count).
     fn array_iter_len(target: &Value) -> usize {
         match target {
@@ -25275,6 +25631,32 @@ impl<'m> DynVm<'m> {
                         self.settle_promise(dk, orig_fulfilled, orig);
                         return Ok(());
                     }
+                    if cl.func == 0xFFFF_FE7E {
+                        // Array.fromAsync await continuation (PAH59):
+                        // captures = [result promise, state key, phase].
+                        let caps = cl.captures.borrow().clone();
+                        let skey = caps.get(1).map(to_number_js).unwrap_or(0.0) as usize;
+                        let phase = caps.get(2).map(to_number_js).unwrap_or(0.0) as u8;
+                        if !fulfilled {
+                            self.from_async_fail(skey, arg);
+                            return Ok(());
+                        }
+                        if let Some(st) = self.from_async.get_mut(&skey) {
+                            if phase == 1 {
+                                if let FromAsyncMode::AsyncIter { state, last, .. } = &mut st.mode {
+                                    *state = AsyncIterState::NeedValue;
+                                    *last = Some(arg);
+                                }
+                            } else {
+                                st.out.push(arg);
+                                if let FromAsyncMode::AsyncIter { state, .. } = &mut st.mode {
+                                    *state = AsyncIterState::NeedNext;
+                                }
+                            }
+                        }
+                        self.microtasks.push_back(Job::FromAsyncStep { key: skey });
+                        return Ok(());
+                    }
                 }
                 // Pass-through sentinel (thenable adoption).
                 let is_pass = matches!(&cb, Value::Fn(cl) if cl.func == 0xFFFF_FFD4);
@@ -25456,6 +25838,7 @@ impl<'m> DynVm<'m> {
                 }
                 Ok(())
             }
+            Job::FromAsyncStep { key } => self.array_from_async_step(key),
         }
     }
 
@@ -31676,6 +32059,10 @@ impl<'m> DynVm<'m> {
                         }
                         if name == "from" && cl.func == 0xFFFF_FF11 {
                             stack.push(Self::sentinel_fn(0xFFFF_FFBB));
+                            continue;
+                        }
+                        if name == "fromAsync" && cl.func == 0xFFFF_FF11 {
+                            stack.push(Self::sentinel_fn(0xFFFF_FE7D));
                             continue;
                         }
                         if name == "hasOwnProperty" {
@@ -39257,5 +39644,68 @@ try { RegExp.escape(1); } catch (e) { console.log(e.name + ":" + e.message); }
                 "TypeError:input argument must be a string",
             ]
         );
+    }
+
+    #[test]
+    fn d0_array_from_async() {
+        // Array.fromAsync always returns a promise; each source value is
+        // awaited (thenables assimilated) before it lands in the result.
+        // Every expected line is Node-verified on the same source with
+        // types stripped (Node's cross-probe interleaving order is a
+        // recorded fidelity limit; each probe is run separately here).
+        let cases = [
+            (
+                "Array.fromAsync([1, Promise.resolve(2), 3]).then(a => console.log(JSON.stringify(a)));",
+                "[1,2,3]",
+            ),
+            (
+                "Array.fromAsync({length:2, 0:Promise.resolve(\"a\"), 1:\"b\"}).then(a => console.log(a.join(\",\")));",
+                "a,b",
+            ),
+            (
+                "Array.fromAsync([1,2], async x => x*2).then(a => console.log(a.join(\",\")));",
+                "2,4",
+            ),
+            (
+                "Array.fromAsync(new Set([1,2])).then(a => console.log(a.join(\",\")));",
+                "1,2",
+            ),
+            (
+                "Array.fromAsync([1], function(x){ return x + this.k }, {k:5}).then(a => console.log(a[0]));",
+                "6",
+            ),
+            (
+                "var ai = { [Symbol.asyncIterator]: function () { var i = 0; return { next: function () { i++; return Promise.resolve(i <= 3 ? { value: i, done: false } : { done: true }); } }; } };\nArray.fromAsync(ai).then(a => console.log(a.join(\",\")));",
+                "1,2,3",
+            ),
+            (
+                "Array.fromAsync([{ then: function (r) { r(42); } }]).then(a => console.log(a[0]));",
+                "42",
+            ),
+            (
+                "Array.fromAsync([Promise.reject(new Error(\"x\"))]).then(a => console.log(\"ok\"), e => console.log(e.message));",
+                "x",
+            ),
+            (
+                "Array.fromAsync(1).then(a => console.log(JSON.stringify(a)));",
+                "[]",
+            ),
+            (
+                "Array.fromAsync(\"ab\").then(a => console.log(a.join(\",\")));",
+                "a,b",
+            ),
+            (
+                "Array.fromAsync(null).then(a => console.log(\"bad\"), e => console.log(e.name));",
+                "TypeError",
+            ),
+            (
+                "Array.fromAsync([1], null).then(a => console.log(\"bad\"), e => console.log(e.name));",
+                "TypeError",
+            ),
+        ];
+        for (src, want) in cases {
+            let (_v, out) = run(src);
+            assert_eq!(out, vec![want.to_string()], "source: {src}");
+        }
     }
 }
