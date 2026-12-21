@@ -3934,6 +3934,12 @@ pub struct DynVm<'m> {
     /// allocation identity. The weak identity token mirrors the other
     /// side tables so a recycled key cannot inherit a dead proxy.
     proxy_states: std::collections::HashMap<usize, (WeakKey, ProxyState)>,
+    /// Error `stack` first lines still to be formatted lazily on first
+    /// read (V8 installs an accessor and caches a data property). Key:
+    /// error allocation identity; value: weak identity token plus the
+    /// construction text, so a user overwrite before the first read
+    /// wins and a recycled key cannot inherit a dead entry.
+    lazy_stacks: std::collections::HashMap<usize, (WeakKey, String)>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -7374,6 +7380,7 @@ impl<'m> DynVm<'m> {
             non_extensible: std::collections::HashMap::new(),
             template_objects: Vec::new(),
             proxy_states: std::collections::HashMap::new(),
+            lazy_stacks: std::collections::HashMap::new(),
             null_proto: None,
             symbol_registry: std::collections::HashMap::new(),
             weakmap_states: std::collections::HashMap::new(),
@@ -9641,10 +9648,11 @@ impl<'m> DynVm<'m> {
             }
             Value::Obj { shape, fields } => {
                 let names = self.shape_names(shape.get());
-                names
+                let raw = names
                     .iter()
                     .position(|n| n == k)
-                    .and_then(|i| fields.borrow().get(i).cloned())
+                    .and_then(|i| fields.borrow().get(i).cloned());
+                raw.map(|v| self.lazy_stack_read(target, v))
             }
             Value::Arr(a) => {
                 if let Some(i) = anagama_interp::array_index_of(&Value::Str(k.to_string())) {
@@ -16226,7 +16234,70 @@ impl<'m> DynVm<'m> {
                 self.set_hidden_field(obj, "cause", cause);
             }
         }
-        self.set_hidden_field(obj, "stack", Value::Str(Self::stack_string(name, &msg)));
+        let stack = Self::stack_string(name, &msg);
+        self.set_hidden_field(obj, "stack", Value::Str(stack.clone()));
+        self.register_lazy_stack(obj, &stack);
+    }
+
+    /// Remember that `stack` was written eagerly but its head must be
+    /// recomputed on the first read: Node formats lazily from the then
+    /// current `name`/`message` and caches the result. The weak token
+    /// keeps no object alive; the construction text detects an
+    /// assignment that happened before the first read.
+    fn register_lazy_stack(&mut self, obj: &Value, text: &str) {
+        let Some(key) = Self::obj_key(obj) else {
+            return;
+        };
+        let Some(token) = Self::weak_key_of(obj) else {
+            return;
+        };
+        self.lazy_stacks.insert(key, (token, text.to_string()));
+    }
+
+    /// Materialize an Error `stack` head on first read. `raw` is the own
+    /// field value the read path already fetched: when it still holds
+    /// the construction text, rebuild the head from the current
+    /// `name`/`message` (so a subclass setting `name` after `super()`
+    /// shows the final name) and cache it like V8's first accessor read;
+    /// an overwrite before the read wins untouched.
+    fn lazy_stack_read(&mut self, obj: &Value, raw: Value) -> Value {
+        let Some(key) = Self::obj_key(obj) else {
+            return raw;
+        };
+        let init = match self.lazy_stacks.get(&key) {
+            Some((token, init)) if Self::weak_key_matches(token, obj) => init.clone(),
+            _ => return raw,
+        };
+        self.lazy_stacks.remove(&key);
+        if !matches!(&raw, Value::Str(s) if *s == init) {
+            return raw;
+        }
+        let name = match self.field_get_value(obj, "name") {
+            Value::Void => "Error".to_string(),
+            v => v.to_display(),
+        };
+        let msg = match self.field_get_value(obj, "message") {
+            Value::Void => String::new(),
+            v => v.to_display(),
+        };
+        let head = if name.is_empty() {
+            msg
+        } else if msg.is_empty() {
+            name
+        } else {
+            format!("{name}: {msg}")
+        };
+        let frames = init.find('\n').map(|i| &init[i..]).unwrap_or("");
+        let out = format!("{head}{frames}");
+        if let Value::Obj { shape, fields } = obj {
+            let names = self.shape_names(shape.get());
+            if let Some(i) = names.iter().position(|n| n == "stack")
+                && let Some(slot) = fields.borrow_mut().get_mut(i)
+            {
+                *slot = Value::Str(out.clone());
+            }
+        }
+        Value::Str(out)
     }
 
     /// Build an Error object: own non-enumerable message/stack/cause
@@ -16363,11 +16434,9 @@ impl<'m> DynVm<'m> {
         self.set_proto_link(&obj, proto);
         self.set_hidden_field(&obj, "message", Value::Str(msg.clone()));
         self.set_hidden_field(&obj, "errors", Self::arr_value(errors));
-        self.set_hidden_field(
-            &obj,
-            "stack",
-            Value::Str(Self::stack_string("AggregateError", &msg)),
-        );
+        let stack = Self::stack_string("AggregateError", &msg);
+        self.set_hidden_field(&obj, "stack", Value::Str(stack.clone()));
+        self.register_lazy_stack(&obj, &stack);
         obj
     }
 
@@ -17334,6 +17403,8 @@ impl<'m> DynVm<'m> {
         // keeps its strong state, since the mark set is not authoritative
         // for these tables.
         self.prop_attrs
+            .retain(|_, (token, _)| Self::weak_key_alive(token));
+        self.lazy_stacks
             .retain(|_, (token, _)| Self::weak_key_alive(token));
         self.non_extensible
             .retain(|_, token| Self::weak_key_alive(token));
@@ -20740,9 +20811,11 @@ impl<'m> DynVm<'m> {
                 _ => false,
             };
             // Spec: a global match sets lastIndex to the match end; an
-            // empty match advances one code point (AdvanceStringIndex).
+            // empty match advances via AdvanceStringIndex (one code
+            // point with `u`/`v`, one UTF-16 code unit otherwise).
             r.last_index = if empty {
-                Self::advance_string_index(&subject, next)
+                let unicode = flags.contains('u') || flags.contains('v');
+                anagama_interp::regex::advance_string_index(&subject, next, unicode)
             } else {
                 next
             };
@@ -20913,18 +20986,6 @@ impl<'m> DynVm<'m> {
                 Some(v) => v.clone(),
             },
             _ => Value::Void,
-        }
-    }
-
-    /// Advance one code point from byte index `i` for an empty match
-    /// (PAH53: the spec's AdvanceStringIndex). The UTF-8-backed string
-    /// cannot represent lone surrogate halves, so the non-unicode case
-    /// advances a full code point too (recorded subset); past the end
-    /// returns len+1 so the next exec attempt reports done.
-    fn advance_string_index(s: &str, i: usize) -> usize {
-        match s.get(i..).and_then(|rest| rest.chars().next()) {
-            Some(c) => i + c.len_utf8(),
-            None => s.len() + 1,
         }
     }
 
@@ -27520,6 +27581,7 @@ impl<'m> DynVm<'m> {
                                 }
                             }
                         };
+                        let fv = self.lazy_stack_read(&arr, fv);
                         match accessor_parts(&fv) {
                             Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
                                 let recv = arr.clone();
@@ -29229,6 +29291,7 @@ impl<'m> DynVm<'m> {
                     match names.iter().position(|n| n.as_str() == name) {
                         Some(idx) => {
                             let fv = fields.borrow().get(idx).cloned().unwrap_or(Value::Void);
+                            let fv = self.lazy_stack_read(&obj, fv);
                             match accessor_parts(&fv) {
                                 Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
                                     let recv = obj.clone();
@@ -35414,6 +35477,54 @@ console.log(Array.prototype.sort.call(f) === f);
                 "cmp:TypeError",
                 "object",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_regex_utf16_index_advance_and_lazy_stack() {
+        // Recorded edges from the string/indices swarm:
+        // 1. match.index is a UTF-16 code-unit offset (Node), not the
+        //    engine's UTF-8 byte offset: /b/ starts at byte 5 but unit 3
+        //    of "a😀b"; exec and String.search expose the same number.
+        // 2. matchAll's empty-match advance is AdvanceStringIndex: one
+        //    code point with `u`/`v`. For a non-unicode regex over an
+        //    astral code point Node advances one UTF-16 unit into the
+        //    surrogate pair (0,1,2,3,4 for /x*/g on "a😀b"); the
+        //    UTF-8-backed string cannot represent that position, so the
+        //    whole code point is skipped (0,1,3,4) - recorded subset.
+        // 3. Error stack heads format lazily on first read from the
+        //    final name/message (V8 accessor), then cache; an assignment
+        //    before the first read wins. Expected output verified against
+        //    Node on the same source (types stripped).
+        let (_v, out) = run(r#"console.log("match:" + "a😀b".match(/b/).index);
+console.log("exec:" + /😀/.exec("a😀b").index);
+console.log("search:" + "a😀b".search(/b/));
+console.log("all:" + [..."a😀b".matchAll(/b/g)].map(m => m.index).join(","));
+console.log("empty-u:" + [..."a😀b".matchAll(/x*/gu)].map(m => m.index).join(","));
+console.log("empty-bmp:" + [..."ab".matchAll(/x*/g)].map(m => m.index).join(","));
+class MyErr extends Error { constructor(m) { super(m); this.name = "MyErr"; } }
+console.log("stack:" + new MyErr("boom").stack.split("\n")[0]);
+const e = new Error("x");
+const first = e.stack.split("\n")[0];
+e.name = "Later";
+console.log("cached:" + e.stack.split("\n")[0] + "|" + first);
+const o = new Error("y");
+o.stack = "Custom: z";
+console.log("override:" + o.stack.split("\n")[0]);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "match:3",
+                "exec:1",
+                "search:3",
+                "all:3",
+                "empty-u:0,1,3,4",
+                "empty-bmp:0,1,2",
+                "stack:MyErr: boom",
+                "cached:Error: x|Error: x",
+                "override:Custom: z",
             ]
         );
     }

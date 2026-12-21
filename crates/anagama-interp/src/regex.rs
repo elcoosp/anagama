@@ -134,6 +134,23 @@ pub fn compile(pattern: &str, flags: &str) -> Result<regex::Regex, String> {
     regex::Regex::new(&pat).map_err(|e| format!("SyntaxError: invalid regex: {e}"))
 }
 
+/// ECMA-262 `AdvanceStringIndex`: one code point when the regex is
+/// unicode (`u`/`v`), otherwise one UTF-16 code unit. The value type is
+/// UTF-8-backed, so the non-unicode advance over an astral code point
+/// lands inside a surrogate pair, which cannot be represented: it is
+/// rounded up to the next scalar (recorded subset; Node continues from
+/// the low surrogate and can match lone halves there). Past the end it
+/// returns `len + 1` so the next exec attempt reports done.
+pub fn advance_string_index(s: &str, i: usize, unicode: bool) -> usize {
+    let Some(c) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+        return s.len() + 1;
+    };
+    if unicode || c.len_utf16() == 1 {
+        return i + c.len_utf8();
+    }
+    crate::utf16_boundary(s, crate::utf16_len(&s[..i]) + 1)
+}
+
 /// JS replacement $-expansion for one regex match
 /// (Batch NP): $$, $&, $n/$nn, $`, $', $<name>.
 /// Unknown $-sequences stay literal, as in JS.
@@ -252,9 +269,10 @@ pub fn collect_caps<'r>(
                     return (out, pos);
                 }
                 if s == e {
-                    match subject[pos..].chars().next() {
-                        Some(ch) => pos += ch.len_utf8(),
-                        None => break,
+                    let unicode = flags.contains('u') || flags.contains('v');
+                    pos = advance_string_index(subject, pos, unicode);
+                    if pos > subject.len() {
+                        break;
                     }
                 }
             }
@@ -326,9 +344,10 @@ pub fn exec_value_with_groups(
                         all.push(Value::Str(m.as_str().to_string()));
                         pos = m.end();
                         if m.start() == m.end() {
-                            match subject[pos..].chars().next() {
-                                Some(ch) => pos += ch.len_utf8(),
-                                None => break,
+                            let unicode = flags.contains('u') || flags.contains('v');
+                            pos = advance_string_index(subject, pos, unicode);
+                            if pos > subject.len() {
+                                break;
                             }
                         }
                     }
@@ -375,7 +394,12 @@ pub fn exec_value_with_groups(
             }
             let end = caps.get(0).map(|m| m.end()).unwrap_or(start);
             let mut av = ArrVal::new(elems);
-            av.set_prop("index", Value::Num(start as f64));
+            // `match.index` is a UTF-16 code-unit offset (Node), not the
+            // engine's internal UTF-8 byte offset.
+            av.set_prop(
+                "index",
+                Value::Num(crate::utf16_len(&subject[..start]) as f64),
+            );
             av.set_prop("input", Value::Str(subject.to_string()));
             let groups = named_groups(&re, &caps);
             let next = if anchored { end } else { start_at };
@@ -536,7 +560,9 @@ pub fn exec_at(
                 groups: (0..caps.len())
                     .map(|i| caps.get(i).map(|m| m.as_str().to_string()))
                     .collect(),
-                index: m0.start(),
+                // JS-visible `index` is a UTF-16 offset; `end` stays the
+                // engine's byte offset for lastIndex bookkeeping.
+                index: crate::utf16_len(&subject[..m0.start()]),
                 end: m0.end(),
             };
             Ok((Some(hm), if anchored { m0.end() as i64 } else { start }))
@@ -555,7 +581,10 @@ pub fn host_exec(pattern: &str, flags: &str, subject: &str) -> Result<Option<Hos
         groups: (0..caps.len())
             .map(|i| caps.get(i).map(|m| m.as_str().to_string()))
             .collect(),
-        index: caps.get(0).map(|m| m.start()).unwrap_or(0),
+        index: caps
+            .get(0)
+            .map(|m| crate::utf16_len(&subject[..m.start()]))
+            .unwrap_or(0),
         end: caps.get(0).map(|m| m.end()).unwrap_or(0),
     }))
 }
