@@ -9912,7 +9912,7 @@ impl<'m> DynVm<'m> {
         receiver: Option<Value>,
     ) -> Result<Value, DynFlow> {
         if self.proxy_state_of(target).is_some() {
-            return self.proxy_get(target, key);
+            return self.proxy_get_with_receiver(target, key, receiver);
         }
         if !Self::is_object_value(target) {
             return Err(self.throw_class_str("TypeError: Reflect.get called on non-object"));
@@ -9949,7 +9949,7 @@ impl<'m> DynVm<'m> {
         receiver: Option<Value>,
     ) -> Result<bool, DynFlow> {
         if self.proxy_state_of(target).is_some() {
-            return self.proxy_set(target, key, val.clone());
+            return self.proxy_set_with_receiver(target, key, val.clone(), receiver);
         }
         if !Self::is_object_value(target) {
             return Err(self.throw_class_str("TypeError: Reflect.set called on non-object"));
@@ -9981,14 +9981,26 @@ impl<'m> DynVm<'m> {
         if !Self::is_object_value(&recv) {
             return Ok(false);
         }
-        // A proxy receiver runs its [[DefineOwnProperty]] (the
-        // defineProperty trap when present).
+        // A proxy receiver runs its [[GetOwnProperty]] and then its
+        // [[DefineOwnProperty]] (spec OrdinarySetWithOwnDescriptor:
+        // an existing accessor or non-writable receiver property
+        // rejects the write; a fresh one gets a full descriptor).
         if self.proxy_state_of(&recv).is_some() {
+            let existing = self.proxy_own_desc(&recv, &name)?;
             let desc = self.empty_obj();
             let _ = self.dyn_field_set(&desc, "value", val.clone());
-            let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
-            let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
-            let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
+            match existing {
+                Some(d) => {
+                    if d.is_accessor || !d.writable {
+                        return Ok(false);
+                    }
+                }
+                None => {
+                    let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
+                    let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
+                    let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
+                }
+            }
             return self.proxy_define_property(&recv, &name, &desc);
         }
         let dst = recv;
@@ -11087,13 +11099,34 @@ impl<'m> DynVm<'m> {
             return Ok(Self::arr_value(vec![]));
         }
         // Batch PAH55: Proxy ownKeys + getOwnPropertyDescriptor + get.
-        if self.proxy_state_of(target).is_some() {
-            let names = self.proxy_enumerable_keys(target)?;
+        if let Some(st) = self.proxy_state_of(target) {
+            // EnumerableOwnProperties order (Node): ownKeys once, then
+            // descriptor + value per key, interleaved.
+            let raw = self.proxy_own_keys_raw(&st)?;
             let mut keys: Vec<Value> = Vec::new();
             let mut vals: Vec<Value> = Vec::new();
-            for n in names {
-                keys.push(Value::Str(n.clone()));
-                vals.push(self.proxy_get(target, &Value::Str(n))?);
+            for k in raw {
+                if symbol_desc(&k).is_some() {
+                    continue;
+                }
+                let name = self.proxy_key_name(&k);
+                if keys
+                    .iter()
+                    .any(|x| matches!(x, Value::Str(s) if *s == name))
+                {
+                    continue;
+                }
+                let enumerable = match self.proxy_own_desc(target, &name)? {
+                    Some(d) => d.enumerable,
+                    None => false,
+                };
+                if !enumerable {
+                    continue;
+                }
+                if mode != 0 {
+                    vals.push(self.proxy_get(target, &k)?);
+                }
+                keys.push(Value::Str(name));
             }
             return Ok(match mode {
                 0 => Self::arr_value(keys),
@@ -11225,6 +11258,16 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FF30 => {
+                // Array.isArray: proxy-aware for every call form (extra
+                // args, extracted reference), not just the arity-1
+                // bytecode intercept.
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                if self.proxy_state_of(&v).is_some() {
+                    return Ok(Value::Bool(self.proxy_is_array_checked(&v)?));
+                }
+                return Self::builtin_call(0xFFFF_FF30, argv).map_err(|e| self.throw_class_str(&e));
+            }
             0xFFFF_FFC3 => {
                 // Object.prototype.toString with shape access
                 // (Batch HZ String-wrapper detection), plus Batch PX
@@ -13644,6 +13687,16 @@ impl<'m> DynVm<'m> {
                     return Err(self
                         .throw_class_str("TypeError: Cannot convert undefined or null to object"));
                 }
+                // Proxy: [[OwnPropertyKeys]] through the traps, then the
+                // symbol entries (ownKeys invariant checks included).
+                if let Some(st) = self.proxy_state_of(&target) {
+                    let keys = self.proxy_own_keys_raw(&st)?;
+                    let syms: Vec<Value> = keys
+                        .into_iter()
+                        .filter(|k| symbol_desc(k).is_some())
+                        .collect();
+                    return Ok(Self::arr_value(syms));
+                }
                 let mut syms: Vec<Value> = Vec::new();
                 match &target {
                     Value::Obj { shape, .. } => {
@@ -14482,6 +14535,29 @@ impl<'m> DynVm<'m> {
                 }
                 let target = self.object_call(&[target_arg]);
                 for src in argv.iter().skip(1) {
+                    // Proxy sources copy through ownKeys +
+                    // getOwnPropertyDescriptor + get (spec
+                    // CopyDataProperties). Null/undefined sources are
+                    // skipped like every other primitive.
+                    if matches!(src, Value::Null | Value::Void) {
+                        continue;
+                    }
+                    if let Some(st) = self.proxy_state_of(src) {
+                        // EnumerableOwnProperties order: ownKeys once,
+                        // then getOwnPropertyDescriptor + get per key
+                        // (string and symbol keys are both copied).
+                        let keys = self.proxy_own_keys_raw(&st)?;
+                        for k in keys {
+                            let name = self.proxy_key_name(&k);
+                            if let Some(d) = self.proxy_own_desc(src, &name)?
+                                && d.enumerable
+                            {
+                                let v = self.proxy_get(src, &k)?;
+                                self.dyn_field_set(&target, &name, v)?;
+                            }
+                        }
+                        continue;
+                    }
                     match src {
                         Value::Obj { shape, fields } => {
                             let names = self.shape_names(shape.get());
@@ -18798,20 +18874,8 @@ impl<'m> DynVm<'m> {
             // RegExp/Symbol markers) and arguments objects (callee
             // prop) — is-array corpus divergence fix.
             0xFFFF_FF30 => Value::Bool(match argv.first() {
-                Some(Value::Arr(a)) => {
-                    let b = a.borrow();
-                    let tagged = [
-                        "__anagama_buffer",
-                        "__anagama_uint8array",
-                        "__anagama_arraybuffer",
-                        "__anagama_regex",
-                        "__anagama_symbol",
-                    ]
-                    .iter()
-                    .any(|n| matches!(b.prop(n), Some(Value::Bool(true))));
-                    !tagged && b.prop("callee").is_none()
-                }
-                _ => false,
+                Some(v) => Self::array_holder_is_array(v),
+                None => false,
             }),
             0xFFFF_FF44 => Value::Str(encode_uri_js(&arg_display(argv), true)),
             0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
@@ -19949,6 +20013,14 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Trap-facing key value for a stored key name: the original symbol
+    /// when the name follows the `__sym_N` convention, otherwise the
+    /// string itself. Internal descriptor helpers carry names, but traps
+    /// must see real symbols (Node passes the symbol value).
+    fn proxy_key_value(&self, name: &str) -> Value {
+        symbol_value_from_name(name).unwrap_or_else(|| Value::Str(name.to_string()))
+    }
+
     /// Raw own-key list through the ownKeys trap (or the target's own
     /// keys when the trap is absent), with the spec invariants enforced.
     fn proxy_own_keys_raw(&mut self, st: &ProxyState) -> Result<Vec<Value>, DynFlow> {
@@ -20012,7 +20084,7 @@ impl<'m> DynVm<'m> {
         let res = self.call_trap(
             &trap,
             &st.handler,
-            vec![st.target.clone(), Value::Str(name.to_string())],
+            vec![st.target.clone(), self.proxy_key_value(name)],
         )?;
         if matches!(res, Value::Void | Value::Tdz) {
             if let Some(d) = self.proxy_target_desc(&st.target, name)?
@@ -20094,20 +20166,32 @@ impl<'m> DynVm<'m> {
     /// [[Get]] through a proxy: `get` trap when present, otherwise the
     /// ordinary target lookup with the proxy as receiver.
     fn proxy_get(&mut self, p: &Value, key: &Value) -> Result<Value, DynFlow> {
+        self.proxy_get_with_receiver(p, key, None)
+    }
+
+    /// [[Get]] with an explicit receiver (Reflect.get's third argument):
+    /// the `get` trap's third argument and the ordinary target lookup's
+    /// receiver both use it instead of the proxy itself.
+    fn proxy_get_with_receiver(
+        &mut self,
+        p: &Value,
+        key: &Value,
+        receiver: Option<Value>,
+    ) -> Result<Value, DynFlow> {
+        let recv = receiver.unwrap_or_else(|| p.clone());
         let Some(st) = self.proxy_state_live(p, "get")? else {
-            return self.reflect_get_value(p, key, None);
+            return self.reflect_get_value(p, key, Some(recv));
         };
         let trap = self.proxy_trap(&st.handler, "get")?;
         if !matches!(trap, Value::Fn(_)) {
-            if self.proxy_state_of(&st.target).is_some() {
-                return self.proxy_get(&st.target, key);
-            }
-            return self.reflect_get_value(&st.target, key, Some(p.clone()));
+            // OrdinaryGet(target, key, receiver): a proxy target runs
+            // its own [[Get]] with the same receiver.
+            return self.reflect_get_value(&st.target, key, Some(recv));
         }
         let res = self.call_trap(
             &trap,
             &st.handler,
-            vec![st.target.clone(), key.clone(), p.clone()],
+            vec![st.target.clone(), key.clone(), recv],
         )?;
         let name = self.property_key_name(key)?;
         if let Some(d) = self.proxy_target_desc(&st.target, &name)?
@@ -20131,23 +20215,34 @@ impl<'m> DynVm<'m> {
     /// [[Set]] through a proxy: `set` trap when present, otherwise the
     /// ordinary target write with the proxy as receiver.
     fn proxy_set(&mut self, p: &Value, key: &Value, val: Value) -> Result<bool, DynFlow> {
+        self.proxy_set_with_receiver(p, key, val, None)
+    }
+
+    /// [[Set]] with an explicit receiver (Reflect.set's fourth
+    /// argument): the `set` trap's fourth argument and the ordinary
+    /// target write's receiver both use it.
+    fn proxy_set_with_receiver(
+        &mut self,
+        p: &Value,
+        key: &Value,
+        val: Value,
+        receiver: Option<Value>,
+    ) -> Result<bool, DynFlow> {
+        let recv = receiver.unwrap_or_else(|| p.clone());
         let Some(st) = self.proxy_state_live(p, "set")? else {
-            return self.reflect_set_value(p, key, &val, None);
+            return self.reflect_set_value(p, key, &val, Some(recv));
         };
         let trap = self.proxy_trap(&st.handler, "set")?;
         if !matches!(trap, Value::Fn(_)) {
-            // Ordinary [[Set]] on the target with the proxy as
-            // receiver: data writes land through the proxy's
-            // [[DefineOwnProperty]] and accessor `this` is the proxy.
-            if self.proxy_state_of(&st.target).is_some() {
-                return self.proxy_set(&st.target, key, val);
-            }
-            return self.reflect_set_value(&st.target, key, &val, Some(p.clone()));
+            // Ordinary [[Set]] on the target with the given receiver:
+            // data writes land through the receiver's
+            // [[DefineOwnProperty]] and accessor `this` is the receiver.
+            return self.reflect_set_value(&st.target, key, &val, Some(recv));
         }
         let res = self.call_trap(
             &trap,
             &st.handler,
-            vec![st.target.clone(), key.clone(), val.clone(), p.clone()],
+            vec![st.target.clone(), key.clone(), val.clone(), recv],
         )?;
         let ok = truthy(&res);
         if ok {
@@ -20430,11 +20525,7 @@ impl<'m> DynVm<'m> {
         let res = truthy(&self.call_trap(
             &trap,
             &st.handler,
-            vec![
-                st.target.clone(),
-                Value::Str(name.to_string()),
-                desc.clone(),
-            ],
+            vec![st.target.clone(), self.proxy_key_value(name), desc.clone()],
         )?);
         if !res {
             return Ok(false);
@@ -20768,9 +20859,27 @@ impl<'m> DynVm<'m> {
     /// walks lhs's prototype-link chain for rhs's prototype
     /// object. Non-object lhs reads false (JS semantics).
     fn instance_of(&mut self, lhs: &Value, rhs: &Value) -> Result<bool, DynFlow> {
-        // Batch PAH55: a proxy RHS reads `prototype` through [[Get]]
-        // (the @@hasInstance lookup is a recorded subset gap). A proxy
-        // LHS goes through [[GetPrototypeOf]] in the loop below.
+        // Spec InstanceofOperator: Get(C, @@hasInstance) comes first,
+        // and a non-undefined handler decides the result. The lookup is
+        // proxy-routed (a proxy RHS runs its get trap for the symbol).
+        // D0's Function.prototype carries no built-in @@hasInstance, so
+        // ordinary functions normally fall through to the prototype
+        // walk below.
+        if !Self::is_object_value(rhs) {
+            return Err(self.throw_class_str("TypeError: RHS of instanceof is not callable"));
+        }
+        let sc = self.symbol_ctor();
+        let hi_sym = self.field_get_value(&sc, "hasInstance");
+        let hi = self.reflect_get_value(rhs, &hi_sym, None)?;
+        if !matches!(hi, Value::Void | Value::Tdz) {
+            if !self.is_callable_value(&hi) {
+                return Err(self.throw_class_str("TypeError: @@hasInstance is not a function"));
+            }
+            let r = self.call_fn_value_this(&hi, rhs, std::slice::from_ref(lhs))?;
+            return Ok(truthy(&r));
+        }
+        // Batch PAH55: a proxy RHS reads `prototype` through [[Get]].
+        // A proxy LHS goes through [[GetPrototypeOf]] in the loop below.
         let target = if self.proxy_state_of(rhs).is_some() {
             if !self.is_callable_value(rhs) {
                 return Err(self.throw_class_str(
@@ -22834,6 +22943,14 @@ impl<'m> DynVm<'m> {
             _ => self.empty_obj(),
         };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
+        // Map.prototype[@@toStringTag] = "Map" (inherited by instances,
+        // and visible through a proxy over a Map). Object.prototype.
+        // toString still suppresses it for real Map holders below.
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(sk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&m, &sk, Value::Str("Map".to_string()));
+        }
         for (name, code) in [
             ("get", 0xFFFF_FFEDu32),
             ("set", 0xFFFF_FFEE),
@@ -22870,6 +22987,12 @@ impl<'m> DynVm<'m> {
             _ => self.empty_obj(),
         };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
+        // Set.prototype[@@toStringTag] = "Set" (see map_proto).
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(sk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&m, &sk, Value::Str("Set".to_string()));
+        }
         for (name, code) in [
             ("add", 0xFFFF_FFF6u32),
             ("has", 0xFFFF_FFF7),
@@ -26752,7 +26875,10 @@ impl<'m> DynVm<'m> {
                     }
                     // Batch PAH55: Proxy [[Construct]]: the construct trap
                     // when present, otherwise construct the target
-                    // (nested proxies unwrap through the chain).
+                    // (nested proxies unwrap through the chain). The
+                    // original holder stays the newTarget, so a no-trap
+                    // `new proxy()` reads `prototype` through the proxy.
+                    let new_target = fv.clone();
                     match self.proxy_construct_chain(&mut fv, &argv) {
                         Ok(Some(v)) => {
                             stack.push(v);
@@ -27204,8 +27330,37 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     // Batch FO: link the fresh instance to the
-                    // constructor's prototype object.
-                    let proto = self.ensure_proto(cl);
+                    // constructor's prototype object. A proxy newTarget
+                    // reads `prototype` through its get trap (spec
+                    // GetPrototypeFromConstructor).
+                    let proto = if self.proxy_state_of(&new_target).is_some() {
+                        let pv = match self
+                            .proxy_get(&new_target, &Value::Str("prototype".to_string()))
+                        {
+                            Ok(v) => v,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if !matches!(
+                            pv,
+                            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                        ) {
+                            let tv = self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "newTarget.prototype is not an object".to_string(),
+                                )],
+                            );
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        pv
+                    } else {
+                        self.ensure_proto(cl)
+                    };
                     self.set_proto_link(&obj, proto);
                     // Batch PAH53: construction marker for the class
                     // constructor guard (removed after the call).
@@ -35642,6 +35797,126 @@ console.log('ownKeys', Reflect.ownKeys(po).join(','), Object.getOwnPropertyNames
                 "spo-false-reflect false",
                 "freeze pe,keys,gopd a,def a true true",
                 "ownKeys b,a b,a",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_proxy_round2_gaps() {
+        // Round-2 proxy gaps, Node 26-verified on the same source:
+        //   @@hasInstance is consulted before `prototype` (proxy get
+        //   trap, own handler via defineProperty, plain-object handler);
+        //   Map/Set prototypes carry @@toStringTag (visible through a
+        //   proxy); getOwnPropertyDescriptor/defineProperty traps see
+        //   the real symbol key; a no-trap `new proxy()` keeps the proxy
+        //   as newTarget; Reflect.get/set honor an explicit receiver
+        //   (trap argument and ordinary write); Object.getOwnProperty
+        //   Symbols and Object.assign route through proxy traps; and
+        //   Array.isArray is proxy-aware for extra-arg and extracted
+        //   call forms.
+        // Recorded subsets (not asserted):
+        // - for-in trap counts: Node calls ownKeys and getPrototypeOf
+        //   once and getOwnPropertyDescriptor once per key, in the order
+        //   ownKeys|gpo|gopd:a|gopd:b. D0 re-runs the whole enumeration
+        //   on every loop iteration and orders gopd before gpo:
+        //   ownKeys|gopd:a|gopd:b|gpo repeated per key. Repro: the
+        //   `log3` block of the round-2 probe.
+        // - WeakMap/WeakSet prototypes still lack @@toStringTag, so a
+        //   proxy over one prints [object Object].
+        // - `G[Symbol.hasInstance] = fn` creates an own property in D0
+        //   (Function.prototype has no non-writable @@hasInstance), so
+        //   `42 instanceof G` is true here while Node ignores the
+        //   assignment and answers false.
+        let (_v, out) = run(r#"function F() {}
+console.log("1a", ({}) instanceof new Proxy(F, { get(t, k) { if (k === Symbol.hasInstance) return function(x) { return true; }; return t[k]; } }));
+function G() {}
+Object.defineProperty(G, Symbol.hasInstance, {value: function(x) { return x === 42; }});
+console.log("1b", 42 instanceof G, 43 instanceof G);
+var ho = {}; ho[Symbol.hasInstance] = function(x) { return true; };
+console.log("1c", ({}) instanceof ho);
+console.log("2a", Object.prototype.toString.call(new Map()));
+console.log("2b", Object.prototype.toString.call(new Set()));
+console.log("2c", Object.prototype.toString.call(new Proxy(new Map(), {})));
+console.log("2d", Object.prototype.toString.call(new Proxy(new Set(), {})));
+console.log("2e", new Map()[Symbol.toStringTag], new Set()[Symbol.toStringTag]);
+var s4 = Symbol("s4");
+var t4 = {};
+t4[s4] = 1;
+var seen4 = [];
+var p4 = new Proxy(t4, {
+  ownKeys(t) { return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor(t, k) { seen4.push("gopd:" + typeof k + ":" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+  get(t, k, r) { seen4.push("get:" + typeof k + ":" + String(k)); return t[k]; },
+  defineProperty(t, k, d) { seen4.push("def:" + typeof k + ":" + String(k)); return Reflect.defineProperty(t, k, d); },
+});
+console.log("4a", p4[s4], Object.keys(p4).length, seen4.join("|"));
+seen4 = [];
+Object.getOwnPropertyDescriptor(p4, s4);
+p4[s4] = 2;
+Object.freeze(p4);
+console.log("4b", seen4.join("|"));
+function K() {}
+var p5 = new Proxy(K, { get(t, k) { if (k === "prototype") return Array.prototype; return t[k]; } });
+var o5 = new p5();
+console.log("5a", Object.getPrototypeOf(o5) === Array.prototype, o5 instanceof p5);
+var recv6 = {tag: 1};
+var t6 = { get x() { return this; } };
+var p6 = new Proxy(t6, {});
+console.log("6a", Reflect.get(p6, "x") === p6, Reflect.get(p6, "x", recv6) === recv6);
+var p6b = new Proxy({}, { get(t, k, r) { return r; } });
+console.log("6b", p6b.x === p6b, Reflect.get(p6b, "x", recv6) === recv6);
+var t6c = {};
+var p6c = new Proxy(t6c, {});
+var recv6c = {};
+console.log("6c", Reflect.set(p6c, "y", 1, recv6c), t6c.y, recv6c.y);
+var p6d = new Proxy({}, { set(t, k, v, r) { r.z = v; return true; } });
+var recv6d = {};
+console.log("6d", Reflect.set(p6d, "q", 7, recv6d), recv6d.z);
+var s7 = Symbol("s7");
+var t7 = {};
+t7[s7] = 5;
+var p7 = new Proxy(t7, { ownKeys(t) { return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { return Reflect.getOwnPropertyDescriptor(t, k); } });
+console.log("7a", Object.getOwnPropertySymbols(p7).length, Object.getOwnPropertySymbols(p7)[0] === s7);
+var log7 = [];
+var src7 = new Proxy({a: 1, b: 2}, {
+  ownKeys(t) { log7.push("keys"); return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor(t, k) { log7.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+  get(t, k) { log7.push("get:" + String(k)); return t[k]; },
+});
+var dst7 = Object.assign({}, src7);
+console.log("7b", JSON.stringify(dst7), log7.join("|"));
+var arrp = new Proxy([], {});
+console.log("8a", Array.isArray(arrp), Array.isArray(arrp, 1));
+var isA = Array.isArray;
+console.log("8b", isA(arrp), isA(new Proxy({}, {})));
+var rev = Proxy.revocable([], {}); rev.revoke();
+try { Array.isArray(rev.proxy); } catch (e) { console.log("8c", e.name); }
+try { isA(rev.proxy, 1); } catch (e) { console.log("8d", e.name); }
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "1a true",
+                "1b true false",
+                "1c true",
+                "2a [object Map]",
+                "2b [object Set]",
+                "2c [object Map]",
+                "2d [object Set]",
+                "2e Map Set",
+                "4a 1 0 get:symbol:Symbol(s4)",
+                "4b gopd:symbol:Symbol(s4)|gopd:symbol:Symbol(s4)|def:symbol:Symbol(s4)|gopd:symbol:Symbol(s4)|def:symbol:Symbol(s4)",
+                "5a true true",
+                "6a true true",
+                "6b true true",
+                "6c true undefined 1",
+                "6d true 7",
+                "7a 1 true",
+                r#"7b {"a":1,"b":2} keys|gopd:a|get:a|gopd:b|get:b"#,
+                "8a true true",
+                "8b true false",
+                "8c TypeError",
+                "8d TypeError",
             ]
         );
     }
