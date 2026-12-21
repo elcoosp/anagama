@@ -8242,11 +8242,9 @@
         "1",
         "b"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "generator class methods unsupported in subset"
-      ],
-      "losses": "Class accessors now convert (PAH52), so the pin moved to the next unsupported feature: a generator class method. Recorded Err, not run."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch PAH58 (class generator methods): probe output matches Node exactly."
     },
     {
       "name": "quick-lru",
@@ -8262,11 +8260,9 @@
         "3",
         "2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "generator class methods unsupported in subset"
-      ],
-      "losses": "Class accessors now convert (PAH52), so the pin moved to the next unsupported feature: a generator class method. Recorded Err, not run."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Batch PAH58 (class generator methods): probe output matches Node exactly."
     },
     {
       "name": "sprintf-js",

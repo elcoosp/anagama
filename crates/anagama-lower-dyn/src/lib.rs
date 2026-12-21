@@ -20098,8 +20098,8 @@ impl<'m> DynVm<'m> {
         if len + 1 != n {
             return None;
         }
-        for i in 0..len {
-            if names[i] != i.to_string() || !matches!(vals.get(i), Some(Value::Str(_))) {
+        for (i, name) in names.iter().enumerate().take(len) {
+            if name != &i.to_string() || !matches!(vals.get(i), Some(Value::Str(_))) {
                 return None;
             }
         }
@@ -20175,9 +20175,7 @@ impl<'m> DynVm<'m> {
                     {
                         return Some(n);
                     }
-                    if self.tmpl_by_idx(cl.func).is_none() {
-                        return None;
-                    }
+                    self.tmpl_by_idx(cl.func)?;
                     let name = self.fn_display_name(&ctor).unwrap_or_default();
                     if name.is_empty() || name == "Object" {
                         return None;

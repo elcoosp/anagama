@@ -2747,6 +2747,9 @@ fn rewrite_awaited_forin(
     Some(out)
 }
 
+/// Async segment output: (segments, awaited temporaries, frame cells).
+type AsyncSegments = (Vec<Vec<Stmt>>, Vec<String>, Vec<String>);
+
 /// Split a statement list into async segments at await points.
 /// If/Block statements containing await become nested chains
 /// (Batch HA); loops/try with await remain explicit Errs.
@@ -2756,7 +2759,7 @@ fn build_segments(
     body: Vec<Stmt>,
     top_decls: Option<&Vec<String>>,
     ret: &AsyncReturn,
-) -> Option<(Vec<Vec<Stmt>>, Vec<String>, Vec<String>)> {
+) -> Option<AsyncSegments> {
     let mut segments: Vec<Vec<Stmt>> = vec![Vec::new()];
     let mut temps: Vec<String> = Vec::new();
     // Cells introduced by branch lowering that later segments of this

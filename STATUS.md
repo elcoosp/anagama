@@ -1,5 +1,5 @@
 ---
-milestone: PAH57 swarm-11 wrap-up (12-agent wave, corpus 466)
+milestone: PAH58 swarm-12 wrap-up (12-agent wave, corpus 472)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -6027,6 +6027,113 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     branches merged sequentially with conflicts resolved keeping every
     test; post-merge gate (fmt, clippy -D warnings, workspace lib
     tests, test262, differential, corpus).
+
+1014. **Class source in toString** (swarm fntostring2): the class
+    constructor keeps the whole class source slice; FE0C prefers a stored
+    source over the `class Name {}` brand (brand still drives the guard
+    and name). Test `d0_class_constructor_to_string_source`.
+
+1015. **Corpus round 47** (swarm corpus47): 6 npm libs -> 472 libs
+    (336 run, 136 Err): to-fast-properties, deep-is, estraverse,
+    json-parse-better-errors run; js-tokens (look-around) and css-what
+    (concat on non-array) pinned Err. Recorded losses per entry.
+
+1016. **Test262 expansion 9** (swarm t262typed9): 16 D0 cases
+    (console inspect, generators next/yield*/return/throw/for-of,
+    regex code units, class super logical/update + computed names,
+    Buffer accessors, Proxy hasInstance/isArray, async return/throw
+    through finally). D0 subset 286 Node-exact; typed stays 67.
+    Dropped: circular/null-proto inspect, generator toString tag,
+    spread of generators (works in D0 but not the harness), a 3-chain
+    async ordering case, a non-configurable hasInstance invariant.
+
+1017. **Class round 6** (swarm class6): symbol-keyed static accessors
+    read/write through the real accessor pair (IndexGet Fn arm, index
+    set), heritage evaluated as the class IIFE argument with the TDZ
+    binding (`class C extends C` throws ReferenceError), static-field
+    `this` and `super.x = await v` verified. Recorded: symbol-keyed
+    `.name` is `Symbol(...)` not `[...]`, anonymous class expression
+    name, heritage error message. Test
+    `d0_class_symbol_elements_static_this_super_await_heritage_tdz`.
+
+1018. **D1 Error round 2** (swarm d1err2): Error payload gains a class
+    tag; `instanceof Error`/specific error classes answered from it;
+    `.stack` first line, whole-Error print, `.name`/`.message` stores,
+    constructor kept in a local/global then called. Recorded: `.cause`
+    read/store, non-string field stores, non-object options,
+    `instanceof` against non-Error constructors, function-local
+    `var C = Error`, multi-line stacks, stack recomputed after rename.
+    Tests `d1_error_instanceof_stack_and_name_store`,
+    `d1_error_whole_print_first_line`.
+
+1019. **Console inspect round 2** (swarm consoleinspect2): circular
+    `<ref *1>`/`[Circular *1]`, typed arrays and Buffer, Date ISO in
+    inspect, getters as `[Getter]`, boxed forms, 80-column wrapping,
+    class instances `Name { field }`. Recorded: no RegExp/Error/Promise/
+    Iterator tags, extra array props, null-prototype/ObjRt forms,
+    non-ASCII width by char count. Test
+    `d0_console_inspect_node_round2`.
+
+1020. **Proxy round 4** (swarm proxy4): for-in key snapshots (one
+    ownKeys/gpo and per-key gOPD, matching Node's call order),
+    WeakMap/WeakSet `@@toStringTag`, inherited non-writable
+    `@@hasInstance` blocking set, builtin constructors read
+    `newTarget.prototype` once. Recorded: keys deleted mid-loop still
+    visited, inherited target keys skip the gOPD trap. Tests
+    `d0_proxy_forin_snapshot`, `d0_weakmap_weakset_tostringtag`,
+    `d0_function_hasinstance_inherited_nonwritable`,
+    `d0_proxy_newtarget_builtin_prototype`.
+
+1021. **Generators round 2** (swarm gen2): class generator methods,
+    generator objects in spread/call spread/array destructuring via
+    `iterable_elems` and lazy iterator-pattern desugar, yield-in-finally
+    across return/throw/break. Recorded: async generators and `for await`
+    (await-suspension and generator suspension cannot compose in one
+    frame). Tests `d0_generator_spread_destructuring_and_class_methods`,
+    `d0_generator_yield_in_try_finally_return_throw_break`.
+
+1022. **Non-unicode regex round 2** (swarm regu): ASCII `\w`/`\d`/`\s`
+    (and complements), class escapes literal in ranges, negated classes
+    excluding zero-width markers, `[^]`, all four line terminators for
+    `.` and multiline anchors via markers, ASCII `\b`, Annex B octal and
+    `\8`/`\9`, `\u`-style escapes. Recorded: lookaround/backrefs, `v`
+    set notation, lone-surrogate match text, repeated anchors in
+    alternations, `u`-mode class escapes stay Unicode.
+
+1023. **ESM live namespaces** (swarm esm4): CJS namespace adds the
+    synthetic `module.exports` key and drops the own-key superset;
+    ESM named exports are live accessor getters over module globals;
+    the CJS scanner handles `${}` templates, `async`/`set`/`get` quirks
+    and `Object.defineProperty(exports, "name", ...)`. Recorded:
+    re-exports/computed keys/spread in the lexer, `export *` snapshots,
+    import bindings, condition key order (JSON object is a HashMap).
+    Tests `cjs_named_exports_scans_template_substitutions_and_lexer_quirks`,
+    `d0_dynamic_import_cjs_namespace_matches_lexer_subset`,
+    `d0_dynamic_import_esm_named_exports_are_live`.
+
+1024. **T0 Error + try-region scoping** (swarm t0err): Error shape
+    `{name,message,stack,cause}`, `new Error(msg,{cause})`,
+    `instanceof Error` via an `IsError` T0 op, lexical shadowing of
+    slot-backed names, and `var` hoisting out of try bodies. Recorded:
+    Map/Set or non-Error `instanceof`, `instanceof TypeError`,
+    uninitialized hoisted var static type, TDZ on shadowed assignment,
+    stack has only the head line, nested shadow-of-shadow, converter
+    var renaming, D0 diverges on these cases. Tests in interp + parity.
+
+1025. **Await in conditions/branches/for-in** (swarm asyncfull): awaits
+    in loop conditions, ternary/logical branches (lazy `if` chains with
+    shared frame cells), awaited for-in (snapshot keys + awaited index
+    body), and labeled break/continue targeting the awaited loop.
+    Recorded: for-in key snapshot vs live enumeration, outer-label jumps
+    from nested loops, eager `if (await p)` and init/update awaits
+    remain. Test `async_await_in_loop_conditions_branches_forin_and_labels_convert`,
+    `d0_async_remaining_transform_limits`.
+
+1026. **Swarm-12 integration**: twelve branches merged sequentially;
+    conflicts in the function index-set path resolved keeping both the
+    inherited-write rejection and the accessor setter. Final gate: fmt,
+    clippy -D warnings, workspace lib tests, test262, differential,
+    corpus.
 
 1001. **Node-like console inspect** (swarm consoleinspect): arrays,
     objects, Map/Set, functions, symbols, holes, depth-2 collapse, nested
