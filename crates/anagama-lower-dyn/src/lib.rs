@@ -932,6 +932,8 @@ impl Lower {
                     || n == "Symbol"
                     || n == "ArrayBuffer"
                     || n == "Proxy"
+                    || n == "TextEncoder"
+                    || n == "TextDecoder"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -987,6 +989,8 @@ impl Lower {
                             "Boolean" => 21,
                             "BigInt" => 49,
                             "Proxy" => 50,
+                            "TextEncoder" => 52,
+                            "TextDecoder" => 53,
                             _ => 4,
                         },
                     });
@@ -1960,6 +1964,8 @@ impl Lower {
                             | "Symbol"
                             | "ArrayBuffer"
                             | "Proxy"
+                            | "TextEncoder"
+                            | "TextDecoder"
                     ) || name.starts_with("__anagama_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -12107,6 +12113,8 @@ impl<'m> DynVm<'m> {
                         let is_date_wrapper = cn == 1 && core_is(0, "__anagama_time");
                         let is_num_wrapper = cn == 1 && core_is(0, "__anagama_number");
                         let is_promise_wrapper = names.iter().any(|n| n == "__promise_id");
+                        let is_text_encoder = names.iter().any(|n| n == "__anagama_textencoder");
+                        let is_text_decoder = names.iter().any(|n| n == "__anagama_textdecoder");
                         let is_str_wrapper = cn >= 1
                             && core_is(cn - 1, "length")
                             && (0..cn - 1).all(|j| names[core[j]] == j.to_string())
@@ -12154,6 +12162,10 @@ impl<'m> DynVm<'m> {
                             "[object Number]"
                         } else if is_str_wrapper {
                             "[object String]"
+                        } else if is_text_encoder {
+                            "[object TextEncoder]"
+                        } else if is_text_decoder {
+                            "[object TextDecoder]"
                         } else if is_error {
                             "[object Error]"
                         } else {
@@ -15839,6 +15851,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
+                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -15891,6 +15904,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
+                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -16623,6 +16637,86 @@ impl<'m> DynVm<'m> {
                     props: Rc::new(RefCell::new(Vec::new())),
                 })));
             }
+            0xFFFF_FEA4 | 0xFFFF_FEA7 => {
+                // TextEncoder/TextDecoder are classes: a plain call is
+                // the class-constructor TypeError.
+                let name = if code == 0xFFFF_FEA4 {
+                    "TextEncoder"
+                } else {
+                    "TextDecoder"
+                };
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: Class constructor {name} cannot be invoked without 'new'"
+                )));
+            }
+            0xFFFF_FEA5 => {
+                // TextEncoder.prototype.encode(string = ""): UTF-8
+                // bytes as a Uint8Array. The receiver is argv[0].
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(
+                    self.field_get_value(&recv, "__anagama_textencoder"),
+                    Value::Bool(true)
+                ) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Receiver must be an instance of class TextEncoder",
+                    ));
+                }
+                let s = match argv.get(1) {
+                    None | Some(Value::Void) => String::new(),
+                    Some(v) => self.to_string_vm(v)?,
+                };
+                return Ok(self.make_uint8(s.as_bytes()));
+            }
+            0xFFFF_FEA6 => {
+                // TextEncoder.prototype.encodeInto(src, dest): writes
+                // whole code points into a Uint8Array (Buffer counts)
+                // and reports UTF-16 units read / bytes written.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(
+                    self.field_get_value(&recv, "__anagama_textencoder"),
+                    Value::Bool(true)
+                ) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Receiver must be an instance of class TextEncoder",
+                    ));
+                }
+                let src = argv.get(1).cloned().unwrap_or(Value::Void);
+                let s = match &src {
+                    Value::Str(s) => s.clone(),
+                    other => {
+                        return Err(self.throw_class_str(&format!(
+                            "TypeError: The \"src\" argument must be of type string. Received {}",
+                            Self::text_received(other)
+                        )));
+                    }
+                };
+                let dest = argv.get(2).cloned().unwrap_or(Value::Void);
+                let Some(capacity) = Self::byte_bytes(&dest).map(|b| b.len()) else {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: The \"dest\" argument must be an instance of Uint8Array. Received {}",
+                        Self::text_received(&dest)
+                    )));
+                };
+                let mut read = 0usize;
+                let mut written = 0usize;
+                let mut out: Vec<u8> = Vec::new();
+                for c in s.chars() {
+                    let mut buf = [0u8; 4];
+                    let enc = c.encode_utf8(&mut buf).as_bytes();
+                    if written + enc.len() > capacity {
+                        break;
+                    }
+                    out.extend_from_slice(enc);
+                    written += enc.len();
+                    read += c.len_utf16();
+                }
+                Self::byte_window_write(&dest, 0, &out);
+                return Ok(self.b64_pair_result(read, written));
+            }
+            0xFFFF_FEA8 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return self.text_decode(&recv, argv);
+            }
             0xFFFF_FD01 => {
                 // Proxy is not callable without `new` (spec); its
                 // `.revocable` static is a recorded subset gap.
@@ -16984,6 +17078,215 @@ impl<'m> DynVm<'m> {
                 let bytes = self.uint8_bytes_from(first)?;
                 Ok(self.make_uint8(&bytes))
             }
+        }
+    }
+
+    /// TextEncoder constructor sentinel (memoized). Codes
+    /// 0xFFFF_FEA4..=0xFFFF_FEAA are the WHATWG encoding API seam:
+    /// FEA4 ctor, FEA5 encode, FEA6 encodeInto, FEA7 TextDecoder
+    /// ctor, FEA8 decode, FEA9/ FEAA the cached prototypes.
+    fn text_encoder_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA4) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FEA4);
+        self.closure_cache0.insert(0xFFFF_FEA4, v.clone());
+        v
+    }
+
+    /// TextEncoder.prototype: `encoding` is "utf-8" and the two
+    /// method sentinels are stable singletons.
+    fn text_encoder_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA9) {
+            return v.clone();
+        }
+        let ctor = self.text_encoder_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        let _ = self.dyn_field_set(&m, "encoding", Value::Str("utf-8".to_string()));
+        let _ = self.dyn_field_set(&m, "encode", Self::sentinel_fn(0xFFFF_FEA5));
+        let _ = self.dyn_field_set(&m, "encodeInto", Self::sentinel_fn(0xFFFF_FEA6));
+        self.closure_cache0.insert(0xFFFF_FEA9, m.clone());
+        m
+    }
+
+    fn new_text_encoder(&mut self) -> Value {
+        let obj = self.empty_obj();
+        let proto = self.text_encoder_proto();
+        self.set_proto_link(&obj, proto);
+        // Internal brand: methods reject any other receiver.
+        self.set_hidden_field(&obj, "__anagama_textencoder", Value::Bool(true));
+        obj
+    }
+
+    fn text_decoder_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA7) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FEA7);
+        self.closure_cache0.insert(0xFFFF_FEA7, v.clone());
+        v
+    }
+
+    /// TextDecoder.prototype. Only the utf-8 encoding is implemented,
+    /// so `encoding` is the constant "utf-8"; per-instance `fatal`
+    /// and `ignoreBOM` live on the instances.
+    fn text_decoder_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEAA) {
+            return v.clone();
+        }
+        let ctor = self.text_decoder_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        let _ = self.dyn_field_set(&m, "encoding", Value::Str("utf-8".to_string()));
+        let _ = self.dyn_field_set(&m, "decode", Self::sentinel_fn(0xFFFF_FEA8));
+        self.closure_cache0.insert(0xFFFF_FEAA, m.clone());
+        m
+    }
+
+    fn new_text_decoder(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        // WebIDL order: label is stringified first, then the options
+        // dictionary converts, then the label is looked up.
+        let label = match argv.first() {
+            None | Some(Value::Void) => "utf-8".to_string(),
+            Some(v) => self.to_string_vm(v)?,
+        };
+        let opts = self.text_options_obj(argv.get(1))?;
+        let fatal = opts
+            .map(|o| truthy(&self.field_get_value(o, "fatal")))
+            .unwrap_or(false);
+        let ignore_bom = opts
+            .map(|o| truthy(&self.field_get_value(o, "ignoreBOM")))
+            .unwrap_or(false);
+        let norm = label.trim().to_ascii_lowercase();
+        // The UTF-8 labels from the Encoding Standard. Other encodings
+        // (utf-16le, windows-1252/latin1, ...) are recorded as remaining.
+        if !matches!(
+            norm.as_str(),
+            "utf-8"
+                | "utf8"
+                | "unicode-1-1-utf-8"
+                | "unicode11utf8"
+                | "unicode20utf8"
+                | "x-unicode20utf8"
+        ) {
+            return Err(self.throw_class_str(&format!(
+                "RangeError: The \"{label}\" encoding is not supported"
+            )));
+        }
+        let obj = self.empty_obj();
+        let proto = self.text_decoder_proto();
+        self.set_proto_link(&obj, proto);
+        self.set_hidden_field(&obj, "__anagama_textdecoder", Value::Bool(true));
+        self.set_hidden_field(&obj, "fatal", Value::Bool(fatal));
+        self.set_hidden_field(&obj, "ignoreBOM", Value::Bool(ignore_bom));
+        Ok(obj)
+    }
+
+    /// WebIDL dictionary conversion for the codec options argument:
+    /// undefined/null is the empty dictionary, objects pass through
+    /// and primitives are Node's TypeError.
+    fn text_options_obj<'a>(&mut self, v: Option<&'a Value>) -> Result<Option<&'a Value>, DynFlow> {
+        match v {
+            None | Some(Value::Void) | Some(Value::Null) => Ok(None),
+            Some(
+                v @ (Value::Obj { .. }
+                | Value::ObjRt { .. }
+                | Value::Arr(_)
+                | Value::Fn(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iter(_)),
+            ) => Ok(Some(v)),
+            Some(other) => Err(self.throw_class_str(&format!(
+                "TypeError: The \"options\" argument must be of type object. Received {}",
+                Self::text_received(other)
+            ))),
+        }
+    }
+
+    /// Node-style `Received ...` argument description shared by the
+    /// codec TypeErrors.
+    fn text_received(v: &Value) -> String {
+        match v {
+            Value::Void => "undefined".to_string(),
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => format!("type boolean ({b})"),
+            Value::Num(n) => format!("type number ({})", anagama_interp::js_num_to_string(*n)),
+            Value::Str(s) => format!("type string ('{s}')"),
+            Value::Arr(_) => "an instance of Array".to_string(),
+            Value::Fn(_) => "function".to_string(),
+            Value::Obj { .. } | Value::ObjRt { .. } => "an instance of Object".to_string(),
+            Value::BigInt(b) => format!("type bigint ({}n)", b.to_string_radix(10)),
+            _ => "undefined".to_string(),
+        }
+    }
+
+    /// BufferSource bytes for TextDecoder.decode: undefined is empty,
+    /// ArrayBuffer holders and Buffer/Uint8Array views are accepted
+    /// (byteOffset/byteLength honored by the byte helpers); anything
+    /// else is Node's TypeError.
+    fn text_decoder_input(&mut self, v: &Value) -> Result<Vec<u8>, DynFlow> {
+        if matches!(v, Value::Void) {
+            return Ok(Vec::new());
+        }
+        if Self::is_arraybuffer(v) {
+            let Value::Arr(a) = v else {
+                return Ok(Vec::new());
+            };
+            return Ok(a.borrow().elems.iter().map(to_uint8).collect());
+        }
+        match Self::byte_bytes(v) {
+            Some(b) => Ok(b),
+            None => Err(self.throw_class_str(
+                "TypeError: The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.",
+            )),
+        }
+    }
+
+    /// TextDecoder.prototype.decode. Recv-prefixed argv:
+    /// [receiver, input?, options?]. `stream` is accepted and read but
+    /// not implemented (recorded): partial sequences are not held
+    /// across calls.
+    fn text_decode(&mut self, recv: &Value, argv: &[Value]) -> Result<Value, DynFlow> {
+        if !matches!(
+            self.field_get_value(recv, "__anagama_textdecoder"),
+            Value::Bool(true)
+        ) {
+            return Err(
+                self.throw_class_str("TypeError: Value of \"this\" must be of type TextDecoder")
+            );
+        }
+        let fatal = matches!(self.field_get_value(recv, "fatal"), Value::Bool(true));
+        let ignore_bom = matches!(self.field_get_value(recv, "ignoreBOM"), Value::Bool(true));
+        // Options convert before the input (Node validates them first).
+        let opts = self.text_options_obj(argv.get(2))?;
+        let _stream = opts
+            .map(|o| truthy(&self.field_get_value(o, "stream")))
+            .unwrap_or(false);
+        let input = argv.get(1).cloned().unwrap_or(Value::Void);
+        let mut bytes = self.text_decoder_input(&input)?;
+        // A single leading BOM is stripped unless ignoreBOM.
+        if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            bytes.drain(..3);
+        }
+        if fatal {
+            match std::str::from_utf8(&bytes) {
+                Ok(s) => Ok(Value::Str(s.to_string())),
+                Err(_) => Err(self.throw_class_str(
+                    "TypeError: The encoded data was not valid for encoding utf-8",
+                )),
+            }
+        } else {
+            // from_utf8_lossy replaces per maximal subpart, matching
+            // the WHATWG UTF-8 decoder.
+            Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
         }
     }
 
@@ -22940,6 +23243,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
+                || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
                 || cl.func == 0xFFFF_FE0F
                 || cl.func == 0xFFFF_FE11
@@ -25247,6 +25551,10 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "ArrayBuffer", Self::sentinel_fn(0xFFFF_FF0A));
         let proxy_v = self.proxy_ctor();
         let _ = self.dyn_field_set(&o, "Proxy", proxy_v);
+        let te_v = self.text_encoder_ctor();
+        let _ = self.dyn_field_set(&o, "TextEncoder", te_v);
+        let td_v = self.text_decoder_ctor();
+        let _ = self.dyn_field_set(&o, "TextDecoder", td_v);
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
@@ -30418,6 +30726,8 @@ impl<'m> DynVm<'m> {
                         49 => self.bigint_ctor(),
                         50 => self.proxy_ctor(),
                         51 => self.iterator_ctor(),
+                        52 => self.text_encoder_ctor(),
+                        53 => self.text_decoder_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -31033,6 +31343,23 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if cl.func == 0xFFFF_FEA4 {
+                        // new TextEncoder(): constructor args are
+                        // ignored (WebIDL takes none).
+                        stack.push(self.new_text_encoder());
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FEA7 {
+                        // new TextDecoder(label?, options?).
+                        match self.new_text_decoder(&argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FF0A {
                         // Batch JH: minimal ArrayBuffer holder
                         // (byteLength-tagged Arr; DataView/typed
@@ -31274,6 +31601,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
+                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -31421,6 +31749,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
+                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -41447,6 +41776,170 @@ console.log(Buffer.from([0,1,2,3]).subarray(1,3).toHex());
                 "SyntaxError",
                 "TypeError",
                 "0102",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_text_encoder_decoder() {
+        // WHATWG UTF-8 TextEncoder/TextDecoder. Expected output
+        // verified against Node 26.15.0 on the same source (types
+        // stripped).
+        //
+        // Recorded remaining subsets (not asserted here):
+        // - Only the UTF-8 encoding is implemented. Other TextDecoder
+        //   encodings (utf-16le/utf-16be, windows-1252/latin1, the
+        //   legacy single-byte set, ...) throw the unknown-label
+        //   RangeError where Node supports them.
+        // - `decode(..., {stream: true})` is accepted and the option is
+        //   read, but partial trailing sequences are not held across
+        //   calls (each call decodes independently).
+        // - `TextEncoder.prototype.encoding` is a plain "utf-8" data
+        //   property here; Node's prototype getters throw TypeError for
+        //   a receiver that is not an instance (instances still report
+        //   "utf-8" in both).
+        // - SharedArrayBuffer and DataView BufferSources do not exist in
+        //   D0; ArrayBuffer, Buffer and Uint8Array inputs (views honor
+        //   byteOffset/byteLength) are covered.
+        let (_v, out) = run(r#"function t(label, f) {
+  try { console.log(label, "=>", f()); }
+  catch (e) { console.log(label, "=> THROW", e.name + ": " + e.message); }
+}
+const enc = new TextEncoder();
+console.log("encoding " + enc.encoding + " " + new TextDecoder().encoding);
+console.log("encode " + Array.from(enc.encode("hé😀")).join(","));
+console.log("encode empty [" + Array.from(enc.encode()).join(",") + "]");
+console.log("encode lone " + Array.from(enc.encode("\uD800")).join(","));
+console.log("encode num " + Array.from(enc.encode(123)).join(","));
+console.log("encode null " + Array.from(enc.encode(null)).join(","));
+console.log("encode undefined [" + Array.from(enc.encode(undefined)).join(",") + "]");
+t("encode symbol", () => enc.encode(Symbol("s")));
+t("ctor no new", () => TextEncoder());
+t("decode ctor no new", () => TextDecoder());
+
+let d1 = new Uint8Array(10);
+let r1 = enc.encodeInto("hé", d1);
+console.log("into basic " + r1.read + ":" + r1.written + ":" + Array.from(d1).join(","));
+let d2 = new Uint8Array(3);
+let r2 = enc.encodeInto("a😀", d2);
+console.log("into short " + r2.read + ":" + r2.written + ":" + Array.from(d2).join(","));
+let d3 = new Uint8Array(3);
+let r3 = enc.encodeInto("😀", d3);
+console.log("into emoji3 " + r3.read + ":" + r3.written + ":" + Array.from(d3).join(","));
+let d4 = new Uint8Array(0);
+let r4 = enc.encodeInto("abc", d4);
+console.log("into zero " + r4.read + ":" + r4.written);
+let b5 = Buffer.alloc(5);
+let r5 = enc.encodeInto("abc", b5);
+console.log("into buffer " + r5.read + ":" + r5.written + ":" + b5.join(","));
+let root = Buffer.from([9, 9, 9, 9, 9]);
+let view = root.subarray(1, 3);
+let r6 = enc.encodeInto("abcd", view);
+console.log("into view " + r6.read + ":" + r6.written + ":" + root.join(","));
+t("into missing dest", () => enc.encodeInto("abc"));
+t("into bad dest", () => enc.encodeInto("abc", [1, 2]));
+t("into bad src", () => enc.encodeInto(123, new Uint8Array(2)));
+
+const dec = new TextDecoder();
+console.log("decode he " + dec.decode(new Uint8Array([104, 195, 169])));
+console.log("decode none [" + dec.decode() + "]");
+console.log("decode buffer " + dec.decode(Buffer.from([104, 195, 169])));
+let ab = new ArrayBuffer(3);
+let abw = Buffer.from(ab);
+abw[0] = 104; abw[1] = 195; abw[2] = 169;
+console.log("decode ab " + dec.decode(ab));
+let src = Buffer.from([0x61, 0xC3, 0xA9, 0x62]);
+console.log("decode view " + dec.decode(src.subarray(1, 3)));
+let src2 = new Uint8Array([0x61, 0xC3, 0xA9, 0x62]);
+console.log("decode u8view " + dec.decode(src2.subarray(1, 3)));
+console.log("invalid " + JSON.stringify(dec.decode(new Uint8Array([0xE0, 0x80, 0x80]))));
+console.log("surrogate " + JSON.stringify(dec.decode(new Uint8Array([0xED, 0xA0, 0x80]))));
+console.log("overlong3 " + JSON.stringify(dec.decode(new Uint8Array([0xF0, 0x80, 0x80]))));
+console.log("truncated " + JSON.stringify(dec.decode(new Uint8Array([0xE1, 0x80]))));
+console.log("overlong2 " + JSON.stringify(dec.decode(new Uint8Array([0xC0, 0xAF]))));
+const fatal = new TextDecoder("utf-8", { fatal: true });
+t("fatal invalid", () => fatal.decode(new Uint8Array([0xE0, 0x80, 0x80])));
+t("fatal truncated", () => fatal.decode(new Uint8Array([0xE1, 0x80])));
+console.log("fatal valid " + fatal.decode(new Uint8Array([104, 195, 169])));
+console.log("BOM default " + JSON.stringify(dec.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61]))));
+console.log("BOM twice " + JSON.stringify(dec.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, 0x61]))));
+console.log("BOM keep " + JSON.stringify(new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61]))));
+console.log("BOM only [" + dec.decode(new Uint8Array([0xEF, 0xBB, 0xBF])) + "]");
+t("unknown label", () => new TextDecoder("bogus").encoding);
+console.log("utf8 alias " + new TextDecoder(" UTF8 ").encoding);
+t("empty label", () => new TextDecoder("").encoding);
+t("null label", () => new TextDecoder(null).encoding);
+t("label symbol", () => new TextDecoder(Symbol("s")).encoding);
+t("bad input", () => dec.decode([104]));
+t("bad input str", () => dec.decode("abc"));
+t("decode bad this", () => TextDecoder.prototype.decode.call({}));
+t("encode bad this", () => TextEncoder.prototype.encode.call({}));
+t("options number", () => dec.decode(new Uint8Array([97]), 5));
+t("ctor options number", () => new TextDecoder("utf-8", 5).encoding);
+t("ctor options null", () => new TextDecoder("utf-8", null).encoding);
+console.log("options null decode " + dec.decode(new Uint8Array([97]), null));
+console.log("tag " + Object.prototype.toString.call(new TextEncoder()) + " " + Object.prototype.toString.call(new TextDecoder()));
+console.log("instanceof " + (new TextEncoder() instanceof TextEncoder) + " " + (new TextDecoder() instanceof TextDecoder));
+console.log("keys [" + Object.keys(new TextEncoder()).join(",") + "] [" + Object.keys(new TextDecoder()).join(",") + "]");
+console.log("own encoding " + Object.prototype.hasOwnProperty.call(new TextEncoder(), "encoding"));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "encoding utf-8 utf-8",
+                "encode 104,195,169,240,159,152,128",
+                "encode empty []",
+                "encode lone 239,191,189",
+                "encode num 49,50,51",
+                "encode null 110,117,108,108",
+                "encode undefined []",
+                "encode symbol => THROW TypeError: Cannot convert a Symbol value to a string",
+                "ctor no new => THROW TypeError: Class constructor TextEncoder cannot be invoked without 'new'",
+                "decode ctor no new => THROW TypeError: Class constructor TextDecoder cannot be invoked without 'new'",
+                "into basic 2:3:104,195,169,0,0,0,0,0,0,0",
+                "into short 1:1:97,0,0",
+                "into emoji3 0:0:0,0,0",
+                "into zero 0:0",
+                "into buffer 3:3:97,98,99,0,0",
+                "into view 2:2:9,97,98,9,9",
+                "into missing dest => THROW TypeError: The \"dest\" argument must be an instance of Uint8Array. Received undefined",
+                "into bad dest => THROW TypeError: The \"dest\" argument must be an instance of Uint8Array. Received an instance of Array",
+                "into bad src => THROW TypeError: The \"src\" argument must be of type string. Received type number (123)",
+                "decode he hé",
+                "decode none []",
+                "decode buffer hé",
+                "decode ab hé",
+                "decode view é",
+                "decode u8view é",
+                "invalid \"���\"",
+                "surrogate \"���\"",
+                "overlong3 \"���\"",
+                "truncated \"�\"",
+                "overlong2 \"��\"",
+                "fatal invalid => THROW TypeError: The encoded data was not valid for encoding utf-8",
+                "fatal truncated => THROW TypeError: The encoded data was not valid for encoding utf-8",
+                "fatal valid hé",
+                "BOM default \"a\"",
+                "BOM twice \"\u{feff}a\"",
+                "BOM keep \"\u{feff}a\"",
+                "BOM only []",
+                "unknown label => THROW RangeError: The \"bogus\" encoding is not supported",
+                "utf8 alias utf-8",
+                "empty label => THROW RangeError: The \"\" encoding is not supported",
+                "null label => THROW RangeError: The \"null\" encoding is not supported",
+                "label symbol => THROW TypeError: Cannot convert a Symbol value to a string",
+                "bad input => THROW TypeError: The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.",
+                "bad input str => THROW TypeError: The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.",
+                "decode bad this => THROW TypeError: Value of \"this\" must be of type TextDecoder",
+                "encode bad this => THROW TypeError: Receiver must be an instance of class TextEncoder",
+                "options number => THROW TypeError: The \"options\" argument must be of type object. Received type number (5)",
+                "ctor options number => THROW TypeError: The \"options\" argument must be of type object. Received type number (5)",
+                "ctor options null => utf-8",
+                "options null decode a",
+                "tag [object TextEncoder] [object TextDecoder]",
+                "instanceof true true",
+                "keys [] []",
+                "own encoding false",
             ]
         );
     }
