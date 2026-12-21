@@ -1112,7 +1112,11 @@ fn lower_inst(
                 "Object integrity statics are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
             );
         }
-        T::IterInit { .. } | T::IterStep { .. } | T::IterValue { .. } | T::IterClose { .. } => {
+        T::IterInit { .. }
+        | T::IterStep { .. }
+        | T::IterValue { .. }
+        | T::IterClose { .. }
+        | T::IterToArray(_) => {
             // PAH52: native iterator ops back T0's for-of protocol;
             // other tiers keep the index-loop or D0 protocol desugar.
             return Err(
@@ -1129,7 +1133,9 @@ fn lower_inst(
         | T::SetAdd { .. }
         | T::SetHas { .. }
         | T::SetDelete { .. }
-        | T::CollIter { .. } => {
+        | T::CollIter { .. }
+        | T::CollMethodDyn { .. }
+        | T::ArrConcat { .. } => {
             // T0-only Map/Set surface; D0 implements the same semantics
             // over its own object model.
             return Err(

@@ -141,6 +141,12 @@ pub enum Op {
     IterClose {
         iter: u32,
     },
+    /// T0-only: materialize a value's default iteration items into an
+    /// array (`[...x]` spread). Arrays yield elements (holes as
+    /// undefined), strings code points, a Map entry pairs, a Set its
+    /// values and a user iterable the items its iterator protocol
+    /// produces.
+    IterToArray(u32),
     /// T0-only Map/Set surface. `new Map(init)` / `new Set(init)` build an
     /// insertion-ordered collection from an optional iterable (`None` is
     /// the empty constructor; `undefined`/`null` init is also empty).
@@ -187,6 +193,15 @@ pub enum Op {
     CollIter {
         coll: u32,
         mode: u8,
+    },
+    /// T0-only dynamic Map/Set method call: `method` is the prototype
+    /// name and `args` the already-lowered arguments. The runtime
+    /// dispatches on the value kind, so an `any`-typed Map/Set keeps its
+    /// methods. The sealed LIR tier rejects it.
+    CollMethodDyn {
+        coll: u32,
+        method: String,
+        args: Vec<u32>,
     },
     /// PAH53: a top-level function used as a value (T0 function surface:
     /// no closures, no captures). `name` is the TIR function name.
@@ -303,6 +318,13 @@ pub enum Op {
     ArrJoin {
         arr: u32,
         sep: Option<u32>,
+    },
+    /// T0-only array concat: a fresh array of `arr`'s elements followed by
+    /// each item (arrays spread one level, other values appended as-is).
+    /// Backs the dynamic-spread desugar `[...x]`.
+    ArrConcat {
+        arr: u32,
+        items: Vec<u32>,
     },
     /// Batch PQ: legacy sealed string transforms (existing LIR ops).
     StrUpper(u32),
@@ -868,6 +890,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::IterStep { iter: a }
         | Op::IterValue { iter: a }
         | Op::IterClose { iter: a }
+        | Op::IterToArray(a)
         | Op::NumPred(a, _)
         | Op::IsError(a)
         | Op::Print { value: a, .. } => out.push(*a),
@@ -884,6 +907,14 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             }
         }
         Op::CollSize(c) | Op::CollIter { coll: c, .. } => out.push(*c),
+        Op::CollMethodDyn { coll, args, .. } => {
+            out.push(*coll);
+            out.extend(args.iter().copied());
+        }
+        Op::ArrConcat { arr, items } => {
+            out.push(*arr);
+            out.extend(items.iter().copied());
+        }
         Op::MapGet { map, key } | Op::MapHas { map, key } | Op::MapDelete { map, key } => {
             out.push(*map);
             out.push(*key);

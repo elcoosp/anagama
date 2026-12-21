@@ -156,7 +156,8 @@ fn map_set_t0_d0_node_parity() {
     // T0 owns a native Map/Set value; D0 models them as objects with the
     // same observable prototype surface. Compare printed output on all
     // three (Node only when it is installed).
-    let src = "const m = new Map([[\"a\", 1], [\"b\", 2]]);\n\
+    let src = "const helpers = { show(v, k) { console.log(k); console.log(v); } };\n\
+               const m = new Map([[\"a\", 1], [\"b\", 2]]);\n\
                m.set(\"c\", 3);\n\
                m.set(\"a\", 9);\n\
                console.log(m.size);\n\
@@ -168,12 +169,44 @@ fn map_set_t0_d0_node_parity() {
                for (const [k, v] of m) { console.log(k); console.log(v); }\n\
                for (const k of m.keys()) { console.log(k); }\n\
                for (const v of m.values()) { console.log(v); }\n\
+               const dynMap = new Map([[\"z\", 9]]);\n\
+               const box = new Map();\n\
+               box.set(\"k\", dynMap);\n\
+               const ma = box.get(\"k\");\n\
+               console.log(ma.size);\n\
+               ma.set(\"w\", 10);\n\
+               console.log(ma.get(\"w\"));\n\
+               console.log(ma.has(\"z\"));\n\
+               console.log(ma.delete(\"z\"));\n\
+               console.log(ma.size);\n\
+               m.forEach(helpers.show);\n\
+               console.log(m.clear());\n\
+               console.log(m.size);\n\
                const s = new Set([1, 2, 2, 3]);\n\
                s.add(4);\n\
                s.add(1);\n\
                console.log(s.size);\n\
                for (const x of s) { console.log(x); }\n\
-               for (const [a, b] of s.entries()) { console.log(a); console.log(b); }\n";
+               for (const [a, b] of s.entries()) { console.log(a); console.log(b); }\n\
+               const dynSet = new Set([1, 2]);\n\
+               const sbox = new Map();\n\
+               sbox.set(\"s\", dynSet);\n\
+               const sa = sbox.get(\"s\");\n\
+               sa.add(5);\n\
+               console.log(sa.has(5));\n\
+               console.log(sa.size);\n\
+               s.forEach(helpers.show);\n\
+               const spreadMap = new Map([[\"x\", 1], [\"y\", 2]]);\n\
+               const pairArr = [...spreadMap];\n\
+               console.log(pairArr.length);\n\
+               for (const p of pairArr) { console.log(p.length); }\n\
+               const spreadSet = new Set([7, 8]);\n\
+               const spreadArr = [...spreadSet];\n\
+               for (const x of spreadArr) { console.log(x); }\n\
+               console.log(String(spreadMap));\n\
+               console.log(`${spreadSet}`);\n\
+               s.clear();\n\
+               console.log(s.size);\n";
     let tir = anagama_driver::compile_tir_source(src).unwrap();
     let (_, t0) = anagama_driver::run_t0_module(&tir, "main", &[], None).unwrap();
     let outcome = anagama_syntax::parse_source(src);

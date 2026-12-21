@@ -729,6 +729,22 @@ impl<'a> FnLower<'a> {
                         _ => Ty::Bool,
                     }
                 }
+                // PAH60: dynamic array spread helper emitted by the
+                // syntax desugar (`[...x]`).
+                Expr::Ident(n)
+                    if n == "__anagama_iter_array__"
+                        && env_get(env, n).is_none()
+                        && !self.sigs.contains_key(n) =>
+                {
+                    match args.first().map(|a| self.infer(env, a)) {
+                        Some(Ty::Map) => Ty::Arr(Box::new(Ty::Arr(Box::new(Ty::Any)))),
+                        Some(Ty::Set) => Ty::Arr(Box::new(Ty::Any)),
+                        Some(Ty::Arr(t)) => Ty::Arr(t),
+                        Some(Ty::Str) => Ty::Arr(Box::new(Ty::Str)),
+                        Some(Ty::Iter(t)) => Ty::Arr(t),
+                        _ => Ty::Arr(Box::new(Ty::Any)),
+                    }
+                }
                 // T0-only Map/Set prototype subset result types.
                 Expr::Member(obj, m) if matches!(self.infer(env, obj), Ty::Map | Ty::Set) => {
                     match (self.infer(env, obj), m.as_str()) {
@@ -737,6 +753,7 @@ impl<'a> FnLower<'a> {
                         (_, "has") | (_, "delete") => Ty::Bool,
                         (_, "entries") => Ty::Iter(Box::new(Ty::Arr(Box::new(Ty::Any)))),
                         (_, "keys") | (_, "values") => Ty::Iter(Box::new(Ty::Any)),
+                        (_, "clear") | (_, "forEach") => Ty::Void,
                         _ => Ty::Any,
                     }
                 }
@@ -902,6 +919,19 @@ impl<'a> FnLower<'a> {
                         _ => Ty::Str,
                     }
                 }
+                // PAH60: sealed array concat (spread desugar). The first
+                // array argument carries the element type; a non-array
+                // argument contributes anything.
+                Expr::Member(obj, m)
+                    if m == "concat" && matches!(self.infer(env, obj), Ty::Arr(_)) =>
+                {
+                    args.iter()
+                        .find_map(|a| match self.infer(env, a) {
+                            Ty::Arr(t) => Some(Ty::Arr(t)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Any)
+                }
                 // Batch OQ: Number.is* predicates -> Bool.
                 Expr::Member(obj, m)
                     if matches!(&**obj, Expr::Ident(x) if x == "Number")
@@ -923,6 +953,33 @@ impl<'a> FnLower<'a> {
                         && anagama_std::IntrinsicKind::from_math_name(m).is_some() =>
                 {
                     Ty::Num
+                }
+                // PAH60: the Map/Set method surface reached through an
+                // `any`-typed receiver (dynamic dispatch at run time).
+                // Last, so builtin namespaces keep their specific types.
+                Expr::Member(obj, m)
+                    if matches!(self.infer(env, obj), Ty::Any)
+                        && matches!(
+                            m.as_str(),
+                            "get"
+                                | "set"
+                                | "add"
+                                | "has"
+                                | "delete"
+                                | "clear"
+                                | "forEach"
+                                | "keys"
+                                | "values"
+                                | "entries"
+                        ) =>
+                {
+                    match m.as_str() {
+                        "has" | "delete" => Ty::Bool,
+                        "entries" => Ty::Iter(Box::new(Ty::Arr(Box::new(Ty::Any)))),
+                        "keys" | "values" => Ty::Iter(Box::new(Ty::Any)),
+                        "clear" | "forEach" => Ty::Void,
+                        _ => Ty::Any,
+                    }
                 }
                 _ => Ty::Any,
             },
@@ -1064,6 +1121,14 @@ impl<'a> FnLower<'a> {
                         Ok(self.emit(Op::BoolToStr(v), true))
                     }
                     Ty::Str => self.lower_expr(env, inner, Some(&Ty::Str)),
+                    // PAH60: Map/Set (and values that flowed through
+                    // `any`) stringify through the runtime display form
+                    // (`[object Map]` / `[object Set]`).
+                    Ty::Map | Ty::Set | Ty::Any => {
+                        let v = self.lower_expr(env, inner, None)?;
+                        let empty = self.emit(Op::ConstStr(String::new()), true);
+                        Ok(self.emit(Op::StrConcat(v, empty), true))
+                    }
                     t => Err(format!(
                         "template substitution of {t:?} unsupported in sealed tier (D0 only)"
                     )),
@@ -2523,6 +2588,29 @@ impl<'a> FnLower<'a> {
                     };
                     Ok(self.emit(Op::CollIter { coll: recv, mode }, true))
                 }
+                "clear" => {
+                    arity(args, 0, "Map.clear")?;
+                    Ok(self.emit(
+                        Op::CollMethodDyn {
+                            coll: recv,
+                            method: "clear".into(),
+                            args: Vec::new(),
+                        },
+                        true,
+                    ))
+                }
+                "forEach" => {
+                    arity(args, 1, "Map.forEach")?;
+                    let cb = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(
+                        Op::CollMethodDyn {
+                            coll: recv,
+                            method: "forEach".into(),
+                            args: vec![cb],
+                        },
+                        true,
+                    ))
+                }
                 _ => Err(format!("Map.{m} unsupported in sealed tier (T0 subset)")),
             },
             Ty::Set => match m {
@@ -2548,6 +2636,29 @@ impl<'a> FnLower<'a> {
                         _ => anagama_tir::COLL_ITER_VALUES,
                     };
                     Ok(self.emit(Op::CollIter { coll: recv, mode }, true))
+                }
+                "clear" => {
+                    arity(args, 0, "Set.clear")?;
+                    Ok(self.emit(
+                        Op::CollMethodDyn {
+                            coll: recv,
+                            method: "clear".into(),
+                            args: Vec::new(),
+                        },
+                        true,
+                    ))
+                }
+                "forEach" => {
+                    arity(args, 1, "Set.forEach")?;
+                    let cb = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(
+                        Op::CollMethodDyn {
+                            coll: recv,
+                            method: "forEach".into(),
+                            args: vec![cb],
+                        },
+                        true,
+                    ))
                 }
                 _ => Err(format!("Set.{m} unsupported in sealed tier (T0 subset)")),
             },
@@ -2581,6 +2692,19 @@ impl<'a> FnLower<'a> {
                 },
                 true,
             ));
+        }
+        // PAH60: dynamic array spread helper from the syntax desugar.
+        // The runtime materializes the value's default iteration items.
+        if let Expr::Ident(name) = callee
+            && name == "__anagama_iter_array__"
+            && env_get(env, name).is_none()
+            && !self.sigs.contains_key(name)
+        {
+            let [a] = args else {
+                return Err("__anagama_iter_array__ expects 1 arg".into());
+            };
+            let v = self.lower_expr(env, a, None)?;
+            return Ok(self.emit(Op::IterToArray(v), true));
         }
         // console.log(...)
         if let Expr::Member(obj, m) = callee {
@@ -3199,6 +3323,18 @@ impl<'a> FnLower<'a> {
                     true,
                 ));
             }
+            // PAH60: sealed array concat (dynamic spread desugar). Each
+            // array argument spreads one level, as JS concat does.
+            if m == "concat"
+                && let Ty::Arr(_) = self.infer(env, obj)
+            {
+                let rv = self.lower_expr(env, obj, None)?;
+                let mut items = Vec::new();
+                for a in args {
+                    items.push(self.lower_expr(env, a, None)?);
+                }
+                return Ok(self.emit(Op::ArrConcat { arr: rv, items }, true));
+            }
             // Batch PAA: sealed array indexOf/includes/join (host
             // ops; exact-type gates like Str search — needle must
             // match the element type, mismatch Errs instead of
@@ -3303,6 +3439,38 @@ impl<'a> FnLower<'a> {
                     true,
                 ));
             }
+            // PAH60: a Map/Set that flowed through `any` keeps its method
+            // surface; the runtime dispatches on the value kind. Last, so
+            // builtin namespaces (Object.keys, ...) keep their own paths.
+            if matches!(self.infer(env, obj), Ty::Any)
+                && matches!(
+                    m.as_str(),
+                    "get"
+                        | "set"
+                        | "add"
+                        | "has"
+                        | "delete"
+                        | "clear"
+                        | "forEach"
+                        | "keys"
+                        | "values"
+                        | "entries"
+                )
+            {
+                let coll = self.lower_expr(env, obj, None)?;
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(self.lower_expr(env, a, None)?);
+                }
+                return Ok(self.emit(
+                    Op::CollMethodDyn {
+                        coll,
+                        method: m.clone(),
+                        args: vals,
+                    },
+                    true,
+                ));
+            }
             return Err(format!("method call .{m} unsupported in M1 subset"));
         }
         if let Expr::Ident(name) = callee {
@@ -3365,6 +3533,13 @@ impl<'a> FnLower<'a> {
                         Ok(self.emit(Op::BoolToStr(v), true))
                     }
                     Ty::Str => self.lower_expr(env, &args[0], Some(&Ty::Str)),
+                    // PAH60: Map/Set (and `any`) use the runtime display
+                    // form (`[object Map]` / `[object Set]`).
+                    Ty::Map | Ty::Set | Ty::Any => {
+                        let v = self.lower_expr(env, &args[0], None)?;
+                        let empty = self.emit(Op::ConstStr(String::new()), true);
+                        Ok(self.emit(Op::StrConcat(v, empty), true))
+                    }
                     _ => Err(format!(
                         "String({at:?}) unsupported in sealed tier (D0 only)"
                     )),
@@ -4568,5 +4743,26 @@ mod tests {
             "export function f(m: Map<string, number>): number { m.set(\"x\", 1); return m.get(\"x\") as number; }\nconsole.log(f(new Map()));\n",
         );
         assert!(m.to_text().contains("MapSet"));
+    }
+
+    #[test]
+    fn map_set_dynamic_dispatch_and_spread_lower() {
+        // A Map reached through an `any` slot dispatches its methods on
+        // the runtime value, and `[...x]` materializes through
+        // IterToArray + ArrConcat.
+        let m = lower(
+            "const box = new Map();\n\
+             box.set(\"m\", new Map());\n\
+             const m = box.get(\"m\");\n\
+             m.set(\"a\", 1);\n\
+             console.log(m.size);\n\
+             const s = new Set([1, 2]);\n\
+             const a = [...s];\n\
+             console.log(a.length);\n",
+        );
+        let text = m.to_text();
+        for op in ["CollMethodDyn", "IterToArray", "ArrConcat"] {
+            assert!(text.contains(op), "missing {op} in\n{text}");
+        }
     }
 }

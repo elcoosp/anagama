@@ -1379,12 +1379,262 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// T0-only: the default iteration items of a collection value, as the
-    /// Map/Set constructors consume them. Arrays yield elements (holes as
+    /// PAH52/PAH60: open the default iterator of a value (an iterator is
+    /// its own iterable; user iterables are driven through
+    /// `@@iterator`). Shared by for-of and the Map/Set constructors so a
+    /// user iterator init follows the same protocol.
+    fn open_iter(&mut self, c: &Value) -> Result<Value, String> {
+        // An iterator is already iterable (its @@iterator returns
+        // itself), so for-of over `m.keys()` reuses the same cursor.
+        if let Value::Iter(it) = c {
+            return Ok(Value::Iter(it.clone()));
+        }
+        let target = match c {
+            Value::Arr(a) => IterTarget::Arr(a.clone()),
+            Value::Str(s) => IterTarget::Str(s.clone()),
+            Value::Map(m) => IterTarget::Map(m.clone(), IterMode::Entries),
+            Value::Set(s) => IterTarget::Set(s.clone(), IterMode::Values),
+            // PAH53: user iterable: call its `@@iterator`.
+            v @ (Value::Obj { .. } | Value::ObjRt { .. }) => {
+                let m = self
+                    .get_field(v, "__sym_iterator")?
+                    .ok_or_else(|| format!("TypeError: {} is not iterable", v.kind_name()))?;
+                // PAH54: `@@iterator` is called with the iterable as
+                // `this`; a hoisted method receives it as its first
+                // parameter (plain functions keep the no-arg call).
+                let it = self.call_protocol_method(&m, v.clone(), &[])?;
+                if !matches!(it, Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)) {
+                    return Err("TypeError: iterator result is not an object".to_string());
+                }
+                IterTarget::User(it)
+            }
+            other => {
+                return Err(format!(
+                    "for-of over {} is not iterable in T0",
+                    other.kind_name()
+                ));
+            }
+        };
+        Ok(Value::Iter(Rc::new(RefCell::new(IterVal {
+            target,
+            index: 0,
+            current: Value::Void,
+            done: false,
+        }))))
+    }
+
+    /// PAH52/PAH53: advance a native iterator one step, driving a user
+    /// iterator object through its `next()` method. Returns `done`.
+    fn step_iter(&mut self, it: &Rc<RefCell<IterVal>>) -> Result<bool, String> {
+        let target = it.borrow().target.clone();
+        if let IterTarget::User(obj) = target {
+            // PAH53: `next()` returning { value, done }.
+            if it.borrow().done {
+                return Ok(true);
+            }
+            let next = self
+                .get_field(&obj, "next")?
+                .ok_or_else(|| "TypeError: iterator has no next method".to_string())?;
+            // PAH54: `next` is called with the iterator as `this`.
+            let res = self.call_protocol_method(&next, obj.clone(), &[])?;
+            if !matches!(res, Value::Obj { .. } | Value::ObjRt { .. }) {
+                return Err("TypeError: iterator result is not an object".into());
+            }
+            let done = self
+                .get_field(&res, "done")?
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let value = self.get_field(&res, "value")?.unwrap_or(Value::Void);
+            let mut b = it.borrow_mut();
+            b.done = done;
+            b.current = value;
+            Ok(done)
+        } else {
+            it.borrow_mut().step()
+        }
+    }
+
+    /// PAH60: run a Map/Set prototype method selected at run time (the
+    /// receiver's static type was `any`). Mirrors the dedicated ops plus
+    /// `clear`/`forEach`. `forEach` walks the live entry list by index;
+    /// the spec's tombstone bookkeeping for entries deleted mid-callback
+    /// is not reproduced (recorded).
+    fn coll_method(&mut self, recv: &Value, method: &str, args: &[Value]) -> Result<Value, String> {
+        let recv = match recv {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        match &recv {
+            Value::Map(m) => match method {
+                "get" => {
+                    let kv = arg(0);
+                    Ok(m.borrow()
+                        .entries
+                        .iter()
+                        .find(|(k, _)| Self::same_value_zero(k, &kv))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Void))
+                }
+                "set" => {
+                    let (kv, vv) = (arg(0), arg(1));
+                    let mut b = m.borrow_mut();
+                    match b
+                        .entries
+                        .iter_mut()
+                        .find(|(k, _)| Self::same_value_zero(k, &kv))
+                    {
+                        Some(e) => e.1 = vv,
+                        None => b.entries.push((kv, vv)),
+                    }
+                    Ok(recv.clone())
+                }
+                "has" => {
+                    let kv = arg(0);
+                    Ok(Value::Bool(
+                        m.borrow()
+                            .entries
+                            .iter()
+                            .any(|(k, _)| Self::same_value_zero(k, &kv)),
+                    ))
+                }
+                "delete" => {
+                    let kv = arg(0);
+                    let mut b = m.borrow_mut();
+                    match b
+                        .entries
+                        .iter()
+                        .position(|(k, _)| Self::same_value_zero(k, &kv))
+                    {
+                        Some(i) => {
+                            b.entries.remove(i);
+                            Ok(Value::Bool(true))
+                        }
+                        None => Ok(Value::Bool(false)),
+                    }
+                }
+                "clear" => {
+                    m.borrow_mut().entries.clear();
+                    Ok(Value::Void)
+                }
+                "keys" | "values" | "entries" => Ok(Value::Iter(Rc::new(RefCell::new(IterVal {
+                    target: IterTarget::Map(
+                        m.clone(),
+                        match method {
+                            "keys" => IterMode::Keys,
+                            "values" => IterMode::Values,
+                            _ => IterMode::Entries,
+                        },
+                    ),
+                    index: 0,
+                    current: Value::Void,
+                    done: false,
+                })))),
+                "forEach" => {
+                    let cb = arg(0);
+                    let mut i = 0;
+                    loop {
+                        let entry = {
+                            let b = m.borrow();
+                            if i >= b.entries.len() {
+                                break;
+                            }
+                            Some(b.entries[i].clone())
+                        };
+                        let (k, v) = entry.unwrap();
+                        self.call_protocol_method(&cb, Value::Void, &[v, k, recv.clone()])?;
+                        i += 1;
+                    }
+                    Ok(Value::Void)
+                }
+                _ => Err(format!(
+                    "Map.{method} unsupported in sealed tier (T0 subset)"
+                )),
+            },
+            Value::Set(s) => match method {
+                "add" => {
+                    let item = arg(0);
+                    let mut b = s.borrow_mut();
+                    if !b.entries.iter().any(|e| Self::same_value_zero(e, &item)) {
+                        b.entries.push(item);
+                    }
+                    Ok(recv.clone())
+                }
+                "has" => {
+                    let item = arg(0);
+                    Ok(Value::Bool(
+                        s.borrow()
+                            .entries
+                            .iter()
+                            .any(|e| Self::same_value_zero(e, &item)),
+                    ))
+                }
+                "delete" => {
+                    let item = arg(0);
+                    let mut b = s.borrow_mut();
+                    match b
+                        .entries
+                        .iter()
+                        .position(|e| Self::same_value_zero(e, &item))
+                    {
+                        Some(i) => {
+                            b.entries.remove(i);
+                            Ok(Value::Bool(true))
+                        }
+                        None => Ok(Value::Bool(false)),
+                    }
+                }
+                "clear" => {
+                    s.borrow_mut().entries.clear();
+                    Ok(Value::Void)
+                }
+                "keys" | "values" | "entries" => Ok(Value::Iter(Rc::new(RefCell::new(IterVal {
+                    target: IterTarget::Set(
+                        s.clone(),
+                        if method == "entries" {
+                            IterMode::Entries
+                        } else {
+                            IterMode::Values
+                        },
+                    ),
+                    index: 0,
+                    current: Value::Void,
+                    done: false,
+                })))),
+                "forEach" => {
+                    let cb = arg(0);
+                    let mut i = 0;
+                    loop {
+                        let item = {
+                            let b = s.borrow();
+                            if i >= b.entries.len() {
+                                break;
+                            }
+                            Some(b.entries[i].clone())
+                        };
+                        let v = item.unwrap();
+                        self.call_protocol_method(&cb, Value::Void, &[v.clone(), v, recv.clone()])?;
+                        i += 1;
+                    }
+                    Ok(Value::Void)
+                }
+                _ => Err(format!(
+                    "Set.{method} unsupported in sealed tier (T0 subset)"
+                )),
+            },
+            other => Err(format!(
+                "TypeError: {} has no Map/Set method {method}",
+                other.kind_name()
+            )),
+        }
+    }
+
+    /// T0-only: the default iteration items of a value, as the Map/Set
+    /// constructors consume them. Arrays yield elements (holes as
     /// undefined), strings code points, a Map entry pairs and a Set its
     /// values; an existing native iterator is drained. `undefined`/`null`
-    /// is the empty iterable the constructors accept. User iterators need
-    /// JS calls, which the constructor subset does not drive.
+    /// is the empty iterable the constructors accept. PAH60: a user
+    /// iterable is driven through its `@@iterator`/`next` protocol.
     fn iter_default_items(&mut self, v: &Value) -> Result<Vec<Value>, String> {
         let v = match v {
             Value::Cell(c) => c.borrow().clone(),
@@ -1409,11 +1659,13 @@ impl<'m> Vm<'m> {
                 .map(|(k, val)| entry_pair(k, val))
                 .collect()),
             Value::Set(s) => Ok(s.borrow().entries.clone()),
-            Value::Iter(it) => {
-                let it = it.clone();
+            Value::Iter(_) | Value::Obj { .. } | Value::ObjRt { .. } => {
+                let Value::Iter(it) = self.open_iter(&v)? else {
+                    return Err("iterator open did not produce an iterator".into());
+                };
                 let mut out = Vec::new();
                 loop {
-                    let done = it.borrow_mut().step()?;
+                    let done = self.step_iter(&it)?;
                     if done {
                         break;
                     }
@@ -1448,6 +1700,13 @@ impl<'m> Vm<'m> {
                     return Ok(None);
                 };
                 Ok(Some(self.rt_decode(*rref, off as u32, &fty)))
+            }
+            // PAH60: `.size` on an `any`-typed Map/Set stays dispatched.
+            Value::Map(m) if name == "size" => {
+                Ok(Some(Value::Num(m.borrow().entries.len() as f64)))
+            }
+            Value::Set(s) if name == "size" => {
+                Ok(Some(Value::Num(s.borrow().entries.len() as f64)))
             }
             Value::Arr(a) => Ok(a.borrow().prop(name)),
             Value::Fn(cl) => Ok(cl
@@ -2687,80 +2946,19 @@ impl<'m> Vm<'m> {
             }
             Op::IterInit { coll } => {
                 let c = vals[*coll as usize].clone();
-                // An iterator is already iterable (its @@iterator returns
-                // itself), so for-of over `m.keys()` reuses the same cursor.
-                if let Value::Iter(it) = &c {
-                    set(Value::Iter(it.clone()), vals);
-                    return Ok(());
-                }
-                let target = match &c {
-                    Value::Arr(a) => IterTarget::Arr(a.clone()),
-                    Value::Str(s) => IterTarget::Str(s.clone()),
-                    Value::Map(m) => IterTarget::Map(m.clone(), IterMode::Entries),
-                    Value::Set(s) => IterTarget::Set(s.clone(), IterMode::Values),
-                    // PAH53: user iterable: call its `@@iterator`.
-                    v @ (Value::Obj { .. } | Value::ObjRt { .. }) => {
-                        let m = self.get_field(v, "__sym_iterator")?.ok_or_else(|| {
-                            format!("TypeError: {} is not iterable", v.kind_name())
-                        })?;
-                        // PAH54: `@@iterator` is called with the iterable as
-                        // `this`; a hoisted method receives it as its first
-                        // parameter (plain functions keep the no-arg call).
-                        let it = self.call_protocol_method(&m, c.clone(), &[])?;
-                        if !matches!(it, Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)) {
-                            return Err("TypeError: iterator result is not an object".to_string());
-                        }
-                        IterTarget::User(it)
-                    }
-                    other => {
-                        return Err(format!(
-                            "for-of over {} is not iterable in T0",
-                            other.kind_name()
-                        ));
-                    }
-                };
-                set(
-                    Value::Iter(Rc::new(RefCell::new(IterVal {
-                        target,
-                        index: 0,
-                        current: Value::Void,
-                        done: false,
-                    }))),
-                    vals,
-                );
+                let it = self.open_iter(&c)?;
+                set(it, vals);
+            }
+            Op::IterToArray(v) => {
+                let value = vals[*v as usize].clone();
+                let items = self.iter_default_items(&value)?;
+                set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(items)))), vals);
             }
             Op::IterStep { iter } => {
                 let it = Self::iter_of(&vals[*iter as usize])
                     .ok_or_else(|| "iterator step on non-iterator".to_string())?;
-                let target = it.borrow().target.clone();
-                if let IterTarget::User(obj) = target {
-                    // PAH53: `next()` returning { value, done }.
-                    if it.borrow().done {
-                        set(Value::Bool(true), vals);
-                    } else {
-                        let next = self
-                            .get_field(&obj, "next")?
-                            .ok_or_else(|| "TypeError: iterator has no next method".to_string())?;
-                        // PAH54: `next` is called with the iterator as `this`.
-                        let res = self.call_protocol_method(&next, obj.clone(), &[])?;
-                        if !matches!(res, Value::Obj { .. } | Value::ObjRt { .. }) {
-                            return Err("TypeError: iterator result is not an object".into());
-                        }
-                        let done = self
-                            .get_field(&res, "done")?
-                            .map(|v| v.truthy())
-                            .unwrap_or(false);
-                        let value = self.get_field(&res, "value")?.unwrap_or(Value::Void);
-                        let mut b = it.borrow_mut();
-                        b.done = done;
-                        b.current = value;
-                        drop(b);
-                        set(Value::Bool(done), vals);
-                    }
-                } else {
-                    let done = it.borrow_mut().step()?;
-                    set(Value::Bool(done), vals);
-                }
+                let done = self.step_iter(&it)?;
+                set(Value::Bool(done), vals);
             }
             Op::IterValue { iter } => {
                 let it = Self::iter_of(&vals[*iter as usize])
@@ -3011,6 +3209,26 @@ impl<'m> Vm<'m> {
                     }))),
                     vals,
                 );
+            }
+            Op::CollMethodDyn { coll, method, args } => {
+                let recv = vals[*coll as usize].clone();
+                let argv: Vec<Value> = args.iter().map(|id| vals[*id as usize].clone()).collect();
+                let r = self.coll_method(&recv, method, &argv)?;
+                set(r, vals);
+            }
+            Op::ArrConcat { arr, items } => {
+                let base = vals[*arr as usize].clone();
+                let Value::Arr(a) = &base else {
+                    return Err("concat called on non-array".into());
+                };
+                let mut out = a.borrow().elems.clone();
+                for id in items {
+                    match vals[*id as usize].clone() {
+                        Value::Arr(x) => out.extend(x.borrow().elems.iter().cloned()),
+                        other => out.push(other),
+                    }
+                }
+                set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(out)))), vals);
             }
             Op::FnRef { name } => {
                 // PAH53: canonical function value for a TIR function.
@@ -4766,5 +4984,126 @@ console.log(t.codePointAt(1));
              console.log(t.size);\n",
         );
         assert_eq!(lines, vec!["1", "2", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn map_set_any_dispatch_clear_foreach() {
+        // PAH60: a Map/Set that flowed through `any` keeps its method
+        // surface (dispatch on the runtime value), and clear/forEach
+        // join the T0 subset.
+        let (_, lines) = run_src_native(
+            "function identity(v: any): any { return v; }\n\
+             function show(v: any, k: any): void { console.log(k); console.log(v); }\n\
+             const m = new Map([[\"a\", 1], [\"b\", 2]]);\n\
+             const m2 = identity(m);\n\
+             console.log(m2.size);\n\
+             m2.set(\"c\", 3);\n\
+             console.log(m2.get(\"b\"));\n\
+             console.log(m2.has(\"c\"));\n\
+             console.log(m2.delete(\"a\"));\n\
+             console.log(m2.size);\n\
+             m.forEach(show);\n\
+             console.log(m.clear());\n\
+             console.log(m.size);\n\
+             const s = new Set([1, 2, 2]);\n\
+             const s2 = identity(s);\n\
+             s2.add(3);\n\
+             console.log(s2.has(3));\n\
+             console.log(s2.size);\n\
+             s.forEach(show);\n\
+             s.clear();\n\
+             console.log(s.size);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "2",
+                "2",
+                "true",
+                "true",
+                "2",
+                "b",
+                "2",
+                "c",
+                "3",
+                "undefined",
+                "0",
+                "true",
+                "3",
+                "1",
+                "1",
+                "2",
+                "2",
+                "3",
+                "3",
+                "0",
+            ]
+        );
+    }
+
+    #[test]
+    fn map_set_spread_and_string() {
+        // PAH60: `[...x]` goes through the default iterator (Map yields
+        // entry pairs, Set values) and Map/Set stringify to their
+        // [object ...] tags.
+        let (_, lines) = run_src_native(
+            "const m = new Map([[\"a\", 1], [\"b\", 2]]);\n\
+             const pairs = [...m];\n\
+             console.log(pairs.length);\n\
+             for (const p of pairs) { console.log(p.length); }\n\
+             for (const k of [...m.keys()]) { console.log(k); }\n\
+             const s = new Set([7, 8]);\n\
+             const sv = [...s];\n\
+             console.log(sv.length);\n\
+             for (const x of sv) { console.log(x); }\n\
+             console.log(String(m));\n\
+             console.log(`${s}`);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "2",
+                "2",
+                "2",
+                "a",
+                "b",
+                "2",
+                "7",
+                "8",
+                "[object Map]",
+                "[object Set]",
+            ]
+        );
+    }
+
+    #[test]
+    fn map_set_user_iterator_init() {
+        // PAH60: the constructors consume a user iterable through the
+        // same @@iterator/next protocol for-of drives.
+        let (_, lines) = run_src_native(
+            "const iterable = {\n\
+               [Symbol.iterator]() {\n\
+                 return {\n\
+                   i: 0,\n\
+                   next() { this.i = this.i + 1; return { value: this.i, done: this.i > 3 }; }\n\
+                 };\n\
+               }\n\
+             };\n\
+             const s = new Set(iterable);\n\
+             console.log(s.size);\n\
+             for (const x of s) { console.log(x); }\n\
+             const mapIterable = {\n\
+               [Symbol.iterator]() {\n\
+                 return {\n\
+                   i: 0,\n\
+                   next() { this.i = this.i + 1; return { value: [this.i, this.i * 10], done: this.i > 2 }; }\n\
+                 };\n\
+               }\n\
+             };\n\
+             const m = new Map(mapIterable);\n\
+             console.log(m.size);\n\
+             console.log(m.get(2));\n",
+        );
+        assert_eq!(lines, vec!["3", "1", "2", "3", "2", "20"]);
     }
 }
