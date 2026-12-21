@@ -4213,26 +4213,34 @@ fn path_arg(argv: &[Value], i: usize) -> Result<String, String> {
 fn encode_bytes(s: &str, enc: &str) -> Result<Vec<u8>, String> {
     match enc {
         "utf8" | "utf-8" => Ok(s.as_bytes().to_vec()),
-        "latin1" | "binary" => Ok(s.chars().map(|c| c as u32 as u8).collect()),
+        // Node encodes latin1 over UTF-16 code units, truncating each
+        // to a byte (astral characters become their surrogate bytes).
+        "latin1" | "binary" => Ok(s.encode_utf16().map(|u| u as u8).collect()),
         "ascii" => Ok(s.bytes().map(|b| b & 0x7F).collect()),
+        // Node's hex decoder consumes complete valid pairs and stops at
+        // the first invalid or dangling one (never throws).
         "hex" => {
             let b = s.as_bytes();
+            let hex = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
             let mut out = Vec::new();
             let mut i = 0;
             while i + 1 < b.len() {
-                let h = std::str::from_utf8(&b[i..i + 2])
-                    .map_err(|_| "TypeError: invalid hex".to_string())?;
-                out.push(
-                    u8::from_str_radix(h, 16).map_err(|_| "TypeError: invalid hex".to_string())?,
-                );
+                match (hex(b[i]), hex(b[i + 1])) {
+                    (Some(h), Some(l)) => out.push(h * 16 + l),
+                    _ => break,
+                }
                 i += 2;
-            }
-            if i < b.len() {
-                return Err("TypeError: invalid hex".into());
             }
             Ok(out)
         }
-        "base64" => base64_decode(s),
+        "base64" | "base64url" => base64_decode(s),
         "utf16le" => {
             let mut out = Vec::new();
             for u in s.encode_utf16() {
@@ -4292,28 +4300,29 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    // Node skips characters outside the alphabet and stops at the
+    // first '=', then decodes whole groups (a trailing single value
+    // yields nothing).
     let mut vals: Vec<u8> = Vec::new();
     for c in s.chars() {
         if c == '=' {
             break;
         }
-        if c.is_whitespace() {
-            continue;
-        }
         let v = match c {
             'A'..='Z' => c as u8 - b'A',
             'a'..='z' => c as u8 - b'a' + 26,
             '0'..='9' => c as u8 - b'0' + 52,
-            '+' => 62,
-            '/' => 63,
-            '-' => 62,
-            '_' => 63,
-            _ => return Err("TypeError: invalid base64".into()),
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => continue,
         };
         vals.push(v);
     }
     let mut out = Vec::new();
     for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
         let mut buf = [0u8; 4];
         for (i, v) in chunk.iter().enumerate() {
             buf[i] = *v;
@@ -11062,6 +11071,16 @@ impl<'m> DynVm<'m> {
             // `Function('return this')` fn (Batch HN).
             return Ok(self.global_object());
         }
+        if cl.func == 0xFFFF_FE0F {
+            // Buffer numeric accessors; capture[0] names the method.
+            let name = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .unwrap_or_default();
+            return self.buffer_numeric_dispatch(&name, argv);
+        }
         if cl.func == 0xFFFF_FE30 {
             // Batch PAH19: String.prototype method value.
             let name = cl
@@ -14695,7 +14714,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
+                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -14712,7 +14731,7 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if code == 0xFFFF_FFDF
+                    if matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2[1..]);
@@ -14745,7 +14764,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
+                            || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
@@ -14762,7 +14781,7 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if code == 0xFFFF_FFDF
+                    if matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2);
@@ -14824,7 +14843,40 @@ impl<'m> DynVm<'m> {
                             .unwrap_or_else(|| "utf8".to_string());
                         encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?
                     }
-                    other => buffer_from_arg(other).map_err(|e| self.throw_class_str(&e))?,
+                    other => match other {
+                        // Array-like object: Node reads `length` (only a
+                        // Number primitive counts; anything else is 0)
+                        // and converts each indexed element with ToUint8.
+                        Some(v @ (Value::Obj { .. } | Value::ObjRt { .. })) => {
+                            let len_v = self.field_get_value(v, "length");
+                            if matches!(len_v, Value::Void) {
+                                // No `length` at all is not array-like.
+                                buffer_from_arg(other).map_err(|e| self.throw_class_str(&e))?
+                            } else {
+                                // Node reads `length` (only a Number
+                                // primitive counts; anything else is 0)
+                                // and converts each indexed element with
+                                // ToUint8.
+                                let len = match len_v {
+                                    Value::Num(n) if n.is_finite() && n > 0.0 => n.trunc(),
+                                    _ => 0.0,
+                                };
+                                if len > i32::MAX as f64 {
+                                    return Err(self.throw_class_str(
+                                        "RangeError: Invalid typed array length",
+                                    ));
+                                }
+                                let len = len as usize;
+                                let mut bytes = Vec::with_capacity(len);
+                                for i in 0..len {
+                                    let el = self.field_get_value(v, &i.to_string());
+                                    bytes.push(to_uint8(&el));
+                                }
+                                bytes
+                            }
+                        }
+                        other => buffer_from_arg(other).map_err(|e| self.throw_class_str(&e))?,
+                    },
                 };
                 return Ok(self.make_buffer(&bytes));
             }
@@ -15510,6 +15562,43 @@ impl<'m> DynVm<'m> {
                 Self::fn_with_captures(0xFFFF_FFDF, vec![Value::Str(name.to_string())]),
             );
         }
+        // Numeric accessors share one code; the capture names the method.
+        for name in [
+            "readUInt8",
+            "readInt8",
+            "readUInt16LE",
+            "readUInt16BE",
+            "readInt16LE",
+            "readInt16BE",
+            "readUInt32LE",
+            "readUInt32BE",
+            "readInt32LE",
+            "readInt32BE",
+            "readFloatLE",
+            "readFloatBE",
+            "readDoubleLE",
+            "readDoubleBE",
+            "writeUInt8",
+            "writeInt8",
+            "writeUInt16LE",
+            "writeUInt16BE",
+            "writeInt16LE",
+            "writeInt16BE",
+            "writeUInt32LE",
+            "writeUInt32BE",
+            "writeInt32LE",
+            "writeInt32BE",
+            "writeFloatLE",
+            "writeFloatBE",
+            "writeDoubleLE",
+            "writeDoubleBE",
+        ] {
+            let _ = self.dyn_field_set(
+                &m,
+                name,
+                Self::fn_with_captures(0xFFFF_FE0F, vec![Value::Str(name.to_string())]),
+            );
+        }
         let _ = self.dyn_field_set(&m, "constructor", ctor);
         // Batch NV: Buffer inherits Uint8Array.prototype in
         // Node — chain the buffer proto to the u8 proto so
@@ -15814,6 +15903,150 @@ impl<'m> DynVm<'m> {
         })
     }
 
+    /// Buffer numeric accessors (read/write UInt/Int 8/16/32 and
+    /// Float/Double, BE/LE) share one sentinel code; capture[0] is
+    /// the method name. BigInt64/BigUInt64 variants are not covered.
+    fn buffer_numeric_dispatch(&mut self, name: &str, argv: &[Value]) -> Result<Value, DynFlow> {
+        let is_write = name.starts_with("write");
+        // (size, signed, float-kind: None=int, Some(false)=f32, Some(true)=f64)
+        let (size, signed, float) =
+            match name.trim_start_matches("read").trim_start_matches("write") {
+                "UInt8" => (1, false, None),
+                "Int8" => (1, true, None),
+                "UInt16LE" | "UInt16BE" => (2, false, None),
+                "Int16LE" | "Int16BE" => (2, true, None),
+                "UInt32LE" | "UInt32BE" => (4, false, None),
+                "Int32LE" | "Int32BE" => (4, true, None),
+                "FloatLE" | "FloatBE" => (4, false, Some(false)),
+                "DoubleLE" | "DoubleBE" => (8, false, Some(true)),
+                _ => (0, false, None),
+            };
+        if size == 0 {
+            return Err(self.throw_class_str("TypeError: unsupported Buffer numeric method"));
+        }
+        let le = name.ends_with("LE");
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let Some(bytes) = Self::byte_bytes(&recv) else {
+            return Err(self.throw_class_str("TypeError: this is not a Buffer"));
+        };
+        let len = bytes.len();
+
+        if is_write {
+            let value = to_number_js(argv.get(1).unwrap_or(&Value::Void));
+            let offset = self.buffer_offset_check(argv.get(2), len, size)?;
+            let mut raw = Vec::with_capacity(size);
+            if let Some(is_double) = float {
+                if is_double {
+                    raw.extend_from_slice(&(value as f64).to_bits().to_le_bytes());
+                } else {
+                    raw.extend_from_slice(&(value as f32).to_bits().to_le_bytes());
+                }
+                if !le {
+                    raw.reverse();
+                }
+            } else {
+                let (min, max) = match (size, signed) {
+                    (1, false) => (0.0, 255.0),
+                    (1, true) => (-128.0, 127.0),
+                    (2, false) => (0.0, 65535.0),
+                    (2, true) => (-32768.0, 32767.0),
+                    (4, false) => (0.0, 4294967295.0),
+                    _ => (-2147483648.0, 2147483647.0),
+                };
+                if value > max || value < min {
+                    return Err(self.throw_class_str(&format!(
+                        "RangeError: The value of \"value\" is out of range. It must be >= {} and <= {}. Received {}",
+                        anagama_interp::js_num_to_string(min),
+                        anagama_interp::js_num_to_string(max),
+                        anagama_interp::js_num_to_string(value)
+                    )));
+                }
+                let t = value.trunc();
+                let mut bits = t as i64 as u64;
+                if !signed {
+                    bits = t as u64;
+                }
+                raw.extend_from_slice(&bits.to_le_bytes()[..size]);
+                if !le {
+                    raw.reverse();
+                }
+            }
+            Self::byte_window_write(&recv, offset, &raw);
+            return Ok(Value::Num((offset + size) as f64));
+        }
+
+        let offset = self.buffer_offset_check(argv.get(1), len, size)?;
+        let mut raw = [0u8; 8];
+        raw[..size].copy_from_slice(&bytes[offset..offset + size]);
+        if !le {
+            raw[..size].reverse();
+        }
+        let n = match float {
+            Some(true) => f64::from_bits(u64::from_le_bytes(raw)),
+            Some(false) => f32::from_bits(u32::from_le_bytes(raw[..4].try_into().unwrap())) as f64,
+            None => {
+                let bits = u64::from_le_bytes(raw);
+                if signed {
+                    match size {
+                        1 => (bits as u8 as i8) as f64,
+                        2 => (bits as u16 as i16) as f64,
+                        _ => (bits as u32 as i32) as f64,
+                    }
+                } else {
+                    match size {
+                        1 => (bits as u8) as f64,
+                        2 => (bits as u16) as f64,
+                        _ => (bits as u32) as f64,
+                    }
+                }
+            }
+        };
+        Ok(Value::Num(n))
+    }
+
+    /// Node's offset validation for the numeric Buffer accessors:
+    /// undefined defaults to 0, non-numbers are TypeErrors, then the
+    /// bounds check precedes the integer check (matching Node's order).
+    fn buffer_offset_check(
+        &mut self,
+        v: Option<&Value>,
+        len: usize,
+        size: usize,
+    ) -> Result<usize, DynFlow> {
+        let n = match v {
+            None | Some(Value::Void) => 0.0,
+            Some(Value::Num(n)) => *n,
+            Some(other) => {
+                let desc = match other {
+                    Value::Null => "null".to_string(),
+                    Value::Str(s) => format!("type string ('{s}')"),
+                    Value::Bool(b) => format!("type boolean ({b})"),
+                    Value::Obj { .. } | Value::ObjRt { .. } => "an instance of Object".to_string(),
+                    Value::Arr(_) => "an instance of Array".to_string(),
+                    Value::Fn(_) => "function".to_string(),
+                    _ => "undefined".to_string(),
+                };
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: The \"offset\" argument must be of type number. Received {desc}"
+                )));
+            }
+        };
+        let max = len.saturating_sub(size);
+        if n < 0.0 || n > max as f64 {
+            return Err(self.throw_class_str(&format!(
+                "RangeError: The value of \"offset\" is out of range. It must be >= 0 and <= {max}. Received {}",
+                anagama_interp::js_num_to_string(n)
+            )));
+        }
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(self.throw_class_str(&format!(
+                "RangeError: The value of \"offset\" is out of range. It must be an integer. Received {}",
+                anagama_interp::js_num_to_string(n)
+            )));
+        }
+        Ok(n as usize)
+    }
+
     /// Extract bytes from a Buffer value (tagged Arr).
     fn buffer_bytes(v: &Value) -> Option<Vec<u8>> {
         let Value::Arr(a) = v else { return None };
@@ -16005,6 +16238,14 @@ impl<'m> DynVm<'m> {
                 )))
             }
             Some(Value::Num(n)) => {
+                // Node 26: a string second argument with a numeric first
+                // argument throws instead of being ignored.
+                if matches!(argv.get(1), Some(Value::Str(_))) {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: The \"string\" argument must be of type string. Received type number ({})",
+                        anagama_interp::js_num_to_string(*n)
+                    )));
+                }
                 let n = self.buffer_size_arg(*n)?;
                 Ok(self.make_buffer(&vec![0u8; n]))
             }
@@ -21049,6 +21290,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
+                || cl.func == 0xFFFF_FE0F
                 || cl.func == 0xFFFF_FE11
                 || cl.func == 0xFFFF_FE13
                 || cl.func == 0xFFFF_FE14
@@ -21062,7 +21304,7 @@ impl<'m> DynVm<'m> {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
                 a2.extend(args);
-                return if cl.func == 0xFFFF_FFDF {
+                return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F) {
                     self.dispatch_sentinel(cl, &a2)
                 } else {
                     self.builtin_dispatch(cl.func, &a2)
@@ -27471,6 +27713,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
+                            || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
                             || cl.func == 0xFFFF_FE13
                             || cl.func == 0xFFFF_FE14
@@ -27516,7 +27759,7 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            if cl.func == 0xFFFF_FFDF {
+                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F) {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
                                 self.builtin_dispatch(cl.func, &a2)
@@ -27613,6 +27856,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
+                            || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
                             || cl.func == 0xFFFF_FE13
                             || cl.func == 0xFFFF_FE14
@@ -27655,7 +27899,7 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            if cl.func == 0xFFFF_FFDF {
+                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F) {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
                                 self.builtin_dispatch(cl.func, &a2)
@@ -36285,6 +36529,94 @@ console.log(["it's", 'say "hi"']);
                 "[ undefined, <1 empty item>, 3 ]",
                 "{ a: { b: { c: [Array] } } }",
                 r#"[ "it's", 'say "hi"' ]"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_buffer_from_subsets_and_numeric_accessors() {
+        // PAH57: Buffer.from string encodings (hex truncation,
+        // base64/base64url invalid-character handling, UTF-16-code-unit
+        // latin1), Buffer.from(array-like), the legacy Buffer(number)
+        // extra-string-argument TypeError, and the shared numeric
+        // read/write accessor dispatch. Expected output verified against
+        // Node 26 on the same source.
+        //
+        // Recorded remaining subset: Node's deprecated Buffer(number)
+        // is uninitialized and pooled (8KB backing store, non-zero
+        // byteOffset), while D0 zero-fills each buffer with its own
+        // backing holder. Contents are unspecified, so only `.length`
+        // is asserted here; the allocation difference is not observable
+        // through the asserted subset. BigInt64/BigUInt64 accessors are
+        // not covered.
+        let (_v, out) = run(
+            r#"function t(f){ try { return "OK:" + f(); } catch(e){ return e.name; } }
+console.log("num-len:" + Buffer(3).length);
+console.log("num-extra:" + t(function(){ return Buffer(4, "ab").length; }));
+console.log("num-extra-num:" + Buffer(4, 5).length);
+console.log("hex-odd:" + Buffer.from("abc", "hex").toString("hex"));
+console.log("hex-invalid:" + Buffer.from("abzzcd", "hex").toString("hex"));
+console.log("hex-empty:" + Buffer.from("zz", "hex").length + ":" + Buffer.from("a", "hex").length);
+console.log("hex-trail:" + Buffer.from("abcdef0", "hex").toString("hex"));
+console.log("alike:" + Buffer.from({0:65,1:66,length:2}).toString("hex"));
+console.log("alike-zeros:" + Buffer.from({length:2}).toString("hex"));
+console.log("alike-noLen:" + t(function(){ return Buffer.from({0:65,1:66}); }));
+console.log("alike-neg:" + Buffer.from({0:65,length:-1}).length);
+console.log("alike-frac:" + Buffer.from({0:65,length:1.7}).toString("hex"));
+console.log("alike-long:" + Buffer.from({0:65,1:66,length:3}).toString("hex"));
+console.log("alike-u8:" + Buffer.from({0:300,1:-1,length:2}).toString("hex"));
+console.log("b64:" + Buffer.from("YWJj", "base64").toString("hex") + "," + Buffer.from("YQ==", "base64").toString("hex") + "," + Buffer.from("YQ", "base64").toString("hex") + "," + Buffer.from("-_8=", "base64").toString("hex") + "," + Buffer.from("Y!WJj", "base64").toString("hex"));
+console.log("b64-invalid:" + Buffer.from("Y===", "base64").length + ":" + Buffer.from("====", "base64").length + ":" + Buffer.from("YWJjZA", "base64").toString("hex"));
+console.log("b64url:" + Buffer.from("-_8=", "base64url").toString("hex") + "," + Buffer.from("//8=", "base64url").toString("hex"));
+console.log("latin1:" + Buffer.from("héllo", "latin1").toString("hex") + "," + Buffer.from("ÿ", "latin1").toString("hex") + "," + Buffer.from("€", "latin1").toString("hex"));
+console.log("latin1-astral:" + Buffer.from("😀", "latin1").toString("hex"));
+var b = Buffer.alloc(8);
+console.log("w32be:" + b.writeUInt32BE(0x01020304, 0) + ":" + b.toString("hex") + ":" + b.readUInt32BE(0));
+console.log("w16le:" + b.writeUInt16LE(0x1234, 4) + ":" + b.toString("hex"));
+console.log("wi32be:" + b.writeInt32BE(-1, 0) + ":" + b.toString("hex"));
+console.log("ri16be:" + b.readInt16BE(0));
+console.log("wf32:" + b.writeFloatBE(1.5, 0) + ":" + b.readFloatBE(0));
+console.log("wf64:" + b.writeDoubleLE(1.5, 0) + ":" + b.readDoubleLE(0));
+console.log("r8:" + Buffer.from([255]).readInt8() + ":" + Buffer.from([255]).readUInt8());
+console.log("w-bad:" + t(function(){ return b.writeUInt32BE(-1, 0); }) + ":" + t(function(){ return b.writeUInt8(300, 0); }));
+console.log("w-off:" + t(function(){ return b.writeUInt32BE(1, 7); }) + ":" + t(function(){ return b.writeUInt32BE(1, null); }));
+console.log("r-bad:" + t(function(){ return Buffer.alloc(4).readUInt32BE(1); }) + ":" + t(function(){ return Buffer.alloc(4).readUInt32BE(1.5); }) + ":" + t(function(){ return Buffer.alloc(4).readUInt32BE("1"); }));
+console.log("w-call:" + b.writeUInt8.call(b, 7, 0) + ":" + b[0]);
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "num-len:3",
+                "num-extra:TypeError",
+                "num-extra-num:4",
+                "hex-odd:ab",
+                "hex-invalid:ab",
+                "hex-empty:0:0",
+                "hex-trail:abcdef",
+                "alike:4142",
+                "alike-zeros:0000",
+                "alike-noLen:TypeError",
+                "alike-neg:0",
+                "alike-frac:41",
+                "alike-long:414200",
+                "alike-u8:2cff",
+                "b64:616263,61,61,fbff,616263",
+                "b64-invalid:0:0:61626364",
+                "b64url:fbff,ffff",
+                "latin1:68e96c6c6f,ff,ac",
+                "latin1-astral:3d00",
+                "w32be:4:0102030400000000:16909060",
+                "w16le:6:0102030434120000",
+                "wi32be:4:ffffffff34120000",
+                "ri16be:-1",
+                "wf32:4:1.5",
+                "wf64:8:1.5",
+                "r8:-1:255",
+                "w-bad:RangeError:RangeError",
+                "w-off:RangeError:TypeError",
+                "r-bad:RangeError:RangeError:TypeError",
+                "w-call:1:7",
             ]
         );
     }
