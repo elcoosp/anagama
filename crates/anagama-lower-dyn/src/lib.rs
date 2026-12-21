@@ -15723,18 +15723,49 @@ impl<'m> DynVm<'m> {
         );
     }
 
-    /// Build an Error object: own non-enumerable message/stack/cause
-    /// plus a prototype link to the constructor's prototype, which
-    /// carries the inherited name/message (Batch GE; Error surface).
-    fn make_error(&mut self, code: u32, argv: &[Value]) -> Value {
-        let name = match code {
+    /// Source name of an Error-family constructor code.
+    fn error_name(code: u32) -> &'static str {
+        match code {
             0xFFFF_FF90 => "Error",
             0xFFFF_FF91 => "TypeError",
             0xFFFF_FF92 => "RangeError",
             0xFFFF_FF93 => "SyntaxError",
             0xFFFF_FF94 => "ReferenceError",
             _ => "URIError",
+        }
+    }
+
+    /// Own non-enumerable message/cause/stack for an Error-family
+    /// instance. Shared by `new Error(...)` and by the `super(...)`
+    /// path that initializes the derived instance in place.
+    fn init_error_fields(&mut self, obj: &Value, code: u32, argv: &[Value]) {
+        let name = Self::error_name(code);
+        let msg = match argv.first() {
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => other.to_display(),
+            None => String::new(),
         };
+        // Own message only when an argument was supplied (Node:
+        // new Error(undefined) has no own message; name is inherited).
+        if !matches!(argv.first(), None | Some(Value::Void)) {
+            self.set_hidden_field(obj, "message", Value::Str(msg.clone()));
+        }
+        // Batch NJ: Error options {cause} (own prop only, only when
+        // the options object actually has the key).
+        if let Some(Value::Obj { shape, fields }) = argv.get(1) {
+            let names = self.shape_names(shape.get());
+            if let Some(i) = names.iter().position(|n| n == "cause") {
+                let cause = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                self.set_hidden_field(obj, "cause", cause);
+            }
+        }
+        self.set_hidden_field(obj, "stack", Value::Str(Self::stack_string(name, &msg)));
+    }
+
+    /// Build an Error object: own non-enumerable message/stack/cause
+    /// plus a prototype link to the constructor's prototype, which
+    /// carries the inherited name/message (Batch GE; Error surface).
+    fn make_error(&mut self, code: u32, argv: &[Value]) -> Value {
         let obj = self.empty_obj();
         let ctor = match self.closure_cache0.get(&code) {
             Some(Value::Fn(cl)) => cl.clone(),
@@ -15749,11 +15780,6 @@ impl<'m> DynVm<'m> {
         };
         let proto = self.ensure_proto(&ctor);
         self.set_proto_link(&obj, proto.clone());
-        let msg = match argv.first() {
-            Some(Value::Str(s)) => s.clone(),
-            Some(other) => other.to_display(),
-            None => String::new(),
-        };
         let ctor_val = self
             .closure_cache0
             .get(&code)
@@ -15762,22 +15788,31 @@ impl<'m> DynVm<'m> {
         if !matches!(ctor_val, Value::Void) {
             let _ = self.dyn_field_set(&proto, "constructor", ctor_val);
         }
-        // Own message only when an argument was supplied (Node:
-        // new Error(undefined) has no own message; name is inherited).
-        if !matches!(argv.first(), None | Some(Value::Void)) {
-            self.set_hidden_field(&obj, "message", Value::Str(msg.clone()));
-        }
-        // Batch NJ: Error options {cause} (own prop only, only when
-        // the options object actually has the key).
-        if let Some(Value::Obj { shape, fields }) = argv.get(1) {
-            let names = self.shape_names(shape.get());
-            if let Some(i) = names.iter().position(|n| n == "cause") {
-                let cause = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
-                self.set_hidden_field(&obj, "cause", cause);
+        self.init_error_fields(&obj, code, argv);
+        obj
+    }
+
+    /// `Error.call(this, …)` / `Error.apply(this, …)` reached from a
+    /// desugared `super(…)` in a derived class. The `super(...)`
+    /// desugar arms the construction marker with the superclass just
+    /// before the call, so a matching marker means the receiver is the
+    /// instance being constructed: initialize it in place and return
+    /// it, like the real [[Construct]] (Node: `super(m)` sets message
+    /// on the derived instance and keeps its prototype). An ordinary
+    /// `Error.call(obj, …)` still ignores `this` and returns a fresh
+    /// error (Node).
+    fn error_call_with_this(&mut self, this_arg: &Value, code: u32, args: &[Value]) -> Value {
+        if matches!(
+            this_arg,
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+        ) {
+            let marker = self.field_get_value(this_arg, CONSTRUCT_MARKER);
+            if matches!(&marker, Value::Fn(cl) if cl.func == code) {
+                self.init_error_fields(this_arg, code, args);
+                return this_arg.clone();
             }
         }
-        self.set_hidden_field(&obj, "stack", Value::Str(Self::stack_string(name, &msg)));
-        obj
+        self.make_error(code, args)
     }
 
     /// Drain a Promise combinator argument through the iteration
@@ -19526,6 +19561,12 @@ impl<'m> DynVm<'m> {
         if cl.func >= 0xFFFF_FE00 {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
                 return self.call_fn_value(&target, &args);
+            }
+            // `super(...)` from a derived class desugars to
+            // `Error.call(this, ...)`: initialize the instance being
+            // constructed instead of discarding the returned Error.
+            if matches!(cl.func, 0xFFFF_FF90..=0xFFFF_FF95) {
+                return Ok(self.error_call_with_this(&this_v, cl.func, &args));
             }
             let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
@@ -29248,11 +29289,10 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
         // (types stripped) for every line except stack frames.
         // Recorded subset: D0 tracks no source locations, so the stack
         // is a synthetic one-frame list; Node emits real
-        // `file:line:column` frames. `class MyErr extends Error` also
-        // loses the message in D0: super() lowers to Error.call(this, …)
-        // and the returned Error object (which carries the message) is
-        // discarded, so sub-msg is "" (Node: "m") and sub-str is
-        // "Error" (Node: "Error: m"); name/tag/instanceof do match.
+        // `file:line:column` frames. `class MyErr extends Error`
+        // initializes the derived instance in place from super(...),
+        // so message/toString match Node (sub-msg "m", sub-str
+        // "Error: m") along with name/tag/instanceof.
         let (_v, out) = run(r#"const A = new AggregateError([], "m");
 console.log("agg-tag:" + Object.prototype.toString.call(A));
 console.log("agg-inst:" + (A instanceof Error) + ":" + (A instanceof AggregateError));
@@ -29313,10 +29353,57 @@ console.log("sub-str:" + m.toString());
                 "sub-inst:true:true",
                 "sub-name:Error",
                 "sub-tag:[object Error]",
-                // Recorded: Node is "sub-msg:m".
-                "sub-msg:",
-                // Recorded: Node is "sub-str:Error: m".
-                "sub-str:Error",
+                "sub-msg:m",
+                "sub-str:Error: m",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_error_subclass_super_semantics() {
+        // `super(...)` in a derived class is a [[Construct]]: when the
+        // superclass is a builtin Error constructor, the instance being
+        // constructed is initialized in place (message/cause/stack),
+        // keeping the derived prototype. Expected output verified
+        // against Node 26 on the same source (types stripped):
+        //   boom|MyErr|42|true|true|MyErr: boom|[object Error]|1
+        //   x|TypeError|true|true|true|TypeError: x
+        //   ""|Error|Error|false
+        //   r|RangeError|RangeError: r
+        //   m n
+        //   false|2|{"z":1,"y":2}
+        // Recorded subset: a user-class `super()` that returns an object
+        // does not rebind `this` in D0 (Node replaces the instance, so
+        // the result is not a B and carries z). Everything else matches.
+        let (_v, out) = run(
+            r#"class MyErr extends Error { constructor(m, o){ super(m, o); this.name = "MyErr" } }
+const e = new MyErr("boom", {cause: 42});
+console.log([e.message, e.name, e.cause, e instanceof MyErr, e instanceof Error, String(e), Object.prototype.toString.call(e), Object.keys(e).length].join("|"));
+class T extends TypeError {}
+const t = new T("x");
+console.log([t.message, t.name, t instanceof T, t instanceof TypeError, t instanceof Error, String(t)].join("|"));
+class E2 extends Error {}
+const e2 = new E2();
+console.log([JSON.stringify(e2.message), e2.name, String(e2), Object.prototype.hasOwnProperty.call(e2, "message")].join("|"));
+class R extends RangeError { constructor(){ super("r") } }
+console.log([new R().message, new R().name, String(new R())].join("|"));
+console.log(Error.call({}, "m").message, Error("n").message);
+class A { constructor(){ return { z: 1 }; } }
+class B extends A { constructor(){ super(); this.y = 2; } }
+const b = new B();
+console.log([b instanceof B, b.y, JSON.stringify(b)].join("|"));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "boom|MyErr|42|true|true|MyErr: boom|[object Error]|1",
+                "x|TypeError|true|true|true|TypeError: x",
+                "\"\"|Error|Error|false",
+                "r|RangeError|RangeError: r",
+                "m n",
+                // Recorded: Node is "false|2|{\"z\":1,\"y\":2}".
+                "true|2|{\"y\":2}",
             ]
         );
     }
