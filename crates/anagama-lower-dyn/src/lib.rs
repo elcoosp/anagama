@@ -5339,10 +5339,94 @@ impl InspectCtx {
     }
 }
 
-/// PAH58: display width of one inspect entry (no ANSI colors here, so
-/// the character count is the visible width).
+/// PAH60: display width of one character, matching Node's
+/// `getStringWidth` for the common ranges: East Asian wide/fullwidth
+/// code points count 2, combining marks and zero-width joiners 0.
+fn inspect_char_width(c: char) -> usize {
+    let u = c as u32;
+    // Zero width: combining marks, variation selectors, joiners.
+    if matches!(
+        u,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x2060..=0x2064
+            | 0x20D0..=0x20F0
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    // East Asian Wide/Fullwidth (and emoji, which Node also counts 2).
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1B000..=0x1B001
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F200..=0x1F320
+            | 0x1F32D..=0x1F335
+            | 0x1F337..=0x1F37C
+            | 0x1F37E..=0x1F393
+            | 0x1F3A0..=0x1F3CA
+            | 0x1F3CF..=0x1F3D3
+            | 0x1F3E0..=0x1F3F0
+            | 0x1F3F4
+            | 0x1F3F8..=0x1F43E
+            | 0x1F440
+            | 0x1F442..=0x1F4FC
+            | 0x1F4FF..=0x1F53D
+            | 0x1F54B..=0x1F54E
+            | 0x1F550..=0x1F567
+            | 0x1F57A
+            | 0x1F595..=0x1F596
+            | 0x1F5A4
+            | 0x1F5FB..=0x1F64F
+            | 0x1F680..=0x1F6C5
+            | 0x1F6CC
+            | 0x1F6D0..=0x1F6D2
+            | 0x1F6D5..=0x1F6D7
+            | 0x1F6EB..=0x1F6EC
+            | 0x1F6F4..=0x1F6FC
+            | 0x1F7E0..=0x1F7EB
+            | 0x1F90C..=0x1F93A
+            | 0x1F93C..=0x1F945
+            | 0x1F947..=0x1F9FF
+            | 0x1FA70..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// PAH60: display width of one inspect entry (no ANSI colors here, so
+/// the sum of the characters' widths: East Asian wide chars are 2).
 fn inspect_width(s: &str) -> usize {
-    s.chars().count()
+    s.chars().map(inspect_char_width).sum()
 }
 
 fn inspect_pad_start(s: &str, width: usize) -> String {
@@ -5426,12 +5510,13 @@ fn group_array_elements(
             }
             *slot = line_max + separator_space;
         }
-        // Node right-aligns numeric arrays, left-aligns everything else
-        // (and treats a missing element as non-numeric).
+        // Node left-aligns (PadEnd) as soon as any inspected entry is
+        // not a Number/BigInt. Extra named properties make the entry
+        // list longer than the element list, so `value[i]` is undefined
+        // there and the whole array is left-aligned.
         let pad_start = match elems {
-            Some(vs) => vs
-                .iter()
-                .all(|v| matches!(v, Value::Num(_) | Value::BigInt(_))),
+            Some(vs) => (0..output_length)
+                .all(|i| matches!(vs.get(i), Some(Value::Num(_) | Value::BigInt(_)))),
             None => true,
         };
         let mut tmp = Vec::new();
@@ -5550,6 +5635,34 @@ fn inspect_quote(s: &str) -> String {
         }
     }
     out.push(quote);
+    out
+}
+
+/// PAH60: RegExp source text the way Node's inspect prints it. The
+/// engine stores the raw pattern, while `RegExp.prototype.source`
+/// (which inspect uses) renders an empty pattern as `(?:)` and escapes
+/// unescaped `/` and line terminators.
+fn inspect_regex_source(pat: &str) -> String {
+    if pat.is_empty() {
+        return "(?:)".to_string();
+    }
+    let mut out = String::with_capacity(pat.len());
+    let mut backslashes = 0usize;
+    for c in pat.chars() {
+        match c {
+            '/' if backslashes % 2 == 0 => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
+        }
+    }
     out
 }
 
@@ -22557,15 +22670,37 @@ impl<'m> DynVm<'m> {
         if let Some(marker) = ctx.enter(id) {
             return marker;
         }
-        let (is_u8, is_buf, elems) = {
+        let (is_u8, is_buf, is_regex, elems, props) = {
             let b = a.borrow();
             (
                 matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true))),
                 matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true))),
+                matches!(b.prop("__anagama_regex"), Some(Value::Bool(true))),
                 b.elems.clone(),
+                b.props.clone(),
             )
         };
-        let body = if is_buf {
+        let body = if is_regex {
+            // PAH60: RegExp inspect is `/source/flags`; `lastIndex` and
+            // the internal marker are not own enumerable keys, but any
+            // user property is appended as `{ x: 1 }` after the base.
+            let pat = match elems.first() {
+                Some(Value::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            let flags = match elems.get(1) {
+                Some(Value::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            let base = format!("/{}/{}", inspect_regex_source(pat), flags);
+            let extras =
+                self.inspect_array_extras(&Value::Arr(a.clone()), &props, ctx, depth, true);
+            if extras.is_empty() {
+                base
+            } else {
+                inspect_reduce(ctx, extras, &base, ("{", "}"), false, None)
+            }
+        } else if is_buf {
             Self::inspect_buffer(&elems)
         } else if is_u8 {
             if depth > INSPECT_DEPTH {
@@ -22586,7 +22721,14 @@ impl<'m> DynVm<'m> {
         } else if depth > INSPECT_DEPTH {
             "[Array]".to_string()
         } else if elems.is_empty() {
-            "[]".to_string()
+            // PAH60: an empty array can still carry named/symbol props.
+            let extras =
+                self.inspect_array_extras(&Value::Arr(a.clone()), &props, ctx, depth, false);
+            if extras.is_empty() {
+                "[]".to_string()
+            } else {
+                inspect_reduce(ctx, extras, "", ("[", "]"), true, Some(&elems))
+            }
         } else {
             let saved = ctx.indent;
             ctx.indent += 2;
@@ -22609,6 +22751,15 @@ impl<'m> DynVm<'m> {
                 parts.push(self.inspect_value(&elems[i], ctx, depth + 1, true));
                 i += 1;
             }
+            // PAH60: extra named/symbol properties follow the elements
+            // (strings in insertion order, then symbols), like Node.
+            parts.extend(self.inspect_array_extras(
+                &Value::Arr(a.clone()),
+                &props,
+                ctx,
+                depth,
+                false,
+            ));
             ctx.indent = saved;
             inspect_reduce(ctx, parts, "", ("[", "]"), true, Some(&elems))
         };
@@ -22616,6 +22767,46 @@ impl<'m> DynVm<'m> {
             Some(r) => format!("{r} {body}"),
             None => body,
         }
+    }
+
+    /// PAH60: extra own properties of an array as inspect entries.
+    /// Internal engine markers and the RegExp `lastIndex` slot (skipped
+    /// only when `regex`) are omitted; symbol keys render as
+    /// `Symbol(desc): value` after the string keys, matching Node.
+    fn inspect_array_extras(
+        &self,
+        v: &Value,
+        props: &[(String, Value)],
+        ctx: &mut InspectCtx,
+        depth: usize,
+        regex: bool,
+    ) -> Vec<String> {
+        let mut strings = Vec::new();
+        let mut symbols = Vec::new();
+        for (name, val) in props {
+            if name.starts_with("__anagama_") || (regex && name == "lastIndex") {
+                continue;
+            }
+            if name.starts_with("__sym_") {
+                if let Some(desc) = symbol_value_from_name(name).and_then(|s| symbol_desc(&s)) {
+                    symbols.push(format!(
+                        "Symbol({desc}): {}",
+                        self.inspect_value(val, ctx, depth + 1, true)
+                    ));
+                }
+                continue;
+            }
+            if !self.prop_attrs_of(v, name).enumerable {
+                continue;
+            }
+            strings.push(format!(
+                "{}: {}",
+                inspect_key(name),
+                self.inspect_value(val, ctx, depth + 1, true)
+            ));
+        }
+        strings.extend(symbols);
+        strings
     }
 
     /// PAH58: Buffer inspect (`<Buffer 01 02>`): the first 50 bytes in
@@ -22750,7 +22941,82 @@ impl<'m> DynVm<'m> {
             let braces = format!("Set({}) {{", vals_set.len());
             return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None);
         }
+        if let Some(key) = self.promise_key(v) {
+            // Node keeps `Promise { ... }` (collapsing to `[Promise]`
+            // past the depth budget) and shows the settled value.
+            if depth > INSPECT_DEPTH {
+                return "[Promise]".to_string();
+            }
+            let (status, val) = match self.promises.get(&key) {
+                Some(st) => (st.status, st.value.clone()),
+                None => (0, Value::Void),
+            };
+            return match status {
+                1 => format!(
+                    "Promise {{ {} }}",
+                    self.inspect_value(&val, ctx, depth + 1, true)
+                ),
+                2 => format!(
+                    "Promise {{ <rejected> {} }}",
+                    self.inspect_value(&val, ctx, depth + 1, true)
+                ),
+                _ => "Promise { <pending> }".to_string(),
+            };
+        }
+        // PAH60: generator objects carry their `GenState` id in a hidden
+        // field (the state map is keyed by it, not by object identity).
+        if let Some(i) = names.iter().position(|n| n == "__anagama_gen_id")
+            && let Some(Value::Num(id)) = vals.get(i)
+            && self.gen_states.contains_key(&(*id as usize))
+        {
+            return "Object [Generator] {}".to_string();
+        }
+        if let Some(key) = Self::obj_key(v) {
+            // PAH60: iterator tags. An iterator object lives in
+            // `iter_states`. Node never collapses these (they have no
+            // visible entries).
+            if let Some(st) = self.iter_states.get(&key) {
+                if st.regex.is_some() {
+                    return "Object [RegExp String Iterator] {}".to_string();
+                }
+                if st.helper.is_some() {
+                    return "Object [Iterator Helper] {}".to_string();
+                }
+                if st.array.is_some() {
+                    return "Object [Array Iterator] {}".to_string();
+                }
+                if let Some(tag) = self.to_string_tag(v)
+                    && matches!(tag.as_str(), "Array Iterator" | "String Iterator")
+                {
+                    return format!("Object [{tag}] {{}}");
+                }
+                // Map/Set iterators print their remaining entries in
+                // Node; the state does not record keys/values/entries
+                // mode, so they keep the plain object form (recorded).
+            }
+        }
+        if self.is_error_object(v) {
+            // PAH60: Node prints an Error's stack. D0 has no real trace,
+            // so only the head line (`Name: message`) is reproduced; the
+            // frame lines remain a recorded limit.
+            let head = self.inspect_error_head(v);
+            let saved = ctx.indent;
+            ctx.indent += 2;
+            let parts = self.inspect_object_parts(v, &names, &vals, ctx, depth, &[]);
+            ctx.indent = saved;
+            if parts.is_empty() {
+                return head;
+            }
+            return inspect_reduce(ctx, parts, &head, ("{", "}"), false, None);
+        }
         if depth > INSPECT_DEPTH {
+            if self.chain_reaches_null_proto(v) {
+                // Node never collapses an empty container.
+                if names.is_empty() {
+                    return "[Object: null prototype] {}".to_string();
+                }
+                return "[Object: null prototype]".to_string();
+            }
             return match self.inspect_ctor_name(v) {
                 Some(n) => format!("[{n}]"),
                 None => "[Object]".to_string(),
@@ -22763,14 +23029,18 @@ impl<'m> DynVm<'m> {
         ctx.indent = saved;
 
         let ctor = self.inspect_ctor_name(v);
+        // PAH60: null-prototype objects carry Node's explicit prefix.
+        let null_proto = ctor.is_none() && self.chain_reaches_null_proto(v);
         if parts.is_empty() {
             return match ctor {
                 Some(n) => format!("{n} {{}}"),
+                None if null_proto => "[Object: null prototype] {}".to_string(),
                 None => "{}".to_string(),
             };
         }
         let braces0 = match ctor {
             Some(n) => format!("{n} {{"),
+            None if null_proto => "[Object: null prototype] {".to_string(),
             None => "{".to_string(),
         };
         inspect_reduce(ctx, parts, "", (&braces0, "}"), false, None)
@@ -22936,7 +23206,56 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// PAH60: the head line of an Error's inspect form (`Name: message`,
+    /// or just `Name` when the message is empty), reading `name` from the
+    /// prototype chain and the own `message`.
+    fn inspect_error_head(&self, v: &Value) -> String {
+        let mut name = "Error".to_string();
+        let mut cur = v.clone();
+        for _ in 0..16 {
+            if let Some(Value::Str(s)) = self.own_field(&cur, "name") {
+                name = s;
+                break;
+            }
+            match self.proto_link_of(&cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        match self.own_field(v, "message") {
+            Some(Value::Str(m)) if !m.is_empty() => format!("{name}: {m}"),
+            _ => name,
+        }
+    }
+
+    /// PAH60: `Symbol.toStringTag` read through the prototype chain,
+    /// for iterator/builtin tags. `__sym_` shape fields hold symbol keys;
+    /// the tag is the string value stored under the `toStringTag` one.
+    fn to_string_tag(&self, v: &Value) -> Option<String> {
+        let mut cur = v.clone();
+        for _ in 0..16 {
+            if let Value::Obj { shape, fields } = &cur {
+                let names = self.shape_names(shape.get());
+                let vals = fields.borrow();
+                for (i, n) in names.iter().enumerate() {
+                    if !n.starts_with("__sym_") {
+                        continue;
+                    }
+                    let is_tag = symbol_value_from_name(n)
+                        .and_then(|s| symbol_desc(&s))
+                        .is_some_and(|d| d == "toStringTag" || d == "Symbol.toStringTag");
+                    if is_tag && let Some(Value::Str(tag)) = vals.get(i) {
+                        return Some(tag.clone());
+                    }
+                }
+            }
+            cur = self.proto_link_of(&cur)?;
+        }
+        None
+    }
+
     /// PAH58: constructor name for the `Name { ... }` prefix: the nearest
+
     /// prototype's `constructor`, only when it is user-defined (a compiled
     /// template or a branded class), so builtin prototypes keep their old
     /// inspect forms.
@@ -43627,6 +43946,77 @@ console.log(new Foo());
                 "[\n   1,  2,  3,  4,  5,  6,  7,\n   8,  9, 10, 11, 12, 13, 14,\n  15, 16, 17, 18, 19, 20\n]",
                 "{\n  alpha: 1,\n  beta: 2,\n  gamma: 3,\n  delta: 4,\n  epsilon: 5,\n  zeta: 6,\n  eta: 7,\n  theta: 8\n}",
                 "Foo { field: 1 }",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_console_inspect_node_round3() {
+        // PAH60: closes the inspect limits recorded by rounds 1/2 that are
+        // reachable in D0. Every expected line is Node v26 util.inspect
+        // output for the same source, except the two Error entries: Node
+        // prints a full stack after the head line, and D0 has no real
+        // trace, so only the head (`Name: message`) is asserted (the
+        // remaining frame lines are recorded). RegExp prints through
+        // `__anagama_regex` as `/source/flags` (empty source `(?:)`,
+        // unescaped `/` and line terminators escaped); arrays append their
+        // extra named/symbol properties (strings in insertion order, then
+        // symbols) and group them with the elements; null-prototype objects
+        // carry Node's prefix; East Asian wide chars count 2 columns;
+        // Promise shows its settled value or `<pending>`; generator and
+        // iterator objects get Node's tags.
+        //
+        // Recorded remaining subset: Error stack frames; Map/Set iterator
+        // entries (`[Map Iterator] { ... }`, `[Map Entries]`, ...) since
+        // the iterator state does not record keys/values/entries mode;
+        // Promise rejections with multi-line reasons, extra promise props
+        // and indented multi-line promise values; object symbol keys still
+        // print `[Symbol(s)]: v` while Node prints `Symbol(s): v`.
+        let (_v, out) = run(r#"console.log(/a/g);
+console.log(new RegExp(""));
+console.log(new RegExp("a/b"));
+console.log(new RegExp("a\nb"));
+console.log([/a/g, /b/i]);
+const re: any = /x/i; re.extra = 1; console.log(re);
+const np: any = Object.create(null); np.a = 1; console.log(np);
+console.log({a: {b: Object.create(null)}});
+const arr: any = [1,2]; arr.x = "y"; arr[Symbol("k")] = "v"; console.log(arr);
+const arr2: any = []; arr2.x = 1; console.log(arr2);
+const arr3: any = [1,2,3,4,5,6,7]; arr3.x = "y"; console.log(arr3);
+console.log(["日本語", "😀", "é", "e\u0301"]);
+console.log(Array(10).fill("日本語"));
+console.log(Promise.resolve(1));
+console.log(new Promise(function(){}));
+function* gen(){ yield 1; }
+console.log(gen());
+console.log([1,2].values());
+console.log("ab"[Symbol.iterator]());
+console.log(new Error("boom"));
+console.log(new TypeError("bad"));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "/a/g",
+                "/(?:)/",
+                "/a\\/b/",
+                "/a\\nb/",
+                "[ /a/g, /b/i ]",
+                "/x/i { extra: 1 }",
+                "[Object: null prototype] { a: 1 }",
+                "{ a: { b: [Object: null prototype] {} } }",
+                "[ 1, 2, x: 'y', Symbol(k): 'v' ]",
+                "[ x: 1 ]",
+                "[\n  1, 2,      3,\n  4, 5,      6,\n  7, x: 'y'\n]",
+                "[ '日本語', '😀', 'é', 'e\u{301}' ]",
+                "[\n  '日本語', '日本語',\n  '日本語', '日本語',\n  '日本語', '日本語',\n  '日本語', '日本語',\n  '日本語', '日本語'\n]",
+                "Promise { 1 }",
+                "Promise { <pending> }",
+                "Object [Generator] {}",
+                "Object [Array Iterator] {}",
+                "Object [String Iterator] {}",
+                "Error: boom",
+                "TypeError: bad",
             ]
         );
     }
