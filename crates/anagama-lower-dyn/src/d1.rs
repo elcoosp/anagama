@@ -33,7 +33,7 @@
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 //!
-//! RegExp slice (PAH52-PAH54): `Kind::Regex` optionally carries an
+//! RegExp slice (PAH52-PAH56): `Kind::Regex` optionally carries an
 //! index into a module-wide literal table; a runtime-constructed
 //! `new RegExp(pattern[, flags])` has no static literal at all. The
 //! runtime payload is a three-slot array `[lastIndex, pattern, flags]`,
@@ -46,14 +46,22 @@
 //! captures are real undefined (the Ptr sentinel), an exec result that
 //! did not match prints and compares as null, and `.index`/`.input`
 //! provenance follows a module-global store/load.
+//! Runtime RegExp flags are validated at construction (PAH56): a static
+//! pattern matching exactly the invalid flag strings is searched in the
+//! runtime flags, and a hit throws the message string, so a `catch (e)`
+//! sees the same text as Node's `String(e)` for the SyntaxError.
+//! Constant operands stay a lowering error.
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
 //! are elements 1/2, not properties) and a no-match exec still supports
-//! `.length`/element/`.index` reads where JS throws on null; function
-//! replacements need a closure value (D1 has no callable values beyond
-//! the RegExp constructor); invalid RegExp flags are a lowering error for
-//! constant operands and a host error for runtime operands, never a
-//! catchable SyntaxError. A method call on an out-of-range checked-get
+//! `.length`/element/`.index`/`.input` reads where JS throws TypeError
+//! (the index/input reads are bounds-guarded, so they yield NaN /
+//! "undefined", never a bad pointer). A function replacement can never
+//! reach the regex host: D1 has no callable value kind - an arrow or a
+//! function reference is MakeClosure/MakeClosureMemo bytecode (an
+//! explicit Err) and a builtin such as String is an unsupported
+//! LoadBuiltin - and the replace lowering requires the replacement to
+//! be Str/IdxStr. A method call on an out-of-range checked-get
 //! regex element traps (guarded pointer) rather than throwing TypeError,
 //! matching the existing checked-get field-access behavior.
 
@@ -209,6 +217,13 @@ const VN_UNDEF_BITS: u64 = anagama_interp::UNDEF_NUM_BITS;
 /// Canonical quiet NaN every numeric store into a VoidNum array is
 /// normalized to (distinct from `VN_UNDEF_BITS`).
 const CANON_NAN_BITS: u64 = anagama_interp::CANON_NAN_BITS;
+
+/// PAH56: matches exactly the invalid JS RegExp flag strings
+/// (ECMA-262 22.2.3.2): a character outside `dgimsuvy`, a repeated
+/// flag, or `u` together with `v`. Used as a host-search pattern over
+/// runtime flags so the RegExp constructor can throw a catchable
+/// SyntaxError where D1 has no runtime flags-validation op.
+const INVALID_FLAGS_PATTERN: &str = r"[^dgimsuvy]|(?:[^d]*d){2}|(?:[^g]*g){2}|(?:[^i]*i){2}|(?:[^m]*m){2}|(?:[^s]*s){2}|(?:[^u]*u){2}|(?:[^v]*v){2}|(?:[^y]*y){2}|u[\s\S]*v|v[\s\S]*u";
 
 /// Phi materialization slot for one operand-stack position at a leader
 /// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx
@@ -560,12 +575,18 @@ impl FnLower {
     /// static literal; otherwise the payload carries the runtime
     /// pattern/flags and the kind has no static literal. A RegExp
     /// source copies its pattern and (absent/undefined flags) its flags.
-    fn fold_regex_ctor(&mut self, argvk: &[(u32, Kind)]) -> Result<(), String> {
+    fn fold_regex_ctor(&mut self, argvk: &[(u32, Kind)], fname: &str) -> Result<(), String> {
         // Probe pass: an unseeded argument may still become Str/Regex
         // once call sites are collected; push a dynamic dummy instead
         // of committing to an error.
         if self.probe_obj && argvk.iter().any(|(_, k)| *k == Kind::Num) {
             self.probe_used = true;
+            // A runtime flags operand may be invalid in the strict pass:
+            // record the thrown kind now so call-site exception dispatch
+            // (which reads pass A's throw kinds) loads the cell as Str.
+            if argvk.get(1).is_some_and(|(_, k)| *k == Kind::Num) {
+                self.throw_kinds.push(Kind::Str);
+            }
             let p = self.const_str("");
             let fl = self.const_str("");
             let v = self.new_regex_value(p, fl);
@@ -602,7 +623,7 @@ impl FnLower {
                 ));
             }
         };
-        match (pat_txt, flags_txt) {
+        match (pat_txt, flags_txt.clone()) {
             (Some(pat), Some(flags)) => {
                 let flags = anagama_lir::regex_engine::normalize_flags(&flags)?;
                 anagama_lir::regex_engine::compile(&pat, &flags)?;
@@ -614,10 +635,74 @@ impl FnLower {
             }
             _ => {
                 // Runtime pattern/flags: only the payload knows them.
+                // Constant flags were validated above; runtime flags
+                // are validated here so an invalid set throws at
+                // construction (like JS), not at the first host use.
+                if flags_txt.is_none() {
+                    self.validate_runtime_flags(flags_v, fname)?;
+                }
                 let v = self.new_regex_value(pat_v, flags_v);
                 self.push_k(v, Kind::Regex(None));
             }
         }
+        Ok(())
+    }
+    /// PAH56: validate runtime RegExp flags before the payload is built.
+    /// No host op validates flags, but the regex engine can: search a
+    /// static pattern matching exactly the invalid flag strings in the
+    /// runtime flags and throw on a hit. The thrown value is the message
+    /// string - D1 has no Error object (the Error constructor is an
+    /// unsupported builtin global), so `catch (e)` binds a Str whose
+    /// text equals Node's `String(e)`.
+    fn validate_runtime_flags(&mut self, flags_v: u32, fname: &str) -> Result<(), String> {
+        let pat = self.const_str(INVALID_FLAGS_PATTERN);
+        let noflags = self.const_str("");
+        let rv = self.new_regex_value(pat, noflags);
+        let found = self.emit_regex(3, rv, flags_v, None, LTy::F64)?;
+        let zero = self.const_f(0.0);
+        let bad = self.fresh(op::CMP_F, LTy::I64, found, zero, 0, 0, 5); // Ge
+        let base = self.blocks.len();
+        for _ in 0..2 {
+            self.blocks.push(LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts: Vec::new(),
+                term: LTerm::Return(None),
+            });
+        }
+        let (throw_b, join_b) = (base, base + 1);
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: bad,
+            then_block: throw_b,
+            then_args: vec![],
+            else_block: join_b,
+            else_args: vec![],
+        };
+        // The throw path rewrites the simulated stack and pops the active
+        // handler; both must survive for the join continuation (which is
+        // still inside the same try).
+        let saved_stack = self.stack.clone();
+        let saved_kinds = self.kinds.clone();
+        let saved_handlers = self.handlers.clone();
+        self.cur_block = throw_b;
+        let pre = self.const_str("SyntaxError: Invalid flags supplied to RegExp constructor '");
+        let msg = self.fresh(op::STR_CONCAT, LTy::Ptr, pre, flags_v, 0, 0, 0);
+        let post = self.const_str("'");
+        let msg = self.fresh(op::STR_CONCAT, LTy::Ptr, msg, post, 0, 0, 0);
+        self.emit_throw(msg, Kind::Str, fname)?;
+        // emit_throw leaves a dead continuation block whose term is an
+        // untyped Return; point it at the join so the block stays
+        // well-formed (it is unreachable, but every block is verified).
+        let dead = self.cur_block;
+        self.blocks[dead].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.stack = saved_stack;
+        self.kinds = saved_kinds;
+        self.handlers = saved_handlers;
+        self.cur_block = join_b;
         Ok(())
     }
     fn store_local(&mut self, idx: u32, val: u32) {
@@ -754,6 +839,162 @@ impl FnLower {
         Ok(self.load_local_typed(elem_slot, LTy::F64))
     }
 
+    /// PAH56: emit a JS `throw` of `(v, k)` exactly like the `Throw`
+    /// bytecode: the value+flag go to the reserved exception cell, then
+    /// the innermost active handler is dispatched (or the throw escapes
+    /// the frame). The continuation block after the throw is dead; the
+    /// caller may redirect `cur_block` when the throw is conditional
+    /// (the RegExp constructor's runtime flag check).
+    fn emit_throw(&mut self, v: u32, k: Kind, fname: &str) -> Result<(), String> {
+        if k == Kind::NumStr {
+            return Err(format!("D1 v0: Num|Str union throw unsupported in {fname}"));
+        }
+        if matches!(k, Kind::ObjNull { .. }) {
+            return Err(format!(
+                "D1 v0: Obj|Null union throw unsupported in {fname}"
+            ));
+        }
+        self.throw_kinds.push(k);
+        let packed_val = (self.globals_id << 16) | 0xFFFE;
+        let packed_flag = (self.globals_id << 16) | 0xFFFF;
+        let vty = match k {
+            Kind::Num | Kind::Bool => LTy::F64,
+            _ => LTy::Ptr,
+        };
+        let dummy = self.ret_dummy();
+        if self.probe_obj {
+            self.probe_used = true;
+            // Probe: keep sim heights consistent for the catch phi
+            // (dummy of the thrown kind), record the handler snapshot,
+            // branch like strict.
+            if let Some((catch_block, height)) = self.handlers.last().copied() {
+                let dv = match k {
+                    Kind::Str | Kind::IdxStr => self.const_str(""),
+                    Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
+                    Kind::Obj { .. } => self.const_i(0),
+                    _ => self.const_f(0.0),
+                };
+                let dk = if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
+                    Kind::Num
+                } else {
+                    k
+                };
+                while self.stack.len() > height {
+                    self.stack.pop();
+                    self.kinds.pop();
+                }
+                self.push_k(dv, dk);
+                self.snapshot(catch_block)?;
+                self.blocks[self.cur_block].term = LTerm::Branch {
+                    block: catch_block,
+                    args: vec![],
+                };
+            } else {
+                self.blocks[self.cur_block].term = LTerm::Return(Some(dummy));
+            }
+        } else {
+            self.emit(LInst::new(
+                op::STORE_GLOBAL,
+                vty,
+                u32::MAX,
+                v,
+                0,
+                0,
+                0,
+                packed_val,
+            ));
+            let one = self.const_f(1.0);
+            self.emit(LInst::new(
+                op::STORE_GLOBAL,
+                LTy::F64,
+                u32::MAX,
+                one,
+                0,
+                0,
+                0,
+                packed_flag,
+            ));
+            if let Some((catch_block, height)) = self.handlers.pop() {
+                let lv = self.fresh(op::LOAD_GLOBAL, vty, 0, 0, 0, 0, packed_val);
+                let zero_f = self.const_f(0.0);
+                self.emit(LInst::new(
+                    op::STORE_GLOBAL,
+                    LTy::F64,
+                    u32::MAX,
+                    zero_f,
+                    0,
+                    0,
+                    0,
+                    packed_flag,
+                ));
+                while self.stack.len() > height {
+                    self.stack.pop();
+                    self.kinds.pop();
+                }
+                self.push_k(lv, k);
+                self.snapshot(catch_block)?;
+                self.blocks[self.cur_block].term = LTerm::Branch {
+                    block: catch_block,
+                    args: vec![],
+                };
+            } else if fname == "main" || fname == "__anagama_toplevel__" {
+                // Uncaught in main: GUARD trap (fatal).
+                let z = self.const_i(0);
+                let _g = self.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
+                self.blocks[self.cur_block].term = LTerm::Return(Some(dummy));
+            } else {
+                self.blocks[self.cur_block].term = LTerm::Return(Some(dummy));
+            }
+        }
+        // Split: fallthrough insts after Throw (EndTry, Jump) continue in
+        // a fresh block - the range loop keeps simulating, and their
+        // terminator must not overwrite the catch branch (Batch EW fix).
+        let nb = self.blocks.len();
+        self.blocks.push(LBlock {
+            param_tys: vec![],
+            param_ids: vec![],
+            insts: Vec::new(),
+            term: LTerm::Return(None),
+        });
+        self.cur_block = nb;
+        Ok(())
+    }
+    /// PAH56: bounds-guarded element read of a raw array payload. In
+    /// range, element `idx` loads as `ty`; out of range the slot takes
+    /// `dflt`. A no-match exec result is an empty array, so `.index`/
+    /// `.input` must not deref a missing slot (the LOAD_ARR itself is
+    /// guarded, but its Ptr result is null and the consumer would
+    /// deref it).
+    fn guarded_arr_elem(&mut self, arr: u32, idx: u32, ty: LTy, dflt: u32) -> Result<u32, String> {
+        let tmp = self.alloc_tmp_n(1)?;
+        let len = self.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+        let ii = self.const_i(idx as i64);
+        let ok = self.fresh(op::CMP_I, LTy::I64, len, ii, 0, 0, 4); // Gt
+        let (in_b, oob_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: ok,
+            then_block: in_b,
+            then_args: vec![],
+            else_block: oob_b,
+            else_args: vec![],
+        };
+        self.cur_block = in_b;
+        let e = self.fresh(op::LOAD_ARR, ty, arr, ii, 0, 0, 0);
+        self.store_local(tmp, e);
+        self.blocks[in_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = oob_b;
+        self.store_local(tmp, dflt);
+        self.blocks[oob_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, ty))
+    }
     /// Batch PV: NumStr flag/parts for guarded consumers. The
     /// guarded ptr selects the empty string on the Num path so
     /// ARR_LEN/STR_EQ can never deref f64 bits as a pointer.
@@ -5303,7 +5544,7 @@ fn lower_fn_full(
                     argvk.reverse();
                     let (callee, _) = lo.pop_k()?;
                     if lo.regex_ctor.contains(&callee) {
-                        lo.fold_regex_ctor(&argvk)?;
+                        lo.fold_regex_ctor(&argvk, &f.name)?;
                     } else {
                         return Err(format!(
                             "D1 v0: call of a non-function value unsupported in {}",
@@ -5321,7 +5562,7 @@ fn lower_fn_full(
                     argvk.reverse();
                     let (callee, _) = lo.pop_k()?;
                     if lo.regex_ctor.contains(&callee) {
-                        lo.fold_regex_ctor(&argvk)?;
+                        lo.fold_regex_ctor(&argvk, &f.name)?;
                     } else {
                         return Err(format!(
                             "D1 v0: constructor call of a non-constructor value unsupported in {}",
@@ -6118,8 +6359,11 @@ fn lower_fn_full(
                         // remains a recorded subset gap).
                         match name.as_str() {
                             "index" => {
-                                let i1 = lo.const_i(1);
-                                let p = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i1, 0, 0, 0);
+                                // PAH56: element 1 exists only on a match
+                                // (no-match exec is an empty array); the
+                                // guarded read yields undefined -> NaN.
+                                let dflt = lo.const_str("undefined");
+                                let p = lo.guarded_arr_elem(obj, 1, LTy::Ptr, dflt)?;
                                 let rd = lo.const_i(0);
                                 let md = lo.const_i(0);
                                 let n = lo.fresh(op::PARSE_NUM, LTy::F64, p, rd, md, 0, 0);
@@ -6127,8 +6371,10 @@ fn lower_fn_full(
                                 continue;
                             }
                             "input" => {
-                                let i2 = lo.const_i(2);
-                                let p = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
+                                // PAH56: same guard; element 2 is the
+                                // subject string on a match.
+                                let dflt = lo.const_str("undefined");
+                                let p = lo.guarded_arr_elem(obj, 2, LTy::Ptr, dflt)?;
                                 lo.push_k(p, Kind::Str);
                                 continue;
                             }
@@ -8204,124 +8450,7 @@ fn lower_fn_full(
                     // every call and dispatch or propagate. Local
                     // handlers load back from the cell.
                     let (v, k) = lo.pop_k()?;
-                    if k == Kind::NumStr {
-                        return Err(format!(
-                            "D1 v0: Num|Str union throw unsupported in {}",
-                            f.name
-                        ));
-                    }
-                    if matches!(k, Kind::ObjNull { .. }) {
-                        return Err(format!(
-                            "D1 v0: Obj|Null union throw unsupported in {}",
-                            f.name
-                        ));
-                    }
-                    lo.throw_kinds.push(k);
-                    let packed_val = (lo.globals_id << 16) | 0xFFFE;
-                    let packed_flag = (lo.globals_id << 16) | 0xFFFF;
-                    let vty = match k {
-                        Kind::Num | Kind::Bool => LTy::F64,
-                        _ => LTy::Ptr,
-                    };
-                    let dummy = lo.ret_dummy();
-                    if lo.probe_obj {
-                        lo.probe_used = true;
-                        // Probe: keep sim heights consistent for the
-                        // catch phi (dummy of the thrown kind), record
-                        // the handler snapshot, branch like strict.
-                        if let Some((catch_block, height)) = lo.handlers.last().copied() {
-                            let dv = match k {
-                                Kind::Str | Kind::IdxStr => lo.const_str(""),
-                                Kind::Arr { .. } => {
-                                    lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0)
-                                }
-                                Kind::Obj { .. } => lo.const_i(0),
-                                _ => lo.const_f(0.0),
-                            };
-                            let dk = if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
-                                Kind::Num
-                            } else {
-                                k
-                            };
-                            while lo.stack.len() > height {
-                                lo.stack.pop();
-                                lo.kinds.pop();
-                            }
-                            lo.push_k(dv, dk);
-                            lo.snapshot(catch_block)?;
-                            lo.blocks[lo.cur_block].term = LTerm::Branch {
-                                block: catch_block,
-                                args: vec![],
-                            };
-                        } else {
-                            lo.blocks[lo.cur_block].term = LTerm::Return(Some(dummy));
-                        }
-                    } else {
-                        lo.emit(LInst::new(
-                            op::STORE_GLOBAL,
-                            vty,
-                            u32::MAX,
-                            v,
-                            0,
-                            0,
-                            0,
-                            packed_val,
-                        ));
-                        let one = lo.const_f(1.0);
-                        lo.emit(LInst::new(
-                            op::STORE_GLOBAL,
-                            LTy::F64,
-                            u32::MAX,
-                            one,
-                            0,
-                            0,
-                            0,
-                            packed_flag,
-                        ));
-                        if let Some((catch_block, height)) = lo.handlers.pop() {
-                            let lv = lo.fresh(op::LOAD_GLOBAL, vty, 0, 0, 0, 0, packed_val);
-                            let zero_f = lo.const_f(0.0);
-                            lo.emit(LInst::new(
-                                op::STORE_GLOBAL,
-                                LTy::F64,
-                                u32::MAX,
-                                zero_f,
-                                0,
-                                0,
-                                0,
-                                packed_flag,
-                            ));
-                            while lo.stack.len() > height {
-                                lo.stack.pop();
-                                lo.kinds.pop();
-                            }
-                            lo.push_k(lv, k);
-                            lo.snapshot(catch_block)?;
-                            lo.blocks[lo.cur_block].term = LTerm::Branch {
-                                block: catch_block,
-                                args: vec![],
-                            };
-                        } else if f.name == "main" || f.name == "__anagama_toplevel__" {
-                            // Uncaught in main: GUARD trap (fatal).
-                            let z = lo.const_i(0);
-                            let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
-                            lo.blocks[lo.cur_block].term = LTerm::Return(Some(dummy));
-                        } else {
-                            lo.blocks[lo.cur_block].term = LTerm::Return(Some(dummy));
-                        }
-                    }
-                    // Split: fallthrough insts after Throw (EndTry,
-                    // Jump) continue in a fresh block — the range loop
-                    // keeps simulating, and their terminator must not
-                    // overwrite the catch branch (Batch EW fix).
-                    let nb = lo.blocks.len();
-                    lo.blocks.push(LBlock {
-                        param_tys: vec![],
-                        param_ids: vec![],
-                        insts: Vec::new(),
-                        term: LTerm::Return(None),
-                    });
-                    lo.cur_block = nb;
+                    lo.emit_throw(v, k, &f.name)?;
                 }
                 ByteInst::LoadGlobal(i) => {
                     // Module globals (Batch FI): kinds inferred from
@@ -10550,9 +10679,10 @@ console.log(/b/i);
                 "const o = {r: /b/};\no.r.flags = \"x\";\n",
                 "RegExp field store",
             ),
-            // PAH55 recorded: constant invalid flags are a lowering error,
-            // not a catchable SyntaxError (Node catches and exposes
-            // e.name === "SyntaxError").
+            // PAH55/PAH56: constant invalid flags stay a lowering error
+            // (the compiler knows them); runtime flags are caught at
+            // construction and thrown as the SyntaxError message string
+            // (see d1_regexp_invalid_runtime_flags).
             (
                 "try { new RegExp(\"a\", \"zz\"); } catch (e) { console.log(e.name); }\n",
                 "Invalid flags",
@@ -10758,32 +10888,45 @@ console.log(a[0].exec("ab")[0]);
 
     #[test]
     fn d1_regexp_nomatch_access_recorded() {
-        // PAH55 recorded gap: a no-match exec is an empty D1 array, so
-        // `.length` and element reads do not throw. Node: TypeError
-        // ("Cannot read properties of null (reading 'length')" / "'0'").
-        // `.index` is worse (LOAD_ARR past the end), so it is only
-        // recorded in the module header, not executed here.
+        // PAH56: a no-match exec is an empty D1 array. `.length` and
+        // element reads are already checked, and `.index`/`.input` are
+        // now bounds-guarded too (they used to LOAD_ARR past the end and
+        // deref the resulting null Ptr): the guard yields undefined ->
+        // NaN for `.index` and "undefined" for `.input`.
+        // Node throws TypeError ("Cannot read properties of null
+        // (reading 'length')" / "'0'" / "'index'"), which D1 does not
+        // model here - recorded gap, not a crash.
         let src = r#"const m = /z/.exec("ab");
 console.log(m.length);
 console.log(m[0]);
+console.log(m.index);
+console.log(m.input);
 "#;
-        d1_string_backends(src, "0\nundefined\n");
+        d1_string_backends(src, "0\nundefined\nNaN\nundefined\n");
     }
 
     #[test]
-    fn d1_regexp_invalid_runtime_flags_recorded() {
-        // PAH55 recorded gap: runtime flags are not validated at
-        // construction; the first REGEX_OP use is a host error, which D1
-        // cannot turn into a catchable SyntaxError (a catch binding around
-        // it does not even lower: the host error never enters the
-        // exception cell). Node prints "SyntaxError" from the catch.
-        let src = "const fl = \"zz\";\nnew RegExp(\"a\", fl).test(\"a\");\n";
-        let out = anagama_syntax::parse_source(src);
-        let dynm = crate::lower_dyn(&out.module).unwrap();
-        let lir = lower_dyn_to_lir(&dynm).unwrap();
-        let mut vm = anagama_lir::RefVm::new(&lir);
-        let e = vm.call("main", &[]).unwrap_err();
-        assert!(e.contains("Invalid flags"), "got: {e}");
+    fn d1_regexp_invalid_runtime_flags() {
+        // PAH56: runtime flags are validated at construction, so an
+        // invalid set throws where JS throws. D1 throws the message
+        // string (it has no Error object: the Error constructor is an
+        // unsupported builtin global), so `catch (e)` binds a Str whose
+        // text equals Node's `String(e)` for the SyntaxError.
+        // Node-verified output.
+        let src = r#"const bad = "zz";
+try { new RegExp("a", bad).test("a"); } catch (e) { console.log(String(e).includes("Invalid flags supplied to RegExp constructor 'zz'")); }
+const dup = "gg";
+try { new RegExp("a", dup); } catch (e) { console.log(String(e).includes("Invalid flags")); }
+const uv = "uv";
+try { new RegExp("a", uv); } catch (e) { console.log(String(e).includes("Invalid flags")); }
+const ok = "gi";
+console.log(new RegExp("a", ok).global);
+console.log(new RegExp("a", ok).flags);
+function make(fl) { return new RegExp("a", fl); }
+try { make("zz"); } catch (e) { console.log(String(e).includes("Invalid flags")); }
+console.log(make("gi").flags);
+"#;
+        d1_string_backends(src, "true\ntrue\ntrue\ntrue\ngi\ntrue\ngi\n");
     }
 
     #[test]
