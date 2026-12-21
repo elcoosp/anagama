@@ -4731,7 +4731,7 @@ fn base64_set_from(s: &str, url: bool, last: LastChunk, capacity: usize) -> Resu
 /// SyntaxError, pairs are validated only while they fit in `capacity`.
 fn hex_set_from(s: &str, capacity: usize) -> Result<(usize, Vec<u8>), String> {
     let units: Vec<u16> = s.encode_utf16().collect();
-    if units.len() % 2 != 0 {
+    if !units.len().is_multiple_of(2) {
         return Err(HEX_INPUT_ERR.into());
     }
     let mut out = Vec::new();
@@ -13756,7 +13756,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Void);
             }
-            c @ 0xFFFF_FE7D..=0xFFFF_FE83 => {
+            c @ 0xFFFF_FE91..=0xFFFF_FE97 => {
                 // ES2025 Set.prototype.union/intersection/difference/
                 // symmetricDifference/isSubsetOf/isSupersetOf/
                 // isDisjointFrom. The argument is any set-like object
@@ -13774,7 +13774,7 @@ impl<'m> DynVm<'m> {
                 let other = argv.get(1).cloned().unwrap_or(Value::Void);
                 let rec = self.get_set_record(&other)?;
                 match c {
-                    0xFFFF_FE7D => {
+                    0xFFFF_FE91 => {
                         // union: copy this, then append unseen other keys.
                         let result = self.new_set(None)?;
                         for v in &this_vals {
@@ -13788,7 +13788,7 @@ impl<'m> DynVm<'m> {
                         }
                         return Ok(result);
                     }
-                    0xFFFF_FE7E => {
+                    0xFFFF_FE92 => {
                         // intersection: walk the smaller side.
                         let result = self.new_set(None)?;
                         if (this_size as f64) <= rec.size {
@@ -13807,7 +13807,7 @@ impl<'m> DynVm<'m> {
                         }
                         return Ok(result);
                     }
-                    0xFFFF_FE7F => {
+                    0xFFFF_FE93 => {
                         // difference: copy this, then remove other members.
                         let result = self.new_set(None)?;
                         for v in &this_vals {
@@ -13827,7 +13827,7 @@ impl<'m> DynVm<'m> {
                         }
                         return Ok(result);
                     }
-                    0xFFFF_FE80 => {
+                    0xFFFF_FE94 => {
                         // symmetricDifference: copy this, toggle other keys.
                         let result = self.new_set(None)?;
                         for v in &this_vals {
@@ -13843,7 +13843,7 @@ impl<'m> DynVm<'m> {
                         }
                         return Ok(result);
                     }
-                    0xFFFF_FE81 => {
+                    0xFFFF_FE95 => {
                         // isSubsetOf: this ⊆ other.
                         if (this_size as f64) > rec.size {
                             return Ok(Value::Bool(false));
@@ -13855,7 +13855,7 @@ impl<'m> DynVm<'m> {
                         }
                         return Ok(Value::Bool(true));
                     }
-                    0xFFFF_FE82 => {
+                    0xFFFF_FE96 => {
                         // isSupersetOf: other ⊆ this.
                         if (this_size as f64) < rec.size {
                             return Ok(Value::Bool(false));
@@ -14465,7 +14465,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(derived);
             }
-            0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 | 0xFFFF_FE7E => {
+            0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 | 0xFFFF_FEA0 => {
                 return Err(
                     self.throw_class_str("TypeError: internal promise sentinel called directly")
                 );
@@ -14876,7 +14876,7 @@ impl<'m> DynVm<'m> {
                     .collect();
                 return Ok(Value::Str(s));
             }
-            0xFFFF_FE39 => {
+            0xFFFF_FEA2 => {
                 // ES2025 Math.sumPrecise: exact sum of an iterable of
                 // Numbers (no coercion; a non-number element is a
                 // TypeError, as in Node).
@@ -15214,7 +15214,7 @@ impl<'m> DynVm<'m> {
                 let bytes: Vec<u8> = argv.iter().map(to_uint8).collect();
                 return Ok(self.make_uint8(&bytes));
             }
-            0xFFFF_FE80 => {
+            0xFFFF_FE98 => {
                 // Uint8Array.prototype.toBase64(options) (ES2026),
                 // recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -15223,10 +15223,10 @@ impl<'m> DynVm<'m> {
                         self.throw_class_str("TypeError: toBase64 on incompatible receiver")
                     );
                 };
-                let (url, omit) = self.to_base64_options(argv.get(1))?;
+                let (url, omit) = self.base64_options(argv.get(1))?;
                 return Ok(Value::Str(base64_encode_opts(&bytes, url, omit)));
             }
-            0xFFFF_FE81 => {
+            0xFFFF_FE99 => {
                 // Uint8Array.prototype.toHex() (ES2026), recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Some(bytes) = Self::byte_bytes(&recv) else {
@@ -15235,7 +15235,7 @@ impl<'m> DynVm<'m> {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 return Ok(Value::Str(hex));
             }
-            0xFFFF_FE82 => {
+            0xFFFF_FE9A => {
                 // Uint8Array.prototype.setFromBase64(string, options)
                 // (ES2026): {read, written}, recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -15252,7 +15252,7 @@ impl<'m> DynVm<'m> {
                         );
                     }
                 };
-                let (url, last) = self.from_base64_options(argv.get(2))?;
+                let (url, last) = self.parse_base64_options(argv.get(2))?;
                 let r = match base64_set_from(&s, url, last, cap) {
                     Ok(r) => r,
                     Err(e) => return Err(self.throw_class_str(&e)),
@@ -15260,7 +15260,7 @@ impl<'m> DynVm<'m> {
                 Self::byte_window_write(&recv, 0, &r.bytes);
                 return Ok(self.b64_pair_result(r.read, r.written));
             }
-            0xFFFF_FE83 => {
+            0xFFFF_FE9B => {
                 // Uint8Array.prototype.setFromHex(string) (ES2026):
                 // {read, written}, recv-prefixed.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -15285,7 +15285,7 @@ impl<'m> DynVm<'m> {
                 Self::byte_window_write(&recv, 0, &bytes);
                 return Ok(self.b64_pair_result(read, written));
             }
-            0xFFFF_FE84 => {
+            0xFFFF_FE9C => {
                 // Uint8Array.fromBase64(string, options) (ES2026).
                 let s = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
@@ -15295,14 +15295,14 @@ impl<'m> DynVm<'m> {
                         );
                     }
                 };
-                let (url, last) = self.from_base64_options(argv.get(1))?;
+                let (url, last) = self.parse_base64_options(argv.get(1))?;
                 let r = match base64_set_from(&s, url, last, usize::MAX) {
                     Ok(r) => r,
                     Err(e) => return Err(self.throw_class_str(&e)),
                 };
                 return Ok(self.make_uint8(&r.bytes));
             }
-            0xFFFF_FE85 => {
+            0xFFFF_FE9D => {
                 // Uint8Array.fromHex(string) (ES2026).
                 let s = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
@@ -15476,7 +15476,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Self::arr_value(elems));
             }
-            0xFFFF_FE7D => {
+            0xFFFF_FE9F => {
                 // Array.fromAsync(source[, mapFn[, thisArg]]) (PAH59):
                 // always returns a promise. Sync iterables/array-likes
                 // and async iterables are consumed; each value is
@@ -15838,7 +15838,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
+                            || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -15847,7 +15847,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
@@ -15890,7 +15890,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
+                            || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -15899,7 +15899,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
@@ -15926,7 +15926,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF90..=0xFFFF_FF95 => {
                 return Ok(self.make_error(code, argv));
             }
-            0xFFFF_FE7D => {
+            0xFFFF_FE9E => {
                 // Error.isError(value): the ES2025 [[ErrorData]] brand
                 // check (own internal slot, not the prototype chain).
                 let v = argv.first().cloned().unwrap_or(Value::Void);
@@ -16752,8 +16752,8 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&v, "BYTES_PER_ELEMENT", Value::Num(1.0));
         let _ = self.dyn_field_set(&v, "from", Self::sentinel_fn(0xFFFF_FFDA));
         let _ = self.dyn_field_set(&v, "of", Self::sentinel_fn(0xFFFF_FFDB));
-        let _ = self.dyn_field_set(&v, "fromBase64", Self::sentinel_fn(0xFFFF_FE84));
-        let _ = self.dyn_field_set(&v, "fromHex", Self::sentinel_fn(0xFFFF_FE85));
+        let _ = self.dyn_field_set(&v, "fromBase64", Self::sentinel_fn(0xFFFF_FE9C));
+        let _ = self.dyn_field_set(&v, "fromHex", Self::sentinel_fn(0xFFFF_FE9D));
         self.closure_cache0.insert(0xFFFF_FFA9, v.clone());
         v
     }
@@ -16778,10 +16778,10 @@ impl<'m> DynVm<'m> {
             ("slice", 0xFFFF_FFAC),
             ("fill", 0xFFFF_FFAD),
             ("toString", 0xFFFF_FFDC),
-            ("toBase64", 0xFFFF_FE80),
-            ("toHex", 0xFFFF_FE81),
-            ("setFromBase64", 0xFFFF_FE82),
-            ("setFromHex", 0xFFFF_FE83),
+            ("toBase64", 0xFFFF_FE98),
+            ("toHex", 0xFFFF_FE99),
+            ("setFromBase64", 0xFFFF_FE9A),
+            ("setFromHex", 0xFFFF_FE9B),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -16890,7 +16890,7 @@ impl<'m> DynVm<'m> {
     }
 
     /// `toBase64(options)`: (base64url alphabet, omitPadding).
-    fn to_base64_options(&mut self, opts: Option<&Value>) -> Result<(bool, bool), DynFlow> {
+    fn base64_options(&mut self, opts: Option<&Value>) -> Result<(bool, bool), DynFlow> {
         let o = self.options_object(opts)?;
         let url = self.b64_alphabet(o.as_ref())?;
         let omit = o
@@ -16901,7 +16901,7 @@ impl<'m> DynVm<'m> {
     }
 
     /// `fromBase64`/`setFromBase64` options: (alphabet, last chunk).
-    fn from_base64_options(&mut self, opts: Option<&Value>) -> Result<(bool, LastChunk), DynFlow> {
+    fn parse_base64_options(&mut self, opts: Option<&Value>) -> Result<(bool, LastChunk), DynFlow> {
         let o = self.options_object(opts)?;
         let url = self.b64_alphabet(o.as_ref())?;
         let last = self.b64_last_chunk(o.as_ref())?;
@@ -17792,7 +17792,7 @@ impl<'m> DynVm<'m> {
                 _ => true,
             };
             if idx == 0 && !has_is_error {
-                self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE7D));
+                self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE9E));
             }
             return v;
         }
@@ -17801,7 +17801,7 @@ impl<'m> DynVm<'m> {
             // ES2025 Error.isError (own, non-enumerable static; the
             // other error constructors inherit it through their
             // function [[Prototype]] chain in Node).
-            self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE7D));
+            self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE9E));
         }
         self.closure_cache0.insert(code, v.clone());
         v
@@ -19604,7 +19604,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
             0xFFFF_FE54 => "AggregateError",
-            0xFFFF_FE7D => "isError",
+            0xFFFF_FE9E => "isError",
             0xFFFF_FFAF => "Buffer",
             0xFFFF_FFC8 => "Promise",
             0xFFFF_FFEB => "Map",
@@ -19672,8 +19672,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE33 => "acosh",
             0xFFFF_FE34 => "atanh",
             0xFFFF_FE35 => "imul",
-            0xFFFF_FE38 => "f16round",
-            0xFFFF_FE39 => "sumPrecise",
+            0xFFFF_FEA1 => "f16round",
+            0xFFFF_FEA2 => "sumPrecise",
             0xFFFF_FE48 => "toDateString",
             0xFFFF_FE49 => "toTimeString",
             0xFFFF_FE4A => "toUTCString",
@@ -19813,7 +19813,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF93 => "SyntaxError",
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
-            0xFFFF_FE7D => "isError",
+            0xFFFF_FE9E => "isError",
             0xFFFF_FF98 => "alloc",
             0xFFFF_FF99 => "from",
             0xFFFF_FF9A => "concat",
@@ -19853,12 +19853,12 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFDC => "toString",
             0xFFFF_FFDA => "from",
             0xFFFF_FFDB => "of",
-            0xFFFF_FE80 => "toBase64",
-            0xFFFF_FE81 => "toHex",
-            0xFFFF_FE82 => "setFromBase64",
-            0xFFFF_FE83 => "setFromHex",
-            0xFFFF_FE84 => "fromBase64",
-            0xFFFF_FE85 => "fromHex",
+            0xFFFF_FE98 => "toBase64",
+            0xFFFF_FE99 => "toHex",
+            0xFFFF_FE9A => "setFromBase64",
+            0xFFFF_FE9B => "setFromHex",
+            0xFFFF_FE9C => "fromBase64",
+            0xFFFF_FE9D => "fromHex",
             0xFFFF_FFDE => "tan",
             0xFFFF_FFE0 => "Readable",
             0xFFFF_FFE1 => "Writable",
@@ -19888,16 +19888,16 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFA => "keys",
             0xFFFF_FFFB => "entries",
             0xFFFF_FFFC => "forEach",
-            0xFFFF_FE7D => "union",
-            0xFFFF_FE7E => "intersection",
-            0xFFFF_FE7F => "difference",
-            0xFFFF_FE80 => "symmetricDifference",
-            0xFFFF_FE81 => "isSubsetOf",
-            0xFFFF_FE82 => "isSupersetOf",
-            0xFFFF_FE83 => "isDisjointFrom",
+            0xFFFF_FE91 => "union",
+            0xFFFF_FE92 => "intersection",
+            0xFFFF_FE93 => "difference",
+            0xFFFF_FE94 => "symmetricDifference",
+            0xFFFF_FE95 => "isSubsetOf",
+            0xFFFF_FE96 => "isSupersetOf",
+            0xFFFF_FE97 => "isDisjointFrom",
             0xFFFF_FFFD => "WeakMap",
             0xFFFF_FFFE => "WeakSet",
-            0xFFFF_FE7D => "fromAsync",
+            0xFFFF_FE9F => "fromAsync",
             _ => return None,
         })
     }
@@ -20131,8 +20131,8 @@ impl<'m> DynVm<'m> {
             ("imul", 0xFFFF_FE35),
             // ES2025: Math.f16round (nearest binary16) and
             // Math.sumPrecise (exact sum of an iterable of Numbers).
-            ("f16round", 0xFFFF_FE38),
-            ("sumPrecise", 0xFFFF_FE39),
+            ("f16round", 0xFFFF_FEA1),
+            ("sumPrecise", 0xFFFF_FEA2),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -20287,7 +20287,7 @@ impl<'m> DynVm<'m> {
                 Value::Num(a.wrapping_mul(b) as f64)
             }
             // ES2025 Math.f16round: nearest binary16, returned as f64.
-            0xFFFF_FE38 => Value::Num(anagama_std::js_f16round(n0)),
+            0xFFFF_FEA1 => Value::Num(anagama_std::js_f16round(n0)),
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
             // Batch OJ: exp/sin/cos/tan (codes reused from
             // cache-key-only space; see builtin_math).
@@ -22939,7 +22939,7 @@ impl<'m> DynVm<'m> {
             let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
+                || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
                 || cl.func == 0xFFFF_FE0F
                 || cl.func == 0xFFFF_FE11
@@ -22951,7 +22951,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
+                || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                 || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
@@ -23387,7 +23387,7 @@ impl<'m> DynVm<'m> {
                 return Ok(derived);
             }
         }
-        let elems = match self.from_async_elems(&src) {
+        let elems = match self.async_elems(&src) {
             Ok(v) => v,
             Err(DynFlow::Throw(e)) => {
                 self.reject_promise(key, e);
@@ -23411,7 +23411,7 @@ impl<'m> DynVm<'m> {
 
     /// Materialize a sync source: known iterables first, then a custom
     /// @@iterator, then the array-like `length` path.
-    fn from_async_elems(&mut self, src: &Value) -> Result<Vec<Value>, DynFlow> {
+    fn async_elems(&mut self, src: &Value) -> Result<Vec<Value>, DynFlow> {
         match self.iterable_elems(src) {
             Ok(v) => return Ok(v),
             Err(DynFlow::Error(_)) => {}
@@ -23462,14 +23462,14 @@ impl<'m> DynVm<'m> {
         };
         match step {
             Step::Idle => {}
-            Step::Finish => self.from_async_finish(key),
+            Step::Finish => self.async_finish(key),
             Step::Pull(el) => {
                 if let Some(st) = self.from_async.get_mut(&key)
                     && let FromAsyncMode::Elems { index, .. } = &mut st.mode
                 {
                     *index += 1;
                 }
-                self.from_async_deliver(key, el)?;
+                self.async_deliver(key, el)?;
             }
             Step::StartNext => {
                 let iterator = match self.from_async.get(&key).map(|s| s.mode.clone()) {
@@ -23485,7 +23485,7 @@ impl<'m> DynVm<'m> {
                             next.to_display()
                         ))],
                     );
-                    self.from_async_fail(key, e);
+                    self.async_fail(key, e);
                     return Ok(());
                 }
                 match self.call_fn_value_this(&next, &iterator, &[]) {
@@ -23495,19 +23495,19 @@ impl<'m> DynVm<'m> {
                         {
                             *state = AsyncIterState::AwaitNext;
                         }
-                        self.from_async_await(res, key, 1)?;
+                        self.async_await(res, key, 1)?;
                     }
-                    Err(DynFlow::Throw(e)) => self.from_async_fail(key, e),
+                    Err(DynFlow::Throw(e)) => self.async_fail(key, e),
                     Err(e) => return Err(e),
                 }
             }
             Step::Consume(res) => {
                 let done = truthy(&self.field_get_value(&res, "done"));
                 if done {
-                    self.from_async_finish(key);
+                    self.async_finish(key);
                 } else {
                     let value = self.field_get_value(&res, "value");
-                    self.from_async_deliver(key, value)?;
+                    self.async_deliver(key, value)?;
                 }
             }
         }
@@ -23515,7 +23515,7 @@ impl<'m> DynVm<'m> {
     }
 
     /// Apply mapFn (if any) then await the mapped value.
-    fn from_async_deliver(&mut self, key: usize, value: Value) -> Result<(), DynFlow> {
+    fn async_deliver(&mut self, key: usize, value: Value) -> Result<(), DynFlow> {
         let (map_fn, this_arg, index) = match self.from_async.get(&key) {
             Some(st) => (st.map_fn.clone(), st.this_arg.clone(), st.out.len()),
             None => return Ok(()),
@@ -23526,7 +23526,7 @@ impl<'m> DynVm<'m> {
             match self.call_fn_value_this(&map_fn, &this_arg, &[value, Value::Num(index as f64)]) {
                 Ok(v) => v,
                 Err(DynFlow::Throw(e)) => {
-                    self.from_async_fail(key, e);
+                    self.async_fail(key, e);
                     return Ok(());
                 }
                 Err(e) => return Err(e),
@@ -23537,14 +23537,14 @@ impl<'m> DynVm<'m> {
         {
             *state = AsyncIterState::AwaitValue;
         }
-        self.from_async_await(mapped, key, 0)
+        self.async_await(mapped, key, 0)
     }
 
     /// Await one value for a fromAsync state: route it through a fresh
     /// promise (thenable assimilation included) and continue in a
     /// reaction job. `phase` 0 stores the value, 1 stores a next()
     /// result.
-    fn from_async_await(&mut self, value: Value, key: usize, phase: u8) -> Result<(), DynFlow> {
+    fn async_await(&mut self, value: Value, key: usize, phase: u8) -> Result<(), DynFlow> {
         let Some(derived) = self.from_async.get(&key).map(|s| s.derived.clone()) else {
             return Ok(());
         };
@@ -23554,7 +23554,7 @@ impl<'m> DynVm<'m> {
         };
         self.resolve_promise(pk, value);
         let step = Self::fn_with_captures(
-            0xFFFF_FE7E,
+            0xFFFF_FEA0,
             vec![derived, Value::Num(key as f64), Value::Num(phase as f64)],
         );
         let reaction = PromiseReaction {
@@ -23581,13 +23581,13 @@ impl<'m> DynVm<'m> {
         Ok(())
     }
 
-    fn from_async_finish(&mut self, key: usize) {
+    fn async_finish(&mut self, key: usize) {
         if let Some(st) = self.from_async.remove(&key) {
             self.resolve_promise(key, Self::arr_value(st.out));
         }
     }
 
-    fn from_async_fail(&mut self, key: usize, error: Value) {
+    fn async_fail(&mut self, key: usize, error: Value) {
         self.from_async.remove(&key);
         self.reject_promise(key, error);
     }
@@ -26320,13 +26320,13 @@ impl<'m> DynVm<'m> {
             ("values", 0xFFFF_FFFA),
             ("entries", 0xFFFF_FFFB),
             ("forEach", 0xFFFF_FFFC),
-            ("union", 0xFFFF_FE7D),
-            ("intersection", 0xFFFF_FE7E),
-            ("difference", 0xFFFF_FE7F),
-            ("symmetricDifference", 0xFFFF_FE80),
-            ("isSubsetOf", 0xFFFF_FE81),
-            ("isSupersetOf", 0xFFFF_FE82),
-            ("isDisjointFrom", 0xFFFF_FE83),
+            ("union", 0xFFFF_FE91),
+            ("intersection", 0xFFFF_FE92),
+            ("difference", 0xFFFF_FE93),
+            ("symmetricDifference", 0xFFFF_FE94),
+            ("isSubsetOf", 0xFFFF_FE95),
+            ("isSupersetOf", 0xFFFF_FE96),
+            ("isDisjointFrom", 0xFFFF_FE97),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -27024,7 +27024,7 @@ impl<'m> DynVm<'m> {
                                             self.resolve_promise(wk, v);
                                         }
                                         let on_f = Self::fn_with_captures(
-                                            0xFFFF_FE38,
+                                            0xFFFF_FEA3,
                                             vec![
                                                 Value::Num(derived_key as f64),
                                                 Value::Bool(fulfilled),
@@ -27049,7 +27049,7 @@ impl<'m> DynVm<'m> {
                         self.settle_promise(derived_key, fulfilled, arg);
                         return Ok(());
                     }
-                    if cl.func == 0xFFFF_FE38 {
+                    if cl.func == 0xFFFF_FEA3 {
                         // finally(): the callback's thenable fulfilled;
                         // deliver the settlement captured before it.
                         let caps = cl.captures.borrow().clone();
@@ -27062,14 +27062,14 @@ impl<'m> DynVm<'m> {
                         self.settle_promise(dk, orig_fulfilled, orig);
                         return Ok(());
                     }
-                    if cl.func == 0xFFFF_FE7E {
+                    if cl.func == 0xFFFF_FEA0 {
                         // Array.fromAsync await continuation (PAH59):
                         // captures = [result promise, state key, phase].
                         let caps = cl.captures.borrow().clone();
                         let skey = caps.get(1).map(to_number_js).unwrap_or(0.0) as usize;
                         let phase = caps.get(2).map(to_number_js).unwrap_or(0.0) as u8;
                         if !fulfilled {
-                            self.from_async_fail(skey, arg);
+                            self.async_fail(skey, arg);
                             return Ok(());
                         }
                         if let Some(st) = self.from_async.get_mut(&skey) {
@@ -31273,7 +31273,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
+                            || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -31296,7 +31296,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                            || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
+                            || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -31420,7 +31420,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
+                            || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -31443,7 +31443,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                            || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
+                            || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -33550,7 +33550,7 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "fromAsync" && cl.func == 0xFFFF_FF11 {
-                            stack.push(Self::sentinel_fn(0xFFFF_FE7D));
+                            stack.push(Self::sentinel_fn(0xFFFF_FE9F));
                             continue;
                         }
                         if name == "hasOwnProperty" {
