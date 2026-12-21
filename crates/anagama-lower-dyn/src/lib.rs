@@ -922,6 +922,7 @@ impl Lower {
                     || n == "WeakMap"
                     || n == "WeakSet"
                     || n == "WeakRef"
+                    || n == "Iterator"
                     || n == "FinalizationRegistry"
                     || n == "Function"
                     || n == "Date"
@@ -975,6 +976,7 @@ impl Lower {
                             "structuredClone" => 44,
                             "Uint8Array" => 45,
                             "WeakRef" => 46,
+                            "Iterator" => 51,
                             "FinalizationRegistry" => 47,
                             "setTimeout" => 36,
                             "setImmediate" => 40,
@@ -1940,6 +1942,7 @@ impl Lower {
                             | "WeakMap"
                             | "WeakSet"
                             | "WeakRef"
+                            | "Iterator"
                             | "FinalizationRegistry"
                             | "queueMicrotask"
                             | "crypto"
@@ -2965,6 +2968,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "WeakMap",
             "WeakSet",
             "WeakRef",
+            "Iterator",
             "FinalizationRegistry",
             "Function",
             "Date",
@@ -3774,6 +3778,45 @@ struct IterState {
     /// PAH53: lazy RegExp String Iterator source; `None` for every
     /// other iterator flavor.
     regex: Option<RegExpStringIterSource>,
+    /// PAH59: lazy Iterator-helper source (map/filter/take/drop/
+    /// flatMap) or the Iterator.from wrapper record; `None` for the
+    /// native iterator flavors above.
+    helper: Option<IterHelperSource>,
+}
+
+/// Lazy Iterator helper flavors (PAH59). `Wrap` is the object
+/// `Iterator.from` returns when its argument's iterator is not already
+/// an `Iterator` instance (%WrapForValidIteratorPrototype%).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IterHelperKind {
+    Map,
+    Filter,
+    Take,
+    Drop,
+    FlatMap,
+    Wrap,
+}
+
+/// State of one lazy Iterator helper (PAH59). `iterated`/`next_method`
+/// are the underlying iterator record: `next` is read ONCE at creation
+/// (GetIteratorDirect), so later replacement of `next` is not observed
+/// (Node). `inner` holds flatMap's current inner iterator record.
+#[derive(Clone)]
+struct IterHelperSource {
+    kind: IterHelperKind,
+    iterated: Value,
+    next_method: Value,
+    callback: Value,
+    /// take: remaining yields; drop: remaining skips; map/filter/
+    /// flatMap: the callback index passed as the second argument.
+    counter: usize,
+    inner: Option<(Value, Value)>,
+    /// The record reported done or the helper was closed: every later
+    /// step is done without touching the underlying iterator.
+    done: bool,
+    /// A step is executing right now; a re-entrant `next()` throws
+    /// (Node: "Generator is already running").
+    running: bool,
 }
 
 /// Set-like argument record for the ES2025 Set methods (GetSetRecord):
@@ -12000,6 +12043,9 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            // PAH59: Iterator constructor/namespace and Iterator.prototype
+            // (and helper/wrapper prototype) methods.
+            0xFFFF_FE80..=0xFFFF_FE90 => return self.iterator_sentinel(code, argv),
             0xFFFF_FF30 => {
                 // Array.isArray: proxy-aware for every call form (extra
                 // args, extracted reference), not just the arity-1
@@ -18750,6 +18796,17 @@ impl<'m> DynVm<'m> {
             if let Some(src) = &st.array {
                 work.push(src.target.clone());
             }
+            // PAH59: a helper holds its underlying iterator record, the
+            // callback, and flatMap's current inner record.
+            if let Some(h) = &st.helper {
+                work.push(h.iterated.clone());
+                work.push(h.next_method.clone());
+                work.push(h.callback.clone());
+                if let Some((inner, inner_next)) = &h.inner {
+                    work.push(inner.clone());
+                    work.push(inner_next.clone());
+                }
+            }
         }
         if let Some(id) = self.coll_key(v, "__anagama_weakmap_id") {
             if let Some(mid) = Self::mark_id_of(v) {
@@ -19558,6 +19615,24 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFE => "WeakSet",
             0xFFFF_FF4F => "Date",
             0xFFFF_FFA9 => "Uint8Array",
+            // PAH59: Iterator constructor, statics and prototype methods.
+            0xFFFF_FE80 => "Iterator",
+            0xFFFF_FE81 => "from",
+            0xFFFF_FE82 => "map",
+            0xFFFF_FE83 => "filter",
+            0xFFFF_FE84 => "take",
+            0xFFFF_FE85 => "drop",
+            0xFFFF_FE86 => "flatMap",
+            0xFFFF_FE87 => "reduce",
+            0xFFFF_FE88 => "toArray",
+            0xFFFF_FE89 => "forEach",
+            0xFFFF_FE8A => "some",
+            0xFFFF_FE8B => "every",
+            0xFFFF_FE8C => "find",
+            0xFFFF_FE8D => "next",
+            0xFFFF_FE8E => "return",
+            0xFFFF_FE8F => "next",
+            0xFFFF_FE90 => "return",
             _ => return None,
         })
     }
@@ -22876,7 +22951,8 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func);
+                || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
+                || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
@@ -23001,6 +23077,15 @@ impl<'m> DynVm<'m> {
         if !identity_ok {
             return Err(self.throw_class_str("TypeError: next called on incompatible receiver"));
         }
+        // PAH59: lazy Iterator helper / Iterator.from wrapper.
+        let is_helper = self
+            .iter_states
+            .get(&key)
+            .map(|st| st.helper.is_some())
+            .unwrap_or(false);
+        if is_helper {
+            return self.iter_helper_step(key);
+        }
         // PAH53: a RegExp String Iterator re-runs its cloned regex from
         // its own cursor. The source snapshot is copied out first so the
         // exec call can borrow the VM mutably.
@@ -23099,6 +23184,24 @@ impl<'m> DynVm<'m> {
             .map(|st| dyn_eq(&st.owner, v) && st.regex.is_some())
             .unwrap_or(false);
         if has_regex {
+            let mut out = Vec::new();
+            loop {
+                let (val, done) = self.iter_next_step(v)?;
+                if done {
+                    break;
+                }
+                out.push(val);
+            }
+            return Ok(Some(out));
+        }
+        // PAH59: a helper/wrapper drains by stepping its lazy closure
+        // (the same path for-of and spread use).
+        let has_helper = self
+            .iter_states
+            .get(&key)
+            .map(|st| dyn_eq(&st.owner, v) && st.helper.is_some())
+            .unwrap_or(false);
+        if has_helper {
             let mut out = Vec::new();
             loop {
                 let (val, done) = self.iter_next_step(v)?;
@@ -23552,7 +23655,136 @@ impl<'m> DynVm<'m> {
         if let Some(tk) = symbol_key(&tt) {
             let _ = self.dyn_field_set(&p, &tk, Value::Str(tag.to_string()));
         }
+        // PAH59: every native iterator prototype inherits
+        // %IteratorPrototype% (Node: [].values() instanceof Iterator).
+        let ip = self.iterator_proto();
+        self.set_proto_link(&p, ip);
         self.closure_cache0.insert(cache_key, p.clone());
+        p
+    }
+
+    /// The global `Iterator` constructor sentinel (PAH59). Abstract:
+    /// calling it throws, `Iterator.prototype` holds the helper
+    /// methods, and `Iterator.from` wraps iterables.
+    fn iterator_ctor(&mut self) -> Value {
+        const CODE: u32 = 0xFFFF_FE80;
+        if let Some(v) = self.closure_cache0.get(&CODE) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(CODE);
+        let _ = self.dyn_field_set(&v, "from", Self::sentinel_fn(0xFFFF_FE81));
+        // `Iterator.prototype` is materialized eagerly so the helper
+        // prototypes below always find the same object.
+        let proto = {
+            let Value::Fn(cl) = &v else {
+                unreachable!("sentinel_fn returns a Fn")
+            };
+            self.ensure_proto(cl)
+        };
+        self.iterator_proto_of(&proto);
+        self.closure_cache0.insert(CODE, v.clone());
+        v
+    }
+
+    /// `%IteratorPrototype%` (PAH59): `Iterator.prototype`. Node's own
+    /// property list is constructor + the eleven helper methods; the
+    /// @@iterator method returns the receiver and @@toStringTag is
+    /// "Iterator". The prototype itself chains to Object.prototype.
+    fn iterator_proto(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FD80;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let ctor = self.iterator_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => unreachable!("iterator_ctor returns a sentinel Fn"),
+        };
+        self.iterator_proto_of(&proto);
+        self.closure_cache0.insert(KEY, proto.clone());
+        proto
+    }
+
+    /// Fill `Iterator.prototype`'s own properties (shared by the ctor and
+    /// proto accessors so both paths agree).
+    fn iterator_proto_of(&mut self, proto: &Value) {
+        if !matches!(self.field_get_value(proto, "toArray"), Value::Void) {
+            return;
+        }
+        for (name, code) in [
+            ("map", 0xFFFF_FE82u32),
+            ("filter", 0xFFFF_FE83),
+            ("take", 0xFFFF_FE84),
+            ("drop", 0xFFFF_FE85),
+            ("flatMap", 0xFFFF_FE86),
+            ("reduce", 0xFFFF_FE87),
+            ("toArray", 0xFFFF_FE88),
+            ("forEach", 0xFFFF_FE89),
+            ("some", 0xFFFF_FE8A),
+            ("every", 0xFFFF_FE8B),
+            ("find", 0xFFFF_FE8C),
+        ] {
+            let _ = self.dyn_field_set(proto, name, Self::sentinel_fn(code));
+        }
+        // Iterator.prototype[@@iterator] returns the receiver; the same
+        // sentinel the native iterator prototypes expose.
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let _ = self.dyn_field_set(proto, &sk, Self::sentinel_fn(0xFFFF_FE44));
+            let sc = self.symbol_ctor();
+            let tt = self.field_get_value(&sc, "toStringTag");
+            if let Some(tk) = symbol_key(&tt) {
+                let _ = self.dyn_field_set(proto, &tk, Value::Str("Iterator".to_string()));
+            }
+        }
+        // Chain to the user-visible Object.prototype (not the internal
+        // anchor ensure_proto links to), so
+        // Object.getPrototypeOf(Iterator.prototype) === Object.prototype
+        // holds as in Node.
+        let op = self.object_proto_visible();
+        self.set_proto_link(proto, op);
+    }
+
+    /// `%IteratorHelperPrototype%` (PAH59): next/return and the
+    /// "Iterator Helper" tag, inheriting Iterator.prototype. Helper own
+    /// properties are empty (Node), so all methods live here.
+    fn iterator_helper_proto(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FD81;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let p = self.empty_obj();
+        let _ = self.dyn_field_set(&p, "next", Self::sentinel_fn(0xFFFF_FE8D));
+        let _ = self.dyn_field_set(&p, "return", Self::sentinel_fn(0xFFFF_FE8E));
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&p, &tk, Value::Str("Iterator Helper".to_string()));
+        }
+        let ip = self.iterator_proto();
+        self.set_proto_link(&p, ip);
+        self.closure_cache0.insert(KEY, p.clone());
+        p
+    }
+
+    /// `%WrapForValidIteratorPrototype%` (PAH59): next/return and the
+    /// "Iterator" tag, inheriting Iterator.prototype. `Iterator.from`
+    /// uses it when the argument's iterator is not already an Iterator.
+    fn iterator_wrapper_proto(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FD82;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let p = self.empty_obj();
+        let _ = self.dyn_field_set(&p, "next", Self::sentinel_fn(0xFFFF_FE8F));
+        let _ = self.dyn_field_set(&p, "return", Self::sentinel_fn(0xFFFF_FE90));
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&p, &tk, Value::Str("Iterator".to_string()));
+        }
+        let ip = self.iterator_proto();
+        self.set_proto_link(&p, ip);
+        self.closure_cache0.insert(KEY, p.clone());
         p
     }
 
@@ -23568,6 +23800,7 @@ impl<'m> DynVm<'m> {
                     index: 0,
                     array: None,
                     regex: None,
+                    helper: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -23592,6 +23825,11 @@ impl<'m> DynVm<'m> {
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
             let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
         }
+        // PAH59: generators are Iterator instances in Node
+        // (g() instanceof Iterator), so the generator prototype
+        // inherits the helper methods too.
+        let ip = self.iterator_proto();
+        self.set_proto_link(&p, ip);
         self.closure_cache0.insert(CACHE_KEY, p.clone());
         p
     }
@@ -23813,6 +24051,7 @@ impl<'m> DynVm<'m> {
                         last_index,
                         done: false,
                     }),
+                    helper: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -23865,6 +24104,7 @@ impl<'m> DynVm<'m> {
                     index: 0,
                     array: Some(ArrayIterSource { target, kind }),
                     regex: None,
+                    helper: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -23872,6 +24112,747 @@ impl<'m> DynVm<'m> {
         let proto = self.iter_proto(IterProtoKind::Array);
         self.set_proto_link(&obj, proto);
         obj
+    }
+
+    /// Validate an `Iterator.prototype.<name>` receiver: it must be an
+    /// Object (Node defers the `next` read, so any object is accepted
+    /// here and the missing method fails at step time).
+    fn iter_method_receiver(&mut self, argv: &[Value], name: &str) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        if !Self::is_object_value(&recv) {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Iterator.prototype.{name} called on non-object"
+            )));
+        }
+        Ok(recv)
+    }
+
+    /// Allocate a lazy helper iterator (PAH59) over the iterator record
+    /// (`iterated`, `next_method`). Empty-shaped object; its state lives
+    /// in `iter_states` keyed by allocation identity like the native
+    /// iterator flavors.
+    fn new_iter_helper(
+        &mut self,
+        kind: IterHelperKind,
+        iterated: Value,
+        next_method: Value,
+        callback: Value,
+        counter: usize,
+    ) -> Value {
+        let obj = self.empty_obj();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.iter_states.insert(
+                key,
+                IterState {
+                    owner: obj.clone(),
+                    items: Vec::new(),
+                    index: 0,
+                    array: None,
+                    regex: None,
+                    helper: Some(IterHelperSource {
+                        kind,
+                        iterated,
+                        next_method,
+                        callback,
+                        counter,
+                        inner: None,
+                        done: false,
+                        running: false,
+                    }),
+                },
+            );
+            self.side_ops_since_prune += 1;
+        }
+        let proto = self.iterator_helper_proto();
+        self.set_proto_link(&obj, proto);
+        obj
+    }
+
+    /// The helper record for `recv`, validated against the owner identity
+    /// (recycled allocation keys must not resurrect a dead helper).
+    fn helper_of(&self, recv: &Value) -> Option<(usize, IterHelperSource)> {
+        let key = Self::obj_key(recv)?;
+        let st = self.iter_states.get(&key)?;
+        if !dyn_eq(&st.owner, recv) {
+            return None;
+        }
+        Some((key, st.helper.clone()?))
+    }
+
+    fn save_helper(&mut self, key: usize, h: &IterHelperSource) {
+        if let Some(st) = self.iter_states.get_mut(&key) {
+            st.helper = Some(h.clone());
+        }
+    }
+
+    /// One step of a helper: guards re-entrancy, runs the flavor's
+    /// closure, and latches `done` once the record finishes or throws
+    /// (Node's helper generators close on abrupt completion).
+    fn iter_helper_step(&mut self, key: usize) -> Result<(Value, bool), DynFlow> {
+        let Some(h) = self.iter_states.get(&key).and_then(|st| st.helper.clone()) else {
+            return Ok((Value::Void, true));
+        };
+        if h.done {
+            return Ok((Value::Void, true));
+        }
+        if h.running {
+            return Err(self.throw_class_str("TypeError: Generator is already running"));
+        }
+        let is_wrap = h.kind == IterHelperKind::Wrap;
+        if let Some(hh) = self
+            .iter_states
+            .get_mut(&key)
+            .and_then(|st| st.helper.as_mut())
+        {
+            hh.running = true;
+        }
+        let r = self.iter_helper_step_inner(key, h);
+        match r {
+            Ok((v, done)) => {
+                if let Some(hh) = self
+                    .iter_states
+                    .get_mut(&key)
+                    .and_then(|st| st.helper.as_mut())
+                {
+                    hh.running = false;
+                    if done && !is_wrap {
+                        hh.done = true;
+                    }
+                }
+                Ok((v, done))
+            }
+            Err(e) => {
+                if let Some(hh) = self
+                    .iter_states
+                    .get_mut(&key)
+                    .and_then(|st| st.helper.as_mut())
+                {
+                    hh.running = false;
+                    hh.done = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The helper closures (PAH59). Progressing state is written back
+    /// before every yield so a later step resumes from it.
+    fn iter_helper_step_inner(
+        &mut self,
+        key: usize,
+        mut h: IterHelperSource,
+    ) -> Result<(Value, bool), DynFlow> {
+        match h.kind {
+            IterHelperKind::Wrap => {
+                // %WrapForValidIteratorPrototype%.next forwards the raw
+                // result; the iterator protocol validates it later.
+                let res = self.call_fn_value_this(&h.next_method, &h.iterated, &[])?;
+                if !Self::is_object_value(&res) {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: Iterator result {} is not an object",
+                        res.to_display()
+                    )));
+                }
+                let done = truthy(&self.field_get_value(&res, "done"));
+                let v = self.field_get_value(&res, "value");
+                Ok((v, done))
+            }
+            IterHelperKind::Map => {
+                let (v, done) = self.iter_record_step(&h.iterated, &h.next_method)?;
+                if done {
+                    self.save_helper(key, &h);
+                    return Ok((Value::Void, true));
+                }
+                let idx = h.counter;
+                h.counter += 1;
+                let mapped = match self.call_fn_value_this(
+                    &h.callback,
+                    &Value::Void,
+                    &[v, Value::Num(idx as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        return self
+                            .iterator_close(&h.iterated, Some(e))
+                            .map(|()| (Value::Void, false));
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.save_helper(key, &h);
+                Ok((mapped, false))
+            }
+            IterHelperKind::Filter => loop {
+                let (v, done) = self.iter_record_step(&h.iterated, &h.next_method)?;
+                if done {
+                    self.save_helper(key, &h);
+                    return Ok((Value::Void, true));
+                }
+                let idx = h.counter;
+                h.counter += 1;
+                let selected = match self.call_fn_value_this(
+                    &h.callback,
+                    &Value::Void,
+                    &[v.clone(), Value::Num(idx as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        return self
+                            .iterator_close(&h.iterated, Some(e))
+                            .map(|()| (Value::Void, false));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if truthy(&selected) {
+                    self.save_helper(key, &h);
+                    return Ok((v, false));
+                }
+            },
+            IterHelperKind::Take => {
+                if h.counter == 0 {
+                    // The next call after the last yield closes the
+                    // source (Node: take(1) closes on the second next).
+                    self.iterator_close(&h.iterated, None)?;
+                    self.save_helper(key, &h);
+                    return Ok((Value::Void, true));
+                }
+                let (v, done) = self.iter_record_step(&h.iterated, &h.next_method)?;
+                if done {
+                    self.save_helper(key, &h);
+                    return Ok((Value::Void, true));
+                }
+                h.counter -= 1;
+                self.save_helper(key, &h);
+                Ok((v, false))
+            }
+            IterHelperKind::Drop => {
+                while h.counter > 0 {
+                    let (_, done) = self.iter_record_step(&h.iterated, &h.next_method)?;
+                    if done {
+                        self.save_helper(key, &h);
+                        return Ok((Value::Void, true));
+                    }
+                    h.counter -= 1;
+                }
+                let (v, done) = self.iter_record_step(&h.iterated, &h.next_method)?;
+                self.save_helper(key, &h);
+                Ok(if done {
+                    (Value::Void, true)
+                } else {
+                    (v, false)
+                })
+            }
+            IterHelperKind::FlatMap => loop {
+                if let Some((inner, inner_next)) = h.inner.clone() {
+                    match self.iter_record_step(&inner, &inner_next) {
+                        Ok((v, false)) => {
+                            self.save_helper(key, &h);
+                            return Ok((v, false));
+                        }
+                        Ok((_, true)) => h.inner = None,
+                        Err(DynFlow::Throw(e)) => {
+                            // Node closes the OUTER iterator when the
+                            // inner step throws (the inner's own
+                            // return is not called).
+                            return self
+                                .iterator_close(&h.iterated, Some(e))
+                                .map(|()| (Value::Void, false));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let (outer_v, outer_done) = self.iter_record_step(&h.iterated, &h.next_method)?;
+                if outer_done {
+                    self.save_helper(key, &h);
+                    return Ok((Value::Void, true));
+                }
+                let idx = h.counter;
+                h.counter += 1;
+                let mapped = match self.call_fn_value_this(
+                    &h.callback,
+                    &Value::Void,
+                    &[outer_v, Value::Num(idx as f64)],
+                ) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        return self
+                            .iterator_close(&h.iterated, Some(e))
+                            .map(|()| (Value::Void, false));
+                    }
+                    Err(e) => return Err(e),
+                };
+                // GetIteratorFlattenable(mapped, reject-primitives):
+                // strings are primitives here, so flatMap(x => "ab")
+                // throws instead of iterating code points (Node).
+                if !Self::is_object_value(&mapped) {
+                    match self.throw_class_str(
+                        "TypeError: Iterator.prototype.flatMap called on non-object",
+                    ) {
+                        DynFlow::Throw(tv) => {
+                            return self
+                                .iterator_close(&h.iterated, Some(tv))
+                                .map(|()| (Value::Void, false));
+                        }
+                        other => return Err(other),
+                    }
+                }
+                let inner = match self.get_iterator_flat(&mapped) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        return self
+                            .iterator_close(&h.iterated, Some(e))
+                            .map(|()| (Value::Void, false));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let inner_next = self.field_get_value(&inner, "next");
+                h.inner = Some((inner, inner_next));
+            },
+        }
+    }
+
+    /// One IteratorStepValue on an iterator record: call the cached `next`
+    /// method, require an object result, and read done/value.
+    fn iter_record_step(&mut self, iter: &Value, next: &Value) -> Result<(Value, bool), DynFlow> {
+        let res = self.call_fn_value_this(next, iter, &[])?;
+        if !Self::is_object_value(&res) {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Iterator result {} is not an object",
+                res.to_display()
+            )));
+        }
+        if truthy(&self.field_get_value(&res, "done")) {
+            return Ok((Value::Void, true));
+        }
+        Ok((self.field_get_value(&res, "value"), false))
+    }
+
+    /// IteratorClose (PAH59): run `return` when present. With a pending
+    /// throw completion the original error always wins (a throwing or
+    /// non-object `return` result is swallowed); without one, return's
+    /// own errors propagate and its result must be an object.
+    fn iterator_close(&mut self, iter: &Value, error: Option<Value>) -> Result<(), DynFlow> {
+        let ret = self.field_get_value(iter, "return");
+        if matches!(ret, Value::Void | Value::Tdz | Value::Null) {
+            return match error {
+                Some(e) => Err(DynFlow::Throw(e)),
+                None => Ok(()),
+            };
+        }
+        if !self.is_callable_value(&ret) {
+            return match error {
+                Some(e) => Err(DynFlow::Throw(e)),
+                None => Err(self.throw_class_str(&format!(
+                    "TypeError: '{}' returned for property 'return' of object '{}' is not a function",
+                    ret.to_display(),
+                    iter.to_display()
+                ))),
+            };
+        }
+        let r = self.call_fn_value_this(&ret, iter, &[]);
+        if let Some(e) = error {
+            return Err(DynFlow::Throw(e));
+        }
+        let r = r?;
+        if !Self::is_object_value(&r) {
+            return Err(self.throw_class_str("TypeError: return called on non-object"));
+        }
+        Ok(())
+    }
+
+    /// GetIteratorFlattenable for flatMap's mapped values (PAH59): use
+    /// `@@iterator` when present, otherwise the object itself; arrays
+    /// route through the native array iterator.
+    fn get_iterator_flat(&mut self, obj: &Value) -> Result<Value, DynFlow> {
+        match obj {
+            Value::Arr(_) => return self.get_iterator(obj),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                return self.get_iterator_flat(&inner);
+            }
+            _ => {}
+        }
+        let Some(sk) = symbol_key(&self.iterator_symbol()) else {
+            return Err(self.throw_class_str("TypeError: value is not iterable"));
+        };
+        let method = self.field_get_value(obj, &sk);
+        if matches!(method, Value::Void | Value::Tdz | Value::Null) {
+            return Ok(obj.clone());
+        }
+        if !self.is_callable_value(&method) {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: {} is not a function",
+                method.to_display()
+            )));
+        }
+        let it = self.call_fn_value_this(&method, obj, &[])?;
+        if !Self::is_object_value(&it) {
+            return Err(self.throw_class_str("TypeError: iterator result is not an object"));
+        }
+        Ok(it)
+    }
+
+    /// `Iterator Helper.prototype.return` (PAH59): close the inner then
+    /// outer iterator, ignore the argument, and report done.
+    fn iter_helper_return(&mut self, recv: &Value) -> Result<Value, DynFlow> {
+        let Some((key, h)) = self.helper_of(recv) else {
+            return Err(self.throw_class_str(
+                "TypeError: Method Iterator Helper.prototype.return called on incompatible receiver",
+            ));
+        };
+        if h.running {
+            return Err(self.throw_class_str("TypeError: Generator is already running"));
+        }
+        if !h.done {
+            let mut h2 = h.clone();
+            h2.done = true;
+            h2.running = true;
+            self.save_helper(key, &h2);
+            let r = (|| -> Result<(), DynFlow> {
+                if let Some((inner, _)) = &h2.inner {
+                    let inner = inner.clone();
+                    self.iterator_close(&inner, None)?;
+                }
+                self.iterator_close(&h2.iterated, None)
+            })();
+            if let Some(hh) = self
+                .iter_states
+                .get_mut(&key)
+                .and_then(|st| st.helper.as_mut())
+            {
+                hh.running = false;
+            }
+            r?;
+        }
+        Ok(self.gen_result(Value::Void, true))
+    }
+
+    /// `%WrapForValidIteratorPrototype%.next` (PAH59): forward the raw
+    /// result of the cached next method (no validation, no done latch).
+    fn iter_wrapper_next(&mut self, recv: &Value) -> Result<Value, DynFlow> {
+        let Some((_, h)) = self
+            .helper_of(recv)
+            .filter(|(_, h)| h.kind == IterHelperKind::Wrap)
+        else {
+            return Err(self.throw_class_str(
+                "TypeError: Method %WrapForValidIteratorPrototype%.next called on incompatible receiver",
+            ));
+        };
+        self.call_fn_value_this(&h.next_method, &h.iterated, &[])
+    }
+
+    /// `%WrapForValidIteratorPrototype%.return` (PAH59): call the
+    /// underlying `return` (no argument) and pass its result through; a
+    /// missing return method reports done.
+    fn iter_wrapper_return(&mut self, recv: &Value) -> Result<Value, DynFlow> {
+        let Some((_, h)) = self
+            .helper_of(recv)
+            .filter(|(_, h)| h.kind == IterHelperKind::Wrap)
+        else {
+            return Err(self.throw_class_str(
+                "TypeError: Method %WrapForValidIteratorPrototype%.return called on incompatible receiver",
+            ));
+        };
+        let ret = self.field_get_value(&h.iterated, "return");
+        if matches!(ret, Value::Void | Value::Tdz | Value::Null) {
+            return Ok(self.gen_result(Value::Void, true));
+        }
+        if !self.is_callable_value(&ret) {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: {} is not a function",
+                ret.to_display()
+            )));
+        }
+        self.call_fn_value_this(&ret, &h.iterated, &[])
+    }
+
+    /// `Iterator.from(obj)` (PAH59): GetIteratorFlattenable with
+    /// string iteration, then return the iterator itself when it is an
+    /// Iterator instance, else wrap it in %WrapForValidIteratorPrototype%.
+    fn iterator_from(&mut self, arg: &Value) -> Result<Value, DynFlow> {
+        let arg = match arg {
+            Value::Cell(c) => c.borrow().clone(),
+            v => v.clone(),
+        };
+        let iterator = match &arg {
+            // Strings and arrays have native iterators (and are the
+            // only primitives GetIteratorFlattenable accepts).
+            Value::Str(_) | Value::Arr(_) => self.get_iterator(&arg)?,
+            Value::Obj { .. } | Value::Fn(_) => {
+                let Some(sk) = symbol_key(&self.iterator_symbol()) else {
+                    return Err(self.throw_class_str("TypeError: value is not iterable"));
+                };
+                let method = self.field_get_value(&arg, &sk);
+                if matches!(method, Value::Void | Value::Tdz | Value::Null) {
+                    arg.clone()
+                } else {
+                    if !self.is_callable_value(&method) {
+                        return Err(self.throw_class_str(&format!(
+                            "TypeError: '{}' returned for property 'Symbol(Symbol.iterator)' of object '{}' is not a function",
+                            method.to_display(),
+                            arg.to_display()
+                        )));
+                    }
+                    self.call_fn_value_this(&method, &arg, &[])?
+                }
+            }
+            _ => {
+                return Err(self.throw_class_str("TypeError: Iterator.from called on non-object"));
+            }
+        };
+        if !Self::is_object_value(&iterator) {
+            return Err(
+                self.throw_class_str(&format!("TypeError: {} is not iterable", arg.to_display()))
+            );
+        }
+        let next = self.field_get_value(&iterator, "next");
+        let ctor = self.iterator_ctor();
+        if self
+            .ordinary_has_instance(&iterator, &ctor)
+            .unwrap_or(false)
+        {
+            return Ok(iterator);
+        }
+        let obj = self.empty_obj();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.iter_states.insert(
+                key,
+                IterState {
+                    owner: obj.clone(),
+                    items: Vec::new(),
+                    index: 0,
+                    array: None,
+                    regex: None,
+                    helper: Some(IterHelperSource {
+                        kind: IterHelperKind::Wrap,
+                        iterated: iterator,
+                        next_method: next,
+                        callback: Value::Void,
+                        counter: 0,
+                        inner: None,
+                        done: false,
+                        running: false,
+                    }),
+                },
+            );
+            self.side_ops_since_prune += 1;
+        }
+        let proto = self.iterator_wrapper_proto();
+        self.set_proto_link(&obj, proto);
+        Ok(obj)
+    }
+
+    /// Shared dispatch for the Iterator constructor/namespace and
+    /// Iterator.prototype.method sentinels (PAH59). Method codes arrive
+    /// receiver-prefixed (`argv[0]` is `this`); `Iterator.from` does not
+    /// (it ignores `this`), so its argument is `argv[0]`.
+    fn iterator_sentinel(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        match code {
+            0xFFFF_FE80 => {
+                Err(self.throw_class_str("TypeError: Constructor Iterator requires 'new'"))
+            }
+            0xFFFF_FE81 => {
+                let arg = argv.first().cloned().unwrap_or(Value::Void);
+                self.iterator_from(&arg)
+            }
+            0xFFFF_FE82 => self.iterator_helper_method(IterHelperKind::Map, argv, "map"),
+            0xFFFF_FE83 => self.iterator_helper_method(IterHelperKind::Filter, argv, "filter"),
+            0xFFFF_FE84 => self.iterator_helper_method(IterHelperKind::Take, argv, "take"),
+            0xFFFF_FE85 => self.iterator_helper_method(IterHelperKind::Drop, argv, "drop"),
+            0xFFFF_FE86 => self.iterator_helper_method(IterHelperKind::FlatMap, argv, "flatMap"),
+            0xFFFF_FE87 => self.iterator_eager_method(code, argv),
+            0xFFFF_FE88 => self.iterator_eager_method(code, argv),
+            0xFFFF_FE89 => self.iterator_eager_method(code, argv),
+            0xFFFF_FE8A => self.iterator_eager_method(code, argv),
+            0xFFFF_FE8B => self.iterator_eager_method(code, argv),
+            0xFFFF_FE8C => self.iterator_eager_method(code, argv),
+            0xFFFF_FE8D => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                match self.helper_of(&recv) {
+                    Some((_, h)) if h.kind != IterHelperKind::Wrap => {}
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: Method Iterator Helper.prototype.next called on incompatible receiver",
+                        ));
+                    }
+                }
+                let (v, done) = self.iter_next_step(&recv)?;
+                Ok(self.gen_result(v, done))
+            }
+            0xFFFF_FE8E => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                self.iter_helper_return(&recv)
+            }
+            0xFFFF_FE8F => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                self.iter_wrapper_next(&recv)
+            }
+            0xFFFF_FE90 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                self.iter_wrapper_return(&recv)
+            }
+            _ => Err("D0 iterator sentinel out of range".into()),
+        }
+    }
+
+    /// The lazy-producing Iterator.prototype methods (PAH59): validate
+    /// the receiver, the callback (or take/drop count), read `next` once
+    /// (GetIteratorDirect), and allocate the helper.
+    fn iterator_helper_method(
+        &mut self,
+        kind: IterHelperKind,
+        argv: &[Value],
+        name: &str,
+    ) -> Result<Value, DynFlow> {
+        let recv = self.iter_method_receiver(argv, name)?;
+        let fn_arg = argv.get(1).cloned().unwrap_or(Value::Void);
+        let mut counter = 0usize;
+        match kind {
+            IterHelperKind::Map | IterHelperKind::Filter | IterHelperKind::FlatMap => {
+                if !self.is_callable_value(&fn_arg) {
+                    let msg = if kind == IterHelperKind::FlatMap {
+                        "TypeError: Iterator.prototype.flatMap is not a function".to_string()
+                    } else {
+                        format!("TypeError: {} is not a function", fn_arg.to_display())
+                    };
+                    return Err(self.throw_class_str(&msg));
+                }
+            }
+            IterHelperKind::Take | IterHelperKind::Drop => {
+                let n = self.to_number_vm(&fn_arg)?;
+                // Node checks the truncated count (so -0.5 is fine, it
+                // truncates to 0) but reports NaN using the original.
+                if n.is_nan() || n.trunc() < 0.0 {
+                    return Err(self.throw_class_str(&format!(
+                        "RangeError: {} must be positive",
+                        anagama_interp::js_num_to_string(n)
+                    )));
+                }
+                counter = if n.is_infinite() {
+                    usize::MAX
+                } else {
+                    n.trunc() as usize
+                };
+            }
+            IterHelperKind::Wrap => {}
+        }
+        let next = self.field_get_value(&recv, "next");
+        Ok(self.new_iter_helper(kind, recv, next, fn_arg, counter))
+    }
+
+    /// The eager Iterator.prototype methods (PAH59): reduce, toArray,
+    /// forEach, some, every, find. Callback abrupt completions close the
+    /// iterator and rethrow the original error.
+    fn iterator_eager_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let name = match code {
+            0xFFFF_FE87 => "reduce",
+            0xFFFF_FE88 => "toArray",
+            0xFFFF_FE89 => "forEach",
+            0xFFFF_FE8A => "some",
+            0xFFFF_FE8B => "every",
+            _ => "find",
+        };
+        let recv = self.iter_method_receiver(argv, name)?;
+        let next = self.field_get_value(&recv, "next");
+        if code == 0xFFFF_FE88 {
+            let mut out = Vec::new();
+            loop {
+                let (v, done) = self.iter_record_step(&recv, &next)?;
+                if done {
+                    return Ok(Self::arr_value(out));
+                }
+                out.push(v);
+            }
+        }
+        if code == 0xFFFF_FE87 {
+            let reducer = argv.get(1).cloned().unwrap_or(Value::Void);
+            if !self.is_callable_value(&reducer) {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: {} is not a function",
+                    reducer.to_display()
+                )));
+            }
+            let has_init = argv.len() >= 3;
+            let mut acc = if has_init {
+                argv[2].clone()
+            } else {
+                let (v, done) = self.iter_record_step(&recv, &next)?;
+                if done {
+                    return Err(self.throw_class_str(
+                        "TypeError: Reduce of a done iterator with no initial value",
+                    ));
+                }
+                v
+            };
+            let mut idx = 1usize;
+            loop {
+                let (v, done) = self.iter_record_step(&recv, &next)?;
+                if done {
+                    return Ok(acc);
+                }
+                acc = match self.call_fn_value_this(
+                    &reducer,
+                    &Value::Void,
+                    &[acc, v, Value::Num(idx as f64)],
+                ) {
+                    Ok(r) => r,
+                    Err(DynFlow::Throw(e)) => {
+                        return self.iterator_close(&recv, Some(e)).map(|()| Value::Void);
+                    }
+                    Err(e) => return Err(e),
+                };
+                idx += 1;
+            }
+        }
+        let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+        if !self.is_callable_value(&cb) {
+            return Err(
+                self.throw_class_str(&format!("TypeError: {} is not a function", cb.to_display()))
+            );
+        }
+        let mut idx = 0usize;
+        loop {
+            let (v, done) = self.iter_record_step(&recv, &next)?;
+            if done {
+                return Ok(match code {
+                    0xFFFF_FE8A => Value::Bool(false),
+                    0xFFFF_FE8B => Value::Bool(true),
+                    _ => Value::Void,
+                });
+            }
+            let r = match self.call_fn_value_this(
+                &cb,
+                &Value::Void,
+                &[v.clone(), Value::Num(idx as f64)],
+            ) {
+                Ok(r) => r,
+                Err(DynFlow::Throw(e)) => {
+                    return self.iterator_close(&recv, Some(e)).map(|()| Value::Void);
+                }
+                Err(e) => return Err(e),
+            };
+            idx += 1;
+            match code {
+                0xFFFF_FE89 => {}
+                0xFFFF_FE8A => {
+                    if truthy(&r) {
+                        self.iterator_close(&recv, None)?;
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                0xFFFF_FE8B => {
+                    if !truthy(&r) {
+                        self.iterator_close(&recv, None)?;
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                _ => {
+                    if truthy(&r) {
+                        self.iterator_close(&recv, None)?;
+                        return Ok(v);
+                    }
+                }
+            }
+        }
     }
 
     /// Hidden-id field reader for Map/Set side tables (Batch HE).
@@ -27436,6 +28417,41 @@ impl<'m> DynVm<'m> {
                 break;
             }
             once = false;
+            // PAH59: `it.map(...)` on an iterator object must call
+            // Iterator.prototype.map, not the array HOF path -- the
+            // lowering emits ArrCall for these names on any receiver.
+            // Only when the receiver's method IS the Iterator sentinel
+            // (arrays resolve nothing here and keep the HOF path).
+            if matches!(
+                method.as_str(),
+                "map" | "filter" | "flatMap" | "reduce" | "forEach" | "some" | "every" | "find"
+            ) && let Some(recv) = stack
+                .get(stack.len().saturating_sub(argc as usize + 1))
+                .cloned()
+            {
+                let m = self.field_get_value(&recv, &method);
+                if let Value::Fn(cl) = &m
+                    && (0xFFFF_FE82..=0xFFFF_FE8C).contains(&cl.func)
+                {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let _ = stack.pop().ok_or("D0 stack underflow")?;
+                    match self.call_fn_value_this(&m, &recv, &argv) {
+                        Ok(v) => {
+                            stack.push(v);
+                            return Ok(());
+                        }
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(handlers, stack, pc, tv)?;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             // Batch GV: Array.filter(callback).
             if method == "filter" {
                 let mut argv0 = Vec::new();
@@ -29401,6 +30417,7 @@ impl<'m> DynVm<'m> {
                         35 => self.arraybuffer_ctor(),
                         49 => self.bigint_ctor(),
                         50 => self.proxy_ctor(),
+                        51 => self.iterator_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -29732,6 +30749,23 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
+                    if cl.func == 0xFFFF_FE80 {
+                        // PAH59: Iterator is abstract; only a subclass
+                        // (with a different newTarget) may construct.
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Abstract class Iterator not directly constructable"
+                                        .to_string(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FE54 {
                         match self.make_aggregate_error_value(&argv) {
                             Ok(v) => stack.push(v),
@@ -30286,6 +31320,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
+                            || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -30429,6 +31464,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
+                            || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -33608,6 +34644,93 @@ console.log("getOrInsert", typeof Set.prototype.getOrInsert);
                 "false",
                 "true",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_iterator_helpers() {
+        // PAH59: Iterator helpers proposal in D0 -- the abstract global
+        // Iterator, Iterator.from, and the lazy map/filter/take/drop/
+        // flatMap plus eager reduce/toArray/forEach/some/every/find.
+        // Helpers are lazy closures over the existing IterState; take
+        // closes its source on the step AFTER the last yield; helper
+        // return() closes the chain; callback errors close the source.
+        // Expected output verified with Node (v26) line for line.
+        let (_v, out) = run("console.log([1,2,3].values().map(x => x*2).toArray());\n\
+             console.log([1,2,3,4].values().filter(x => x%2).take(2).toArray());\n\
+             console.log(Iterator.from([1,2]).drop(1).toArray());\n\
+             console.log([1,2,3].values().reduce((a,b)=>a+b, 0));\n\
+             console.log(Iterator.from(\"ab\").flatMap(c => [c, c]).toArray());\n\
+             const h = [1,2,3].values().map(x=>x);\n\
+             console.log(Object.prototype.toString.call(h), h[Symbol.toStringTag]);\n\
+             console.log(Object.getPrototypeOf(h) === Iterator.prototype);\n\
+             console.log(Object.getPrototypeOf(Iterator.prototype) === Object.prototype);\n\
+             console.log(Iterator.prototype[Symbol.toStringTag]);\n\
+             console.log([1].values() instanceof Iterator, h instanceof Iterator);\n\
+             console.log(Iterator.from([1,2]) instanceof Iterator);\n\
+             console.log([1,2,3].values().some(x=>x===2), [1,2,3].values().every(x=>x<3), [1,2,3].values().find(x=>x>1));\n\
+             let log = [];\n\
+             [10,20].values().forEach((v,i)=>log.push(v+\":\"+i));\n\
+             console.log(log.join(\",\"));\n\
+             console.log([1,2,3].values().drop(1).take(1).toArray());\n\
+             console.log([].values().reduce((a,b)=>a+b, 10));\n\
+             try { [].values().reduce((a,b)=>a+b); } catch (e) { console.log(e.name); }\n\
+             try { [1].values().take(-1); } catch (e) { console.log(e.name + \":\" + e.message); }\n\
+             let closed = false;\n\
+             function* g() { try { yield 1; yield 2; } finally { closed = true; } }\n\
+             const t = g().take(1);\n\
+             console.log(t.next().value, closed);\n\
+             console.log(t.next().done, closed);\n\
+             let closed2 = false;\n\
+             function* g2() { try { yield 1; yield 2; } finally { closed2 = true; } }\n\
+             const t2 = g2().take(5);\n\
+             t2.next();\n\
+             t2.return();\n\
+             console.log(closed2);\n\
+             console.log([1,2].values().flatMap(x => [x, x*10]).toArray());\n\
+             console.log(Object.prototype.toString.call(Iterator.from({})));\n\
+             console.log(Iterator.from({})[Symbol.toStringTag]);\n\
+             const w = Iterator.from({});\n\
+             console.log(Object.prototype.toString.call(w), w[Symbol.toStringTag], w instanceof Iterator);\n\
+             try { w.next(); } catch (e) { console.log(e.name); }\n\
+             try { [1].values().flatMap(x => \"ab\").toArray(); } catch (e) { console.log(e.name + \": \" + e.message); }\n\
+             const lazy = [1,2,3].values().map(x => x * 2);\n\
+             console.log(lazy.next().value, lazy.next().value);\n\
+             console.log(lazy.return().done, lazy.next().done);\n\
+             console.log([...\"ab\"].join(\"\"), Iterator.from(\"ab\").take(1).toArray().join(\"\"));\n");
+        assert_eq!(
+            out,
+            vec![
+                "[ 2, 4, 6 ]",
+                "[ 1, 3 ]",
+                "[ 2 ]",
+                "6",
+                "[ 'a', 'a', 'b', 'b' ]",
+                "[object Iterator Helper] Iterator Helper",
+                "false",
+                "true",
+                "Iterator",
+                "true true",
+                "true",
+                "true false 2",
+                "10:0,20:1",
+                "[ 2 ]",
+                "10",
+                "TypeError",
+                "RangeError:-1 must be positive",
+                "1 false",
+                "true true",
+                "true",
+                "[ 1, 10, 2, 20 ]",
+                "[object Iterator]",
+                "Iterator",
+                "[object Iterator] Iterator true",
+                "TypeError",
+                "TypeError: Iterator.prototype.flatMap called on non-object",
+                "2 4",
+                "true true",
+                "ab a",
             ]
         );
     }
