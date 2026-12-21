@@ -2041,6 +2041,74 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-primitive-this-setter",
         "const o = {};\nObject.defineProperty(o, \"v\", {\n  get: function () { \"use strict\"; return typeof this; },\n  set: function (x) { \"use strict\"; console.log(\"set:\" + typeof this + \":\" + x); }\n});\nconst d = Object.getOwnPropertyDescriptor(o, \"v\");\nconsole.log(d.get.call(5));\nd.set.call(7, \"x\");\nd.set.call(\"s\", 1);\nconst p = {};\nObject.defineProperty(p, \"w\", { set: function (x) { \"use strict\"; console.log(\"strict:\" + typeof this + \":\" + this + \":\" + x); } });\nObject.getOwnPropertyDescriptor(p, \"w\").set.call(9, \"y\");\n",
     ),
+    // Batch PAH56: D0 surface pinned against Node for the swarm-10
+    // features (codePointAt markers through fields/elements, exact
+    // NaN vs undefined, Proxy revocable + descriptor/integrity traps,
+    // Error subclass message/cause, wrapper prototypes, object
+    // literal inherited props, JSON replacer arrays/reviver, generic
+    // sort/copy on array-likes, String-wrapper HOF third arg, BigInt
+    // radix, async declaration finally, try/finally completion).
+    // Skipped, not D0: the T0-only throw/try/finally TIR surface (LIR
+    // rejects it; D0's own completion handling is pinned below) and
+    // D1-only RegExp runtime flag validation / try-finally lowering.
+    // Dropped candidates: String-wrapper method calls (s.slice Errs:
+    // "no method slice"), Array.prototype.join as a first-class
+    // function (only HOF statics are exposed on array-likes), return
+    // inside an awaited try body (unsupported), and mixed async
+    // chains (D0 interleaves a pending await continuation after an
+    // immediate rejection where Node runs it before).
+    (
+        "d0-codepointat-fields-elements",
+        "const s = \"a🙂b\";\nconst o = { cp: s.codePointAt(1), tail: s.codePointAt(2), arr: [s.codePointAt(0), s.codePointAt(3)] };\nconst nested = [[s.codePointAt(1)]];\nconsole.log(o.cp, o.tail, o.arr[0], o.arr[1], nested[0][0]);\nconsole.log([s.codePointAt(2), s.codePointAt(9)].join(\",\"));\n",
+    ),
+    (
+        "d0-nan-vs-undefined-join",
+        "const a = [NaN, undefined, null, -NaN, 0/0];\nconsole.log(a.join(\",\"));\nconsole.log([NaN].join(\"|\"), [undefined].join(\"|\"), [null].join(\"|\"));\nconst o = { n: NaN, u: undefined };\nconsole.log(o.n, o.u);\nconsole.log(String(NaN), String(undefined));\nconsole.log(Number.isNaN(NaN), NaN === undefined);\n",
+    ),
+    (
+        "d0-proxy-revocable-descriptor-traps",
+        "const target = { x: 1 };\nconst { proxy, revoke } = Proxy.revocable(target, {\n  getOwnPropertyDescriptor(t, k) { console.log(\"gopd:\" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },\n  defineProperty(t, k, d) { console.log(\"def:\" + String(k) + \"=\" + d.value); return Reflect.defineProperty(t, k, d); },\n  deleteProperty(t, k) { console.log(\"del:\" + String(k)); return Reflect.deleteProperty(t, k); },\n  isExtensible(t) { console.log(\"ext\"); return Reflect.isExtensible(t); },\n  preventExtensions(t) { console.log(\"prevent\"); return Reflect.preventExtensions(t); }\n});\nconsole.log(Object.keys(proxy).join(\",\"));\nconsole.log(Object.getOwnPropertyDescriptor(proxy, \"x\").value);\nObject.defineProperty(proxy, \"y\", { value: 2, enumerable: true, configurable: true, writable: true });\nconsole.log(proxy.y);\nconsole.log(delete proxy.y);\nconsole.log(Object.isExtensible(proxy));\nObject.preventExtensions(proxy);\nconsole.log(Object.isExtensible(proxy));\nrevoke();\ntry { Object.keys(proxy); } catch (e) { console.log(e.name + \":\" + (e instanceof TypeError)); }\ntry { proxy.x = 5; } catch (e) { console.log(e.name); }\n",
+    ),
+    (
+        "d0-error-subclass-message-cause",
+        "class MyErr extends Error {\n  constructor(msg, cause) { super(msg, { cause }); this.name = \"MyErr\"; }\n}\nconst inner = new Error(\"inner\");\nconst e = new MyErr(\"outer\", inner);\nconsole.log(e.name, e.message, e.cause === inner, e.cause.message);\nconsole.log(e instanceof MyErr, e instanceof Error);\nclass Plain extends Error {}\nconst p = new Plain(\"plain\");\nconsole.log(p.name, p.message, p instanceof Error, p.cause);\nconsole.log(typeof p.stack, p.stack.split(\"\\n\")[0]);\n",
+    ),
+    (
+        "d0-wrapper-prototypes",
+        "const n = new Number(7);\nconst s = new String(\"ab\");\nconst b = new Boolean(false);\nconsole.log(Object.getPrototypeOf(n) === Number.prototype);\nconsole.log(Object.getPrototypeOf(s) === String.prototype);\nconsole.log(Object.getPrototypeOf(b) === Boolean.prototype);\nconsole.log(n + 1, s + \"c\", b ? \"t\" : \"f\");\nconsole.log(n.valueOf(), s.valueOf(), b.valueOf());\nconsole.log((5).constructor === Number);\nconsole.log(Number.prototype.toString.call(255, 16));\nconsole.log(s.length, s[0], s[1]);\nconsole.log(Object.prototype.toString.call(n), Object.prototype.toString.call(s), Object.prototype.toString.call(b));\nconsole.log(typeof n, typeof s, typeof b);\nconsole.log(Number.prototype.valueOf.call(9));\nconsole.log(Boolean.prototype.toString.call(true));\nconsole.log(String.prototype.valueOf.call(\"zz\"));\n",
+    ),
+    (
+        "d0-object-literal-inherited-props",
+        "Object.prototype.inherited = 41;\nObject.defineProperty(Object.prototype, \"gv\", { get: function () { return this.own + 100; }, configurable: true });\nObject.defineProperty(Object.prototype, \"sv\", { set: function (v) { this.own = v * 2; }, configurable: true });\nconst lit = { own: 1 };\nconsole.log(lit.inherited + lit.own);\nconsole.log(\"inherited\" in lit, lit.gv);\nlit.sv = 21;\nconsole.log(lit.own);\nconst ks = [];\nfor (const k in lit) { ks.push(k); }\nconsole.log(ks.sort().join(\",\"));\nconst proto = { viaCreate: 7 };\nconst made = Object.create(proto);\nmade.own = 2;\nconsole.log(made.viaCreate, made.inherited, made.gv);\ndelete Object.prototype.inherited;\ndelete Object.prototype.gv;\ndelete Object.prototype.sv;\nconsole.log(lit.inherited);\n",
+    ),
+    (
+        "d0-json-replacer-array-reviver",
+        "const o = { a: 1, b: 2, c: { a: 3, d: 4 } };\nconsole.log(JSON.stringify(o, [\"a\", \"c\"]));\nconsole.log(JSON.stringify(o, [\"b\", \"c\"]));\nconsole.log(JSON.stringify({ x: 1, y: 2 }, [\"y\"]));\nconst parsed = JSON.parse('{\"x\":1,\"y\":{\"z\":2},\"drop\":3}', function (k, v) {\n  if (k === \"drop\") { return undefined; }\n  if (typeof v === \"number\") { return v * 10; }\n  return v;\n});\nconsole.log(parsed.x, parsed.y.z, \"drop\" in parsed, Object.keys(parsed).length);\nconst holder = JSON.parse('{\"a\":{\"b\":1}}', function (k, v) { if (k === \"b\") { console.log(typeof this, this.a ? \"hasA\" : \"noA\"); } return v; });\nconsole.log(holder.a.b);\nconsole.log(JSON.parse('5', (k, v) => k === \"\" ? v + 1 : v));\n",
+    ),
+    (
+        "d0-generic-sort-array-like",
+        "const al = { 0: 3, 1: 1, 2: 2, length: 3 };\nconst r = Array.prototype.sort.call(al);\nconsole.log(r === al, al[0], al[1], al[2]);\nconsole.log(Array.prototype.map.call(al, (x) => x).join(\",\"));\nconst holes = { length: 4, 0: \"b\", 2: \"a\", 3: \"c\" };\nArray.prototype.sort.call(holes);\nconsole.log(Array.prototype.map.call(holes, (x) => String(x)).join(\"|\"), 1 in holes, 3 in holes);\nconst s = { length: 3, 0: 10, 1: 2, 2: 33 };\nArray.prototype.sort.call(s, (x, y) => x - y);\nconsole.log(Array.prototype.map.call(s, (x) => x).join(\",\"));\nconst toS = Array.prototype.toSorted.call({ 0: 2, 1: 1, length: 2 });\nconsole.log(Array.isArray(toS), toS.join(\",\"));\nconst rev = Array.prototype.toReversed.call({ 0: \"a\", 1: \"b\", length: 2 });\nconsole.log(Array.isArray(rev), rev.join(\",\"));\nconst sp = Array.prototype.toSpliced.call({ 0: 1, 1: 2, 2: 3, length: 3 }, 1, 1, 9);\nconsole.log(sp.join(\",\"));\nconst w = Array.prototype.with.call({ 0: 1, 1: 2, length: 2 }, 1, 7);\nconsole.log(w.join(\",\"));\n",
+    ),
+    (
+        "d0-hof-string-third-arg",
+        "Array.prototype.map.call(\"ab\", function (v, i, arr) {\n  return i + \":\" + v + \":\" + (typeof arr) + \":\" + (arr instanceof String) + \":\" + Object.prototype.toString.call(arr);\n}).forEach((x) => console.log(x));\nconst seen = [];\nArray.prototype.forEach.call(\"xy\", (v, i, arr) => seen.push(arr === \"xy\" ? \"prim\" : \"obj\"));\nconsole.log(seen.join(\",\"));\nconsole.log(Array.prototype.reduce.call(\"abc\", (a, c) => a + c.toUpperCase(), \"\"));\nconsole.log(Array.prototype.filter.call(\"a1b2\", (c) => c >= \"a\").join(\",\"));\n",
+    ),
+    (
+        "d0-bigint-method-radix",
+        "console.log((255n).toString(16));\nconsole.log((123456789012345678901234567890n).toString(36));\nconsole.log((0n).toString(36));\nconsole.log((-1n).toString(2));\nconsole.log(BigInt.prototype.toString.call(35n, 36));\nconsole.log((10n).toString(2), (10n).toString(8), (10n).toString());\ntry { (1n).toString(1); } catch (e) { console.log(e.name); }\ntry { (1n).toString(37); } catch (e) { console.log(e.name); }\nconsole.log(Object.prototype.toString.call(1n));\nconsole.log(BigInt(\"0xff\"));\nconsole.log((10n).valueOf());\n",
+    ),
+    (
+        "d0-async-finally-await-chain",
+        "async function f(x) {\n  let r;\n  try { r = await Promise.resolve(x); } finally { console.log(\"fin:\" + x); }\n  return r + 1;\n}\nf(1).then((v) => { console.log(\"then:\" + v); return f(10); }).then((v) => console.log(\"then2:\" + v));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-async-finally-throw",
+        "async function g() {\n  try { throw new Error(\"boom\"); } finally { console.log(\"fin2\"); }\n}\ng().catch((e) => console.log(\"catch:\" + e.message));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-try-finally-completion",
+        "function f() {\n  const log = [];\n  try {\n    try { return \"ret\"; } finally { log.push(\"fin1\"); }\n  } finally { log.push(\"fin2\"); console.log(log.join(\",\")); }\n}\nconsole.log(f());\nfunction g() {\n  for (let i = 0; i < 3; i++) {\n    try { if (i === 1) { continue; } if (i === 2) { break; } console.log(\"body:\" + i); } finally { console.log(\"f:\" + i); }\n  }\n  return \"done\";\n}\nconsole.log(g());\nfunction h() {\n  try { throw new Error(\"e1\"); } catch (e) { return \"caught:\" + e.message; } finally { console.log(\"f3\"); }\n}\nconsole.log(h());\n",
+    ),
 ];
 
 #[test]
