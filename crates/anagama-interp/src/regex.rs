@@ -149,6 +149,40 @@ pub fn unit_slice(s: &str, start: usize, end: usize) -> String {
 /// JS classification of a surrogate code unit.
 const SURROGATE_VIEW_BASE: u32 = 0xF0000;
 
+/// Zero-width line-boundary markers used by multiline `^`/`$` in the
+/// code-unit view. They live in the Plane 16 private-use area, which no
+/// UTF-16 unit encoding can produce, so a pattern can never match them
+/// by accident (every universal atom excludes them explicitly).
+const MARK_START: char = '\u{10FFFD}';
+const MARK_END: char = '\u{10FFFE}';
+
+fn is_line_terminator(u: u16) -> bool {
+    matches!(u, 0x0A | 0x0D | 0x2028 | 0x2029)
+}
+
+/// Members of a JS `\d`/`\w`/`\s` (or negated) class in non-`u` mode.
+/// In non-`u` mode these escapes are ASCII/code-unit sets, not the
+/// regex crate's Unicode classes. Negations are the complement within
+/// the code-unit view alphabet (BMP units plus the surrogate block),
+/// so the marker chars above are never members.
+fn class_escape_members(e: char) -> &'static str {
+    match e {
+        'd' => "\\x{30}-\\x{39}",
+        'D' => "\\x{0}-\\x{2F}\\x{3A}-\\x{D7FF}\\x{E000}-\\x{FFFF}\\x{F0000}-\\x{F07FF}",
+        'w' => "\\x{30}-\\x{39}\\x{41}-\\x{5A}\\x{5F}\\x{61}-\\x{7A}",
+        'W' => {
+            "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{D7FF}\\x{E000}-\\x{FFFF}\\x{F0000}-\\x{F07FF}"
+        }
+        's' => {
+            "\\x{9}-\\x{D}\\x{20}\\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
+        }
+        'S' => {
+            "\\x{0}-\\x{8}\\x{E}-\\x{1F}\\x{21}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}\\x{200B}-\\x{2027}\\x{202A}-\\x{202E}\\x{2030}-\\x{205E}\\x{2060}-\\x{2FFF}\\x{3001}-\\x{D7FF}\\x{E000}-\\x{FEFE}\\x{FF00}-\\x{FFFF}\\x{F0000}-\\x{F07FF}"
+        }
+        _ => unreachable!("not a class escape"),
+    }
+}
+
 fn encode_unit(u: u16) -> char {
     let cp = if (0xD800..=0xDFFF).contains(&u) {
         SURROGATE_VIEW_BASE + (u as u32 - 0xD800)
@@ -232,8 +266,10 @@ fn translate_class(chars: &[char], start: usize) -> (String, usize) {
     // `[]` and `[^]` are the empty and universal classes in JS: the `]`
     // right after `[`/`[^` closes the class.
     if i < chars.len() && chars[i] == ']' {
+        // `[^]` is universal over the encoded view (markers excluded);
+        // `[]` matches nothing.
         let cls = if negated {
-            "[\\x{0}-\\x{D7FF}\\x{E000}-\\x{10FFFF}]"
+            "[^\\x{10FFFD}\\x{10FFFE}]"
         } else {
             "[^\\x{0}-\\x{D7FF}\\x{E000}-\\x{10FFFF}]"
         };
@@ -268,7 +304,7 @@ fn translate_class(chars: &[char], start: usize) -> (String, usize) {
                     }
                 }
                 'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
-                    toks.push(ClassTok::Set(format!("\\{e}")));
+                    toks.push(ClassTok::Set(class_escape_members(e).to_string()));
                     i += 1;
                 }
                 'b' => {
@@ -358,21 +394,77 @@ fn translate_class(chars: &[char], start: usize) -> (String, usize) {
         match &toks[k] {
             ClassTok::Unit(u) => push_unit_escape(&mut out, *u),
             ClassTok::Set(s) => out.push_str(s),
+            // A dash that is not between two single units is a literal
+            // (JS: `[a-\w]` is `a`, `-`, `\w`), not a range.
             ClassTok::Dash => push_unit_escape(&mut out, '-' as u16),
         }
         k += 1;
     }
+    if negated {
+        // Markers are not code units: a negated class must not match
+        // them even though they appear in the encoded subject.
+        out.push_str("\\x{10FFFD}\\x{10FFFE}");
+    }
     out.push(']');
     (out, i)
+}
+
+/// Number of capturing groups in a JS pattern (used to tell a
+/// backreference from an Annex B octal escape).
+fn count_captures(chars: &[char]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '[' => {
+                i += 1;
+                if i < chars.len() && chars[i] == '^' {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == ']' {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != ']' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            '(' => {
+                let named = chars.get(i + 1) == Some(&'?')
+                    && chars.get(i + 2) == Some(&'<')
+                    && !matches!(chars.get(i + 3), Some('=') | Some('!'));
+                if chars.get(i + 1) != Some(&'?') || named {
+                    n += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    n
 }
 
 /// Translate a non-`u` JS pattern into an equivalent pattern over the
 /// code-unit view. Structure (groups, alternation, quantifiers,
 /// anchors) is preserved; atoms expand to their UTF-16 units, so a
 /// quantifier binds to the last unit exactly as in JS.
-fn translate_code_unit_pattern(pattern: &str) -> String {
+///
+/// Returns the translated pattern and whether it uses the line-start /
+/// line-end markers (multiline `^`/`$`).
+fn translate_code_unit_pattern(
+    pattern: &str,
+    multiline: bool,
+    dot_all: bool,
+) -> (String, bool, bool) {
     let chars: Vec<char> = pattern.chars().collect();
+    let ncaptures = count_captures(&chars);
     let mut out = String::new();
+    let mut uses_start_mark = false;
+    let mut uses_end_mark = false;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -411,9 +503,20 @@ fn translate_code_unit_pattern(pattern: &str) -> String {
                         i += 1;
                     }
                 }
-                'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'b' | 'B' => {
-                    out.push('\\');
+                'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                    // Non-`u` JS defines these over code units (ASCII
+                    // for \d/\w); disable `i` so Unicode case folding
+                    // cannot widen the already case-closed sets.
+                    out.push_str("(?-i:[");
+                    out.push_str(class_escape_members(e));
+                    out.push_str("])");
+                    i += 1;
+                }
+                'b' | 'B' => {
+                    // JS word boundaries use the ASCII word definition.
+                    out.push_str("(?-u:\\");
                     out.push(e);
+                    out.push(')');
                     i += 1;
                 }
                 'p' | 'P' => {
@@ -421,16 +524,60 @@ fn translate_code_unit_pattern(pattern: &str) -> String {
                     push_unit_escape(&mut out, e as u16);
                     i += 1;
                 }
-                'k' | '1'..='9' => {
+                'k' => {
                     // Backreferences are a recorded subset gap; keep the
                     // escape so the compiler rejects it explicitly.
                     out.push('\\');
                     out.push(e);
                     i += 1;
                 }
+                '1'..='9' => {
+                    // Decimal escape: a backreference when it names an
+                    // existing group (recorded gap), otherwise Annex B
+                    // legacy octal (\101 = "A") or an identity escape
+                    // for \8/\9.
+                    let mut j = i;
+                    let mut v: u32 = 0;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        v = v
+                            .saturating_mul(10)
+                            .saturating_add(chars[j] as u32 - '0' as u32);
+                        j += 1;
+                    }
+                    if v >= 1 && (v as usize) <= ncaptures {
+                        out.push('\\');
+                        out.push(e);
+                        i += 1;
+                    } else if e <= '7' {
+                        let max = if e <= '3' { 3 } else { 2 };
+                        let mut v: u16 = 0;
+                        let mut n = 0;
+                        while n < max && i < chars.len() && ('0'..='7').contains(&chars[i]) {
+                            v = v * 8 + (chars[i] as u16 - '0' as u16);
+                            i += 1;
+                            n += 1;
+                        }
+                        push_unit_escape(&mut out, v & 0xFF);
+                    } else {
+                        push_unit_escape(&mut out, e as u16);
+                        i += 1;
+                    }
+                }
                 '0' => {
-                    push_unit_escape(&mut out, 0);
-                    i += 1;
+                    // \0 is NUL unless an octal digit follows (Annex B).
+                    if i + 1 < chars.len() && ('0'..='7').contains(&chars[i + 1]) {
+                        let mut v: u16 = 0;
+                        let mut n = 0;
+                        while n < 3 && i < chars.len() && ('0'..='7').contains(&chars[i]) {
+                            v = v * 8 + (chars[i] as u16 - '0' as u16);
+                            i += 1;
+                            n += 1;
+                        }
+                        push_unit_escape(&mut out, v & 0xFF);
+                    } else {
+                        push_unit_escape(&mut out, 0);
+                        i += 1;
+                    }
                 }
                 'n' | 'r' | 't' | 'f' | 'v' => {
                     out.push('\\');
@@ -529,7 +676,41 @@ fn translate_code_unit_pattern(pattern: &str) -> String {
                     i += 1;
                 }
             }
-            '.' | '^' | '$' | '|' | ')' | '*' | '+' | '?' | '}' => {
+            '.' => {
+                // JS `.` excludes every LineTerminator, and in the unit
+                // view it consumes exactly one unit (markers excluded).
+                if dot_all {
+                    out.push_str("[^\\x{10FFFD}\\x{10FFFE}]");
+                } else {
+                    out.push_str("[^\\x{A}\\x{D}\\x{2028}\\x{2029}\\x{10FFFD}\\x{10FFFE}]");
+                }
+                i += 1;
+            }
+            '^' | '$' if multiline => {
+                // A run of anchors is their conjunction; canonicalize it
+                // so one marker per anchor kind suffices.
+                let mut caret = false;
+                let mut dollar = false;
+                while i < chars.len() && (chars[i] == '^' || chars[i] == '$') {
+                    if chars[i] == '^' {
+                        caret = true;
+                    } else {
+                        dollar = true;
+                    }
+                    i += 1;
+                }
+                if caret {
+                    // At a boundary that is both a line end and a line
+                    // start the view holds E S E, so `^` may skip one E.
+                    out.push_str("(?:\\x{10FFFE}?\\x{10FFFD})");
+                    uses_start_mark = true;
+                }
+                if dollar {
+                    out.push_str("\\x{10FFFE}");
+                    uses_end_mark = true;
+                }
+            }
+            '^' | '$' | '|' | ')' | '*' | '+' | '?' | '}' => {
                 if c == '}' {
                     push_unit_escape(&mut out, '}' as u16);
                 } else {
@@ -547,38 +728,93 @@ fn translate_code_unit_pattern(pattern: &str) -> String {
             }
         }
     }
-    out
+    (out, uses_start_mark, uses_end_mark)
 }
 
-/// Encoded subject plus the byte offset of each unit in it.
+/// Encoded subject plus the mapping back to UTF-16 unit indices.
+///
+/// Multiline anchors insert zero-width marker chars at line boundaries
+/// (the regex crate only treats one configured byte as a line
+/// terminator, while JS has four). Markers occupy no original unit, so
+/// the mapping tracks the unit index at every encoded char boundary.
 struct SubjectView {
     encoded: String,
-    /// `unit_byte[i]` is the byte offset of unit `i`; the last element is
-    /// the encoded length.
-    unit_byte: Vec<usize>,
+    /// `bounds[j]` is the original unit index at encoded char boundary
+    /// `j`; markers keep the same index on both sides.
+    bounds: Vec<usize>,
+    /// `byte_bounds[j]` is the byte offset of encoded char boundary `j`.
+    byte_bounds: Vec<usize>,
 }
 
 impl SubjectView {
-    fn new(s: &str) -> Self {
+    fn new(s: &str, start_marks: bool, end_marks: bool) -> Self {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let total = units.len();
         let mut encoded = String::new();
-        let mut unit_byte = vec![0usize];
-        let mut buf = [0u16; 2];
-        for ch in s.chars() {
-            for u in ch.encode_utf16(&mut buf) {
-                encoded.push(encode_unit(*u));
-                unit_byte.push(encoded.len());
+        let mut bounds = vec![0usize];
+        let mut byte_bounds = vec![0usize];
+        fn push(
+            ch: char,
+            unit: usize,
+            encoded: &mut String,
+            bounds: &mut Vec<usize>,
+            byte_bounds: &mut Vec<usize>,
+        ) {
+            encoded.push(ch);
+            bounds.push(unit);
+            byte_bounds.push(encoded.len());
+        }
+        for k in 0..=total {
+            let is_start = k == 0 || is_line_terminator(units[k - 1]);
+            let is_end = k == total || is_line_terminator(units[k]);
+            if is_start && is_end {
+                // A boundary that is both a line end and a line start:
+                // E S E lets `$`, `^` and `^$` all match.
+                if end_marks {
+                    push(MARK_END, k, &mut encoded, &mut bounds, &mut byte_bounds);
+                }
+                if start_marks {
+                    push(MARK_START, k, &mut encoded, &mut bounds, &mut byte_bounds);
+                }
+                if end_marks {
+                    push(MARK_END, k, &mut encoded, &mut bounds, &mut byte_bounds);
+                }
+            } else if is_start && start_marks {
+                push(MARK_START, k, &mut encoded, &mut bounds, &mut byte_bounds);
+            } else if is_end && end_marks {
+                push(MARK_END, k, &mut encoded, &mut bounds, &mut byte_bounds);
+            }
+            if k < total {
+                push(
+                    encode_unit(units[k]),
+                    k + 1,
+                    &mut encoded,
+                    &mut bounds,
+                    &mut byte_bounds,
+                );
             }
         }
-        Self { encoded, unit_byte }
+        Self {
+            encoded,
+            bounds,
+            byte_bounds,
+        }
     }
 
     fn units(&self) -> usize {
-        self.unit_byte.len() - 1
+        *self.bounds.last().unwrap_or(&0)
+    }
+
+    /// Encoded byte offset of the boundary before original unit `unit`.
+    fn unit_start_byte(&self, unit: usize) -> usize {
+        let j = self.bounds.partition_point(|&b| b < unit);
+        self.byte_bounds[j.min(self.byte_bounds.len() - 1)]
     }
 
     fn unit_of_byte(&self, byte: usize) -> usize {
-        // unit_byte is strictly increasing and `byte` is a char boundary.
-        self.unit_byte.partition_point(|&b| b <= byte) - 1
+        // byte_bounds is strictly increasing and `byte` is a boundary.
+        let j = self.byte_bounds.partition_point(|&b| b <= byte) - 1;
+        self.bounds[j]
     }
 }
 
@@ -658,6 +894,9 @@ impl JsCaptures {
 pub struct JsRegex {
     inner: regex::Regex,
     code_units: bool,
+    /// The translated pattern uses line-start / line-end markers.
+    marks_start: bool,
+    marks_end: bool,
     /// index-aligned capture names (index 0 is the full match, always None)
     names: Vec<Option<String>>,
 }
@@ -680,17 +919,21 @@ impl JsRegex {
         self.names.iter().position(|n| n.as_deref() == Some(name))
     }
 
+    fn view(&self, subject: &str) -> SubjectView {
+        SubjectView::new(subject, self.marks_start, self.marks_end)
+    }
+
     /// Sticky match at (or after) `start_unit`.
     pub fn captures_at(&self, subject: &str, start_unit: usize) -> Option<JsCaptures> {
         if start_unit > utf16_len(subject) {
             return None;
         }
         if self.code_units {
-            let view = SubjectView::new(subject);
+            let view = self.view(subject);
             let start = start_unit.min(view.units());
             let caps = self
                 .inner
-                .captures_at(&view.encoded, view.unit_byte[start])?;
+                .captures_at(&view.encoded, view.unit_start_byte(start))?;
             Some(JsCaptures::from_encoded(&view, subject, &caps))
         } else {
             let start = unit_to_byte(subject, start_unit);
@@ -701,7 +944,7 @@ impl JsRegex {
 
     pub fn is_match(&self, subject: &str) -> bool {
         if self.code_units {
-            let view = SubjectView::new(subject);
+            let view = self.view(subject);
             self.inner.is_match(&view.encoded)
         } else {
             self.inner.is_match(subject)
@@ -712,7 +955,31 @@ impl JsRegex {
     /// scan, which advances by one unit/char after an empty match).
     pub fn find_iter(&self, subject: &str) -> Vec<JsCaptures> {
         if self.code_units {
-            let view = SubjectView::new(subject);
+            if self.marks_start || self.marks_end {
+                // A marker-consuming match can map to an empty span; the
+                // regex crate would then advance past the marker rather
+                // than past the code unit, so drive the scan ourselves
+                // with JS lastIndex semantics.
+                let mut out = Vec::new();
+                let total = utf16_len(subject);
+                let mut pos = 0usize;
+                while pos <= total {
+                    match self.captures_at(subject, pos) {
+                        Some(c) => {
+                            let (s, e) = c.span(0).unwrap();
+                            out.push(c);
+                            pos = if s == e {
+                                advance_unit(subject, s, false)
+                            } else {
+                                e
+                            };
+                        }
+                        None => break,
+                    }
+                }
+                return out;
+            }
+            let view = self.view(subject);
             self.inner
                 .find_iter(&view.encoded)
                 .map(|m| {
@@ -756,6 +1023,8 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
         return Ok(JsRegex {
             inner,
             code_units: false,
+            marks_start: false,
+            marks_end: false,
             names,
         });
     }
@@ -764,12 +1033,14 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     if flags.contains('i') {
         pat.push_str("(?i)");
     }
-    if flags.contains('m') {
+    if flags.contains('m') && unicode {
         pat.push_str("(?m)");
     }
-    if flags.contains('s') {
+    if flags.contains('s') && unicode {
         pat.push_str("(?s)");
     }
+    let mut marks_start = false;
+    let mut marks_end = false;
     if unicode {
         pat.push_str(pattern);
         // JS \\uD800-\\uDFFF escapes (UTF-16 code units) have no
@@ -853,7 +1124,11 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
             pat = fixed;
         }
     } else {
-        pat.push_str(&translate_code_unit_pattern(pattern));
+        let (translated, ms, me) =
+            translate_code_unit_pattern(pattern, flags.contains('m'), flags.contains('s'));
+        pat.push_str(&translated);
+        marks_start = ms;
+        marks_end = me;
     }
     let inner = regex::Regex::new(&pat).map_err(|e| format!("SyntaxError: invalid regex: {e}"))?;
     let names = inner
@@ -863,6 +1138,8 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     Ok(JsRegex {
         inner,
         code_units: !unicode,
+        marks_start,
+        marks_end,
         names,
     })
 }
@@ -1433,5 +1710,99 @@ mod tests {
         // Group captures splice in, with unit-exact segments.
         let parts = host_split("(.)", "", "a😀", -1).unwrap();
         assert_eq!(parts.len(), 7);
+    }
+
+    #[test]
+    fn non_u_class_escapes_are_ascii_unit_sets() {
+        assert_eq!(host_match("\\w", "g", "a1 é").unwrap(), ["a", "1"]);
+        assert_eq!(host_match("\\d", "g", "1٢").unwrap(), ["1"]);
+        assert_eq!(
+            host_match("\\s", "g", "a b\u{a0}").unwrap(),
+            [" ", "\u{a0}"]
+        );
+        // U+0085 is not JS whitespace; U+FEFF is.
+        assert!(host_match("\\s", "", "\u{85}").unwrap().is_empty());
+        assert_eq!(host_match("\\s", "", "\u{feff}").unwrap(), ["\u{feff}"]);
+        // Negations stay inside the unit alphabet.
+        assert_eq!(host_match("\\W", "g", "é_").unwrap(), ["é"]);
+        assert_eq!(host_match("\\D", "g", "1٢").unwrap(), ["٢"]);
+        assert_eq!(host_match("\\S", "g", "a b").unwrap(), ["a", "b"]);
+        // `\w` under `i` does not pick up Unicode case folds.
+        assert!(host_match("\\w", "i", "ſ").unwrap().is_empty());
+        // `[^\w]` must not match a surrogate half either.
+        assert_eq!(host_match("[^\\w]", "g", "😀").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn non_u_dot_and_multiline_anchors_cover_all_line_terminators() {
+        for t in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            let s = format!("x{t}y");
+            assert_eq!(
+                host_match(".", "g", &s).unwrap(),
+                ["x", "y"],
+                "dot over {t:?}"
+            );
+            assert_eq!(
+                host_exec("^y", "m", &s).unwrap().unwrap().index,
+                2,
+                "^ after {t:?}"
+            );
+            assert_eq!(
+                host_exec("x$", "m", &s).unwrap().unwrap().index,
+                0,
+                "$ before {t:?}"
+            );
+            assert_eq!(
+                host_exec("x.y", "", &s).unwrap(),
+                None,
+                "dot does not cross {t:?}"
+            );
+        }
+        // CRLF is two terminators: the position between them is both.
+        assert_eq!(host_match("^$", "m", "a\r\nb").unwrap(), [""]);
+        assert_eq!(host_match("^", "gm", "a\r\nb").unwrap().len(), 3);
+        // dotAll matches terminators (but never the internal markers).
+        assert_eq!(host_match(".", "gs", "x\ry").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn non_u_annexb_octal_escapes() {
+        assert_eq!(host_match("\\101", "", "A").unwrap(), ["A"]);
+        assert_eq!(host_match("\\08", "", "\u{0}8").unwrap(), ["\u{0}8"]);
+        assert_eq!(host_match("\\18", "", "\u{1}8").unwrap(), ["\u{1}8"]);
+        assert_eq!(host_match("\\8", "", "8").unwrap(), ["8"]);
+        assert_eq!(host_match("\\9", "", "9").unwrap(), ["9"]);
+        // With one group \18 is octal 1 then "8", not a backreference.
+        let m = host_exec("(a)\\18", "", "a\u{1}8").unwrap().unwrap();
+        assert_eq!(m.groups[0].as_deref(), Some("a\u{1}8"));
+        // An actual backreference is still a recorded subset gap.
+        assert!(host_exec("(a)\\1", "", "aa").is_err());
+    }
+
+    #[test]
+    fn non_u_class_escapes_in_ranges_and_case() {
+        assert_eq!(host_match("[a-\\w]", "g", "a-b").unwrap(), ["a", "-", "b"]);
+        assert_eq!(
+            host_match("[\\w-\\d]", "g", "a-1").unwrap(),
+            ["a", "-", "1"]
+        );
+        // Astral halves never match an ASCII letter range under `i`.
+        assert_eq!(host_match("[a-z]", "gi", "a😀b").unwrap(), ["a", "b"]);
+        assert!(host_match("[\\w]", "g", "😀").unwrap().is_empty());
+        assert!(host_match("[\\w]", "", "é").unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_u_multiline_anchors_in_replace_and_split() {
+        assert_eq!(
+            host_replace("^", "gm", "a\rb", "X", true),
+            Ok("Xa\rXb".into())
+        );
+        assert_eq!(
+            host_replace("$", "gm", "a\u{2028}b", "X", true),
+            Ok("aX\u{2028}bX".into())
+        );
+        let parts = host_split("^", "m", "a\nb", -1).unwrap();
+        assert_eq!(parts, [Some("a\n".into()), Some("b".into())]);
     }
 }
