@@ -4715,6 +4715,104 @@ fn arr_join_elem(v: &Value, _sep: &str) -> String {
     }
 }
 
+/// PAH57: recursion budget for console inspect, matching Node's
+/// `util.inspect` default depth of 2 (containers deeper than that
+/// collapse to `[Object]`/`[Array]`/`[Map]`/`[Set]`).
+const INSPECT_DEPTH: usize = 2;
+
+/// PAH57: quote a string the way Node's inspect does. Default is a
+/// single quote; a string holding a single quote switches to double,
+/// and one holding both switches to a backtick (unless it also holds
+/// a backtick or a `${`). Control characters use the named escapes
+/// Node emits (\\b \\t \\n \\f \\r) and uppercase `\\xHH` otherwise.
+fn inspect_quote(s: &str) -> String {
+    let quote = if s.contains('\'') {
+        if !s.contains('"') {
+            '"'
+        } else if !s.contains('`') && !s.contains("${") {
+            '`'
+        } else {
+            '\''
+        }
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '$' if quote == '`' && chars.peek() == Some(&'{') => out.push_str("\\$"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                out.push_str(&format!("\\x{:02X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// PAH57: an object key is bare when it is a plain ASCII identifier,
+/// quoted (Node style) otherwise (`'1'`, `'a b'`).
+fn inspect_key(name: &str) -> String {
+    let mut chars = name.chars();
+    let ident = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        }
+        _ => false,
+    };
+    if ident {
+        name.to_string()
+    } else {
+        inspect_quote(name)
+    }
+}
+
+/// PAH57: canonical array-index property name ("" is not an index,
+/// no leading zeros, below 2^32-1) for JS own-key ordering.
+fn inspect_array_index(name: &str) -> Option<u32> {
+    if name.is_empty() || name.len() > 10 || (name.starts_with('0') && name != "0") {
+        return None;
+    }
+    if !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = name.parse().ok()?;
+    (n < 4_294_967_295).then_some(n as u32)
+}
+
+/// PAH57: recover a display name from a function's source slice when the
+/// template name is the synthetic `__closure_N` (function expressions and
+/// arrows). Arrows and anonymous expressions stay None -> `(anonymous)`.
+fn inspect_source_fn_name(src: &str) -> Option<String> {
+    let s = src.trim_start();
+    let s = s.strip_prefix("async ").unwrap_or(s);
+    let rest = if let Some(r) = s.strip_prefix("function") {
+        r.trim_start().strip_prefix('*').unwrap_or(r).trim_start()
+    } else if let Some(r) = s.strip_prefix("class") {
+        r.trim_start()
+    } else {
+        return None;
+    };
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    if name.is_empty() { None } else { Some(name) }
+}
+
 fn arr_join_js(a: &Rc<std::cell::RefCell<anagama_interp::ArrVal>>) -> String {
     a.borrow()
         .elems
@@ -18756,44 +18854,248 @@ impl<'m> DynVm<'m> {
 
     /// Console-print display (Batch IY2): Number/Boolean
     /// wrappers inspect as `[Number: 5]` / `[Boolean: true]`.
+    ///
+    /// PAH57: Node-like simple inspect for the common cases. Top-level
+    /// strings print raw (console.log's format), everything else is
+    /// inspected: arrays/objects with brackets and quoted nested
+    /// strings, Map/Set with their size tag, functions by name, holes as
+    /// `<n empty item(s)>`, and a depth-2 collapse. Recorded subset:
+    /// no breakLength line wrapping, no circular back-references
+    /// (`<ref *1>`), no constructor prefix on class instances, no extra
+    /// named/symbol array properties, no typed-array/Buffer/RegExp/
+    /// Error/Promise tags, and `ObjRt` keeps its `[object Object]` form.
     fn print_display(&self, v: &Value) -> String {
+        self.inspect_value(v, 0, false)
+    }
+
+    /// PAH57: one inspect pass. `nested` is false only for the
+    /// console.log argument itself, which is where a string prints raw.
+    fn inspect_value(&self, v: &Value, depth: usize, nested: bool) -> String {
         if let Some(desc) = symbol_desc(v) {
             return format!("Symbol({desc})");
         }
-        // Node's inspect appends the BigInt suffix (String(1n) is "1").
-        if let Value::BigInt(b) = v {
-            return format!("{}n", b.to_decimal_string());
+        match v {
+            Value::Str(s) => {
+                if nested {
+                    inspect_quote(s)
+                } else {
+                    s.clone()
+                }
+            }
+            Value::Num(n) => {
+                // PAH56 reserved payload is JS undefined (mirrors the
+                // array display in anagama-interp).
+                if n.to_bits() == anagama_interp::UNDEF_NUM_BITS {
+                    "undefined".to_string()
+                } else if *n == 0.0 && n.is_sign_negative() {
+                    // Batch PAD (S6): console.log(-0) prints -0 (Node
+                    // inspect style); the value itself is unchanged.
+                    "-0".to_string()
+                } else {
+                    anagama_interp::js_num_to_string(*n)
+                }
+            }
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".to_string(),
+            Value::Void | Value::Tdz | Value::Hole => "undefined".to_string(),
+            // Node's inspect appends the BigInt suffix (String(1n) is "1").
+            Value::BigInt(b) => format!("{}n", b.to_decimal_string()),
+            Value::Fn(_) => self.inspect_fn(v),
+            // Recorded subset: iterator objects keep their old tag.
+            Value::Iter(_) => "[object Iterator]".to_string(),
+            Value::Cell(c) => self.inspect_value(&c.borrow().clone(), depth, nested),
+            Value::Arr(a) => self.inspect_array(a, depth),
+            Value::Obj { shape, fields } => self.inspect_object(v, shape.get(), fields, depth),
+            Value::ObjRt { .. } => v.to_display(),
         }
-        if let Value::Obj { shape, fields } = v {
-            let names = self.shape_names(shape.get());
-            if names.len() == 1
-                && names[0] == "__anagama_time"
-                && let Some(Value::Num(n)) = fields.borrow().first()
-            {
-                return Self::date_string(*n);
-            }
-            if names.len() == 1
-                && names[0] == "__anagama_number"
-                && let Some(Value::Num(n)) = fields.borrow().first()
-            {
-                return format!("[Number: {}]", Value::Num(*n).to_display());
-            }
-            if names.len() == 1
-                && names[0] == "__anagama_bool"
-                && let Some(Value::Bool(b)) = fields.borrow().first()
-            {
-                return format!("[Boolean: {b}]");
-            }
-        }
-        // Batch PAD (S6): console.log(-0) prints -0 (Node
-        // inspect style); the value itself is unchanged.
-        if let Value::Num(n) = v
-            && *n == 0.0
-            && n.is_sign_negative()
+    }
+
+    /// PAH57: `[Function: name]` / `[class Name]` / anonymous.
+    fn inspect_fn(&self, v: &Value) -> String {
+        let Value::Fn(cl) = v else {
+            return "function".to_string();
+        };
+        if let Some(n) = cl
+            .props
+            .borrow()
+            .iter()
+            .find_map(|(n, v)| match (n.as_str(), v) {
+                ("__sym_class", Value::Str(s)) => Some(s.clone()),
+                _ => None,
+            })
         {
-            return "-0".to_string();
+            return format!("[class {n}]");
         }
-        v.to_display()
+        let name = self.fn_display_name(v).unwrap_or_default();
+        // Function expressions/arrows carry a synthetic template name;
+        // recover a declared name from the source slice, else stay
+        // anonymous rather than leaking `__closure_N`.
+        let name = if name.starts_with("__closure_") {
+            self.tmpl_by_idx(cl.func)
+                .and_then(|t| t.source.as_deref().and_then(inspect_source_fn_name))
+                .unwrap_or_default()
+        } else {
+            name
+        };
+        if name.is_empty() {
+            "[Function (anonymous)]".to_string()
+        } else {
+            format!("[Function: {name}]")
+        }
+    }
+
+    /// PAH57: `[ 1, 'a' ]`, `[]`, holes as `<n empty item(s)>`.
+    fn inspect_array(&self, a: &Rc<RefCell<anagama_interp::ArrVal>>, depth: usize) -> String {
+        if depth > INSPECT_DEPTH {
+            return "[Array]".to_string();
+        }
+        // Clone first: an element may point back at this array.
+        let elems = a.borrow().elems.clone();
+        if elems.is_empty() {
+            return "[]".to_string();
+        }
+        let mut parts = Vec::new();
+        let mut i = 0;
+        while i < elems.len() {
+            if matches!(elems[i], Value::Hole) {
+                let start = i;
+                while i < elems.len() && matches!(elems[i], Value::Hole) {
+                    i += 1;
+                }
+                let n = i - start;
+                parts.push(if n == 1 {
+                    "<1 empty item>".to_string()
+                } else {
+                    format!("<{n} empty items>")
+                });
+                continue;
+            }
+            parts.push(self.inspect_value(&elems[i], depth + 1, true));
+            i += 1;
+        }
+        format!("[ {} ]", parts.join(", "))
+    }
+
+    /// PAH57: object inspect with the existing Date/Number/Boolean
+    /// wrapper forms (never depth-collapsed, like Node's special
+    /// objects) and Map/Set tags read from the collection side tables.
+    fn inspect_object(
+        &self,
+        v: &Value,
+        shape: u32,
+        fields: &Rc<RefCell<Vec<Value>>>,
+        depth: usize,
+    ) -> String {
+        let names = self.shape_names(shape);
+        if names.len() == 1
+            && names[0] == "__anagama_time"
+            && let Some(Value::Num(n)) = fields.borrow().first()
+        {
+            return Self::date_string(*n);
+        }
+        if names.len() == 1
+            && names[0] == "__anagama_number"
+            && let Some(Value::Num(n)) = fields.borrow().first()
+        {
+            return format!("[Number: {}]", Value::Num(*n).to_display());
+        }
+        if names.len() == 1
+            && names[0] == "__anagama_bool"
+            && let Some(Value::Bool(b)) = fields.borrow().first()
+        {
+            return format!("[Boolean: {b}]");
+        }
+        if let Some(i) = names.iter().position(|n| n == "__anagama_map_id") {
+            if depth > INSPECT_DEPTH {
+                return "[Map]".to_string();
+            }
+            let id = match fields.borrow().get(i) {
+                Some(Value::Num(n)) => *n as usize,
+                _ => 0,
+            };
+            let entries = self.map_states.get(&id).cloned().unwrap_or_default();
+            if entries.is_empty() {
+                return "Map(0) {}".to_string();
+            }
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(k, val)| {
+                    format!(
+                        "{} => {}",
+                        self.inspect_value(k, depth + 1, true),
+                        self.inspect_value(val, depth + 1, true)
+                    )
+                })
+                .collect();
+            return format!("Map({}) {{ {} }}", entries.len(), parts.join(", "));
+        }
+        if let Some(i) = names.iter().position(|n| n == "__anagama_set_id") {
+            if depth > INSPECT_DEPTH {
+                return "[Set]".to_string();
+            }
+            let id = match fields.borrow().get(i) {
+                Some(Value::Num(n)) => *n as usize,
+                _ => 0,
+            };
+            let vals = self.set_states.get(&id).cloned().unwrap_or_default();
+            if vals.is_empty() {
+                return "Set(0) {}".to_string();
+            }
+            let parts: Vec<String> = vals
+                .iter()
+                .map(|val| self.inspect_value(val, depth + 1, true))
+                .collect();
+            return format!("Set({}) {{ {} }}", vals.len(), parts.join(", "));
+        }
+        if depth > INSPECT_DEPTH {
+            return "[Object]".to_string();
+        }
+        // Clone first: a field may point back at this object.
+        let vals = fields.borrow().clone();
+        // OrdinaryOwnPropertyKeys order: array indices ascending, then
+        // the remaining strings in insertion order, then symbols.
+        let mut indices: Vec<(u32, String)> = Vec::new();
+        let mut strings: Vec<String> = Vec::new();
+        let mut symbols: Vec<String> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // Internal slots (Date/Map/Set/Boxed/...) are not JS-visible
+            // own properties.
+            if name.starts_with("__anagama_") {
+                continue;
+            }
+            if name.starts_with("__sym_") {
+                if let Some(desc) = symbol_value_from_name(name).and_then(|s| symbol_desc(&s)) {
+                    let val = vals.get(i).cloned().unwrap_or(Value::Void);
+                    symbols.push(format!(
+                        "[Symbol({desc})]: {}",
+                        self.inspect_value(&val, depth + 1, true)
+                    ));
+                }
+                continue;
+            }
+            if !self.prop_attrs_of(v, name).enumerable {
+                continue;
+            }
+            let val = vals.get(i).cloned().unwrap_or(Value::Void);
+            let rendered = format!(
+                "{}: {}",
+                inspect_key(name),
+                self.inspect_value(&val, depth + 1, true)
+            );
+            match inspect_array_index(name) {
+                Some(n) => indices.push((n, rendered)),
+                None => strings.push(rendered),
+            }
+        }
+        indices.sort_by_key(|(n, _)| *n);
+        let mut parts: Vec<String> = indices.into_iter().map(|(_, s)| s).collect();
+        parts.extend(strings);
+        parts.extend(symbols);
+        if parts.is_empty() {
+            "{}".to_string()
+        } else {
+            format!("{{ {} }}", parts.join(", "))
+        }
     }
 
     /// Object(x) conversion (Batch IY): object values pass
@@ -35531,6 +35833,56 @@ console.log("override:" + o.stack.split("\n")[0]);
                 "stack:MyErr: boom",
                 "cached:Error: x|Error: x",
                 "override:Custom: z",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_console_inspect_common_cases() {
+        // PAH57: console.log uses Node-like simple inspect for the common
+        // cases. Every expected line below is Node v26 util.inspect output
+        // (top-level strings stay raw, nested strings are quoted). Recorded
+        // gaps: line wrapping past breakLength 80, circular `<ref *1>`
+        // markers, class-instance prefixes, typed-array/Buffer/RegExp/Error
+        // tags and extra named array properties.
+        let (_v, out) = run(r#"console.log([]);
+console.log([1, "a", null, undefined]);
+console.log({a:1, b:"x"});
+console.log({});
+console.log([[1],[2]]);
+console.log(1, "a", true, null, undefined);
+console.log("x", {a:[1]});
+console.log(new Map([["a",1]]));
+console.log(new Set([1,2]));
+console.log(function f(){});
+console.log(Symbol("s"));
+console.log("top");
+console.log(["top"]);
+console.log([,1,,2]);
+console.log([undefined, , 3]);
+console.log({a:{b:{c:[1]}}});
+console.log(["it's", 'say "hi"']);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "[]",
+                "[ 1, 'a', null, undefined ]",
+                "{ a: 1, b: 'x' }",
+                "{}",
+                "[ [ 1 ], [ 2 ] ]",
+                "1 a true null undefined",
+                "x { a: [ 1 ] }",
+                "Map(1) { 'a' => 1 }",
+                "Set(2) { 1, 2 }",
+                "[Function: f]",
+                "Symbol(s)",
+                "top",
+                "[ 'top' ]",
+                "[ <1 empty item>, 1, <1 empty item>, 2 ]",
+                "[ undefined, <1 empty item>, 3 ]",
+                "{ a: { b: { c: [Array] } } }",
+                r#"[ "it's", 'say "hi"' ]"#,
             ]
         );
     }
