@@ -90,20 +90,39 @@
 //! truthiness and other array methods still see the empty array (a
 //! `if (m)` / `m.join()` on no match does not behave like null), and
 //! String.match with a global regex still returns an empty array where
-//! JS returns null. A function replacement can never reach the regex
-//! host: D1 has no callable value kind - an arrow or a function
-//! reference is MakeClosure/MakeClosureMemo bytecode (an explicit Err),
-//! a builtin such as String is an unsupported LoadBuiltin (only the
-//! RegExp and Error constructors are recognized, as Num markers), and
-//! the replace lowering requires the replacement to be Str/IdxStr.
-//! Non-participating captures use the undefined Ptr sentinel: a Str
-//! checked get now records flag 0 for it (so typeof is "undefined")
-//! and whole-array prints render it as empty text, but a D1 array cannot
-//! hold a real Void element - the only element union is VoidNum
-//! (Leaf::VoidNum), there is no Leaf::Void - so the sentinel stays the
-//! representation. A method call on an out-of-range checked-get regex
-//! element traps (guarded pointer) rather than throwing TypeError,
-//! matching the existing checked-get field-access behavior.
+//! JS returns null.
+//!
+//! Function replacements (re-investigated in round 7, with Error
+//! values and Iterator helpers present) still cannot reach the regex
+//! host. The replace host op takes a string replacement and the D1
+//! lowering requires Kind::Str|IdxStr, and no D1 kind carries call
+//! behavior into an argument: an arrow or function reference is
+//! MakeClosure/MakeClosureMemo bytecode (an explicit Err); a method
+//! value such as `it.map` or `s.replace` is a property read D1 cannot
+//! represent as a value (Err); a builtin such as String is an
+//! unsupported LoadBuiltin, and the only recognized builtins (the
+//! RegExp and Error constructors) lower to Num markers, not callables;
+//! Error values are data payloads with no call behavior; and
+//! iterator-helper results are iterator objects whose methods are
+//! reached by property call, never as first-class values.
+//!
+//! Non-participating captures use the undefined Ptr sentinel
+//! (UNDEF_STR = -1): a Str checked get records flag 0 for it (typeof,
+//! === undefined and Object.is agree with Node), whole-array print and
+//! join render it as empty text, array search matches it only by
+//! identity, and truthiness reads it as falsy (identity plus STR_LEN -
+//! an ARR_LEN load would dereference the sentinel as an array header).
+//! It stays a Ptr because
+//! a D1 array has one uniform element type: the only element union is
+//! VoidNum (numeric F64 slots with a NaN marker), there is no Void or
+//! Str|Void leaf, and a regex result mixes real strings with
+//! undefined, so no single leaf holds both. A real Void element would
+//! need a new Leaf plus a pair-backed Str|Void kind and handling in
+//! every whole-array and element consumer; the sentinel + checked-get
+//! flag is the representation until then. A method call on an
+//! out-of-range checked-get regex element traps (guarded pointer)
+//! rather than throwing TypeError, matching the existing checked-get
+//! field-access behavior.
 
 use crate::{ByteInst, DynFn, DynModule};
 use anagama_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
@@ -5574,10 +5593,16 @@ fn lower_fn_full(
                         continue;
                     }
                     if kx == Kind::Str {
+                        // A Str may be the undefined sentinel (-1): it is
+                        // falsy, and ARR_LEN would dereference a non-array
+                        // pointer, so test identity plus STR_LEN instead.
                         let zero_i = lo.const_i(0);
-                        let len = lo.fresh(op::ARR_LEN, LTy::I64, x, 0, 0, 0, 0);
-                        let v = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
-                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, v, 0, 0, 0, 0);
+                        let m1 = lo.const_i(-1);
+                        let isundef = lo.fresh(op::CMP_I, LTy::I64, x, m1, 0, 0, 0);
+                        let len = lo.fresh(op::STR_LEN, LTy::I64, x, 0, 0, 0, 0);
+                        let empty = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
+                        let falsy = lo.fresh(op::OR_I, LTy::I64, isundef, empty, 0, 0, 0);
+                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, falsy, 0, 0, 0, 0);
                         lo.push_k(v, Kind::Bool);
                         continue;
                     }
@@ -5727,8 +5752,14 @@ fn lower_fn_full(
                             // to feed OR_I — a plain i64 const mismatches.
                             lo.fresh(op::CMP_I, LTy::I64, zero_i, zero_i, 0, 0, 1)
                         } else if matches!(ek, Kind::Str | Kind::IdxStr) {
+                            // STR_LEN, not ARR_LEN: the undefined sentinel
+                            // (-1) is a Ptr with no array header, so an
+                            // ARR_LEN load would dereference it. STR_LEN is
+                            // safe for every Ptr and is 0 exactly for the
+                            // empty string; `is_undef` above already covers
+                            // the sentinel.
                             let p = lo.load_local_typed(elem_slot, LTy::Ptr);
-                            let len = lo.fresh(op::ARR_LEN, LTy::I64, p, 0, 0, 0, 0);
+                            let len = lo.fresh(op::STR_LEN, LTy::I64, p, 0, 0, 0, 0);
                             lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0)
                         } else {
                             let e = lo.load_local_typed(elem_slot, LTy::F64);
@@ -5764,12 +5795,20 @@ fn lower_fn_full(
                         let z = lo.const_i(0);
                         (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
                     } else if kc == Kind::Str {
-                        // String truthiness: non-empty. (IdxStr stays Err:
-                        // its OOB "undefined" string is indistinguishable
-                        // from real text by length.)
+                        // String truthiness: defined and non-empty. A Str
+                        // may be the undefined sentinel (-1): it is falsy,
+                        // and ARR_LEN would dereference a non-array
+                        // pointer, so test identity plus STR_LEN. The
+                        // falsy flag is returned with invert (same shape as
+                        // the ArrIdx arm) rather than inverted here.
+                        // (IdxStr stays Err: its OOB "undefined" string is
+                        // indistinguishable from real text by length.)
                         let zero_i = lo.const_i(0);
-                        let len = lo.fresh(op::ARR_LEN, LTy::I64, c, 0, 0, 0, 0);
-                        (lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 1), false)
+                        let m1 = lo.const_i(-1);
+                        let isundef = lo.fresh(op::CMP_I, LTy::I64, c, m1, 0, 0, 0);
+                        let len = lo.fresh(op::STR_LEN, LTy::I64, c, 0, 0, 0, 0);
+                        let empty = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
+                        (lo.fresh(op::OR_I, LTy::I64, isundef, empty, 0, 0, 0), true)
                     } else {
                         lo.no_str("branch condition", kc)?;
                         // JS truthiness: NaN is falsy. (c != 0) AND (c == c)
@@ -11306,7 +11345,11 @@ console.log(\"a\\u{1F600}b\".substr(-1));
     fn d1_str_at_oob_is_undefined() {
         // PAH52: at() OOB is the real undefined sentinel, so print,
         // typeof and === all agree with Node (and in-range/negative
-        // indexing is unchanged). Node-verified.
+        // indexing is unchanged). Round 7: the sentinel is also falsy in
+        // conditions and under `!` (an ARR_LEN load used to dereference
+        // -1 as an array header; the check is now identity + STR_LEN),
+        // while a real empty string stays falsy and text stays truthy.
+        // Node-verified.
         let src = "console.log(\"abc\".at(9));
 console.log(typeof \"abc\".at(9));
 console.log(\"abc\".at(9) === undefined);
@@ -11315,8 +11358,19 @@ console.log(\"abc\".at(9) === \"abc\".at(8));
 console.log(\"abc\".at(0));
 console.log(\"abc\".at(-1));
 console.log(\"abc\".at(-9) === undefined);
+console.log(\"abc\".at(9) ? \"t\" : \"f\");
+console.log(!\"abc\".at(9));
+if (\"abc\".at(9)) { console.log(\"t\"); } else { console.log(\"f\"); }
+console.log(\"abc\".at(1) ? \"t\" : \"f\");
+console.log(!\"abc\".at(1));
+console.log(\"\" ? \"t\" : \"f\");
+console.log(!\"\");
+console.log(\"x\" ? \"t\" : \"f\");
 ";
-        d1_string_backends(src, "undefined\nundefined\ntrue\nfalse\ntrue\na\nc\ntrue\n");
+        d1_string_backends(
+            src,
+            "undefined\nundefined\ntrue\nfalse\ntrue\na\nc\ntrue\nf\ntrue\nf\nt\nfalse\nf\ntrue\nt\n",
+        );
     }
 
     #[test]
@@ -11385,27 +11439,35 @@ console.log(/b/i);
 
     #[test]
     fn d1_regexp_recorded_gaps_err() {
-        // PAH54 recorded gaps: each unsupported RegExp surface is an
-        // explicit Err, never a silent reinterpretation. (Behavioral
-        // gaps that do not Err - exec index/input as elements,
-        // heterogeneous regex arrays - are recorded in the module header
-        // and exercised by d1_regexp_subset_behavior; no-match exec
-        // access now throws like Node, see d1_regexp_nomatch_access_throws.)
+        // Round 7: this test pins only TRUE gaps - each source is valid
+        // JS that Node runs, but a D1 surface the lowering cannot
+        // express, so it must be an explicit Err, never a silent
+        // reinterpretation. Behavioral approximations that do not Err
+        // (exec index/input as elements, exec splicing no groups, the
+        // no-match carrier) live in the module header and their own
+        // tests. Each gap also has a supported counterpart below, so a
+        // pin cannot drift into a case that lowers fine.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
+        let lowers = |src: &str| {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap();
+        };
         for (src, needle) in [
+            // matchAll is a real String method (Node: iterator of matches).
             (
                 "console.log(\"ab\".matchAll(/b/g));\n",
                 "string method matchAll",
             ),
-            // A function replacement needs a closure value, which D1
-            // does not represent (recorded). No alternative spelling helps:
-            // an arrow is MakeClosure, a named function is
-            // MakeClosureMemo, and a builtin global is an unsupported
-            // LoadBuiltin kind.
+            // A function replacement needs a callable value, which D1
+            // does not represent (round-7 reason in the module header).
+            // An arrow is MakeClosure, a named function MakeClosureMemo,
+            // a builtin global an unsupported LoadBuiltin, and Error (a
+            // recognized constructor) a Num marker - never a callable.
             (
                 "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
                 "MakeClosure",
@@ -11418,10 +11480,13 @@ console.log(/b/i);
                 "console.log(\"ab\".replace(/b/, String));\n",
                 "builtin global",
             ),
-            // PAH55: heterogeneous regex arrays and method calls on
-            // checked-get regex elements now lower (see
-            // d1_regexp_array_elements); only genuinely unsupported
-            // surfaces stay pinned here.
+            (
+                "console.log(\"ab\".replace(/b/, Error));\n",
+                "replace replacement kind Num",
+            ),
+            // `.flags` is a getter-only accessor: Node throws a
+            // catchable TypeError (strict) or no-ops (sloppy), while D1
+            // cannot compile the store at all.
             (
                 "const o = {r: /b/};\no.r.flags = \"x\";\n",
                 "RegExp field store",
@@ -11429,6 +11494,17 @@ console.log(/b/i);
         ] {
             let e = err_of(src);
             assert!(e.contains(needle), "{src}: got {e}");
+        }
+        // Supported counterparts: the nearest expressible form of each
+        // gap lowers, so the gap is the missing surface, not the whole
+        // feature.
+        for src in [
+            "console.log(\"ab\".match(/b/g).join(\",\"));\n",
+            "console.log(\"ab\".replace(/b/, \"x\"));\n",
+            "console.log(\"ab\".replaceAll(/b/g, \"x\"));\n",
+            "const o = {r: /b/};\no.r.lastIndex = 2;\nconsole.log(o.r.lastIndex);\n",
+        ] {
+            lowers(src);
         }
     }
 
@@ -11580,6 +11656,71 @@ console.log("ab".match(/z/) === null);
         d1_string_backends(
             src,
             "a||b\ntrue\nfalse\nundefined\nfalse\ntrue\ntrue\ntrue\ntrue\nnull\ntrue\nfalse\nfalse\nb\nnull\ntrue\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_undefined_capture_semantics() {
+        // Round 7: a non-participating split capture is JS undefined, not
+        // the text "undefined". The Ptr sentinel is distinguishable from a
+        // real "undefined" string element (join/indexOf/typeof/eq), is
+        // falsy in conditions (identity + STR_LEN, never an ARR_LEN deref
+        // of -1), and survives a nested array, an object field, a module
+        // global and a function return. Node-verified output.
+        let src = r#"function caps() {
+  const a = "a1b".split(/(\d)|(x)/);
+  console.log(a.length);
+  console.log(a.join("|"));
+  console.log(typeof a[1]);
+  console.log(typeof a[2]);
+  console.log(a[1] === undefined);
+  console.log(a[2] === undefined);
+  console.log(a[1] === "1");
+  console.log(a[2] === "undefined");
+  console.log(Object.is(a[2], undefined));
+  console.log(a.indexOf("undefined"));
+  console.log(a.indexOf("1"));
+}
+function conds() {
+  const a = "a1b".split(/(\d)|(x)/);
+  console.log(a[2] ? "t" : "f");
+  console.log(a[1] ? "t" : "f");
+  if (a[2]) { console.log("t"); } else { console.log("f"); }
+  if (a[1]) { console.log("t"); } else { console.log("f"); }
+}
+function nested() {
+  const a = "a1b".split(/(\d)|(x)/);
+  const n = [a];
+  console.log(n.join("|"));
+  const o = {v: a};
+  console.log(o.v.join("|"));
+  console.log(o.v[2] === undefined);
+  const lim = "a1b".split(/(\d)|(x)/, 3);
+  console.log(lim.length);
+  console.log(lim.join("|"));
+}
+function realstr() {
+  const a = "a1b".split(/(\d)|(x)/);
+  const real = ["undefined", "x"];
+  console.log(real[0] === undefined);
+  console.log(typeof real[0]);
+  console.log(real.join("|"));
+  console.log(real.indexOf("undefined"));
+  console.log(a.join("|") === real.join("|"));
+}
+caps(); conds(); nested(); realstr();
+const g = "a1b".split(/(\d)|(x)/);
+console.log(typeof g[2]);
+console.log(g[2] === undefined);
+console.log(g.join(","));
+function mk() { return "a1b".split(/(\d)|(x)/); }
+const r = mk();
+console.log(r[2] === undefined);
+console.log(r[2] ? 1 : 2);
+"#;
+        d1_string_backends(
+            src,
+            "4\na|1||b\nstring\nundefined\nfalse\ntrue\ntrue\nfalse\ntrue\n-1\n1\nf\nt\nf\nt\na,1,,b\na|1||b\ntrue\n3\na|1|\nfalse\nstring\nundefined|x\n0\nfalse\nundefined\ntrue\na,1,,b\ntrue\n2\n",
         );
     }
 
