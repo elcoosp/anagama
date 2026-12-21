@@ -5534,12 +5534,18 @@ fn arr_hof_method(code: u32) -> Option<&'static str> {
         0xFFFF_FE6D => "findLast",
         0xFFFF_FE6E => "findLastIndex",
         0xFFFF_FE6F => "map",
+        // PAH56: `with` needs a first-class value so
+        // Array.prototype.with.call(receiver, ...) reaches the shared
+        // dispatch (the FE60..FE6F block is full).
+        0xFFFF_FE75 => "with",
         _ => return None,
     })
 }
 
 fn arr_hof_code(name: &str) -> Option<u32> {
-    (0xFFFF_FE60..=0xFFFF_FE6F).find(|code| arr_hof_method(*code) == Some(name))
+    std::iter::once(0xFFFF_FE75)
+        .chain(0xFFFF_FE60..=0xFFFF_FE6F)
+        .find(|code| arr_hof_method(*code) == Some(name))
 }
 
 /// Batch PAH55: array-like receiver view for HOF dispatch. Real
@@ -11591,7 +11597,7 @@ impl<'m> DynVm<'m> {
                 self.prevent_extensions(&target);
                 return Ok(Value::Bool(true));
             }
-            0xFFFF_FE60..=0xFFFF_FE6F => {
+            0xFFFF_FE60..=0xFFFF_FE6F | 0xFFFF_FE75 => {
                 // First-class Array HOF method value (`[].map`):
                 // invoke the shared array dispatch on the receiver
                 // with the call arguments. Scratch stack/handler
@@ -14106,7 +14112,8 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
-                        || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func))
+                        || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE75)
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![fv.clone(), argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -14155,7 +14162,8 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
-                        || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func))
+                        || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE75)
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -17787,6 +17795,8 @@ impl<'m> DynVm<'m> {
                 let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
             }
         }
+        // PAH56: `with` lives outside the FE60..FE6F block.
+        let _ = self.dyn_field_set(&proto, "with", Self::sentinel_fn(0xFFFF_FE75));
         self.closure_cache0.insert(0xFFFF_FF11, a.clone());
         a
     }
@@ -20256,6 +20266,278 @@ impl<'m> DynVm<'m> {
             HofSource::Object(o) => self.get_method(o, &i.to_string())?,
             HofSource::Empty => None,
         })
+    }
+
+    /// String exotic object for a String primitive: one own index per
+    /// UTF-16 code unit plus `length`, all non-writable and
+    /// non-configurable, chained to String.prototype. This is the
+    /// ToObject result the generic Array methods and HOF callbacks see
+    /// (Node passes the wrapper, not the primitive).
+    fn string_wrapper(&mut self, s: &str) -> Value {
+        let obj = self.empty_obj();
+        let n = anagama_interp::utf16_len(s);
+        for i in 0..n {
+            let ch = anagama_interp::utf16_char_at(s, i).unwrap_or("");
+            let name = i.to_string();
+            let _ = self.dyn_field_set(&obj, &name, Value::Str(ch.to_string()));
+            self.set_prop_attrs(
+                &obj,
+                &name,
+                PropAttrs {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                },
+            );
+        }
+        let _ = self.dyn_field_set(&obj, "length", Value::Num(n as f64));
+        self.set_prop_attrs(
+            &obj,
+            "length",
+            PropAttrs {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        );
+        if let Value::Fn(cl) = self.string_ctor() {
+            let proto = self.ensure_proto(&cl);
+            self.set_proto_link(&obj, proto);
+        }
+        obj
+    }
+
+    /// ToObject (ES2026 7.1.13) for the generic Array methods:
+    /// nullish throws the sort-family TypeError, object-like values
+    /// pass through and primitives box (String boxes to the exotic
+    /// wrapper so index writes fail like Node's).
+    fn to_object_for_array(&mut self, v: &Value) -> Result<Value, DynFlow> {
+        match v {
+            Value::Null | Value::Void | Value::Tdz => {
+                Err(self.throw_class_str("TypeError: Cannot convert undefined or null to object"))
+            }
+            Value::Str(s) => Ok(self.string_wrapper(s)),
+            Value::Num(_) | Value::Bool(_) | Value::BigInt(_) => {
+                Ok(self.object_call(std::slice::from_ref(v)))
+            }
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                self.to_object_for_array(&inner)
+            }
+            _ => Ok(v.clone()),
+        }
+    }
+
+    /// The `thisArg`-style third argument a HOF callback receives: the
+    /// ToObject view of the receiver (String wrappers for String
+    /// receivers, matching Node).
+    fn hof_this_arg(&mut self, recv: &Value) -> Value {
+        match recv {
+            Value::Str(s) => self.string_wrapper(s),
+            Value::Num(_) | Value::Bool(_) | Value::BigInt(_) => {
+                self.object_call(std::slice::from_ref(recv))
+            }
+            v => v.clone(),
+        }
+    }
+
+    /// LengthOfArrayLike (ES2026 7.3.18): Get "length", ToLength.
+    fn array_like_length(&mut self, obj: &Value) -> Result<usize, DynFlow> {
+        let v = self.get_method(obj, "length")?.unwrap_or(Value::Void);
+        let n = if matches!(v, Value::Void) {
+            0.0
+        } else {
+            self.to_number_vm(&v)?
+        };
+        Ok(if n.is_nan() || n <= 0.0 {
+            0
+        } else {
+            n.min(9007199254740991.0) as usize
+        })
+    }
+
+    /// [[Set]] as a builtin performs it: Throw=true regardless of the
+    /// caller's strictness (Array.prototype.sort writes this way).
+    fn builtin_set_index(&mut self, obj: &Value, i: usize, val: Value) -> Result<(), DynFlow> {
+        let saved = std::mem::replace(&mut self.strict_code, true);
+        let r = self.dyn_field_set(obj, &i.to_string(), val);
+        self.strict_code = saved;
+        r
+    }
+
+    /// DeletePropertyOrThrow for an index a builtin removes.
+    fn builtin_delete_index(&mut self, obj: &Value, i: usize) -> Result<(), DynFlow> {
+        let name = i.to_string();
+        // An absent own property deletes successfully; skipping it also
+        // keeps receivers whose [[Delete]] is not modelled (plain
+        // functions) working.
+        if !self.own_prop_exists(obj, &name) {
+            return Ok(());
+        }
+        let saved = std::mem::replace(&mut self.strict_code, true);
+        let r = self.dyn_delete_field(obj, &name);
+        self.strict_code = saved;
+        match r? {
+            true => Ok(()),
+            false => Err(self.throw_class_str(&format!("TypeError: Cannot delete property '{i}'"))),
+        }
+    }
+
+    /// Array.prototype.sort's comparator argument: undefined keeps the
+    /// default string order; anything else must be callable.
+    fn sort_comparator(&mut self, arg: Option<&Value>) -> Result<Option<Value>, DynFlow> {
+        match arg {
+            None | Some(Value::Void) => Ok(None),
+            Some(v @ (Value::Fn(_) | Value::Cell(_))) => Ok(Some(v.clone())),
+            Some(_) => Err(self.throw_class_str(
+                "TypeError: The comparison function must be either a function or undefined",
+            )),
+        }
+    }
+
+    /// Sort a dense value list the way V8 does: defined values are
+    /// compared (stable), undefined values trail and holes go last.
+    /// Neither undefined nor holes reach the comparator.
+    fn sorted_values(
+        &mut self,
+        orig: Vec<Value>,
+        cmp: Option<&Value>,
+    ) -> Result<Vec<Value>, DynFlow> {
+        let undef_n = orig.iter().filter(|v| matches!(v, Value::Void)).count();
+        let hole_n = orig.iter().filter(|v| matches!(v, Value::Hole)).count();
+        let mut elems: Vec<Value> = orig
+            .into_iter()
+            .filter(|v| !matches!(v, Value::Void | Value::Hole))
+            .collect();
+        match cmp {
+            Some(cmp_fn) => {
+                let cmp_fn = cmp_fn.clone();
+                stable_sort_values(&mut elems, |x, y| {
+                    let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
+                    self.to_number_vm(&r)
+                })?;
+            }
+            None => {
+                stable_sort_values(&mut elems, |x, y| {
+                    let xs = self.to_string_vm(x)?;
+                    let ys = self.to_string_vm(y)?;
+                    Ok(match js_string_cmp(&xs, &ys) {
+                        std::cmp::Ordering::Less => -1.0,
+                        std::cmp::Ordering::Equal => 0.0,
+                        std::cmp::Ordering::Greater => 1.0,
+                    })
+                })?;
+            }
+        }
+        elems.extend(std::iter::repeat_n(Value::Void, undef_n));
+        elems.extend(std::iter::repeat_n(Value::Hole, hole_n));
+        Ok(elems)
+    }
+
+    /// Array.prototype.sort on a non-array receiver: ToObject,
+    /// LengthOfArrayLike, HasProperty/Get collection, stable sort, then
+    /// [[Set]]/[[Delete]] with Throw=true (ES2026 23.1.3.29).
+    fn sort_array_like(&mut self, recv: &Value, cmp: Option<&Value>) -> Result<Value, DynFlow> {
+        let obj = self.to_object_for_array(recv)?;
+        let len = self.array_like_length(&obj)?;
+        // V8 returns before any write for len < 2 (Node: sorting a
+        // frozen one-element array succeeds).
+        if len < 2 {
+            return Ok(obj);
+        }
+        let mut collected: Vec<Value> = Vec::new();
+        for k in 0..len {
+            if let Some(v) = self.get_method(&obj, &k.to_string())? {
+                collected.push(v);
+            }
+        }
+        let sorted = self.sorted_values(collected, cmp)?;
+        let item_count = sorted.len();
+        for (i, v) in sorted.into_iter().enumerate() {
+            self.builtin_set_index(&obj, i, v)?;
+        }
+        for i in item_count..len {
+            self.builtin_delete_index(&obj, i)?;
+        }
+        Ok(obj)
+    }
+
+    /// Array.prototype.toReversed on a non-array receiver: dense array
+    /// of Get(len-1-i) (absent indices read undefined).
+    fn to_reversed_array_like(&mut self, recv: &Value) -> Result<Value, DynFlow> {
+        let obj = self.to_object_for_array(recv)?;
+        let len = self.array_like_length(&obj)?;
+        let mut out = Vec::with_capacity(len);
+        for i in (0..len).rev() {
+            out.push(
+                self.get_method(&obj, &i.to_string())?
+                    .unwrap_or(Value::Void),
+            );
+        }
+        Ok(Self::arr_value(out))
+    }
+
+    /// Array.prototype.toSorted on a non-array receiver: dense array of
+    /// Get(0..len), then sort it.
+    fn to_sorted_array_like(
+        &mut self,
+        recv: &Value,
+        cmp: Option<&Value>,
+    ) -> Result<Value, DynFlow> {
+        let obj = self.to_object_for_array(recv)?;
+        let len = self.array_like_length(&obj)?;
+        let mut items = Vec::with_capacity(len);
+        for i in 0..len {
+            items.push(
+                self.get_method(&obj, &i.to_string())?
+                    .unwrap_or(Value::Void),
+            );
+        }
+        Ok(Self::arr_value(self.sorted_values(items, cmp)?))
+    }
+
+    /// Array.prototype.toSpliced on a non-array receiver: materialize a
+    /// dense array, splice it, return it.
+    fn to_spliced_array_like(&mut self, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
+        let obj = self.to_object_for_array(recv)?;
+        let len = self.array_like_length(&obj)?;
+        let mut items = Vec::with_capacity(len);
+        for i in 0..len {
+            items.push(
+                self.get_method(&obj, &i.to_string())?
+                    .unwrap_or(Value::Void),
+            );
+        }
+        let rc = Rc::new(RefCell::new(anagama_interp::ArrVal::new(items)));
+        arr_method_value(self, &rc, "splice", args)?;
+        let out = rc.borrow().elems.clone();
+        Ok(Self::arr_value(out))
+    }
+
+    /// Array.prototype.with on a non-array receiver: dense copy with one
+    /// index replaced (RangeError when the relative index is out of
+    /// range).
+    fn with_array_like(&mut self, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
+        if args.len() != 2 {
+            return Err("D0 array with bad arity".into());
+        }
+        let obj = self.to_object_for_array(recv)?;
+        let len = self.array_like_length(&obj)? as i64;
+        let raw = to_number_js(&args[0]);
+        let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+        let rel = if idx < 0 { len + idx } else { idx };
+        if rel < 0 || rel >= len {
+            return Err(self.throw_class_str("RangeError: Invalid index"));
+        }
+        let mut items = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            items.push(
+                self.get_method(&obj, &i.to_string())?
+                    .unwrap_or(Value::Void),
+            );
+        }
+        items[rel as usize] = args[1].clone();
+        Ok(Self::arr_value(items))
     }
 
     /// The global object singleton (Batch HN): `global` /
@@ -23179,6 +23461,7 @@ impl<'m> DynVm<'m> {
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
                 let src = self.hof_source(&recv, "filter")?;
+                let this_arg = self.hof_this_arg(&recv);
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
@@ -23193,7 +23476,7 @@ impl<'m> DynVm<'m> {
                     let r = self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
-                        &[el.clone(), Value::Num(i as f64), recv.clone()],
+                        &[el.clone(), Value::Num(i as f64), this_arg.clone()],
                     )?;
                     if truthy(&r) {
                         kept.push(el);
@@ -23255,6 +23538,7 @@ impl<'m> DynVm<'m> {
                     continue;
                 }
                 let src = self.hof_source(&recv, "forEach")?;
+                let this_arg = self.hof_this_arg(&recv);
                 // Batch HOF: capture the length once; read each
                 // index live (holes/deleted indices are skipped).
                 let len = self.hof_length(&src)?;
@@ -23265,7 +23549,7 @@ impl<'m> DynVm<'m> {
                     self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
-                        &[el, Value::Num(i as f64), recv.clone()],
+                        &[el, Value::Num(i as f64), this_arg.clone()],
                     )?;
                 }
                 stack.push(Value::Void);
@@ -23282,31 +23566,38 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 toReversed/toSpliced on non-array".into());
-                };
-                // Batch PAF2: immutable variants materialize
-                // holes to present undefined (dense result).
-                let mut elems: Vec<Value> = a
-                    .borrow()
-                    .elems
-                    .iter()
-                    .map(|v| {
-                        if matches!(v, Value::Hole) {
-                            Value::Void
-                        } else {
-                            v.clone()
-                        }
-                    })
-                    .collect();
-                if method == "toReversed" {
-                    elems.reverse();
+                if let Value::Arr(a) = &recv {
+                    // Batch PAF2: immutable variants materialize
+                    // holes to present undefined (dense result).
+                    let mut elems: Vec<Value> = a
+                        .borrow()
+                        .elems
+                        .iter()
+                        .map(|v| {
+                            if matches!(v, Value::Hole) {
+                                Value::Void
+                            } else {
+                                v.clone()
+                            }
+                        })
+                        .collect();
+                    if method == "toReversed" {
+                        elems.reverse();
+                    } else {
+                        let rc = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems.clone())));
+                        let _ = arr_method_value(self, &rc, "splice", &argv0)?;
+                        elems = rc.borrow().elems.clone();
+                    }
+                    stack.push(Self::arr_value(elems));
                 } else {
-                    let rc = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems.clone())));
-                    let _ = arr_method_value(self, &rc, "splice", &argv0)?;
-                    elems = rc.borrow().elems.clone();
+                    // PAH56: array-like receiver (ToObject/Get).
+                    let out = if method == "toReversed" {
+                        self.to_reversed_array_like(&recv)?
+                    } else {
+                        self.to_spliced_array_like(&recv, &argv0)?
+                    };
+                    stack.push(out);
                 }
-                stack.push(Self::arr_value(elems));
                 continue;
             }
             if method == "toSorted" {
@@ -23318,42 +23609,29 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 toSorted on non-array".into());
-                };
-                // Batch PAF2: partition defined values;
-                // toSorted writes dense (holes -> undefined).
-                let orig = a.borrow().elems.clone();
-                let trailing = orig
-                    .iter()
-                    .filter(|v| matches!(v, Value::Void | Value::Hole))
-                    .count();
-                let mut elems: Vec<Value> = orig
-                    .into_iter()
-                    .filter(|v| !matches!(v, Value::Void | Value::Hole))
-                    .collect();
-                match argv0.first() {
-                    Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
-                        let cmp_fn = argv0[0].clone();
-                        stable_sort_values(&mut elems, |x, y| {
-                            let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
-                            self.to_number_vm(&r)
-                        })?;
-                    }
-                    _ => {
-                        stable_sort_values(&mut elems, |x, y| {
-                            let xs = self.to_string_vm(x)?;
-                            let ys = self.to_string_vm(y)?;
-                            Ok(match js_string_cmp(&xs, &ys) {
-                                std::cmp::Ordering::Less => -1.0,
-                                std::cmp::Ordering::Equal => 0.0,
-                                std::cmp::Ordering::Greater => 1.0,
-                            })
-                        })?;
-                    }
+                let cmp = self.sort_comparator(argv0.first())?;
+                if let Value::Arr(a) = &recv {
+                    // Batch PAF2: toSorted writes dense (holes ->
+                    // present undefined).
+                    let orig: Vec<Value> = a
+                        .borrow()
+                        .elems
+                        .iter()
+                        .map(|v| {
+                            if matches!(v, Value::Hole) {
+                                Value::Void
+                            } else {
+                                v.clone()
+                            }
+                        })
+                        .collect();
+                    let elems = self.sorted_values(orig, cmp.as_ref())?;
+                    stack.push(Self::arr_value(elems));
+                } else {
+                    // PAH56: array-like receiver (ToObject/Get).
+                    let out = self.to_sorted_array_like(&recv, cmp.as_ref())?;
+                    stack.push(out);
                 }
-                elems.extend(std::iter::repeat_n(Value::Void, trailing));
-                stack.push(Self::arr_value(elems));
                 continue;
             }
             if method == "sort" {
@@ -23363,83 +23641,63 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
-                let Value::Arr(a) = &recv else {
-                    return Err("D0 sort on non-array".into());
-                };
-                // Batch PAF2: partition defined/undefined/
-                // holes; comparator and default key see
-                // defined values only.
-                let orig = a.borrow().elems.clone();
-                let sort_len = orig.len();
-                let undef_n = orig.iter().filter(|v| matches!(v, Value::Void)).count();
-                let hole_n = orig.iter().filter(|v| matches!(v, Value::Hole)).count();
-                let mut elems: Vec<Value> = orig
-                    .into_iter()
-                    .filter(|v| !matches!(v, Value::Void | Value::Hole))
-                    .collect();
-                match argv0.first() {
-                    Some(Value::Fn(_)) | Some(Value::Cell(_)) => {
-                        let cmp_fn = argv0[0].clone();
-                        stable_sort_values(&mut elems, |x, y| {
-                            let r = self.call_fn_value(&cmp_fn, &[x.clone(), y.clone()])?;
-                            self.to_number_vm(&r)
-                        })?;
-                    }
-                    _ => {
-                        stable_sort_values(&mut elems, |x, y| {
-                            let xs = self.to_string_vm(x)?;
-                            let ys = self.to_string_vm(y)?;
-                            Ok(match js_string_cmp(&xs, &ys) {
-                                std::cmp::Ordering::Less => -1.0,
-                                std::cmp::Ordering::Equal => 0.0,
-                                std::cmp::Ordering::Greater => 1.0,
-                            })
-                        })?;
-                    }
-                }
-                elems.extend(std::iter::repeat_n(Value::Void, undef_n));
-                elems.extend(std::iter::repeat_n(Value::Hole, hole_n));
-                // Batch HOF: write back per index over the range
-                // captured at entry; a length change during the
-                // comparator (push/splice/length=) leaves the tail
-                // untouched instead of being discarded.
-                // PAH49: len < 2 performs no writes (spec), so
-                // even a frozen one-element array sorts fine.
-                if sort_len > 1 && self.arr_has_mutation_constraints(&recv) {
-                    // PAH49: sort writes through checked
-                    // [[Set]]/[[Delete]], so frozen indices
-                    // throw the platform TypeError.
-                    let mut pending: Option<Value> = None;
-                    for (i, v) in elems.into_iter().enumerate() {
-                        let r = if matches!(v, Value::Hole) {
-                            self.arr_mut_delete_index(&recv, i)
-                        } else {
-                            self.arr_mut_set_index(&recv, i, v)
-                        };
-                        match r {
-                            Ok(()) => {}
-                            Err(DynFlow::Throw(tv)) => {
-                                pending = Some(tv);
-                                break;
+                let cmp = self.sort_comparator(argv0.first())?;
+                if let Value::Arr(a) = &recv {
+                    // Batch PAF2: partition defined/undefined/
+                    // holes; comparator and default key see
+                    // defined values only.
+                    let orig = a.borrow().elems.clone();
+                    let sort_len = orig.len();
+                    let elems = self.sorted_values(orig, cmp.as_ref())?;
+                    // Batch HOF: write back per index over the range
+                    // captured at entry; a length change during the
+                    // comparator (push/splice/length=) leaves the tail
+                    // untouched instead of being discarded.
+                    // PAH49: len < 2 performs no writes (spec), so
+                    // even a frozen one-element array sorts fine.
+                    if sort_len > 1 && self.arr_has_mutation_constraints(&recv) {
+                        // PAH49: sort writes through checked
+                        // [[Set]]/[[Delete]], so frozen indices
+                        // throw the platform TypeError.
+                        let mut pending: Option<Value> = None;
+                        for (i, v) in elems.into_iter().enumerate() {
+                            let r = if matches!(v, Value::Hole) {
+                                self.arr_mut_delete_index(&recv, i)
+                            } else {
+                                self.arr_mut_set_index(&recv, i, v)
+                            };
+                            match r {
+                                Ok(()) => {}
+                                Err(DynFlow::Throw(tv)) => {
+                                    pending = Some(tv);
+                                    break;
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
+                        }
+                        if let Some(tv) = pending {
+                            unwind(handlers, stack, pc, tv)?;
+                            continue;
+                        }
+                    } else {
+                        let mut cur = a.borrow_mut();
+                        for (i, v) in elems.into_iter().enumerate() {
+                            if i < cur.elems.len() {
+                                cur.elems[i] = v;
+                            } else {
+                                cur.elems.push(v);
+                            }
                         }
                     }
-                    if let Some(tv) = pending {
-                        unwind(handlers, stack, pc, tv)?;
-                        continue;
-                    }
+                    stack.push(recv);
                 } else {
-                    let mut cur = a.borrow_mut();
-                    for (i, v) in elems.into_iter().enumerate() {
-                        if i < cur.elems.len() {
-                            cur.elems[i] = v;
-                        } else {
-                            cur.elems.push(v);
-                        }
-                    }
+                    // PAH56: array-like receiver: ToObject, ToLength,
+                    // HasProperty/Get, then [[Set]]/[[Delete]] with
+                    // Throw=true (Node sorts plain objects in place and
+                    // returns the object).
+                    let out = self.sort_array_like(&recv, cmp.as_ref())?;
+                    stack.push(out);
                 }
-                stack.push(recv);
                 continue;
             }
             // Batch IH: Array.flatMap = map + flat(1)
@@ -23452,6 +23710,7 @@ impl<'m> DynVm<'m> {
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
                 let src = self.hof_source(&recv, "flatMap")?;
+                let this_arg = self.hof_this_arg(&recv);
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
@@ -23465,7 +23724,7 @@ impl<'m> DynVm<'m> {
                     let r = self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
-                        &[el, Value::Num(i as f64), recv.clone()],
+                        &[el, Value::Num(i as f64), this_arg.clone()],
                     )?;
                     match &r {
                         Value::Arr(inner) => out.extend(
@@ -23493,6 +23752,7 @@ impl<'m> DynVm<'m> {
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
                 let src = self.hof_source(&recv, &method)?;
+                let this_arg = self.hof_this_arg(&recv);
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 let backwards = method == "reduceRight";
@@ -23544,7 +23804,8 @@ impl<'m> DynVm<'m> {
                     let Some(v) = self.hof_get(&src, i)? else {
                         continue;
                     };
-                    acc = self.call_fn_value(&cb, &[acc, v, Value::Num(i as f64), recv.clone()])?;
+                    acc =
+                        self.call_fn_value(&cb, &[acc, v, Value::Num(i as f64), this_arg.clone()])?;
                 }
                 stack.push(acc);
                 continue;
@@ -23558,6 +23819,7 @@ impl<'m> DynVm<'m> {
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
                 let src = self.hof_source(&recv, &method)?;
+                let this_arg = self.hof_this_arg(&recv);
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
@@ -23572,7 +23834,7 @@ impl<'m> DynVm<'m> {
                     let r = self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
-                        &[el, Value::Num(i as f64), recv.clone()],
+                        &[el, Value::Num(i as f64), this_arg.clone()],
                     )?;
                     if truthy(&r) == is_some {
                         result = truthy(&r);
@@ -23595,6 +23857,7 @@ impl<'m> DynVm<'m> {
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
                 let src = self.hof_source(&recv, &method)?;
+                let this_arg = self.hof_this_arg(&recv);
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
@@ -23614,7 +23877,7 @@ impl<'m> DynVm<'m> {
                     let r = self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
-                        &[el.clone(), Value::Num(i as f64), recv.clone()],
+                        &[el.clone(), Value::Num(i as f64), this_arg.clone()],
                     )?;
                     if truthy(&r) {
                         found = Some((i, el));
@@ -23640,6 +23903,7 @@ impl<'m> DynVm<'m> {
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
                 let src = self.hof_source(&recv, "map")?;
+                let this_arg = self.hof_this_arg(&recv);
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HOF: capture the length once; read each
@@ -23656,7 +23920,7 @@ impl<'m> DynVm<'m> {
                     let r = self.call_fn_value_this(
                         &cb,
                         &argv0.get(1).cloned().unwrap_or(Value::Void),
-                        &[el, Value::Num(i as f64), recv.clone()],
+                        &[el, Value::Num(i as f64), this_arg.clone()],
                     )?;
                     mapped[i] = r;
                 }
@@ -23671,6 +23935,13 @@ impl<'m> DynVm<'m> {
             }
             argv.reverse();
             let recv = stack.pop().ok_or("D0 stack underflow")?;
+            // PAH56: Array.prototype.with is generic: non-array
+            // receivers go through ToObject/Get into a dense copy.
+            if method == "with" && !matches!(recv, Value::Arr(_)) {
+                let out = self.with_array_like(&recv, &argv)?;
+                stack.push(out);
+                continue;
+            }
             // Batch GI: Buffer.concat([...]) arrives via
             // the ArrCall list (method-name collision).
             if method == "concat" && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF) {
@@ -25629,36 +25900,16 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if cl.func == 0xFFFF_FF48 {
-                        // new String(x): wrapper object with index
-                        // fields + length (Batch GV).
+                        // new String(x): String exotic wrapper with
+                        // index fields + length (Batch GV). PAH56:
+                        // shared with ToObject so the index attributes
+                        // are real (non-writable/non-configurable).
                         let s = match argv.first() {
                             Some(Value::Str(x)) => x.clone(),
                             Some(other) => other.to_display(),
                             None => String::new(),
                         };
-                        let obj = self.empty_obj();
-                        // D9: one own index per UTF-16 code unit; a
-                        // surrogate pair's trailing unit reads "" (a
-                        // lone half is unrepresentable, Node reads the
-                        // lone surrogate).
-                        for i in 0..anagama_interp::utf16_len(&s) {
-                            let ch = anagama_interp::utf16_char_at(&s, i).unwrap_or("");
-                            let _ = self.dyn_field_set(
-                                &obj,
-                                &i.to_string(),
-                                Value::Str(ch.to_string()),
-                            );
-                        }
-                        let _ = self.dyn_field_set(
-                            &obj,
-                            "length",
-                            Value::Num(anagama_interp::utf16_len(&s) as f64),
-                        );
-                        // Batch PAF: link String.prototype (was
-                        // missing — getPrototypeOf fell back to the
-                        // Object anchor).
-                        let proto = self.ensure_proto(cl);
-                        self.set_proto_link(&obj, proto);
+                        let obj = self.string_wrapper(&s);
                         stack.push(obj);
                         continue;
                     }
@@ -25821,6 +26072,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                            || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE55
                             || cl.func == 0xFFFF_FE75
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
@@ -25960,6 +26212,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                            || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE55
                             || cl.func == 0xFFFF_FE75
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
@@ -33774,6 +34027,93 @@ console.log(JSON.stringify(Array.prototype.filter.call({0: 1, length: 2}, (x, i)
                 r#"["p",null]"#,
                 r#"["inherited"]"#,
                 "[]",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_sort_and_copy_methods_array_like_generic() {
+        // PAH56: sort/toSorted/toReversed/toSpliced/with are generic
+        // (ToObject, ToLength, Get, and for sort Set/Delete with
+        // Throw=true), and HOF callbacks receive the ToObject wrapper of
+        // a String receiver. Expected output verified against Node 26 on
+        // the same source.
+        //
+        // Recorded subset (not asserted here): Object.keys on any plain
+        // object shaped exactly like a String wrapper ({0,1,length})
+        // omits `length` (pre-existing own-key heuristic;
+        // JSON.stringify and `in` still see it).
+        let (_v, out) = run(r#"var o = {0: 3, 1: 1, length: 2};
+var r = Array.prototype.sort.call(o);
+console.log(JSON.stringify(o), r === o);
+var h = {0: 3, 2: 1, length: 3};
+Array.prototype.sort.call(h);
+console.log(JSON.stringify(h), Object.keys(h).join(","));
+var u = {0: undefined, 1: 2, length: 2};
+Array.prototype.sort.call(u);
+console.log(JSON.stringify(u), Object.prototype.hasOwnProperty.call(u, "1"));
+var calls = [];
+var c = {0: "b", 2: "a", length: 3};
+Array.prototype.sort.call(c, (x, y) => { calls.push(String(x) + "," + String(y)); return 0; });
+console.log(JSON.stringify(c), JSON.stringify(calls));
+var extra = {0: 3, 1: 1, length: 2, 2: 9};
+Array.prototype.sort.call(extra);
+console.log(JSON.stringify(extra));
+var proto = {1: 1};
+var inh = Object.create(proto);
+inh[0] = 3;
+inh.length = 2;
+Array.prototype.sort.call(inh);
+console.log(JSON.stringify(inh), Object.keys(inh).join(","));
+var nw = {};
+Object.defineProperty(nw, "0", {value: 5, writable: false, configurable: true, enumerable: true});
+nw[1] = 1;
+nw.length = 2;
+try { Array.prototype.sort.call(nw); } catch (e) { console.log("nw:" + e.name); }
+console.log([].map.call("ab", (ch, i, s) => typeof s).join(","));
+console.log([].map.call("ab", (ch, i, s) => s.length + ":" + s[0] + ":" + (s instanceof String) + ":" + String(s)).join("|"));
+console.log(Array.prototype.reduce.call("ab", (a, ch, i, s) => typeof s));
+console.log(JSON.stringify(Array.prototype.toSorted.call({0: 3, 2: 1, length: 3})));
+console.log(JSON.stringify(Array.prototype.toReversed.call({0: 3, 2: 1, length: 3})));
+console.log(JSON.stringify(Array.prototype.with.call({0: 3, 2: 1, length: 3}, 0, 9)));
+console.log(JSON.stringify(Array.prototype.toSpliced.call({0: 3, 2: 1, length: 3}, 0, 1, 9)));
+console.log(JSON.stringify(Array.prototype.toSorted.call("cba")));
+console.log(JSON.stringify(Array.prototype.with.call("abc", 1, "Z")));
+console.log(JSON.stringify(Array.prototype.toSpliced.call("abcd", 1, 2, "X")));
+try { Array.prototype.sort.call("ab"); } catch (e) { console.log("str:" + e.name); }
+try { Array.prototype.sort.call(new String("ba")); } catch (e) { console.log("wrap:" + e.name); }
+try { Array.prototype.sort.call(null); } catch (e) { console.log("null:" + e.name); }
+try { [3, 1].sort(5); } catch (e) { console.log("cmp:" + e.name); }
+console.log(typeof Array.prototype.sort.call(5));
+var f = function (a, b) {};
+console.log(Array.prototype.sort.call(f) === f);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                r#"{"0":1,"1":3,"length":2} true"#,
+                r#"{"0":1,"1":3,"length":3} 0,1,length"#,
+                r#"{"0":2,"length":2} true"#,
+                r#"{"0":"b","1":"a","length":3} ["a,b"]"#,
+                r#"{"0":1,"1":3,"2":9,"length":2}"#,
+                r#"{"0":1,"1":3,"length":2} 0,1,length"#,
+                "nw:TypeError",
+                "object,object",
+                "2:a:true:ab|2:a:true:ab",
+                "object",
+                "[1,3,null]",
+                "[1,null,3]",
+                "[9,null,1]",
+                "[9,null,1]",
+                r#"["a","b","c"]"#,
+                r#"["a","Z","c"]"#,
+                r#"["a","X","d"]"#,
+                "str:TypeError",
+                "wrap:TypeError",
+                "null:TypeError",
+                "cmp:TypeError",
+                "object",
+                "true",
             ]
         );
     }
