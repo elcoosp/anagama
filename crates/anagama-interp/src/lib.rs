@@ -3618,6 +3618,24 @@ impl<'m> Vm<'m> {
                 };
                 set(r, vals);
             }
+            Op::IsError(v) => {
+                // T0 builtin Error identity: the Error shape is the
+                // prototype stand-in (all Error constructors share it).
+                let val = match &vals[*v as usize] {
+                    Value::Cell(c) => c.borrow().clone(),
+                    other => other.clone(),
+                };
+                let is_error = match &val {
+                    Value::Obj { shape, .. } | Value::ObjRt { shape, .. } => self
+                        .module
+                        .shapes
+                        .get(shape.get() as usize)
+                        .map(|s| s.name == "Error")
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                set(Value::Bool(is_error), vals);
+            }
         }
         Ok(())
     }
@@ -4187,6 +4205,76 @@ mod tests {
              try { boom(); } catch (e) { console.log(e.message); }\n",
         );
         assert_eq!(lines, vec!["x", "Error", "fin", "y"]);
+    }
+
+    #[test]
+    fn error_prototype_surface() {
+        // T0 gives Error its expressible prototype surface: identity
+        // (`instanceof Error`), `stack` (the head line) and `cause`.
+        let (_, lines) = run_src(
+            "const e = new Error(\"x\");\n\
+             console.log(e.message);\n\
+             console.log(e.name);\n\
+             console.log(e instanceof Error);\n\
+             console.log(typeof e.stack);\n\
+             console.log(e.stack.split(\"\\n\")[0]);\n\
+             console.log(e.cause);\n\
+             const c = new Error(\"outer\", { cause: new Error(\"inner\") });\n\
+             console.log(c.cause instanceof Error);\n\
+             console.log(c.cause.message);\n\
+             try { throw new Error(\"boom\"); } catch (err) { console.log(err.message); console.log(err instanceof Error); }\n\
+             try { throw 1; } catch (err) { console.log(err instanceof Error); }\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "x",
+                "Error",
+                "true",
+                "string",
+                "Error: x",
+                "undefined",
+                "true",
+                "inner",
+                "boom",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
+    fn try_region_let_shadow_keeps_outer_slot() {
+        // A `let` inside a try body that collides with a slot-backed outer
+        // name (a `var` from an earlier sibling block) must not write the
+        // outer slot. Node prints 1 for both lines.
+        let (_, lines) = run_src(
+            "function f(): void {\n\
+             { var x = 1; }\n\
+             try { let x = 2; throw 1; } catch (e) { }\n\
+             console.log(x);\n\
+             }\n\
+             f();\n",
+        );
+        assert_eq!(lines, vec!["1"]);
+    }
+
+    #[test]
+    fn try_region_var_hoisting() {
+        // `var` is function-scoped: declarations in a try body/finally are
+        // visible to catch/finally and after the statement.
+        let (_, lines) = run_src(
+            "try { var y = 5; throw 1 } catch (e) { console.log(typeof y); console.log(y); }\n\
+             console.log(y);\n\
+             try { try { var q = 3; throw 1 } finally { console.log(typeof q); console.log(q); } } catch (e) { }\n\
+             try { try { throw 1 } finally { var w = 9; } } catch (e) { }\n\
+             console.log(typeof w);\n\
+             console.log(w);\n",
+        );
+        assert_eq!(
+            lines,
+            vec!["number", "5", "5", "number", "3", "number", "9"]
+        );
     }
 
     #[test]

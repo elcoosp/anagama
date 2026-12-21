@@ -510,6 +510,17 @@ impl Ctx {
         }
         name.to_string()
     }
+    /// Make `name` visible in the current scope without shadow-renaming.
+    /// `var` is function-scoped: a declaration in a try body is visible to
+    /// its catch/finally and after the statement, sharing one binding.
+    fn ensure_visible(&mut self, name: &str) {
+        if self.is_declared(name) {
+            return;
+        }
+        if let Some(cur) = self.scopes.last_mut() {
+            cur.push((name.to_string(), name.to_string()));
+        }
+    }
     /// Declare `name` in the current scope; renames only when an
     /// enclosing scope already binds the name (shadowing).
     fn declare(&mut self, name: &str) -> String {
@@ -2995,6 +3006,51 @@ fn predeclare_var_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
             _ => {}
         }
     }
+}
+
+/// Converted `var` declaration names in a statement list, recursively
+/// through nested blocks but not into nested functions. Used to make a
+/// try region's function-scoped vars visible to catch/finally.
+fn var_decl_names(stmts: &[Stmt]) -> Vec<String> {
+    fn walk(stmts: &[Stmt], out: &mut Vec<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl {
+                    name, is_var: true, ..
+                } => {
+                    if !out.iter().any(|n| n == name) {
+                        out.push(name.clone());
+                    }
+                }
+                StmtKind::Block(ss) => walk(ss, out),
+                StmtKind::If { then, els, .. } => {
+                    walk(then, out);
+                    walk(els, out);
+                }
+                StmtKind::While { body, .. } => walk(body, out),
+                StmtKind::For { init, body, .. } => {
+                    walk(std::slice::from_ref(init.as_ref()), out);
+                    walk(body, out);
+                }
+                StmtKind::TryCatch {
+                    body, catch_body, ..
+                } => {
+                    walk(body, out);
+                    walk(catch_body, out);
+                }
+                StmtKind::TryFinally { body, finalizer } => {
+                    walk(body, out);
+                    walk(finalizer, out);
+                }
+                StmtKind::Labeled { body, .. } => walk(std::slice::from_ref(body.as_ref()), out),
+                StmtKind::FnDecl { .. } => {}
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(stmts, &mut out);
+    out
 }
 
 /// Desugar an object binding pattern against an already-converted
@@ -5862,6 +5918,12 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         Statement::ThrowStatement(th) => StmtKind::Throw(convert_expr(ctx, &th.argument)?),
         Statement::TryStatement(tr) => {
             let try_block = convert_block(ctx, &tr.block);
+            // `var` is function-scoped: names declared in the try body stay
+            // visible to catch/finally and after the statement. The sealed
+            // env is flat, so expose them before converting the handlers.
+            for n in var_decl_names(&try_block) {
+                ctx.ensure_visible(&n);
+            }
             let catch_stmt = match &tr.handler {
                 Some(h) => {
                     ctx.push_scope();
@@ -5875,7 +5937,11 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         None => None,
                     };
                     let catch_body = convert_block(ctx, &h.body);
+                    let catch_vars = var_decl_names(&catch_body);
                     ctx.pop_scope();
+                    for n in catch_vars {
+                        ctx.ensure_visible(&n);
+                    }
                     Some(Stmt {
                         id: ctx.id(),
                         kind: StmtKind::TryCatch {
@@ -5893,10 +5959,11 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         Some(st) => vec![st],
                         None => try_block,
                     };
-                    StmtKind::TryFinally {
-                        body,
-                        finalizer: convert_block(ctx, fb),
+                    let finalizer = convert_block(ctx, fb);
+                    for n in var_decl_names(&finalizer) {
+                        ctx.ensure_visible(&n);
                     }
+                    StmtKind::TryFinally { body, finalizer }
                 }
                 None => match catch_stmt {
                     Some(st) => st.kind,

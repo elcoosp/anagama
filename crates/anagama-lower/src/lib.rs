@@ -237,8 +237,10 @@ fn f64_slot(ty: &Ty) -> bool {
     matches!(ty, Ty::Num)
 }
 
-/// T0 Error constructors: built as a static `{name, message}` shape so
-/// `catch (e) { e.message }` is a normal field read.
+/// T0 Error constructors: built as a static Error shape so
+/// `catch (e) { e.message }` is a normal field read. The shape carries
+/// the Error prototype surface T0 can express (`stack`, `cause`); the
+/// `instanceof Error` identity is a T0-only op (see `Op::IsError`).
 fn is_error_ctor(name: &str) -> bool {
     matches!(
         name,
@@ -279,6 +281,16 @@ struct LoopCtx {
     handler_depth: usize,
 }
 
+/// T0 lexical scope inside a try region: a `let`/`const` that shadows a
+/// slot-backed name stops sharing that slot for the rest of its block and
+/// the outer binding is restored when the scope ends.
+struct LexScope {
+    /// `slot_stack` length at entry (region slots are below this).
+    slot_depth: usize,
+    /// Names shadowed in this scope with their pre-shadow env entry.
+    shadows: Vec<(String, Option<(Ty, u32)>)>,
+}
+
 struct FnLower<'a> {
     syntax: &'a SyntaxModule,
     resolved: &'a anagama_types::ResolvedTypes,
@@ -308,6 +320,8 @@ struct FnLower<'a> {
     /// Abrupt jumps that left a finally: the resume block they target,
     /// the real destination, and the variables its block params need.
     pending_resumes: Vec<(usize, usize, Vec<String>)>,
+    /// T0 lexical scopes nested inside exception regions (see [`LexScope`]).
+    lex_scopes: Vec<LexScope>,
 }
 
 enum Flow {
@@ -380,6 +394,133 @@ impl<'a> FnLower<'a> {
                 true
             }
             _ => false,
+        }
+    }
+
+    // ---- T0 lexical scopes inside exception regions --------------
+    //
+    // The syntax converter renames ordinary shadowing (`x` -> `x__s0`),
+    // but a `let` can still land on a slot-backed name when the outer
+    // binding is not in the converter's scope at that point (a `var`
+    // declared in an earlier sibling block is function-scoped in JS but
+    // keeps its runtime env entry here). Inside a try region that inner
+    // `let` must not write the outer slot: shadow it for the block and
+    // restore the outer env entry on exit.
+
+    fn begin_lex(&mut self) {
+        self.lex_scopes.push(LexScope {
+            slot_depth: self.slot_stack.len(),
+            shadows: Vec::new(),
+        });
+    }
+
+    fn shadow_lex(&mut self, env: &Env, name: &str) {
+        if self.slot_of(name).is_none() {
+            return;
+        }
+        let Some(scope) = self.lex_scopes.last() else {
+            return;
+        };
+        if scope.shadows.iter().any(|(n, _)| n == name) {
+            return;
+        }
+        let old = env_get(env, name);
+        self.slot_stack.push((name.to_string(), u32::MAX));
+        self.lex_scopes
+            .last_mut()
+            .expect("lex scope")
+            .shadows
+            .push((name.to_string(), old));
+    }
+
+    fn end_lex(&mut self, env: &mut Env) {
+        let Some(scope) = self.lex_scopes.pop() else {
+            return;
+        };
+        for (name, old) in scope.shadows.into_iter().rev() {
+            self.slot_stack.pop();
+            match old {
+                Some((ty, id)) => env_set(env, &name, ty, id),
+                None => {
+                    if let Some(pos) = env.iter().rposition(|(n, _)| n == &name) {
+                        env.remove(pos);
+                    }
+                }
+            }
+        }
+        self.slot_stack.truncate(scope.slot_depth);
+    }
+
+    /// Hoist `var` declarations out of a try region (JS function scope).
+    /// The sealed env is flat, so a var declared in the try body is not
+    /// visible to the catch/finally env unless it is present before the
+    /// region starts. Each new name gets the undefined value (and the
+    /// initializer's static type when it has one) so handlers can read it.
+    fn hoist_vars(&mut self, env: &mut Env, stmts: &[Stmt]) {
+        fn collect<'s>(stmts: &'s [Stmt], out: &mut Vec<(&'s str, Option<&'s TyExpr>, &'s Expr)>) {
+            for s in stmts {
+                match &s.kind {
+                    StmtKind::VarDecl {
+                        name,
+                        ty,
+                        init,
+                        is_var: true,
+                    } => out.push((name, ty.as_ref(), init)),
+                    StmtKind::Block(ss) => collect(ss, out),
+                    StmtKind::If { then, els, .. } => {
+                        collect(then, out);
+                        collect(els, out);
+                    }
+                    StmtKind::While { body, .. } => collect(body, out),
+                    StmtKind::For {
+                        init, update, body, ..
+                    } => {
+                        collect(std::slice::from_ref(init.as_ref()), out);
+                        collect(std::slice::from_ref(update.as_ref()), out);
+                        collect(body, out);
+                    }
+                    StmtKind::TryCatch {
+                        body, catch_body, ..
+                    } => {
+                        collect(body, out);
+                        collect(catch_body, out);
+                    }
+                    StmtKind::TryFinally { body, finalizer } => {
+                        collect(body, out);
+                        collect(finalizer, out);
+                    }
+                    StmtKind::Labeled { body, .. } => {
+                        collect(std::slice::from_ref(body.as_ref()), out)
+                    }
+                    // A nested function owns its own var scope.
+                    StmtKind::FnDecl { .. } => {}
+                    _ => {}
+                }
+            }
+        }
+        let mut decls = Vec::new();
+        collect(stmts, &mut decls);
+        for (name, ty, _) in &decls {
+            if env_get(env, name).is_some() {
+                continue;
+            }
+            let t = ty.map(|t| self.resolve(t)).unwrap_or(Ty::Void);
+            let v = self.emit(Op::ConstUndef, true);
+            env.push((name.to_string(), (t, v)));
+        }
+        // Refine unannotated names from their initializers now that every
+        // hoisted name is visible (a plain `var y = 5` reads as number).
+        for (name, ty, init) in decls {
+            if ty.is_some() {
+                continue;
+            }
+            let t = self.infer(env, init);
+            if t == Ty::Void {
+                continue;
+            }
+            if let Some(e) = env.iter_mut().rev().find(|(n, _)| n == name) {
+                e.1.0 = t;
+            }
         }
     }
 
@@ -493,7 +634,8 @@ impl<'a> FnLower<'a> {
                 | BinOpKind::Ge
                 | BinOpKind::LooseEq
                 | BinOpKind::LooseNe
-                | BinOpKind::In => Ty::Bool,
+                | BinOpKind::In
+                | BinOpKind::Instanceof => Ty::Bool,
                 BinOpKind::Add => {
                     let (ta, tb) = (self.infer(env, a), self.infer(env, b));
                     if ta == Ty::Str || tb == Ty::Str {
@@ -825,7 +967,7 @@ impl<'a> FnLower<'a> {
             Expr::AssignVal(..) => Ty::Any,
             Expr::LogicalAssign { .. } => Ty::Any,
             Expr::Typeof(_) => Ty::Str,
-            Expr::New(callee, _) => match &**callee {
+            Expr::New(callee, args) => match &**callee {
                 Expr::Ident(n)
                     if n == "Map" && env_get(env, n).is_none() && !self.sigs.contains_key(n) =>
                 {
@@ -836,13 +978,10 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Set
                 }
-                Expr::Ident(n) if is_error_ctor(n) => Ty::Obj(self.sb.intern(
-                    "Error",
-                    vec![
-                        ("name".to_string(), Ty::Str),
-                        ("message".to_string(), Ty::Str),
-                    ],
-                )),
+                Expr::Ident(n) if is_error_ctor(n) => {
+                    let cause = self.error_cause_ty(env, args);
+                    Ty::Obj(self.error_shape(cause))
+                }
                 _ => Ty::Any,
             },
             Expr::FnExpr { .. } | Expr::GeneratorFnExpr(_) => Ty::Any,
@@ -1216,14 +1355,42 @@ impl<'a> FnLower<'a> {
                     Some(a) => self.lower_expr(env, a, Some(&Ty::Str))?,
                     None => self.emit(Op::ConstStr(String::new()), true),
                 };
-                let shape = self
-                    .sb
-                    .intern("Error", vec![("name".to_string(), Ty::Str), ("message".to_string(), Ty::Str)]);
+                // `new Error(msg, {cause})`: the options object is static in
+                // T0, so read its `cause` field when the shape has one.
+                let cause_ty = self.error_cause_ty(env, args);
+                let cause = match args.get(1) {
+                    Some(opt) => {
+                        let oty = self.infer(env, opt);
+                        if let Ty::Obj(sid) = oty
+                            && let Some(off) = self.sb.shape(sid).offset("cause")
+                        {
+                            let ov = self.lower_expr(env, opt, None)?;
+                            self.emit(
+                                Op::FieldGet {
+                                    obj: ov,
+                                    shape: sid,
+                                    offset: off as u32,
+                                },
+                                true,
+                            )
+                        } else {
+                            let _ = self.lower_expr(env, opt, None)?;
+                            self.emit(Op::ConstUndef, true)
+                        }
+                    }
+                    None => self.emit(Op::ConstUndef, true),
+                };
+                let shape = self.error_shape(cause_ty);
                 let nm = self.emit(Op::ConstStr(name.clone()), true);
+                // Node's stack head is `Name: message` (no frame lines are
+                // available in TIR; the head is the expressible part).
+                let sep = self.emit(Op::ConstStr(": ".into()), true);
+                let head = self.emit(Op::BinOp(BinOp::Add, nm, sep), true);
+                let stack = self.emit(Op::BinOp(BinOp::Add, head, msg), true);
                 Ok(self.emit(
                     Op::ObjectNew {
                         shape,
-                        values: vec![nm, msg],
+                        values: vec![nm, msg, stack, cause],
                     },
                     true,
                 ))
@@ -1402,6 +1569,36 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// The T0 Error prototype surface: name/message plus the expressible
+    /// `stack` and `cause` fields (identity is `Op::IsError`). The cause
+    /// field keeps its static type so RtHeap-backed objects can round-trip
+    /// it (`Any` slots are lossy in the migration slice).
+    fn error_shape(&mut self, cause: Ty) -> u32 {
+        self.sb.intern(
+            "Error",
+            vec![
+                ("name".to_string(), Ty::Str),
+                ("message".to_string(), Ty::Str),
+                ("stack".to_string(), Ty::Str),
+                ("cause".to_string(), cause),
+            ],
+        )
+    }
+
+    /// Static type of `new Error(msg, options).cause` from the options
+    /// literal's own `cause` field (Any when the options shape is unknown).
+    fn error_cause_ty(&mut self, env: &Env, args: &[Expr]) -> Ty {
+        let Some(opt) = args.get(1) else {
+            return Ty::Void;
+        };
+        if let Ty::Obj(sid) = self.infer(env, opt)
+            && self.sb.shape(sid).offset("cause").is_some()
+        {
+            return self.sb.shape(sid).field_ty("cause").unwrap_or(Ty::Any);
+        }
+        Ty::Any
+    }
+
     fn lower_object(
         &mut self,
         env: &mut Env,
@@ -1466,8 +1663,21 @@ impl<'a> FnLower<'a> {
         let ta = self.infer(env, a);
         let tb = self.infer(env, b);
         if op == BinOpKind::Instanceof {
+            // T0 has no prototype chain, but the builtin Error identity is
+            // representable: an Error shape (all Error constructors share
+            // it) answers true and everything else false. Other RHS values
+            // still need D0's prototype machinery.
+            if let Expr::Ident(n) = b
+                && n == "Error"
+                && env_get(env, n).is_none()
+                && !self.sigs.contains_key(n)
+            {
+                let v = self.lower_expr(env, a, None)?;
+                return Ok(self.emit(Op::IsError(v), true));
+            }
             return Err(
-                "instanceof unsupported in sealed tier (prototype machinery is D0-only, Batch FP)"
+                "instanceof unsupported in sealed tier except `x instanceof Error` \
+                 (prototype machinery is D0-only, Batch FP)"
                     .into(),
             );
         }
@@ -3274,13 +3484,19 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_stmts(&mut self, env: &mut Env, stmts: &[Stmt]) -> Result<Flow, String> {
+        self.begin_lex();
+        let mut flow = Flow::Falls;
         for s in stmts {
             match self.lower_stmt(env, s)? {
                 Flow::Falls => {}
-                Flow::Diverges => return Ok(Flow::Diverges),
+                Flow::Diverges => {
+                    flow = Flow::Diverges;
+                    break;
+                }
             }
         }
-        Ok(Flow::Falls)
+        self.end_lex(env);
+        Ok(flow)
     }
 
     fn lower_stmt(&mut self, env: &mut Env, s: &Stmt) -> Result<Flow, String> {
@@ -3295,10 +3511,21 @@ impl<'a> FnLower<'a> {
             StmtKind::Labeled { .. } | StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {
                 Err("labeled statements unsupported in sealed tier (use D0)".into())
             }
-            StmtKind::VarDecl { name, ty, init, .. } => {
+            StmtKind::VarDecl {
+                name,
+                ty,
+                init,
+                is_var,
+            } => {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let vty = declared.clone().unwrap_or_else(|| self.infer(env, init));
                 let v = self.lower_expr(env, init, Some(&vty))?;
+                // A lexical declaration that collides with a slot-backed
+                // outer binding shadows it for the rest of the block
+                // (catch-parameter shadowing is handled at the region).
+                if !is_var {
+                    self.shadow_lex(env, name);
+                }
                 if let Some(slot) = self.slot_of(name) {
                     self.emit(Op::SlotSet { slot, value: v }, false);
                 }
@@ -3413,6 +3640,10 @@ impl<'a> FnLower<'a> {
                 param,
                 catch_body,
             } => {
+                // Function-scoped vars declared anywhere in the region are
+                // visible to the catch body (JS hoisting).
+                self.hoist_vars(env, body);
+                self.hoist_vars(env, catch_body);
                 let pre = env.clone();
                 let added = self.begin_region(env);
                 let mark = self.pending_resumes.len();
@@ -3468,6 +3699,8 @@ impl<'a> FnLower<'a> {
                 Ok(Flow::Falls)
             }
             StmtKind::TryFinally { body, finalizer } => {
+                self.hoist_vars(env, body);
+                self.hoist_vars(env, finalizer);
                 let pre = env.clone();
                 let added = self.begin_region(env);
                 let mark = self.pending_resumes.len();
@@ -4204,6 +4437,7 @@ fn lower_function(
         handler_depth: 0,
         finally_sites: 0,
         pending_resumes: Vec::new(),
+        lex_scopes: Vec::new(),
     };
     let mut env: Env = Vec::new();
     for (i, (n, ty)) in param_names.iter().zip(param_tys.iter()).enumerate() {

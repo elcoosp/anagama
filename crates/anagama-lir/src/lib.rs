@@ -1136,6 +1136,11 @@ fn lower_inst(
                 "Map/Set collection ops are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
             );
         }
+        T::IsError(_) => {
+            // T0's builtin Error identity has no LIR representation; D0
+            // implements instanceof over real prototype links.
+            return Err("Error instanceof is T0-only (run --tier t0; D0 for dynamic tiers)".into());
+        }
         T::FnRef { .. } | T::CallValue { .. } => {
             // PAH53: T0 function values and indirect calls (user
             // iterator protocol); the sealed LIR tier has no indirect

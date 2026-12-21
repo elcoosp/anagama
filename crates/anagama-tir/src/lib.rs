@@ -434,6 +434,10 @@ pub enum Op {
         obj: u32,
         name: String,
     },
+    /// T0-only builtin Error identity (`x instanceof Error`): true when
+    /// the runtime value is an object carrying the Error shape (the T0
+    /// stand-in for the Error prototype). The sealed LIR tier rejects it.
+    IsError(u32),
 }
 
 /// PAH56: reserved quiet-NaN payload that carries JS `undefined` in a
@@ -865,6 +869,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::IterValue { iter: a }
         | Op::IterClose { iter: a }
         | Op::NumPred(a, _)
+        | Op::IsError(a)
         | Op::Print { value: a, .. } => out.push(*a),
         Op::Call { args, .. } | Op::CallValue { args, .. } => out.extend(args.iter().copied()),
         Op::FnRef { .. } => {}

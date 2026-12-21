@@ -1713,7 +1713,20 @@ fn t0_d0_try_catch_finally_parity() {
            [Symbol.iterator]() { return this; }\n\
          };\n\
          try { for (const v of it) { throw 1; } } catch (e) { console.log(\"caught\"); }\n\
-         console.log(it.log);\n",
+         console.log(it.log);\n\
+         const er = new Error(\"proto\");\n\
+         console.log(er.message);\n\
+         console.log(er.name);\n\
+         console.log(er instanceof Error);\n\
+         console.log(typeof er.stack);\n\
+         console.log(er.stack.split(\"\\n\")[0]);\n\
+         console.log(er.cause);\n\
+         const causer = new Error(\"outer\", { cause: new Error(\"inner\") });\n\
+         console.log(causer.cause instanceof Error);\n\
+         console.log(causer.cause.message);\n\
+         console.log(new TypeError(\"t\") instanceof Error);\n\
+         try { throw new Error(\"ct\"); } catch (ce) { console.log(ce.message); console.log(ce instanceof Error); }\n\
+         try { throw 1; } catch (pe) { console.log(pe instanceof Error); }\n",
     )
     .unwrap();
     let run_tier = |tier: &str| {
