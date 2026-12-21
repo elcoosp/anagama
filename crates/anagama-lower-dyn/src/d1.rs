@@ -53,8 +53,8 @@
 //! Constant invalid flags throw the same way at runtime; patterns the
 //! regex engine cannot compile stay a lowering error.
 //!
-//! Error slice (PAH57/PAH58/PAH60): `Kind::Error` is a minimal Error value
-//! - a Ptr to a five-slot array `[name, message, class tag, stack text,
+//! Error slice (PAH57/PAH58/PAH60): `Kind::Error` is a minimal Error value:
+//! a Ptr to a five-slot array `[name, message, class tag, stack text,
 //! stack cached]` - built by `Error`, `TypeError`, `RangeError` and
 //! `SyntaxError` (call or `new`, one optional message argument ToString'd,
 //! plus an optional options argument of any kind, whose `cause` is not

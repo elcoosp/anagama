@@ -1,5 +1,5 @@
 ---
-milestone: PAH59 swarm-13 wrap-up (12-agent wave, corpus 478)
+milestone: PAH60 swarm-14 wrap-up (12-agent wave, corpus 484)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -6115,6 +6115,74 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     finally reaction FEA3 (Iterator helpers keep FE80..FE90). Test-module
     conflicts kept every test. Final gate: fmt, clippy -D warnings,
     workspace lib tests, test262, differential, corpus.
+
+1040. **TextEncoder/TextDecoder** (swarm textcodec): WHATWG UTF-8
+    encode/encodeInto (whole code points, Uint8Array/Buffer dest) and
+    decode (fatal/ignoreBOM options subset, BufferSource views honoring
+    offset/length), receiver-branded prototype methods. Recorded: UTF-8
+    only (other labels are the unknown-label RangeError), no cross-call
+    streaming state, encoding is a data property. Test
+    `d0_text_encoder_decoder`.
+
+1041. **URL/URLSearchParams** (swarm urlglobals): WHATWG URL parsing
+    subset (scheme/host/port/path/query/hash, relative resolution),
+    settable components, toString/toJSON, URLSearchParams
+    get/set/append/delete/has/sort/forEach/entries and iteration. Recorded
+    subsets in the test. Test `d0_url_and_urlsearchparams_subset`.
+
+1042. **atob/btoa** (swarm atobb): web base64 globals, ToString input,
+    InvalidCharacterError on bad input, missing argument TypeError. Test
+    `d0_atob_btoa_web_globals`.
+
+1043. **AbortController/AbortSignal** (swarm abort): signal state,
+    events with once, add/removeEventListener, throwIfAborted,
+    AbortSignal.abort/any/timeout, reason propagation. Recorded: timeout
+    timer is unref'd in Node. Test `d0_abort_controller_signal`.
+
+1044. **EventTarget/Event** (swarm eventtarget): listener records with
+    once/capture, dispatch ordering, preventDefault/defaultPrevented,
+    stopPropagation/stopImmediatePropagation, handleEvent objects. Test
+    `d0_event_target_and_event`.
+
+1045. **performance.now/timeOrigin** (swarm performance): monotonic
+    milliseconds and the origin; mark/measure are recorded no-ops.
+
+1046. **Await sequencing** (swarm asynceager): `await` in `if`
+    conditions and in `for` init/update positions lowers through the async
+    transform instead of erroring.
+
+1047. **T0 Map/Set any-dispatch** (swarm t0any): closed Map/Set dispatch
+    on `any` receivers, clear/forEach, spread and user-iterator
+    construction.
+
+1048. **D1 Error stack cache/store** (swarm d1err3): `.stack` formats once
+    and caches, later reads return the cache, writes overwrite; any-typed
+    options argument; `instanceof Object` for heap values. Recorded gaps
+    in the d1.rs module docs.
+
+1049. **D1 RegExp round 7** (swarm d1regexp7): undefined Str sentinel
+    truthiness; further RegExp gaps recorded.
+
+1050. **console inspect round 3** (swarm consoleinspect3): RegExp and
+    Promise forms, null-prototype objects, width handling, array extras,
+    iterator tags.
+
+1051. **Corpus round 49** (swarm corpus49): 6 npm libs -> 484 libs
+    (343 run, 141 Err): 2 run; 4 pinned Err. Recorded losses per entry.
+
+1052. **Swarm-14 integration (PAH60)**: twelve branches merged. Sentinel
+    reconciliation: AbortController/AbortSignal FEA4..FEAD (kept
+    contiguous), TextEncoder/Decoder FEC0..FEC4 with prototype caches
+    FED3/FED4, EventTarget/Event FEC5..FECC, URL/URLSearchParams
+    FECD..FED2, atob/btoa moved to FED5/FED6 (they had collided with
+    abort). LoadBuiltin kinds 52-61. Fixed: a stale `new AbortController`
+    construct arm keyed on the TextEncoder code, missing receiver-prefix
+    ranges for TextEncoder methods and URL accessors (a `;` had orphaned
+    the range closure), duplicate/stale sentinel name-table arms, and the
+    clippy findings the merged branches carried (doc list indentation,
+    `is_multiple_of`, OR-to-range, `slice::from_ref`). Final gate: fmt,
+    clippy -D warnings, workspace lib tests (573), test262 29,
+    differential 24, corpus 484 libs.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

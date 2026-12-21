@@ -5650,7 +5650,7 @@ fn inspect_regex_source(pat: &str) -> String {
     let mut backslashes = 0usize;
     for c in pat.chars() {
         match c {
-            '/' if backslashes % 2 == 0 => out.push_str("\\/"),
+            '/' if backslashes.is_multiple_of(2) => out.push_str("\\/"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\u{2028}' => out.push_str("\\u2028"),
@@ -8428,16 +8428,16 @@ macro_rules! invoke_obj_method {
 // non-ASCII normalization, and blob/data origins.
 
 /// Sentinel code for URL methods (capture[0] = method name).
-const URL_METHOD_CODE: u32 = 0xFFFF_FEB0;
+const URL_METHOD_CODE: u32 = 0xFFFF_FECD;
 /// Sentinel code for URLSearchParams methods (capture[0] = name).
-const URLSP_METHOD_CODE: u32 = 0xFFFF_FEB1;
+const URLSP_METHOD_CODE: u32 = 0xFFFF_FECE;
 /// Sentinel codes for URL/URLSearchParams accessor get/set
 /// (capture[0] = property name).
-const URL_GET_CODE: u32 = 0xFFFF_FEB2;
-const URL_SET_CODE: u32 = 0xFFFF_FEB3;
+const URL_GET_CODE: u32 = 0xFFFF_FECF;
+const URL_SET_CODE: u32 = 0xFFFF_FED0;
 /// Constructor sentinel codes.
-const URL_CTOR_CODE: u32 = 0xFFFF_FEB4;
-const URLSP_CTOR_CODE: u32 = 0xFFFF_FEB5;
+const URL_CTOR_CODE: u32 = 0xFFFF_FED1;
+const URLSP_CTOR_CODE: u32 = 0xFFFF_FED2;
 
 /// Parsed URL components of the D0 URL subset.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -11468,13 +11468,7 @@ impl<'m> DynVm<'m> {
         matches!(
             cl.func,
             u32::MAX | 0xFFFF_FF11 | 0xFFFF_FF90
-                ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F | 0xFFFF_FEA4
-                ..=0xFFFF_FF95
-                    | 0xFFFF_FFEB
-                    | 0xFFFF_FFEC
-                    | 0xFFFF_FF4F
-                    | URL_CTOR_CODE
-                    | URLSP_CTOR_CODE
+                ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F
         )
     }
 
@@ -12451,7 +12445,7 @@ impl<'m> DynVm<'m> {
             return Err(self.throw_class_str("TypeError: The \"input\" argument must be specified"));
         };
         let s = self.to_string_vm(first)?;
-        if code == 0xFFFF_FEA5 {
+        if code == 0xFFFF_FED6 {
             return match btoa_bytes(&s) {
                 Some(bytes) => Ok(Value::Str(base64_encode(&bytes))),
                 None => Err(self.invalid_character_error("Invalid character")),
@@ -12776,24 +12770,24 @@ impl<'m> DynVm<'m> {
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
             // Web base64 globals: atob/btoa.
-            0xFFFF_FEA4 | 0xFFFF_FEA5 => return self.web_base64(code, argv),
+            0xFFFF_FED5 | 0xFFFF_FED6 => return self.web_base64(code, argv),
             0xFFFF_FEA4..=0xFFFF_FEAD => return self.abort_dispatch(code, argv),
             // EventTarget/Event constructors called without `new`, and
             // their prototype methods (receiver-prefixed argv).
-            0xFFFF_FE7D => {
+            0xFFFF_FEC5 => {
                 return Err(self.throw_class_str(
                     "TypeError: Class constructor EventTarget cannot be invoked without 'new'",
                 ));
             }
-            0xFFFF_FE7E => {
+            0xFFFF_FEC6 => {
                 return Err(self.throw_class_str(
                     "TypeError: Class constructor Event cannot be invoked without 'new'",
                 ));
             }
-            0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 => {
+            0xFFFF_FEC7..=0xFFFF_FEC9 => {
                 return self.event_target_method(code, argv);
             }
-            0xFFFF_FEA6..=0xFFFF_FEA8 => return self.event_method(code, argv),
+            0xFFFF_FECA..=0xFFFF_FECC => return self.event_method(code, argv),
             // PAH59: Iterator constructor/namespace and Iterator.prototype
             // (and helper/wrapper prototype) methods.
             0xFFFF_FE80..=0xFFFF_FE90 => return self.iterator_sentinel(code, argv),
@@ -16611,7 +16605,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
-                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
@@ -16621,12 +16615,12 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
+                        || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
-                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func))
+                        || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![fv.clone(), argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -16636,7 +16630,7 @@ impl<'m> DynVm<'m> {
                         _ => unreachable!(),
                     };
                     if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&code))
+                        || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2[1..]);
@@ -16670,7 +16664,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
-                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
@@ -16680,12 +16674,12 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
+                        || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
-                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func))
+                        || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -16695,7 +16689,7 @@ impl<'m> DynVm<'m> {
                         _ => unreachable!(),
                     };
                     if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&code))
+                        || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2);
@@ -17409,10 +17403,10 @@ impl<'m> DynVm<'m> {
                     props: Rc::new(RefCell::new(Vec::new())),
                 })));
             }
-            0xFFFF_FEA4 | 0xFFFF_FEA7 => {
+            0xFFFF_FEC0 | 0xFFFF_FEC3 => {
                 // TextEncoder/TextDecoder are classes: a plain call is
                 // the class-constructor TypeError.
-                let name = if code == 0xFFFF_FEA4 {
+                let name = if code == 0xFFFF_FEC0 {
                     "TextEncoder"
                 } else {
                     "TextDecoder"
@@ -17421,7 +17415,7 @@ impl<'m> DynVm<'m> {
                     "TypeError: Class constructor {name} cannot be invoked without 'new'"
                 )));
             }
-            0xFFFF_FEA5 => {
+            0xFFFF_FEC1 => {
                 // TextEncoder.prototype.encode(string = ""): UTF-8
                 // bytes as a Uint8Array. The receiver is argv[0].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -17439,7 +17433,7 @@ impl<'m> DynVm<'m> {
                 };
                 return Ok(self.make_uint8(s.as_bytes()));
             }
-            0xFFFF_FEA6 => {
+            0xFFFF_FEC2 => {
                 // TextEncoder.prototype.encodeInto(src, dest): writes
                 // whole code points into a Uint8Array (Buffer counts)
                 // and reports UTF-16 units read / bytes written.
@@ -17485,7 +17479,7 @@ impl<'m> DynVm<'m> {
                 Self::byte_window_write(&dest, 0, &out);
                 return Ok(self.b64_pair_result(read, written));
             }
-            0xFFFF_FEA8 => {
+            0xFFFF_FEC4 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 return self.text_decode(&recv, argv);
             }
@@ -17854,22 +17848,22 @@ impl<'m> DynVm<'m> {
     }
 
     /// TextEncoder constructor sentinel (memoized). Codes
-    /// 0xFFFF_FEA4..=0xFFFF_FEAA are the WHATWG encoding API seam:
-    /// FEA4 ctor, FEA5 encode, FEA6 encodeInto, FEA7 TextDecoder
-    /// ctor, FEA8 decode, FEA9/ FEAA the cached prototypes.
+    /// 0xFFFF_FEC0..=0xFFFF_FEC4 are the WHATWG encoding API seam:
+    /// FEC0 ctor, FEC1 encode, FEC2 encodeInto, FEC3 TextDecoder
+    /// ctor, FEC4 decode; FED3/FED4 cache the two prototypes.
     fn text_encoder_ctor(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA4) {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEC0) {
             return v.clone();
         }
-        let v = Self::sentinel_fn(0xFFFF_FEA4);
-        self.closure_cache0.insert(0xFFFF_FEA4, v.clone());
+        let v = Self::sentinel_fn(0xFFFF_FEC0);
+        self.closure_cache0.insert(0xFFFF_FEC0, v.clone());
         v
     }
 
     /// TextEncoder.prototype: `encoding` is "utf-8" and the two
     /// method sentinels are stable singletons.
     fn text_encoder_proto(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA9) {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FED3) {
             return v.clone();
         }
         let ctor = self.text_encoder_ctor();
@@ -17879,9 +17873,9 @@ impl<'m> DynVm<'m> {
         };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
         let _ = self.dyn_field_set(&m, "encoding", Value::Str("utf-8".to_string()));
-        let _ = self.dyn_field_set(&m, "encode", Self::sentinel_fn(0xFFFF_FEA5));
-        let _ = self.dyn_field_set(&m, "encodeInto", Self::sentinel_fn(0xFFFF_FEA6));
-        self.closure_cache0.insert(0xFFFF_FEA9, m.clone());
+        let _ = self.dyn_field_set(&m, "encode", Self::sentinel_fn(0xFFFF_FEC1));
+        let _ = self.dyn_field_set(&m, "encodeInto", Self::sentinel_fn(0xFFFF_FEC2));
+        self.closure_cache0.insert(0xFFFF_FED3, m.clone());
         m
     }
 
@@ -17895,11 +17889,11 @@ impl<'m> DynVm<'m> {
     }
 
     fn text_decoder_ctor(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA7) {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEC3) {
             return v.clone();
         }
-        let v = Self::sentinel_fn(0xFFFF_FEA7);
-        self.closure_cache0.insert(0xFFFF_FEA7, v.clone());
+        let v = Self::sentinel_fn(0xFFFF_FEC3);
+        self.closure_cache0.insert(0xFFFF_FEC3, v.clone());
         v
     }
 
@@ -17907,7 +17901,7 @@ impl<'m> DynVm<'m> {
     /// so `encoding` is the constant "utf-8"; per-instance `fatal`
     /// and `ignoreBOM` live on the instances.
     fn text_decoder_proto(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEAA) {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FED4) {
             return v.clone();
         }
         let ctor = self.text_decoder_ctor();
@@ -17917,8 +17911,8 @@ impl<'m> DynVm<'m> {
         };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
         let _ = self.dyn_field_set(&m, "encoding", Value::Str("utf-8".to_string()));
-        let _ = self.dyn_field_set(&m, "decode", Self::sentinel_fn(0xFFFF_FEA8));
-        self.closure_cache0.insert(0xFFFF_FEAA, m.clone());
+        let _ = self.dyn_field_set(&m, "decode", Self::sentinel_fn(0xFFFF_FEC4));
+        self.closure_cache0.insert(0xFFFF_FED4, m.clone());
         m
     }
 
@@ -18855,7 +18849,7 @@ impl<'m> DynVm<'m> {
     /// EventTarget constructor sentinel (memoized). Instances carry a
     /// hidden listener table; the methods live on EventTarget.prototype.
     fn event_target_ctor(&mut self) -> Value {
-        const CODE: u32 = 0xFFFF_FE7D;
+        const CODE: u32 = 0xFFFF_FEC5;
         if let Some(v) = self.closure_cache0.get(&CODE) {
             return v.clone();
         }
@@ -18865,9 +18859,9 @@ impl<'m> DynVm<'m> {
             _ => unreachable!("sentinel_fn returns a Fn"),
         };
         for (name, mcode) in [
-            ("addEventListener", 0xFFFF_FE7Fu32),
-            ("removeEventListener", 0xFFFF_FEA4),
-            ("dispatchEvent", 0xFFFF_FEA5),
+            ("addEventListener", 0xFFFF_FEC7u32),
+            ("removeEventListener", 0xFFFF_FEC8),
+            ("dispatchEvent", 0xFFFF_FEC9),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
         }
@@ -18877,7 +18871,7 @@ impl<'m> DynVm<'m> {
 
     /// Event constructor sentinel (memoized) plus its prototype methods.
     fn event_ctor(&mut self) -> Value {
-        const CODE: u32 = 0xFFFF_FE7E;
+        const CODE: u32 = 0xFFFF_FEC6;
         if let Some(v) = self.closure_cache0.get(&CODE) {
             return v.clone();
         }
@@ -18887,9 +18881,9 @@ impl<'m> DynVm<'m> {
             _ => unreachable!("sentinel_fn returns a Fn"),
         };
         for (name, mcode) in [
-            ("preventDefault", 0xFFFF_FEA6u32),
-            ("stopPropagation", 0xFFFF_FEA7),
-            ("stopImmediatePropagation", 0xFFFF_FEA8),
+            ("preventDefault", 0xFFFF_FECAu32),
+            ("stopPropagation", 0xFFFF_FECB),
+            ("stopImmediatePropagation", 0xFFFF_FECC),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
         }
@@ -19077,7 +19071,7 @@ impl<'m> DynVm<'m> {
         let recv = argv.first().cloned().unwrap_or(Value::Void);
         let ty_v = argv.get(1).cloned().unwrap_or(Value::Void);
         match code {
-            0xFFFF_FE7F | 0xFFFF_FEA4 => {
+            0xFFFF_FEC7 | 0xFFFF_FEC8 => {
                 if self.event_target_list(&recv).is_none() {
                     return Err(self.throw_class_str(
                         "TypeError: Value of \"this\" must be of type EventTarget",
@@ -19100,7 +19094,7 @@ impl<'m> DynVm<'m> {
                         && dyn_eq(&vm.event_record_get(r, 1), &cb)
                         && truthy(&vm.event_record_get(r, 3)) == capture
                 };
-                if code == 0xFFFF_FE7F {
+                if code == 0xFFFF_FEC7 {
                     if records.iter().any(|r| matches_rec(self, r)) {
                         return Ok(Value::Void);
                     }
@@ -19128,7 +19122,7 @@ impl<'m> DynVm<'m> {
                 }
                 Ok(Value::Void)
             }
-            0xFFFF_FEA5 => {
+            0xFFFF_FEC9 => {
                 if self.event_target_list(&recv).is_none() {
                     return Err(self.throw_class_str(
                         "TypeError: Value of \"this\" must be of type EventTarget",
@@ -19179,11 +19173,13 @@ impl<'m> DynVm<'m> {
                     }
                     let cb = self.event_record_get(rec, 1);
                     let r = match &cb {
-                        Value::Fn(_) => self.call_fn_value_this(&cb, &recv, &[ev.clone()]),
+                        Value::Fn(_) => {
+                            self.call_fn_value_this(&cb, &recv, std::slice::from_ref(&ev))
+                        }
                         _ => {
                             let he = self.field_get_value(&cb, "handleEvent");
                             if matches!(he, Value::Fn(_)) {
-                                self.call_fn_value_this(&he, &cb, &[ev.clone()])
+                                self.call_fn_value_this(&he, &cb, std::slice::from_ref(&ev))
                             } else {
                                 Ok(Value::Void)
                             }
@@ -19226,15 +19222,15 @@ impl<'m> DynVm<'m> {
             return Err(self.throw_class_str("TypeError: Value of \"this\" must be of type Event"));
         }
         match code {
-            0xFFFF_FEA6 => {
+            0xFFFF_FECA => {
                 if truthy(&self.field_get_value(&recv, "cancelable")) {
                     let _ = self.dyn_field_set(&recv, "defaultPrevented", Value::Bool(true));
                 }
             }
-            0xFFFF_FEA7 => {
+            0xFFFF_FECB => {
                 let _ = self.dyn_field_set(&recv, "__anagama_ev_stop", Value::Bool(true));
             }
-            0xFFFF_FEA8 => {
+            0xFFFF_FECC => {
                 let _ = self.dyn_field_set(&recv, "__anagama_ev_stop", Value::Bool(true));
                 let _ = self.dyn_field_set(&recv, "__anagama_ev_stop_immediate", Value::Bool(true));
             }
@@ -21616,8 +21612,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF95 => "URIError",
             0xFFFF_FE54 => "AggregateError",
             0xFFFF_FE9E => "isError",
-            0xFFFF_FEA4 => "atob",
-            0xFFFF_FEA5 => "btoa",
+            0xFFFF_FED5 => "atob",
+            0xFFFF_FED6 => "btoa",
             0xFFFF_FFAF => "Buffer",
             0xFFFF_FFC8 => "Promise",
             0xFFFF_FFEB => "Map",
@@ -21655,14 +21651,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FEAA => "abort",
             0xFFFF_FEAB => "any",
             0xFFFF_FEAC => "timeout",
-            0xFFFF_FE7D => "EventTarget",
-            0xFFFF_FE7E => "Event",
-            0xFFFF_FE7F => "addEventListener",
-            0xFFFF_FEA4 => "removeEventListener",
-            0xFFFF_FEA5 => "dispatchEvent",
-            0xFFFF_FEA6 => "preventDefault",
-            0xFFFF_FEA7 => "stopPropagation",
-            0xFFFF_FEA8 => "stopImmediatePropagation",
+            0xFFFF_FEC5 => "EventTarget",
+            0xFFFF_FEC6 => "Event",
+            0xFFFF_FEC7 => "addEventListener",
+            0xFFFF_FEC8 => "removeEventListener",
+            0xFFFF_FEC9 => "dispatchEvent",
+            0xFFFF_FECA => "preventDefault",
+            0xFFFF_FECB => "stopPropagation",
+            0xFFFF_FECC => "stopImmediatePropagation",
             _ => return None,
         })
     }
@@ -21844,8 +21840,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
             0xFFFF_FE9E => "isError",
-            0xFFFF_FEA4 => "atob",
-            0xFFFF_FEA5 => "btoa",
+            0xFFFF_FED5 => "atob",
+            0xFFFF_FED6 => "btoa",
             0xFFFF_FF98 => "alloc",
             0xFFFF_FF99 => "from",
             0xFFFF_FF9A => "concat",
@@ -21939,14 +21935,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FEAA => "abort",
             0xFFFF_FEAB => "any",
             0xFFFF_FEAC => "timeout",
-            0xFFFF_FE7D => "EventTarget",
-            0xFFFF_FE7E => "Event",
-            0xFFFF_FE7F => "addEventListener",
-            0xFFFF_FEA4 => "removeEventListener",
-            0xFFFF_FEA5 => "dispatchEvent",
-            0xFFFF_FEA6 => "preventDefault",
-            0xFFFF_FEA7 => "stopPropagation",
-            0xFFFF_FEA8 => "stopImmediatePropagation",
+            0xFFFF_FEC5 => "EventTarget",
+            0xFFFF_FEC6 => "Event",
+            0xFFFF_FEC7 => "addEventListener",
+            0xFFFF_FEC8 => "removeEventListener",
+            0xFFFF_FEC9 => "dispatchEvent",
+            0xFFFF_FECA => "preventDefault",
+            0xFFFF_FECB => "stopPropagation",
+            0xFFFF_FECC => "stopImmediatePropagation",
             _ => return None,
         })
     }
@@ -23255,7 +23251,6 @@ impl<'m> DynVm<'m> {
     }
 
     /// PAH58: constructor name for the `Name { ... }` prefix: the nearest
-
     /// prototype's `constructor`, only when it is user-defined (a compiled
     /// template or a branded class), so builtin prototypes keep their old
     /// inspect forms.
@@ -25195,7 +25190,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
-                || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                 || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
                 || cl.func == 0xFFFF_FE0F
@@ -25209,26 +25204,15 @@ impl<'m> DynVm<'m> {
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                 || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
-                || matches!(
-                    cl.func,
-                    0xFFFF_FE7F
-                        | 0xFFFF_FEA4
-                        | 0xFFFF_FEA5
-                        | 0xFFFF_FEA6
-                        | 0xFFFF_FEA7
-                        | 0xFFFF_FEA8
-                )
-                || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func);
-            || {
-                (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
-                    || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
-            };
+                || matches!(cl.func, 0xFFFF_FEC7..=0xFFFF_FECC)
+                || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
+                || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
                 a2.extend(args);
                 return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                    || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                    || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                 {
                     self.dispatch_sentinel(cl, &a2)
                 } else {
@@ -27830,9 +27814,9 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         // Web base64 globals (Node exposes these on globalThis too).
-        let atob_v = self.sentinel_cached(0xFFFF_FEA4);
+        let atob_v = self.sentinel_cached(0xFFFF_FED5);
         let _ = self.dyn_field_set(&o, "atob", atob_v);
-        let btoa_v = self.sentinel_cached(0xFFFF_FEA5);
+        let btoa_v = self.sentinel_cached(0xFFFF_FED6);
         let _ = self.dyn_field_set(&o, "btoa", btoa_v);
         let abort_controller_v = self.abort_controller_ctor();
         let _ = self.dyn_field_set(&o, "AbortController", abort_controller_v);
@@ -33040,8 +33024,8 @@ impl<'m> DynVm<'m> {
                         49 => self.bigint_ctor(),
                         50 => self.proxy_ctor(),
                         51 => self.iterator_ctor(),
-                        52 => self.sentinel_cached(0xFFFF_FEA4),
-                        53 => self.sentinel_cached(0xFFFF_FEA5),
+                        52 => self.sentinel_cached(0xFFFF_FED5),
+                        53 => self.sentinel_cached(0xFFFF_FED6),
                         54 => self.text_encoder_ctor(),
                         55 => self.text_decoder_ctor(),
                         56 => self.abort_controller_ctor(),
@@ -33597,12 +33581,12 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
-                    if cl.func == 0xFFFF_FE7D {
+                    if cl.func == 0xFFFF_FEC5 {
                         let inst = self.new_event_target();
                         stack.push(inst);
                         continue;
                     }
-                    if cl.func == 0xFFFF_FE7E {
+                    if cl.func == 0xFFFF_FEC6 {
                         match self.new_event(&argv) {
                             Ok(v) => stack.push(v),
                             Err(DynFlow::Throw(tv)) => {
@@ -33716,13 +33700,13 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
-                    if cl.func == 0xFFFF_FEA4 {
+                    if cl.func == 0xFFFF_FEC0 {
                         // new TextEncoder(): constructor args are
                         // ignored (WebIDL takes none).
                         stack.push(self.new_text_encoder());
                         continue;
                     }
-                    if cl.func == 0xFFFF_FEA7 {
+                    if cl.func == 0xFFFF_FEC3 {
                         // new TextDecoder(label?, options?).
                         match self.new_text_decoder(&argv) {
                             Ok(v) => stack.push(v),
@@ -33974,7 +33958,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
-                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
@@ -33999,15 +33983,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
-                            || matches!(
-                                cl.func,
-                                0xFFFF_FE7F
-                                    | 0xFFFF_FEA4
-                                    | 0xFFFF_FEA5
-                                    | 0xFFFF_FEA6
-                                    | 0xFFFF_FEA7
-                                    | 0xFFFF_FEA8
-                            )
+                            || matches!(cl.func, 0xFFFF_FEC7..=0xFFFF_FECC)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -34032,12 +34008,12 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
                             || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
-                            || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                            || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
                             if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                                || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                                || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
@@ -34135,7 +34111,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
-                            || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
@@ -34160,15 +34136,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
-                            || matches!(
-                                cl.func,
-                                0xFFFF_FE7F
-                                    | 0xFFFF_FEA4
-                                    | 0xFFFF_FEA5
-                                    | 0xFFFF_FEA6
-                                    | 0xFFFF_FEA7
-                                    | 0xFFFF_FEA8
-                            )
+                            || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -34190,12 +34158,12 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
                             || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
-                            || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                            || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
                             if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                                || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                                || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
