@@ -8943,6 +8943,17 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// The user-visible Object.prototype, materialized (Batch
+    /// PAH56). Plain object literals link here so inherited reads,
+    /// inherited setters, `in` and for-in observe user mutations
+    /// (`Object.prototype.z = 1; ({}).z`).
+    fn object_proto_visible(&mut self) -> Value {
+        match self.builtin_object() {
+            Value::Fn(cl) => self.ensure_proto(&cl),
+            _ => self.object_proto_value(),
+        }
+    }
+
     /// [[Set]] accessor lookup (Batch IB): walks own field then
     /// the prototype chain; returns the setter value (Fn, or
     /// Void for get-only) when an accessor owns the property.
@@ -27310,10 +27321,20 @@ impl<'m> DynVm<'m> {
                         vals.push(stack.pop().ok_or("D0 stack underflow")?);
                     }
                     vals.reverse();
-                    stack.push(Value::Obj {
+                    let obj = Value::Obj {
                         shape: Rc::new(Cell::new(shape)),
                         fields: Rc::new(RefCell::new(vals)),
-                    });
+                    };
+                    // Plain object literals inherit from the real
+                    // Object.prototype (Batch PAH56): a proto link,
+                    // not a synthesized fallback, so user-added
+                    // inherited data properties, accessors, `in` and
+                    // for-in all observe Object.prototype mutations.
+                    // Object.create(null) is a separate path (null
+                    // marker link, no anchor fallback).
+                    let proto = self.object_proto_visible();
+                    self.set_proto_link(&obj, proto);
+                    stack.push(obj);
                 }
                 ByteInst::FieldGet(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
@@ -28114,6 +28135,30 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_object_literal_inherits_object_prototype() {
+        // Batch PAH56: plain object literals link to the real
+        // Object.prototype, so user mutations are inherited for
+        // reads, setters, `in` and for-in (Node-verified output on
+        // the same source with types stripped; Object.keys printed
+        // via JSON.stringify because array inspect is a recorded
+        // display subset). Object.create(null) stays proto-less.
+        let (_v, out) = run(
+            "Object.prototype.z = 1;\nconsole.log(({}).z, \"z\" in {}, JSON.stringify(Object.keys({})));\nconsole.log(Object.create(null).z, \"z\" in Object.create(null));\nvar log = [];\nObject.defineProperty(Object.prototype, \"w\", { set(v) { log.push(v); }, configurable: true });\n({}).w = 2;\nconsole.log(log.join(\",\"), \"w\" in {}, typeof ({}).w);\nconsole.log(Object.getPrototypeOf({}) === Object.prototype);\ndelete Object.prototype.z;\nconsole.log(({}).toString(), ({}).hasOwnProperty(\"x\"));\nObject.prototype.q = 1;\nvar ks = [];\nfor (var k in {}) ks.push(k);\nconsole.log(ks.join(\",\"));\ndelete Object.prototype.q;\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "1 true []",
+                "undefined false",
+                "2 true undefined",
+                "true",
+                "[object Object] false",
+                "q",
+            ]
         );
     }
 
