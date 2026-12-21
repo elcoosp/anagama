@@ -597,6 +597,8 @@ impl Ctx {
             || name == "clearTimeout"
             || name == "setInterval"
             || name == "clearInterval"
+            || name == "EventTarget"
+            || name == "Event"
             || name == "exports";
         let unique = if forced && !collides_unique {
             format!("{name}__user")
@@ -8422,6 +8424,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "crypto",
                         "structuredClone",
                         "Uint8Array",
+                        "EventTarget",
+                        "Event",
                         "NaN",
                         "Infinity",
                     ];

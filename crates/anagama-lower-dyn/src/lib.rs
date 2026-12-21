@@ -938,6 +938,8 @@ impl Lower {
                     || n == "btoa"
                     || n == "AbortController"
                     || n == "AbortSignal"
+                    || n == "EventTarget"
+                    || n == "Event"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -999,6 +1001,8 @@ impl Lower {
                             "TextDecoder" => 55,
                             "AbortController" => 56,
                             "AbortSignal" => 57,
+                            "EventTarget" => 58,
+                            "Event" => 59,
                             _ => 4,
                         },
                     });
@@ -1978,6 +1982,8 @@ impl Lower {
                             | "btoa"
                             | "AbortController"
                             | "AbortSignal"
+                            | "EventTarget"
+                            | "Event"
                     ) || name.starts_with("__anagama_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -3004,6 +3010,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "setInterval",
             "clearInterval",
             "Proxy",
+            "EventTarget",
+            "Event",
             "exports",
         ];
         if FORCED.contains(&f.name.as_str()) {
@@ -12165,6 +12173,22 @@ impl<'m> DynVm<'m> {
             // Web base64 globals: atob/btoa.
             0xFFFF_FEA4 | 0xFFFF_FEA5 => return self.web_base64(code, argv),
             0xFFFF_FEA4..=0xFFFF_FEAD => return self.abort_dispatch(code, argv),
+            // EventTarget/Event constructors called without `new`, and
+            // their prototype methods (receiver-prefixed argv).
+            0xFFFF_FE7D => {
+                return Err(self.throw_class_str(
+                    "TypeError: Class constructor EventTarget cannot be invoked without 'new'",
+                ));
+            }
+            0xFFFF_FE7E => {
+                return Err(self.throw_class_str(
+                    "TypeError: Class constructor Event cannot be invoked without 'new'",
+                ));
+            }
+            0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 => {
+                return self.event_target_method(code, argv);
+            }
+            0xFFFF_FEA6..=0xFFFF_FEA8 => return self.event_method(code, argv),
             // PAH59: Iterator constructor/namespace and Iterator.prototype
             // (and helper/wrapper prototype) methods.
             0xFFFF_FE80..=0xFFFF_FE90 => return self.iterator_sentinel(code, argv),
@@ -15977,7 +16001,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
@@ -16031,7 +16055,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
@@ -18198,6 +18222,397 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// EventTarget constructor sentinel (memoized). Instances carry a
+    /// hidden listener table; the methods live on EventTarget.prototype.
+    fn event_target_ctor(&mut self) -> Value {
+        const CODE: u32 = 0xFFFF_FE7D;
+        if let Some(v) = self.closure_cache0.get(&CODE) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(CODE);
+        let proto = match &v {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => unreachable!("sentinel_fn returns a Fn"),
+        };
+        for (name, mcode) in [
+            ("addEventListener", 0xFFFF_FE7Fu32),
+            ("removeEventListener", 0xFFFF_FEA4),
+            ("dispatchEvent", 0xFFFF_FEA5),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
+        }
+        self.closure_cache0.insert(CODE, v.clone());
+        v
+    }
+
+    /// Event constructor sentinel (memoized) plus its prototype methods.
+    fn event_ctor(&mut self) -> Value {
+        const CODE: u32 = 0xFFFF_FE7E;
+        if let Some(v) = self.closure_cache0.get(&CODE) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(CODE);
+        let proto = match &v {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => unreachable!("sentinel_fn returns a Fn"),
+        };
+        for (name, mcode) in [
+            ("preventDefault", 0xFFFF_FEA6u32),
+            ("stopPropagation", 0xFFFF_FEA7),
+            ("stopImmediatePropagation", 0xFFFF_FEA8),
+        ] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
+        }
+        self.closure_cache0.insert(CODE, v.clone());
+        v
+    }
+
+    /// Fresh `EventTarget` instance: hidden listener table + prototype.
+    fn new_event_target(&mut self) -> Value {
+        let ctor = self.event_target_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => unreachable!("event_target_ctor returns a sentinel Fn"),
+        };
+        let inst = self.empty_obj();
+        self.set_proto_link(&inst, proto);
+        let list = Self::arr_value(Vec::new());
+        self.set_hidden_field(&inst, "__anagama_event_listeners", list);
+        inst
+    }
+
+    /// `new Event(type[, init])`. Public state lives in hidden own
+    /// fields (Node keeps it in prototype accessors; recorded subset).
+    fn new_event(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let Some(first) = argv.first().cloned() else {
+            return Err(self.throw_class_str("TypeError: The \"type\" argument must be specified"));
+        };
+        let ty = self.to_string_vm(&first)?;
+        let ctor = self.event_ctor();
+        let proto = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => unreachable!("event_ctor returns a sentinel Fn"),
+        };
+        let inst = self.empty_obj();
+        self.set_proto_link(&inst, proto);
+        let init = argv.get(1).cloned().unwrap_or(Value::Void);
+        let init_obj = matches!(
+            &init,
+            Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) | Value::ObjRt { .. }
+        );
+        let flag = |vm: &Self, name: &str| -> bool {
+            init_obj && truthy(&vm.field_get_value(&init, name))
+        };
+        let bubbles = flag(self, "bubbles");
+        let cancelable = flag(self, "cancelable");
+        let composed = flag(self, "composed");
+        self.set_hidden_field(&inst, "__anagama_event", Value::Bool(true));
+        self.set_hidden_field(&inst, "type", Value::Str(ty));
+        self.set_hidden_field(&inst, "bubbles", Value::Bool(bubbles));
+        self.set_hidden_field(&inst, "cancelable", Value::Bool(cancelable));
+        self.set_hidden_field(&inst, "composed", Value::Bool(composed));
+        self.set_hidden_field(&inst, "defaultPrevented", Value::Bool(false));
+        self.set_hidden_field(&inst, "target", Value::Null);
+        self.set_hidden_field(&inst, "currentTarget", Value::Null);
+        self.set_hidden_field(&inst, "eventPhase", Value::Num(0.0));
+        self.set_hidden_field(&inst, "isTrusted", Value::Bool(false));
+        self.set_hidden_field(&inst, "__anagama_ev_stop", Value::Bool(false));
+        self.set_hidden_field(&inst, "__anagama_ev_stop_immediate", Value::Bool(false));
+        self.set_hidden_field(&inst, "__anagama_ev_dispatching", Value::Bool(false));
+        Ok(inst)
+    }
+
+    /// Event brand: the hidden marker set by `new Event(...)`.
+    fn is_event_value(&self, v: &Value) -> bool {
+        matches!(
+            self.field_get_value(v, "__anagama_event"),
+            Value::Bool(true)
+        )
+    }
+
+    /// EventTarget brand: the hidden listener table.
+    fn event_target_list(&self, v: &Value) -> Option<Value> {
+        match self.field_get_value(v, "__anagama_event_listeners") {
+            l @ Value::Arr(_) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// Listener record: [type, callback, once, capture, removed].
+    fn event_record_value(&self, ty: &str, cb: Value, once: bool, capture: bool) -> Value {
+        Self::arr_value(vec![
+            Value::Str(ty.to_string()),
+            cb,
+            Value::Bool(once),
+            Value::Bool(capture),
+            Value::Bool(false),
+        ])
+    }
+
+    fn event_record_get(&self, rec: &Value, i: usize) -> Value {
+        match rec {
+            Value::Arr(a) => a.borrow().elems.get(i).cloned().unwrap_or(Value::Void),
+            _ => Value::Void,
+        }
+    }
+
+    fn event_record_set(&self, rec: &Value, i: usize, v: Value) {
+        if let Value::Arr(a) = rec
+            && let Some(slot) = a.borrow_mut().elems.get_mut(i)
+        {
+            *slot = v;
+        }
+    }
+
+    fn event_list_records(&self, list: &Value) -> Vec<Value> {
+        match list {
+            Value::Arr(a) => a.borrow().elems.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `addEventListener`/`removeEventListener` third argument: the
+    /// boolean capture shorthand or an options bag (capture/once).
+    fn event_listener_options(&mut self, opt: Option<&Value>) -> Result<(bool, bool), DynFlow> {
+        match opt {
+            None | Some(Value::Void) | Some(Value::Null) => Ok((false, false)),
+            Some(Value::Bool(b)) => Ok((*b, false)),
+            Some(v @ (Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))) => {
+                let capture = truthy(&self.field_get_value(v, "capture"));
+                let once = truthy(&self.field_get_value(v, "once"));
+                Ok((capture, once))
+            }
+            Some(other) => {
+                let desc = match other {
+                    Value::Str(s) => format!("string ('{s}')"),
+                    Value::Num(n) => {
+                        format!("number ({})", anagama_interp::js_num_to_string(*n))
+                    }
+                    Value::Bool(b) => format!("boolean ({b})"),
+                    _ => other.kind_name().to_string(),
+                };
+                Err(self.throw_class_str(&format!(
+                    "TypeError: The \"options\" argument must be of type object. Received type {desc}"
+                )))
+            }
+        }
+    }
+
+    /// EventListener coercion subset: callables, plus objects whose
+    /// `handleEvent` is looked up at dispatch time (Node accepts both).
+    fn is_event_listener_callback(&self, v: &Value) -> bool {
+        matches!(
+            v,
+            Value::Fn(_) | Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)
+        )
+    }
+
+    fn event_listener_type_error(&mut self, v: &Value) -> DynFlow {
+        let desc = match v {
+            Value::Num(n) => format!("number ({})", anagama_interp::js_num_to_string(*n)),
+            Value::Str(s) => format!("string ('{s}')"),
+            Value::Bool(b) => format!("boolean ({b})"),
+            _ => v.kind_name().to_string(),
+        };
+        self.throw_class_str(&format!(
+            "TypeError: The \"listener\" argument must be an instance of EventListener. Received type {desc}"
+        ))
+    }
+
+    fn dispatch_event_type_error(&mut self, v: &Value) -> DynFlow {
+        let desc = match v {
+            Value::Null => "Received null".to_string(),
+            Value::Obj { .. } | Value::ObjRt { .. } => "Received an instance of Object".to_string(),
+            Value::Arr(_) => "Received an instance of Array".to_string(),
+            Value::Fn(_) => "Received an instance of Function".to_string(),
+            Value::Num(n) => {
+                format!(
+                    "Received type number ({})",
+                    anagama_interp::js_num_to_string(*n)
+                )
+            }
+            Value::Str(s) => format!("Received type string ('{s}')"),
+            Value::Bool(b) => format!("Received type boolean ({b})"),
+            _ => "Received undefined".to_string(),
+        };
+        self.throw_class_str(&format!(
+            "TypeError: The \"event\" argument must be an instance of Event. {desc}"
+        ))
+    }
+
+    /// EventTarget methods (receiver is argv[0], supplied by the
+    /// CallValueThis dispatch sites). Recorded subset: no propagation
+    /// tree (every target is a leaf), no AbortSignal/passive options.
+    fn event_target_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let ty_v = argv.get(1).cloned().unwrap_or(Value::Void);
+        match code {
+            0xFFFF_FE7F | 0xFFFF_FEA4 => {
+                if self.event_target_list(&recv).is_none() {
+                    return Err(self.throw_class_str(
+                        "TypeError: Value of \"this\" must be of type EventTarget",
+                    ));
+                }
+                let ty = self.to_string_vm(&ty_v)?;
+                let cb = argv.get(2).cloned().unwrap_or(Value::Void);
+                let (capture, once) = self.event_listener_options(argv.get(3))?;
+                if matches!(&cb, Value::Null | Value::Void) {
+                    return Ok(Value::Void);
+                }
+                if !self.is_event_listener_callback(&cb) {
+                    return Err(self.event_listener_type_error(&cb));
+                }
+                let list = self.event_target_list(&recv).unwrap_or(Value::Void);
+                let records = self.event_list_records(&list);
+                let matches_rec = |vm: &Self, r: &Value| -> bool {
+                    !truthy(&vm.event_record_get(r, 4))
+                        && matches!(vm.event_record_get(r, 0), Value::Str(t) if t == ty)
+                        && dyn_eq(&vm.event_record_get(r, 1), &cb)
+                        && truthy(&vm.event_record_get(r, 3)) == capture
+                };
+                if code == 0xFFFF_FE7F {
+                    if records.iter().any(|r| matches_rec(self, r)) {
+                        return Ok(Value::Void);
+                    }
+                    // Compact dead records before appending.
+                    if let Value::Arr(a) = &list {
+                        a.borrow_mut()
+                            .elems
+                            .retain(|r| !truthy(&self.event_record_get(r, 4)));
+                    }
+                    let rec = self.event_record_value(&ty, cb, once, capture);
+                    if let Value::Arr(a) = &list {
+                        a.borrow_mut().elems.push(rec);
+                    }
+                } else if let Value::Arr(a) = &list {
+                    let mut hit: Option<Value> = None;
+                    for r in a.borrow().elems.iter() {
+                        if matches_rec(self, r) {
+                            hit = Some(r.clone());
+                            break;
+                        }
+                    }
+                    if let Some(r) = hit {
+                        self.event_record_set(&r, 4, Value::Bool(true));
+                    }
+                }
+                Ok(Value::Void)
+            }
+            0xFFFF_FEA5 => {
+                if self.event_target_list(&recv).is_none() {
+                    return Err(self.throw_class_str(
+                        "TypeError: Value of \"this\" must be of type EventTarget",
+                    ));
+                }
+                let Some(ev) = argv.get(1).cloned() else {
+                    return Err(
+                        self.throw_class_str("TypeError: The \"event\" argument must be specified")
+                    );
+                };
+                if !self.is_event_value(&ev) {
+                    return Err(self.dispatch_event_type_error(&ev));
+                }
+                if truthy(&self.field_get_value(&ev, "__anagama_ev_dispatching")) {
+                    let ty = match self.field_get_value(&ev, "type") {
+                        Value::Str(s) => s,
+                        _ => String::new(),
+                    };
+                    return Err(self.throw_class_str(&format!(
+                        "Error: The event \"{ty}\" is already being dispatched"
+                    )));
+                }
+                // Node re-points target on every dispatch (probe-verified:
+                // re-dispatching the same event to a second target moves it).
+                let _ = self.dyn_field_set(&ev, "target", recv.clone());
+                let ty = match self.field_get_value(&ev, "type") {
+                    Value::Str(s) => s,
+                    _ => String::new(),
+                };
+                let list = self.event_target_list(&recv).unwrap_or(Value::Void);
+                let records: Vec<Value> = self
+                    .event_list_records(&list)
+                    .into_iter()
+                    .filter(|r| matches!(self.event_record_get(r, 0), Value::Str(t) if t == ty))
+                    .collect();
+                let _ = self.dyn_field_set(&ev, "__anagama_ev_stop", Value::Bool(false));
+                let _ = self.dyn_field_set(&ev, "__anagama_ev_stop_immediate", Value::Bool(false));
+                let _ = self.dyn_field_set(&ev, "__anagama_ev_dispatching", Value::Bool(true));
+                let _ = self.dyn_field_set(&ev, "currentTarget", recv.clone());
+                let _ = self.dyn_field_set(&ev, "eventPhase", Value::Num(2.0));
+                let mut thrown: Option<DynFlow> = None;
+                for rec in &records {
+                    if truthy(&self.event_record_get(rec, 4)) {
+                        continue;
+                    }
+                    if truthy(&self.event_record_get(rec, 2)) {
+                        self.event_record_set(rec, 4, Value::Bool(true));
+                    }
+                    let cb = self.event_record_get(rec, 1);
+                    let r = match &cb {
+                        Value::Fn(_) => self.call_fn_value_this(&cb, &recv, &[ev.clone()]),
+                        _ => {
+                            let he = self.field_get_value(&cb, "handleEvent");
+                            if matches!(he, Value::Fn(_)) {
+                                self.call_fn_value_this(&he, &cb, &[ev.clone()])
+                            } else {
+                                Ok(Value::Void)
+                            }
+                        }
+                    };
+                    if let Err(e) = r {
+                        // Recorded subset: Node reports listener
+                        // exceptions asynchronously (dispatch continues
+                        // and returns normally); D0 propagates the throw
+                        // out of dispatchEvent after state cleanup.
+                        thrown = Some(e);
+                        break;
+                    }
+                    // stopPropagation only ends propagation to other
+                    // targets (there is no tree here), so same-target
+                    // listeners still run; stopImmediatePropagation
+                    // ends the target's listener loop.
+                    if truthy(&self.field_get_value(&ev, "__anagama_ev_stop_immediate")) {
+                        break;
+                    }
+                }
+                let _ = self.dyn_field_set(&ev, "__anagama_ev_dispatching", Value::Bool(false));
+                let _ = self.dyn_field_set(&ev, "currentTarget", Value::Null);
+                let _ = self.dyn_field_set(&ev, "eventPhase", Value::Num(0.0));
+                if let Some(e) = thrown {
+                    return Err(e);
+                }
+                let canceled = truthy(&self.field_get_value(&ev, "defaultPrevented"));
+                Ok(Value::Bool(!canceled))
+            }
+            _ => Err(format!("D0: unknown event target method code {code:#x}").into()),
+        }
+    }
+
+    /// Event methods: preventDefault honors cancelable; the stop flags
+    /// end the current dispatch.
+    fn event_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        if !self.is_event_value(&recv) {
+            return Err(self.throw_class_str("TypeError: Value of \"this\" must be of type Event"));
+        }
+        match code {
+            0xFFFF_FEA6 => {
+                if truthy(&self.field_get_value(&recv, "cancelable")) {
+                    let _ = self.dyn_field_set(&recv, "defaultPrevented", Value::Bool(true));
+                }
+            }
+            0xFFFF_FEA7 => {
+                let _ = self.dyn_field_set(&recv, "__anagama_ev_stop", Value::Bool(true));
+            }
+            0xFFFF_FEA8 => {
+                let _ = self.dyn_field_set(&recv, "__anagama_ev_stop", Value::Bool(true));
+                let _ = self.dyn_field_set(&recv, "__anagama_ev_stop_immediate", Value::Bool(true));
+            }
+            _ => return Err(format!("D0: unknown event method code {code:#x}").into()),
+        }
+        Ok(Value::Void)
+    }
+
     /// Error-family constructor sentinel (memoized, Batch GE):
     /// idx 0=Error 1=TypeError 2=RangeError 3=SyntaxError
     /// 4=ReferenceError 5=URIError; codes FF90+idx.
@@ -20065,6 +20480,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FEAA => "abort",
             0xFFFF_FEAB => "any",
             0xFFFF_FEAC => "timeout",
+            0xFFFF_FE7D => "EventTarget",
+            0xFFFF_FE7E => "Event",
+            0xFFFF_FE7F => "addEventListener",
+            0xFFFF_FEA4 => "removeEventListener",
+            0xFFFF_FEA5 => "dispatchEvent",
+            0xFFFF_FEA6 => "preventDefault",
+            0xFFFF_FEA7 => "stopPropagation",
+            0xFFFF_FEA8 => "stopImmediatePropagation",
             _ => return None,
         })
     }
@@ -20341,6 +20764,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FEAA => "abort",
             0xFFFF_FEAB => "any",
             0xFFFF_FEAC => "timeout",
+            0xFFFF_FE7D => "EventTarget",
+            0xFFFF_FE7E => "Event",
+            0xFFFF_FE7F => "addEventListener",
+            0xFFFF_FEA4 => "removeEventListener",
+            0xFFFF_FEA5 => "dispatchEvent",
+            0xFFFF_FEA6 => "preventDefault",
+            0xFFFF_FEA7 => "stopPropagation",
+            0xFFFF_FEA8 => "stopImmediatePropagation",
             _ => return None,
         })
     }
@@ -23397,6 +23828,15 @@ impl<'m> DynVm<'m> {
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                 || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                || matches!(
+                    cl.func,
+                    0xFFFF_FE7F
+                        | 0xFFFF_FEA4
+                        | 0xFFFF_FEA5
+                        | 0xFFFF_FEA6
+                        | 0xFFFF_FEA7
+                        | 0xFFFF_FEA8
+                )
                 || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
@@ -25996,6 +26436,10 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "TextEncoder", te_v);
         let td_v = self.text_decoder_ctor();
         let _ = self.dyn_field_set(&o, "TextDecoder", td_v);
+        let et_v = self.event_target_ctor();
+        let _ = self.dyn_field_set(&o, "EventTarget", et_v);
+        let ev_v = self.event_ctor();
+        let _ = self.dyn_field_set(&o, "Event", ev_v);
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         // Web base64 globals (Node exposes these on globalThis too).
@@ -31182,6 +31626,8 @@ impl<'m> DynVm<'m> {
                         55 => self.text_decoder_ctor(),
                         56 => self.abort_controller_ctor(),
                         57 => self.abort_signal_ctor(),
+                        58 => self.event_target_ctor(),
+                        59 => self.event_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -31713,6 +32159,21 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FE7D {
+                        let inst = self.new_event_target();
+                        stack.push(inst);
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FE7E {
+                        match self.new_event(&argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FFAF {
                         match self.buffer_alloc_dispatch(&argv, false) {
                             Ok(b) => stack.push(b),
@@ -32100,6 +32561,15 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                            || matches!(
+                                cl.func,
+                                0xFFFF_FE7F
+                                    | 0xFFFF_FEA4
+                                    | 0xFFFF_FEA5
+                                    | 0xFFFF_FEA6
+                                    | 0xFFFF_FEA7
+                                    | 0xFFFF_FEA8
+                            )
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -32249,6 +32719,15 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                            || matches!(
+                                cl.func,
+                                0xFFFF_FE7F
+                                    | 0xFFFF_FEA4
+                                    | 0xFFFF_FEA5
+                                    | 0xFFFF_FEA6
+                                    | 0xFFFF_FEA7
+                                    | 0xFFFF_FEA8
+                            )
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -42492,6 +42971,69 @@ console.log(atob.name, btoa.name);
                 "a i·",
                 "true true",
                 "atob btoa",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_event_target_and_event() {
+        // EventTarget/Event core: listener add/remove, once, capture
+        // identity, duplicate suppression, dispatch return value,
+        // preventDefault honoring cancelable, non-Event rejection,
+        // stopPropagation vs stopImmediatePropagation, handleEvent
+        // objects and Node's re-pointing of target on re-dispatch.
+        // Expected output verified against Node 26.15.0 on the same
+        // source (types stripped).
+        let (_v, out) = run(r#"var t = new EventTarget();
+var e = new Event("x", {bubbles:true, cancelable:true});
+t.addEventListener("x", ev => console.log("a", ev.type, ev.target === t, ev.bubbles));
+t.addEventListener("x", function once(ev){ console.log("once") }, {once:true});
+var h = ev => console.log("rem");
+t.addEventListener("x", h); t.removeEventListener("x", h);
+t.addEventListener("x", ev => ev.preventDefault());
+console.log(t.dispatchEvent(e), e.defaultPrevented);
+try { t.dispatchEvent({type:"x"}); } catch (err) { console.log(err.name, err.message); }
+var c = new Event("y", {cancelable:true}); t.addEventListener("y", ev => ev.preventDefault()); console.log(t.dispatchEvent(c));
+var log = [];
+var f = () => log.push("f");
+var d = new EventTarget();
+d.addEventListener("z", f); d.addEventListener("z", f); d.addEventListener("z", f, true);
+d.addEventListener("z", () => log.push("once"), {once:true});
+d.dispatchEvent(new Event("z")); d.dispatchEvent(new Event("z"));
+console.log("dupes", log.join(","));
+var l4 = [];
+var s = new EventTarget();
+s.addEventListener("s", ev => { l4.push("s1"); ev.stopPropagation(); });
+s.addEventListener("s", () => l4.push("s2"));
+s.dispatchEvent(new Event("s"));
+console.log("stop", l4.join(","));
+var l5 = [];
+var m = new EventTarget();
+m.addEventListener("m", ev => { l5.push("m1"); ev.stopImmediatePropagation(); });
+m.addEventListener("m", () => l5.push("m2"));
+m.dispatchEvent(new Event("m"));
+console.log("stopImm", l5.join(","));
+var hev = new EventTarget();
+hev.addEventListener("h", {handleEvent(ev){ console.log("handleEvent", ev.type); }});
+hev.dispatchEvent(new Event("h"));
+var re = new Event("r");
+var ta = new EventTarget(), tb = new EventTarget();
+ta.dispatchEvent(re); tb.dispatchEvent(re);
+console.log("redispatch", (re.target === ta) + "," + (re.target === tb));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "a x true true",
+                "once",
+                "false true",
+                "TypeError The \"event\" argument must be an instance of Event. Received an instance of Object",
+                "false",
+                "dupes f,f,once,f,f",
+                "stop s1,s2",
+                "stopImm m1",
+                "handleEvent h",
+                "redispatch false,true",
             ]
         );
     }
