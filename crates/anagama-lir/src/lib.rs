@@ -1119,6 +1119,23 @@ fn lower_inst(
                 "native iterator ops are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
             );
         }
+        T::MapNew { .. }
+        | T::SetNew { .. }
+        | T::CollSize(_)
+        | T::MapGet { .. }
+        | T::MapSet { .. }
+        | T::MapHas { .. }
+        | T::MapDelete { .. }
+        | T::SetAdd { .. }
+        | T::SetHas { .. }
+        | T::SetDelete { .. }
+        | T::CollIter { .. } => {
+            // T0-only Map/Set surface; D0 implements the same semantics
+            // over its own object model.
+            return Err(
+                "Map/Set collection ops are T0-only (run --tier t0; D0 for dynamic tiers)".into(),
+            );
+        }
         T::FnRef { .. } | T::CallValue { .. } => {
             // PAH53: T0 function values and indirect calls (user
             // iterator protocol); the sealed LIR tier has no indirect

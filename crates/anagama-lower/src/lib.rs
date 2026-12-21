@@ -113,6 +113,14 @@ fn resolve_ty(
                 let inner = a.ty.clone();
                 return resolve_ty(sb, module, resolved, &inner, depth + 1);
             }
+            // T0-only collection annotations (`Map<K, V>` loses its type
+            // arguments at conversion, so the name alone is the tag).
+            if name == "Map" {
+                return Ty::Map;
+            }
+            if name == "Set" {
+                return Ty::Set;
+            }
             let _ = resolved;
             Ty::Any
         }
@@ -516,6 +524,9 @@ impl<'a> FnLower<'a> {
                         _ => Ty::Num,
                     };
                 }
+                if f == "size" && matches!(self.infer(env, o), Ty::Map | Ty::Set) {
+                    return Ty::Num;
+                }
                 match self.infer(env, o) {
                     Ty::Obj(sid) => self.sb.shape(sid).field_ty(f).unwrap_or(Ty::Any),
                     _ => Ty::Any,
@@ -556,16 +567,35 @@ impl<'a> FnLower<'a> {
                         ) =>
                 {
                     match n.as_str() {
-                        "__t0_iter_init" => {
-                            args.first().map(|a| self.infer(env, a)).unwrap_or(Ty::Any)
-                        }
+                        "__t0_iter_init" => match args.first().map(|a| self.infer(env, a)) {
+                            Some(Ty::Arr(t)) => Ty::Iter(t),
+                            Some(Ty::Str) => Ty::Iter(Box::new(Ty::Str)),
+                            // Map's default iterator yields [key, value];
+                            // Set's yields values.
+                            Some(Ty::Map) => Ty::Iter(Box::new(Ty::Arr(Box::new(Ty::Any)))),
+                            Some(Ty::Set) => Ty::Iter(Box::new(Ty::Any)),
+                            Some(t @ Ty::Iter(_)) => t,
+                            _ => Ty::Any,
+                        },
                         "__t0_iter_value" => match args.first().map(|a| self.infer(env, a)) {
+                            Some(Ty::Iter(t)) => *t,
                             Some(Ty::Arr(t)) => *t,
                             Some(Ty::Str) => Ty::Str,
                             _ => Ty::Any,
                         },
                         "__t0_iter_close" => Ty::Void,
                         _ => Ty::Bool,
+                    }
+                }
+                // T0-only Map/Set prototype subset result types.
+                Expr::Member(obj, m) if matches!(self.infer(env, obj), Ty::Map | Ty::Set) => {
+                    match (self.infer(env, obj), m.as_str()) {
+                        (Ty::Map, "set") => Ty::Map,
+                        (Ty::Set, "add") => Ty::Set,
+                        (_, "has") | (_, "delete") => Ty::Bool,
+                        (_, "entries") => Ty::Iter(Box::new(Ty::Arr(Box::new(Ty::Any)))),
+                        (_, "keys") | (_, "values") => Ty::Iter(Box::new(Ty::Any)),
+                        _ => Ty::Any,
                     }
                 }
                 // Batch OU: conversions / parsers -> Num.
@@ -796,6 +826,16 @@ impl<'a> FnLower<'a> {
             Expr::LogicalAssign { .. } => Ty::Any,
             Expr::Typeof(_) => Ty::Str,
             Expr::New(callee, _) => match &**callee {
+                Expr::Ident(n)
+                    if n == "Map" && env_get(env, n).is_none() && !self.sigs.contains_key(n) =>
+                {
+                    Ty::Map
+                }
+                Expr::Ident(n)
+                    if n == "Set" && env_get(env, n).is_none() && !self.sigs.contains_key(n) =>
+                {
+                    Ty::Set
+                }
                 Expr::Ident(n) if is_error_ctor(n) => Ty::Obj(self.sb.intern(
                     "Error",
                     vec![
@@ -1151,6 +1191,16 @@ impl<'a> FnLower<'a> {
                 let Expr::Ident(name) = &**callee else {
                     return Err("new expressions unsupported in sealed tier (D0 only)".into());
                 };
+                // T0-only Map/Set constructors (PAH57). A user binding of
+                // the name takes precedence and keeps the D0-only path.
+                if env_get(env, name).is_none() && !self.sigs.contains_key(name) {
+                    if name == "Map" {
+                        return self.lower_new_map(env, args);
+                    }
+                    if name == "Set" {
+                        return self.lower_new_set(env, args);
+                    }
+                }
                 if !is_error_ctor(name) {
                     return Err("new expressions unsupported in sealed tier (D0 only)".into());
                 }
@@ -1213,6 +1263,10 @@ impl<'a> FnLower<'a> {
                     }
                     let ov = self.lower_expr(env, obj, None)?;
                     return Ok(self.emit(Op::ArrayLen(ov), true));
+                }
+                if field == "size" && matches!(self.infer(env, obj), Ty::Map | Ty::Set) {
+                    let ov = self.lower_expr(env, obj, None)?;
+                    return Ok(self.emit(Op::CollSize(ov), true));
                 }
                 let oty = self.infer(env, obj);
                 let ov = self.lower_expr(env, obj, None)?;
@@ -2136,6 +2190,153 @@ impl<'a> FnLower<'a> {
         Ok(result)
     }
 
+    /// T0-only `new Map(init)`. An array-literal initializer is folded to
+    /// MapSet steps (its `[key, value]` pairs are heterogeneous arrays the
+    /// sealed literal rule would reject); any other expression is consumed
+    /// by the runtime `MapNew`.
+    fn lower_new_map(&mut self, env: &mut Env, args: &[Expr]) -> Result<u32, String> {
+        if args.len() > 1 {
+            return Err("Map constructor expects at most 1 arg in sealed tier".into());
+        }
+        match args.first() {
+            Some(Expr::ArrayLit(pairs)) => {
+                let map = self.emit(Op::MapNew { init: None }, true);
+                for p in pairs {
+                    let Expr::ArrayLit(kv) = p else {
+                        return Err(
+                            "new Map array initializer elements must be [key, value] literals in sealed tier"
+                                .into(),
+                        );
+                    };
+                    if kv.len() != 2 {
+                        return Err(
+                            "new Map entry must have exactly 2 elements in sealed tier".into()
+                        );
+                    }
+                    let key = self.lower_expr(env, &kv[0], None)?;
+                    let val = self.lower_expr(env, &kv[1], None)?;
+                    self.emit(Op::MapSet { map, key, val }, false);
+                }
+                Ok(map)
+            }
+            Some(a) => {
+                let init = self.lower_expr(env, a, None)?;
+                Ok(self.emit(Op::MapNew { init: Some(init) }, true))
+            }
+            None => Ok(self.emit(Op::MapNew { init: None }, true)),
+        }
+    }
+
+    /// T0-only `new Set(init)`; the array-literal case folds to SetAdd.
+    fn lower_new_set(&mut self, env: &mut Env, args: &[Expr]) -> Result<u32, String> {
+        if args.len() > 1 {
+            return Err("Set constructor expects at most 1 arg in sealed tier".into());
+        }
+        match args.first() {
+            Some(Expr::ArrayLit(items)) => {
+                let set = self.emit(Op::SetNew { init: None }, true);
+                for item in items {
+                    let val = self.lower_expr(env, item, None)?;
+                    self.emit(Op::SetAdd { set, val }, false);
+                }
+                Ok(set)
+            }
+            Some(a) => {
+                let init = self.lower_expr(env, a, None)?;
+                Ok(self.emit(Op::SetNew { init: Some(init) }, true))
+            }
+            None => Ok(self.emit(Op::SetNew { init: None }, true)),
+        }
+    }
+
+    /// T0-only Map/Set prototype subset: size is a member read, the rest
+    /// are calls dispatched here after the receiver type is known.
+    fn lower_collection_method(
+        &mut self,
+        env: &mut Env,
+        obj: &Expr,
+        m: &str,
+        args: &[Expr],
+    ) -> Result<u32, String> {
+        let ty = self.infer(env, obj);
+        let recv = self.lower_expr(env, obj, None)?;
+        let arity = |args: &[Expr], n: usize, name: &str| -> Result<(), String> {
+            if args.len() != n {
+                return Err(format!("{name} expects {n} arg(s) in sealed tier"));
+            }
+            Ok(())
+        };
+        match ty {
+            Ty::Map => match m {
+                "get" => {
+                    arity(args, 1, "Map.get")?;
+                    let key = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(Op::MapGet { map: recv, key }, true))
+                }
+                "set" => {
+                    arity(args, 2, "Map.set")?;
+                    let key = self.lower_expr(env, &args[0], None)?;
+                    let val = self.lower_expr(env, &args[1], None)?;
+                    Ok(self.emit(
+                        Op::MapSet {
+                            map: recv,
+                            key,
+                            val,
+                        },
+                        true,
+                    ))
+                }
+                "has" => {
+                    arity(args, 1, "Map.has")?;
+                    let key = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(Op::MapHas { map: recv, key }, true))
+                }
+                "delete" => {
+                    arity(args, 1, "Map.delete")?;
+                    let key = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(Op::MapDelete { map: recv, key }, true))
+                }
+                "keys" | "values" | "entries" => {
+                    arity(args, 0, "Map iterator method")?;
+                    let mode = match m {
+                        "keys" => anagama_tir::COLL_ITER_KEYS,
+                        "values" => anagama_tir::COLL_ITER_VALUES,
+                        _ => anagama_tir::COLL_ITER_ENTRIES,
+                    };
+                    Ok(self.emit(Op::CollIter { coll: recv, mode }, true))
+                }
+                _ => Err(format!("Map.{m} unsupported in sealed tier (T0 subset)")),
+            },
+            Ty::Set => match m {
+                "add" => {
+                    arity(args, 1, "Set.add")?;
+                    let val = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(Op::SetAdd { set: recv, val }, true))
+                }
+                "has" => {
+                    arity(args, 1, "Set.has")?;
+                    let val = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(Op::SetHas { set: recv, val }, true))
+                }
+                "delete" => {
+                    arity(args, 1, "Set.delete")?;
+                    let val = self.lower_expr(env, &args[0], None)?;
+                    Ok(self.emit(Op::SetDelete { set: recv, val }, true))
+                }
+                "keys" | "values" | "entries" => {
+                    arity(args, 0, "Set iterator method")?;
+                    let mode = match m {
+                        "entries" => anagama_tir::COLL_ITER_ENTRIES,
+                        _ => anagama_tir::COLL_ITER_VALUES,
+                    };
+                    Ok(self.emit(Op::CollIter { coll: recv, mode }, true))
+                }
+                _ => Err(format!("Set.{m} unsupported in sealed tier (T0 subset)")),
+            },
+            _ => Err(format!("collection method .{m} on non-collection")),
+        }
+    }
+
     fn lower_call(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) -> Result<u32, String> {
         // PAH52: T0-native iterator ops (emitted by the
         // ForOfLowering::NativeProtocol desugar). A user binding of the
@@ -2165,6 +2366,9 @@ impl<'a> FnLower<'a> {
         }
         // console.log(...)
         if let Expr::Member(obj, m) = callee {
+            if matches!(self.infer(env, obj), Ty::Map | Ty::Set) {
+                return self.lower_collection_method(env, obj, m, args);
+            }
             if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
                 let n = args.len();
                 for (i, a) in args.iter().enumerate() {
@@ -4069,5 +4273,47 @@ mod tests {
             "export type U = {kind: string, v: number} | {kind: string, w: number};\nexport function get(u: U): number { if (u.kind === \"a\") { return u.v; } return u.w; }\nconsole.log(get({kind: \"a\", v: 3}));\n",
         );
         assert!(!m.shapes.is_empty());
+    }
+
+    #[test]
+    fn map_set_lower_to_t0_ops() {
+        let m = lower(
+            "const m = new Map([[\"a\", 1]]);\n\
+             m.set(\"b\", 2);\n\
+             console.log(m.size);\n\
+             console.log(m.get(\"a\"));\n\
+             console.log(m.has(\"b\"));\n\
+             m.delete(\"a\");\n\
+             const s = new Set([1, 2]);\n\
+             s.add(3);\n\
+             console.log(s.size);\n\
+             console.log(s.has(2));\n\
+             s.delete(1);\n",
+        );
+        let text = m.to_text();
+        for op in [
+            "MapNew",
+            "MapSet",
+            "MapGet",
+            "MapHas",
+            "MapDelete",
+            "SetNew",
+            "SetAdd",
+            "SetHas",
+            "SetDelete",
+            "CollSize",
+        ] {
+            assert!(text.contains(op), "missing {op} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn map_set_methods_on_annotated_binding() {
+        // The annotation resolves to the same T0 collection tag, so
+        // methods dispatch without an initializer to infer from.
+        let m = lower(
+            "export function f(m: Map<string, number>): number { m.set(\"x\", 1); return m.get(\"x\") as number; }\nconsole.log(f(new Map()));\n",
+        );
+        assert!(m.to_text().contains("MapSet"));
     }
 }

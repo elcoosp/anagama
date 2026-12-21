@@ -152,6 +152,57 @@ fn differential_200() {
 }
 
 #[test]
+fn map_set_t0_d0_node_parity() {
+    // T0 owns a native Map/Set value; D0 models them as objects with the
+    // same observable prototype surface. Compare printed output on all
+    // three (Node only when it is installed).
+    let src = "const m = new Map([[\"a\", 1], [\"b\", 2]]);\n\
+               m.set(\"c\", 3);\n\
+               m.set(\"a\", 9);\n\
+               console.log(m.size);\n\
+               console.log(m.get(\"a\"));\n\
+               console.log(m.get(\"zz\"));\n\
+               console.log(m.has(\"b\"));\n\
+               console.log(m.delete(\"b\"));\n\
+               console.log(m.size);\n\
+               for (const [k, v] of m) { console.log(k); console.log(v); }\n\
+               for (const k of m.keys()) { console.log(k); }\n\
+               for (const v of m.values()) { console.log(v); }\n\
+               const s = new Set([1, 2, 2, 3]);\n\
+               s.add(4);\n\
+               s.add(1);\n\
+               console.log(s.size);\n\
+               for (const x of s) { console.log(x); }\n\
+               for (const [a, b] of s.entries()) { console.log(a); console.log(b); }\n";
+    let tir = anagama_driver::compile_tir_source(src).unwrap();
+    let (_, t0) = anagama_driver::run_t0_module(&tir, "main", &[], None).unwrap();
+    let outcome = anagama_syntax::parse_source(src);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let dynm = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&dynm);
+    vm.call("main", &[]).unwrap();
+    assert_eq!(t0, vm.output, "T0 vs D0");
+    if let Some(node) = node_path() {
+        let dir = std::env::temp_dir().join(format!("anagama-mapset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prog.mjs");
+        std::fs::write(&file, src).unwrap();
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let node_out: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(t0, node_out, "T0 vs Node");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn hello_binary_both_tiers() {
     let bin = env!("CARGO_BIN_EXE_anagama");
     let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));

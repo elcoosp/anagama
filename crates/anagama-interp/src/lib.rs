@@ -64,11 +64,36 @@ impl ArrVal {
     }
 }
 
+/// T0 Map storage: insertion-ordered entries. Keys compare by
+/// SameValueZero (NaN equals NaN, +0 equals -0, objects by identity).
+#[derive(Debug, Clone)]
+pub struct MapVal {
+    pub entries: Vec<(Value, Value)>,
+}
+
+/// T0 Set storage: insertion-ordered unique values (SameValueZero).
+#[derive(Debug, Clone)]
+pub struct SetVal {
+    pub entries: Vec<Value>,
+}
+
+/// T0-only `CollIter` mode: which collection view an iterator walks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IterMode {
+    Keys,
+    Values,
+    Entries,
+}
+
 /// PAH52: T0's native iterator target.
 #[derive(Debug, Clone)]
 enum IterTarget {
     Arr(Rc<RefCell<ArrVal>>),
     Str(String),
+    /// T0-only Map/Set iterators (PAH57). `Entries` yields a fresh
+    /// two-element array per step, as the JS iterators do.
+    Map(Rc<RefCell<MapVal>>, IterMode),
+    Set(Rc<RefCell<SetVal>>, IterMode),
     /// PAH53: iterator object produced by a user `@@iterator`. Its
     /// `next`/`return` methods are function values, so stepping and
     /// closing are driven by the Vm (`IterStep`/`IterClose`), not here.
@@ -125,9 +150,48 @@ impl IterVal {
                     Ok(true)
                 }
             }
+            IterTarget::Map(m, mode) => {
+                let m = m.borrow();
+                if self.index < m.entries.len() {
+                    let (k, v) = &m.entries[self.index];
+                    self.current = match mode {
+                        IterMode::Keys => k.clone(),
+                        IterMode::Values => v.clone(),
+                        IterMode::Entries => entry_pair(k, v),
+                    };
+                    self.index += 1;
+                    Ok(false)
+                } else {
+                    self.done = true;
+                    Ok(true)
+                }
+            }
+            IterTarget::Set(s, mode) => {
+                let s = s.borrow();
+                if self.index < s.entries.len() {
+                    let v = &s.entries[self.index];
+                    self.current = match mode {
+                        IterMode::Entries => entry_pair(v, v),
+                        _ => v.clone(),
+                    };
+                    self.index += 1;
+                    Ok(false)
+                } else {
+                    self.done = true;
+                    Ok(true)
+                }
+            }
             IterTarget::User(_) => Err("user iterator step requires the Vm".into()),
         }
     }
+}
+
+/// A fresh `[first, second]` array value (Map/Set entry results).
+fn entry_pair(first: &Value, second: &Value) -> Value {
+    Value::Arr(Rc::new(RefCell::new(ArrVal::new(vec![
+        first.clone(),
+        second.clone(),
+    ]))))
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +202,9 @@ pub enum Value {
     Fn(Rc<ClosureVal>),
     /// PAH52: native iterator value (for-of protocol in T0).
     Iter(Rc<RefCell<IterVal>>),
+    /// T0-only insertion-ordered Map/Set (PAH57).
+    Map(Rc<RefCell<MapVal>>),
+    Set(Rc<RefCell<SetVal>>),
     Obj {
         shape: Rc<Cell<u32>>,
         fields: Rc<RefCell<Vec<Value>>>,
@@ -1016,6 +1083,8 @@ impl Value {
             Value::Str(s) => s.clone(),
             Value::Fn(_) => "function".into(),
             Value::Iter(_) => "[object Iterator]".into(),
+            Value::Map(_) => "[object Map]".into(),
+            Value::Set(_) => "[object Set]".into(),
             Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".into(),
             Value::Arr(a) => a
                 .borrow()
@@ -1045,7 +1114,12 @@ impl Value {
             Value::Bool(_) => "boolean",
             Value::Str(_) => "string",
             Value::Fn(_) => "function",
-            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Iter(_) => "object",
+            Value::Obj { .. }
+            | Value::ObjRt { .. }
+            | Value::Arr(_)
+            | Value::Iter(_)
+            | Value::Map(_)
+            | Value::Set(_) => "object",
             Value::Cell(_) => "cell",
             Value::Tdz => "undefined",
             Value::Void | Value::Hole => "undefined",
@@ -1302,6 +1376,52 @@ impl<'m> Vm<'m> {
             Value::Iter(i) => Some(i.clone()),
             Value::Cell(c) => Self::iter_of(&c.borrow()),
             _ => None,
+        }
+    }
+
+    /// T0-only: the default iteration items of a collection value, as the
+    /// Map/Set constructors consume them. Arrays yield elements (holes as
+    /// undefined), strings code points, a Map entry pairs and a Set its
+    /// values; an existing native iterator is drained. `undefined`/`null`
+    /// is the empty iterable the constructors accept. User iterators need
+    /// JS calls, which the constructor subset does not drive.
+    fn iter_default_items(&mut self, v: &Value) -> Result<Vec<Value>, String> {
+        let v = match v {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        match &v {
+            Value::Void | Value::Null => Ok(Vec::new()),
+            Value::Arr(a) => Ok(a
+                .borrow()
+                .elems
+                .iter()
+                .map(|e| match e {
+                    Value::Hole => Value::Void,
+                    other => other.clone(),
+                })
+                .collect()),
+            Value::Str(s) => Ok(s.chars().map(|ch| Value::Str(ch.to_string())).collect()),
+            Value::Map(m) => Ok(m
+                .borrow()
+                .entries
+                .iter()
+                .map(|(k, val)| entry_pair(k, val))
+                .collect()),
+            Value::Set(s) => Ok(s.borrow().entries.clone()),
+            Value::Iter(it) => {
+                let it = it.clone();
+                let mut out = Vec::new();
+                loop {
+                    let done = it.borrow_mut().step()?;
+                    if done {
+                        break;
+                    }
+                    out.push(it.borrow().current.clone());
+                }
+                Ok(out)
+            }
+            other => Err(format!("TypeError: {} is not iterable", other.kind_name())),
         }
     }
 
@@ -1749,7 +1869,18 @@ impl<'m> Vm<'m> {
             (Value::Fn(x), Value::Fn(y)) => Rc::ptr_eq(x, y),
             (Value::ObjRt { rref: x, .. }, Value::ObjRt { rref: y, .. }) => x == y,
             (Value::BigInt(x), Value::BigInt(y)) => x == y,
+            (Value::Map(x), Value::Map(y)) => Rc::ptr_eq(x, y),
+            (Value::Set(x), Value::Set(y)) => Rc::ptr_eq(x, y),
             _ => false,
+        }
+    }
+
+    /// SameValueZero, the Map/Set key equality: like SameValue except
+    /// +0 and -0 are equal.
+    fn same_value_zero(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Num(x), Value::Num(y)) => x == y || (x.is_nan() && y.is_nan()),
+            _ => Self::same_value(a, b),
         }
     }
 
@@ -2556,9 +2687,17 @@ impl<'m> Vm<'m> {
             }
             Op::IterInit { coll } => {
                 let c = vals[*coll as usize].clone();
+                // An iterator is already iterable (its @@iterator returns
+                // itself), so for-of over `m.keys()` reuses the same cursor.
+                if let Value::Iter(it) = &c {
+                    set(Value::Iter(it.clone()), vals);
+                    return Ok(());
+                }
                 let target = match &c {
                     Value::Arr(a) => IterTarget::Arr(a.clone()),
                     Value::Str(s) => IterTarget::Str(s.clone()),
+                    Value::Map(m) => IterTarget::Map(m.clone(), IterMode::Entries),
+                    Value::Set(s) => IterTarget::Set(s.clone(), IterMode::Values),
                     // PAH53: user iterable: call its `@@iterator`.
                     v @ (Value::Obj { .. } | Value::ObjRt { .. }) => {
                         let m = self.get_field(v, "__sym_iterator")?.ok_or_else(|| {
@@ -2667,6 +2806,211 @@ impl<'m> Vm<'m> {
                     }
                     it.borrow_mut().done = true;
                 }
+            }
+            Op::MapNew { init } => {
+                let items = match init {
+                    Some(id) => self.iter_default_items(&vals[*id as usize].clone())?,
+                    None => Vec::new(),
+                };
+                let mut entries: Vec<(Value, Value)> = Vec::new();
+                for item in items {
+                    let (k, v) = match &item {
+                        Value::Arr(p) => {
+                            let p = p.borrow();
+                            if p.elems.len() < 2 {
+                                return Err(
+                                    "TypeError: Iterator value is not an entry object".into()
+                                );
+                            }
+                            (p.elems[0].clone(), p.elems[1].clone())
+                        }
+                        other => {
+                            return Err(format!(
+                                "TypeError: Iterator value {} is not an entry object",
+                                other.kind_name()
+                            ));
+                        }
+                    };
+                    match entries
+                        .iter_mut()
+                        .find(|(ek, _)| Self::same_value_zero(ek, &k))
+                    {
+                        Some(e) => e.1 = v,
+                        None => entries.push((k, v)),
+                    }
+                }
+                set(Value::Map(Rc::new(RefCell::new(MapVal { entries }))), vals);
+            }
+            Op::SetNew { init } => {
+                let items = match init {
+                    Some(id) => self.iter_default_items(&vals[*id as usize].clone())?,
+                    None => Vec::new(),
+                };
+                let mut entries: Vec<Value> = Vec::new();
+                for item in items {
+                    if !entries.iter().any(|e| Self::same_value_zero(e, &item)) {
+                        entries.push(item);
+                    }
+                }
+                set(Value::Set(Rc::new(RefCell::new(SetVal { entries }))), vals);
+            }
+            Op::CollSize(c) => {
+                let v = vals[*c as usize].clone();
+                let n = match &v {
+                    Value::Map(m) => m.borrow().entries.len(),
+                    Value::Set(s) => s.borrow().entries.len(),
+                    other => {
+                        return Err(format!("TypeError: .size on {}", other.kind_name()));
+                    }
+                };
+                set(Value::Num(n as f64), vals);
+            }
+            Op::MapGet { map, key } => {
+                let mv = vals[*map as usize].clone();
+                let kv = vals[*key as usize].clone();
+                let Value::Map(m) = &mv else {
+                    return Err("Map.get called on non-Map".into());
+                };
+                let r = m
+                    .borrow()
+                    .entries
+                    .iter()
+                    .find(|(k, _)| Self::same_value_zero(k, &kv))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Void);
+                set(r, vals);
+            }
+            Op::MapSet { map, key, val } => {
+                let mv = vals[*map as usize].clone();
+                let kv = vals[*key as usize].clone();
+                let vv = vals[*val as usize].clone();
+                let Value::Map(m) = &mv else {
+                    return Err("Map.set called on non-Map".into());
+                };
+                let mut b = m.borrow_mut();
+                match b
+                    .entries
+                    .iter_mut()
+                    .find(|(k, _)| Self::same_value_zero(k, &kv))
+                {
+                    Some(e) => e.1 = vv,
+                    None => b.entries.push((kv, vv)),
+                }
+                drop(b);
+                set(mv, vals);
+            }
+            Op::MapHas { map, key } => {
+                let mv = vals[*map as usize].clone();
+                let kv = vals[*key as usize].clone();
+                let Value::Map(m) = &mv else {
+                    return Err("Map.has called on non-Map".into());
+                };
+                let r = m
+                    .borrow()
+                    .entries
+                    .iter()
+                    .any(|(k, _)| Self::same_value_zero(k, &kv));
+                set(Value::Bool(r), vals);
+            }
+            Op::MapDelete { map, key } => {
+                let mv = vals[*map as usize].clone();
+                let kv = vals[*key as usize].clone();
+                let Value::Map(m) = &mv else {
+                    return Err("Map.delete called on non-Map".into());
+                };
+                let mut b = m.borrow_mut();
+                let r = match b
+                    .entries
+                    .iter()
+                    .position(|(k, _)| Self::same_value_zero(k, &kv))
+                {
+                    Some(i) => {
+                        b.entries.remove(i);
+                        true
+                    }
+                    None => false,
+                };
+                drop(b);
+                set(Value::Bool(r), vals);
+            }
+            Op::SetAdd { set: sv, val } => {
+                let v = vals[*sv as usize].clone();
+                let item = vals[*val as usize].clone();
+                let Value::Set(s) = &v else {
+                    return Err("Set.add called on non-Set".into());
+                };
+                let mut b = s.borrow_mut();
+                if !b.entries.iter().any(|e| Self::same_value_zero(e, &item)) {
+                    b.entries.push(item);
+                }
+                drop(b);
+                set(v, vals);
+            }
+            Op::SetHas { set: sv, val } => {
+                let v = vals[*sv as usize].clone();
+                let item = vals[*val as usize].clone();
+                let Value::Set(s) = &v else {
+                    return Err("Set.has called on non-Set".into());
+                };
+                let r = s
+                    .borrow()
+                    .entries
+                    .iter()
+                    .any(|e| Self::same_value_zero(e, &item));
+                set(Value::Bool(r), vals);
+            }
+            Op::SetDelete { set: sv, val } => {
+                let v = vals[*sv as usize].clone();
+                let item = vals[*val as usize].clone();
+                let Value::Set(s) = &v else {
+                    return Err("Set.delete called on non-Set".into());
+                };
+                let mut b = s.borrow_mut();
+                let r = match b
+                    .entries
+                    .iter()
+                    .position(|e| Self::same_value_zero(e, &item))
+                {
+                    Some(i) => {
+                        b.entries.remove(i);
+                        true
+                    }
+                    None => false,
+                };
+                drop(b);
+                set(Value::Bool(r), vals);
+            }
+            Op::CollIter { coll, mode } => {
+                let c = vals[*coll as usize].clone();
+                let target = match &c {
+                    Value::Map(m) => IterTarget::Map(
+                        m.clone(),
+                        match *mode {
+                            anagama_tir::COLL_ITER_KEYS => IterMode::Keys,
+                            anagama_tir::COLL_ITER_VALUES => IterMode::Values,
+                            _ => IterMode::Entries,
+                        },
+                    ),
+                    Value::Set(s) => IterTarget::Set(
+                        s.clone(),
+                        match *mode {
+                            anagama_tir::COLL_ITER_ENTRIES => IterMode::Entries,
+                            _ => IterMode::Values,
+                        },
+                    ),
+                    other => {
+                        return Err(format!("TypeError: {} is not a Map/Set", other.kind_name()));
+                    }
+                };
+                set(
+                    Value::Iter(Rc::new(RefCell::new(IterVal {
+                        target,
+                        index: 0,
+                        current: Value::Void,
+                        done: false,
+                    }))),
+                    vals,
+                );
             }
             Op::FnRef { name } => {
                 // PAH53: canonical function value for a TIR function.
@@ -4187,5 +4531,113 @@ console.log(t.codePointAt(1));
             "export function dec(s: string): number { const o = JSON.parse(s) as {a: number, b: number}; return o.a + o.b; }\nconsole.log(dec(\"{\\\"a\\\": 40, \\\"b\\\": 2}\"));\n",
         );
         assert_eq!(lines, vec!["42"]);
+    }
+
+    #[test]
+    fn map_member_surface() {
+        // Map: size, set (returns the map, later write wins), get (missing
+        // is undefined), has and delete.
+        let (_, lines) = run_src_native(
+            "const m = new Map<string, number>();\n\
+             m.set(\"a\", 1);\n\
+             m.set(\"b\", 2);\n\
+             console.log(m.set(\"a\", 3).size);\n\
+             console.log(m.get(\"a\"));\n\
+             console.log(m.get(\"zz\"));\n\
+             console.log(m.has(\"b\"));\n\
+             console.log(m.delete(\"b\"));\n\
+             console.log(m.has(\"b\"));\n\
+             console.log(m.delete(\"b\"));\n\
+             console.log(m.size);\n",
+        );
+        assert_eq!(
+            lines,
+            vec!["2", "3", "undefined", "true", "true", "false", "false", "1"]
+        );
+    }
+
+    #[test]
+    fn set_member_surface() {
+        // Set: add dedupes and returns the set, has/delete report presence.
+        let (_, lines) = run_src_native(
+            "const s = new Set<number>();\n\
+             s.add(1);\n\
+             s.add(2);\n\
+             console.log(s.add(1).size);\n\
+             console.log(s.has(2));\n\
+             console.log(s.delete(1));\n\
+             console.log(s.size);\n\
+             console.log(s.delete(1));\n",
+        );
+        assert_eq!(lines, vec!["2", "true", "true", "1", "false"]);
+    }
+
+    #[test]
+    fn map_set_key_equality() {
+        // SameValueZero: NaN matches NaN, +0 matches -0, objects by identity.
+        let (_, lines) = run_src_native(
+            "const m = new Map();\n\
+             m.set(NaN, \"nan\");\n\
+             m.set(0, \"zero\");\n\
+             const o = {};\n\
+             const p = {};\n\
+             m.set(o, \"obj\");\n\
+             console.log(m.get(NaN));\n\
+             console.log(m.get(-0));\n\
+             console.log(m.get(o));\n\
+             console.log(m.get(p));\n\
+             const s = new Set();\n\
+             s.add(NaN);\n\
+             s.add(NaN);\n\
+             s.add(0);\n\
+             s.add(-0);\n\
+             console.log(s.size);\n",
+        );
+        assert_eq!(lines, vec!["nan", "zero", "obj", "undefined", "2"]);
+    }
+
+    #[test]
+    fn map_set_construction_and_for_of() {
+        // Array-of-pairs construction, entry iteration with destructuring,
+        // the keys/values/entries iterators and Set dedupe.
+        let (_, lines) = run_src_native(
+            "const m = new Map([[\"a\", 1], [\"b\", 2]]);\n\
+             console.log(m.size);\n\
+             for (const [k, v] of m) { console.log(k); console.log(v); }\n\
+             for (const k of m.keys()) { console.log(k); }\n\
+             for (const v of m.values()) { console.log(v); }\n\
+             for (const [k, v] of m.entries()) { console.log(k); console.log(v); }\n\
+             const s = new Set([1, 2, 2, 3]);\n\
+             console.log(s.size);\n\
+             for (const x of s) { console.log(x); }\n\
+             for (const [a, b] of s.entries()) { console.log(a); console.log(b); }\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "2", "a", "1", "b", "2", "a", "b", "1", "2", "a", "1", "b", "2", "3", "1", "2",
+                "3", "1", "1", "2", "2", "3", "3",
+            ]
+        );
+    }
+
+    #[test]
+    fn map_set_copy_and_string_init() {
+        // A Map/Set init copies through the source's default iterator;
+        // a string init for Set yields code points.
+        let (_, lines) = run_src_native(
+            "const a = new Map([[\"x\", 1]]);\n\
+             const b = new Map(a);\n\
+             b.set(\"y\", 2);\n\
+             console.log(a.size);\n\
+             console.log(b.size);\n\
+             console.log(b.get(\"x\"));\n\
+             const s = new Set(\"a🙂\");\n\
+             console.log(s.size);\n\
+             const t = new Set(s);\n\
+             t.add(1);\n\
+             console.log(t.size);\n",
+        );
+        assert_eq!(lines, vec!["1", "2", "1", "2", "3"]);
     }
 }

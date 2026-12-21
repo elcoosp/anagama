@@ -15,6 +15,14 @@ pub enum Ty {
     /// Scalar union; object unions merge into one `Obj` shape at lowering.
     Union(Vec<Ty>),
     Arr(Box<Ty>),
+    /// T0-only insertion-ordered `Map`/`Set` collection. The sealed LIR
+    /// tier rejects the ops that produce them, so these types never reach
+    /// code generation.
+    Map,
+    Set,
+    /// T0-only native iterator; the payload is the item type the for-of
+    /// desugar sees through `__t0_iter_value`.
+    Iter(Box<Ty>),
 }
 
 impl Ty {
@@ -132,6 +140,53 @@ pub enum Op {
     },
     IterClose {
         iter: u32,
+    },
+    /// T0-only Map/Set surface. `new Map(init)` / `new Set(init)` build an
+    /// insertion-ordered collection from an optional iterable (`None` is
+    /// the empty constructor; `undefined`/`null` init is also empty).
+    /// `CollSize` is `.size`, the member ops mirror the prototype subset,
+    /// and `CollIter` returns a native iterator value for
+    /// keys/values/entries (`COLL_ITER_*`). The sealed LIR tier rejects
+    /// every one of these.
+    MapNew {
+        init: Option<u32>,
+    },
+    SetNew {
+        init: Option<u32>,
+    },
+    CollSize(u32),
+    MapGet {
+        map: u32,
+        key: u32,
+    },
+    MapSet {
+        map: u32,
+        key: u32,
+        val: u32,
+    },
+    MapHas {
+        map: u32,
+        key: u32,
+    },
+    MapDelete {
+        map: u32,
+        key: u32,
+    },
+    SetAdd {
+        set: u32,
+        val: u32,
+    },
+    SetHas {
+        set: u32,
+        val: u32,
+    },
+    SetDelete {
+        set: u32,
+        val: u32,
+    },
+    CollIter {
+        coll: u32,
+        mode: u8,
     },
     /// PAH53: a top-level function used as a value (T0 function surface:
     /// no closures, no captures). `name` is the TIR function name.
@@ -398,6 +453,12 @@ pub fn canon_nan() -> f64 {
     f64::from_bits(CANON_NAN_BITS)
 }
 
+/// T0-only `Op::CollIter` mode codes: the iterator a collection method
+/// returns. `Set.keys()` and `Set.values()` both yield the values.
+pub const COLL_ITER_KEYS: u8 = 0;
+pub const COLL_ITER_VALUES: u8 = 1;
+pub const COLL_ITER_ENTRIES: u8 = 2;
+
 /// Batch PAH48: `Op::ObjectIntegrity` mode codes.
 pub const OBJECT_INTEGRITY_FREEZE: u8 = 0;
 pub const OBJECT_INTEGRITY_IS_FROZEN: u8 = 1;
@@ -520,7 +581,11 @@ pub fn certificates(f: &Function) -> Vec<String> {
     for b in &f.blocks {
         for i in &b.insts {
             match &i.op {
-                Op::ObjectNew { .. } | Op::ArrayNew { .. } | Op::JsonParse { .. } => alloc = true,
+                Op::ObjectNew { .. }
+                | Op::ArrayNew { .. }
+                | Op::MapNew { .. }
+                | Op::SetNew { .. }
+                | Op::JsonParse { .. } => alloc = true,
                 Op::JsonDecodeInto { .. } => {
                     if !certs.iter().any(|c| c == "schema-directed-decode") {
                         certs.push("schema-directed-decode".into());
@@ -807,6 +872,25 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::FieldSet { obj, val, .. } => out.extend([*obj, *val]),
         Op::ObjectNew { values, .. } | Op::ArrayNew { values } => {
             out.extend(values.iter().copied())
+        }
+        Op::MapNew { init } | Op::SetNew { init } => {
+            if let Some(i) = init {
+                out.push(*i);
+            }
+        }
+        Op::CollSize(c) | Op::CollIter { coll: c, .. } => out.push(*c),
+        Op::MapGet { map, key } | Op::MapHas { map, key } | Op::MapDelete { map, key } => {
+            out.push(*map);
+            out.push(*key);
+        }
+        Op::MapSet { map, key, val } => {
+            out.push(*map);
+            out.push(*key);
+            out.push(*val);
+        }
+        Op::SetAdd { set, val } | Op::SetHas { set, val } | Op::SetDelete { set, val } => {
+            out.push(*set);
+            out.push(*val);
         }
         Op::ArrayGet { arr, idx } => out.extend([*arr, *idx]),
         Op::ArraySet { arr, idx, val } => out.extend([*arr, *idx, *val]),
