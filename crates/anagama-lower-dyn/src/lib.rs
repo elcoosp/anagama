@@ -30978,6 +30978,43 @@ mod tests {
     }
 
     #[test]
+    fn d0_async_remaining_transform_limits() {
+        // PAH58: await in loop conditions (while/for), ternary/logical
+        // branches, awaited for-in (let and var heads) and labeled
+        // break/continue inside awaited loops. Expected output is
+        // Node-verified on the same source with types stripped:
+        //   2 a done 1 2 y 1 0 b T F ab b b 023 a ac yes no
+        let (_v, out) = run(
+            "async function f(){ let i=0; while (await Promise.resolve(i<2)) { i++ } return i }\n\
+             async function g(){ return (await Promise.resolve(1)) ? \"a\" : \"b\" }\n\
+             async function h(){ const o={a:1}; for (const k in o) { await 0; } return \"done\" }\n\
+             async function l(){ outer: for (;;) { await 0; break outer; } return 1 }\n\
+             async function m(){ let n = 0; for (; await Promise.resolve(n < 2); ) { n++ } return n }\n\
+             async function p(){ let x = 0; return x || await Promise.resolve(\"y\") }\n\
+             async function q(){ let x = 1; return x || await Promise.resolve(\"y\") }\n\
+             async function r(){ let x = 0; return x && await Promise.resolve(\"z\") }\n\
+             async function t(){ return (await Promise.resolve(0)) ? \"a\" : \"b\" }\n\
+             async function u(v){ return v ? await Promise.resolve(\"T\") : await Promise.resolve(\"F\") }\n\
+             async function w(){ const o = {a:1,b:2}; let s=\"\"; for (const k in o) { await 0; s += k; } return s }\n\
+             async function wv(){ const o = {a:1,b:2}; for (var k in o) { await 0; } return k }\n\
+             async function lb(){ outer: for (let i=0;i<5;i++){ await 0; if (i===2) break outer; } return \"b\" }\n\
+             async function lc(){ let s=\"\"; outer: for (let i=0;i<4;i++){ await 0; if (i===1) continue outer; s += i; } return s }\n\
+             async function wb(){ const o = {a:1,b:2,c:3}; let s=\"\"; for (const k in o) { await 0; if (k===\"b\") break; s += k; } return s }\n\
+             async function wc(){ const o = {a:1,b:2,c:3}; let s=\"\"; for (const k in o) { await 0; if (k===\"b\") continue; s += k; } return s }\n\
+             async function ic(v){ if (v || await Promise.resolve(false)) { return \"yes\"; } return \"no\"; }\n\
+             async function seq(){ console.log(await f()); console.log(await g()); console.log(await h()); console.log(await l()); console.log(await m()); console.log(await p()); console.log(await q()); console.log(await r()); console.log(await t()); console.log(await u(true)); console.log(await u(false)); console.log(await w()); console.log(await wv()); console.log(await lb()); console.log(await lc()); console.log(await wb()); console.log(await wc()); console.log(await ic(true)); console.log(await ic(false)); }\n\
+             seq();\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "2", "a", "done", "1", "2", "y", "1", "0", "b", "T", "F", "ab", "b", "b", "023",
+                "a", "ac", "yes", "no"
+            ]
+        );
+    }
+
+    #[test]
     fn d0_symbol_gaps_computed_keys_and_native_to_string() {
         // Batch PAH53: computed object-literal keys (and numeric keys)
         // preserve key/value evaluation order and insertion order, and
