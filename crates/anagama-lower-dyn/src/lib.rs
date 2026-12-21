@@ -9021,10 +9021,33 @@ impl<'m> DynVm<'m> {
                 if name == "prototype" {
                     *cl.proto.borrow_mut() = Some(val);
                 } else {
-                    let mut props = cl.props.borrow_mut();
-                    match props.iter_mut().find(|(n, _)| n == &name) {
-                        Some(slot) => slot.1 = val,
-                        None => props.push((name, val)),
+                    // Accessor descriptors on function objects (static
+                    // symbol-keyed get/set) run their setter instead of
+                    // being overwritten by the raw value.
+                    let existing = cl
+                        .props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == &name)
+                        .map(|(_, v)| v.clone());
+                    match existing.as_ref().and_then(accessor_parts) {
+                        Some((_, setter)) => {
+                            if matches!(setter, Value::Fn(_)) {
+                                self.call_accessor(&setter, arr, std::slice::from_ref(&val))?;
+                            } else {
+                                self.reject_mutation(format!(
+                                    "Cannot set property {name} which has only a getter"
+                                ))?;
+                            }
+                        }
+                        None => {
+                            let mut props = cl.props.borrow_mut();
+                            match props.iter_mut().find(|(n, _)| n == &name) {
+                                Some(slot) => slot.1 = val,
+                                None => props.push((name, val)),
+                            }
+                        }
                     }
                 }
                 return Ok(());
@@ -28964,7 +28987,24 @@ impl<'m> DynVm<'m> {
                                 .map(|(_, v)| v.clone())
                                 .unwrap_or(Value::Void)
                         };
-                        stack.push(v);
+                        // Accessor descriptors on function objects
+                        // (static symbol-keyed get/set) invoke through
+                        // the index path too; a setter-only reads
+                        // undefined (mirrors FieldGet's Fn arm).
+                        match accessor_parts(&v) {
+                            Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                let recv = arr.clone();
+                                match self.call_accessor(&getter, &recv, &[]) {
+                                    Ok(out) => stack.push(out),
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            Some(_) => stack.push(Value::Void),
+                            _ => stack.push(v),
+                        }
                         continue;
                     }
                     // BigInt boxes to BigInt.prototype on computed
@@ -36344,6 +36384,45 @@ console.log('merge64: ' + seq(a));
                 "Tt [object Tt]",
                 "m get g s",
                 "#p",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_class_symbol_elements_static_this_super_await_heritage_tdz() {
+        // Recorded class subsets after round 5: symbol-keyed class
+        // elements (fields, methods, static accessors), `this` in a
+        // static field initializer, `super.z = await v`, and heritage
+        // TDZ. Expected output Node-verified (node 26) on the same
+        // source:
+        //   [object T] T / m / G / G 5 / true / ReferenceError / super 3
+        let (_v, out) = run("class A { static [Symbol.toStringTag] = \"T\" }\n\
+             console.log(Object.prototype.toString.call(A), A[Symbol.toStringTag]);\n\
+             class M { static [Symbol.iterator]() { return \"m\" } }\n\
+             console.log(M[Symbol.iterator]());\n\
+             class G {\n\
+               static get [Symbol.toStringTag]() { return \"G\" }\n\
+               static set [Symbol.toStringTag](v) { this.got = v }\n\
+             }\n\
+             console.log(G[Symbol.toStringTag]);\n\
+             G[Symbol.toStringTag] = 5;\n\
+             console.log(G[Symbol.toStringTag], G.got);\n\
+             class B { static x = this }\n\
+             console.log(B.x === B);\n\
+             class P {}\n\
+             class Q extends P { static async f() { super.z = await 3; return this.z } }\n\
+             Q.f().then(v => console.log(\"super\", v));\n\
+             try { class C extends C {} } catch (e) { console.log(e.name) }\n");
+        assert_eq!(
+            out,
+            vec![
+                "[object T] T",
+                "m",
+                "G",
+                "G 5",
+                "true",
+                "ReferenceError",
+                "super 3",
             ]
         );
     }

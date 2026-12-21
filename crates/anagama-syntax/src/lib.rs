@@ -5663,21 +5663,20 @@ fn convert_class_inner(
         name.to_string()
     };
     let mut body: Vec<Stmt> = Vec::new();
-    // Heritage is evaluated once, before the class body runs.
+    let mut params: Vec<String> = Vec::new();
+    let mut args: Vec<Expr> = Vec::new();
+    // Heritage is evaluated once, before the class body runs. Passing it
+    // as the IIFE argument keeps it in the enclosing scope: the class
+    // name is in TDZ there (`class C extends C {}` throws
+    // ReferenceError), whereas inside the IIFE the hoisted constructor
+    // function would shadow it.
     let super_name = match &class.heritage {
         Some(h) => {
             let e = convert_expr(ctx, &h.expression)?;
             let seq = ctx.id();
             let local = ctx.declare(&format!("__anagama_super_{seq}"));
-            body.push(synth_stmt(
-                ctx,
-                StmtKind::VarDecl {
-                    name: local.clone(),
-                    ty: None,
-                    init: e,
-                    is_var: false,
-                },
-            ));
+            params.push(local.clone());
+            args.push(e);
             Some(local)
         }
         None => None,
@@ -6101,7 +6100,7 @@ fn convert_class_inner(
     ));
     let out = Expr::Call(
         Box::new(Expr::FnExpr {
-            params: Vec::new(),
+            params,
             body,
             rest: None,
             defaults: Vec::new(),
@@ -6110,7 +6109,7 @@ fn convert_class_inner(
             strict: ctx.strict,
             source: None,
         }),
-        Vec::new(),
+        args,
     );
     Some(out)
 }
@@ -6123,8 +6122,12 @@ fn convert_class_decl(ctx: &mut Ctx, class: &Class<'_>) -> Option<Stmt> {
             return None;
         }
     };
-    let init = convert_class(ctx, class, &name, false)?;
+    // Bind the class name before converting the body: heritage is
+    // evaluated in the enclosing scope, where this binding is in TDZ
+    // (`class C extends C {}` throws instead of reading an outer C or
+    // the hoisted inner constructor).
     let binding = ctx.declare(&name);
+    let init = convert_class(ctx, class, &name, false)?;
     Some(synth_stmt(
         ctx,
         StmtKind::VarDecl {
