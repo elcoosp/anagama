@@ -5289,6 +5289,12 @@
       "value": "Close-out after the PAH55 12-agent swarm: 875 claims (0 dupes), 25 crates anagama-*, 235 D0 + 67 typed skeleton CASES vs Node, 454 pristine corpus libs (326 pinned-run, 128 pinned Errs), cold-target workspace gate green (fmt, clippy -D warnings, check, lib tests, driver integration suites). Supersedes the PAH54 counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PAH55 rows; corpus harness + workspace gate 2026-12-20"
+    },
+    {
+      "name": "continuation_closeout_counts_pah56",
+      "value": "Close-out after the PAH56 12-agent swarm: 876 claims (0 dupes), 25 crates anagama-*, 250 D0 + 67 typed skeleton CASES vs Node, 460 pristine corpus libs (329 pinned-run, 131 pinned Errs), cold-target workspace gate green (fmt, clippy -D warnings, check, lib tests, driver integration suites). Supersedes the PAH55 counts.",
+      "unit": "bool",
+      "source": "STATUS.md Batch PAH56 rows; corpus harness + workspace gate 2026-12-21"
     }
   ],
   "perf": {

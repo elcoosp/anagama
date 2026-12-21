@@ -1,5 +1,5 @@
 ---
-milestone: PAH55 swarm-9 wrap-up (12-agent wave, corpus 454)
+milestone: PAH56 swarm-10 wrap-up (12-agent wave, corpus 460)
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -6027,6 +6027,96 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     branches merged sequentially with conflicts resolved keeping every
     test; post-merge gate (fmt, clippy -D warnings, workspace lib
     tests, test262, differential, corpus).
+
+988. **codePointAt through fields/elements** (swarm cpfields): the
+    undefined marker is encoded on store and decoded on load for object
+    fields, array elements, literals and nested arrays; print/join
+    decode; new TIR `SameBits`/`CanonNan`. Recorded: direct Num call
+    arguments, Any/Union F64 slots, whole-array search/JSON; Patch frame
+    limit for very large functions. Tests per tier + differential.
+
+989. **Exact NaN marker** (swarm nansentinel): a reserved quiet-NaN
+    payload marks undefined and every arithmetic/conversion NaN is
+    normalized, so a genuine NaN can never be mistaken for undefined;
+    new TIR `UndefNumFlag`, LIR `BITCAST` in every backend. Test
+    `nan_join_not_mistaken_for_undefined_refvm` + differential parity.
+
+990. **Proxy round 2** (swarm proxy2): `Proxy.revocable`/revoke,
+    setPrototypeOf/defineProperty/isExtensible/preventExtensions traps
+    with invariants, for-in/hasOwnProperty routing, Reflect.apply/
+    construct accept proxies, target-kind toString tag, array proxy JSON,
+    RHS instanceof prototype get, nested descriptor invariants,
+    no-trap set receiver. Nine D0 proxy tests.
+
+991. **Error subclass super()** (swarm errors2): `Error.call(this, ...)`
+    from a desugared `super()` initializes the instance under
+    construction; ordinary `Error.call(obj)` still returns a fresh error.
+    Recorded: user-class super() returning an object does not rebind
+    this; stack first line formatted at init. Test
+    `d0_error_subclass_super_semantics`.
+
+992. **Wrapper prototypes** (swarm wrappers): Number/String/Boolean
+    prototypes with valueOf/toString, boxed values linked to their real
+    wrapper prototype, primitive receivers consult them before
+    Object.prototype. Recorded: shared valueOf sentinel identity/cross
+    receivers, String wrapper method surface. Test
+    `d0_wrapper_prototypes`.
+
+993. **Object literal proto link** (swarm objproto): `ObjectNew` now
+    links every literal to the visible Object.prototype (was no link plus
+    a limited anchor fallback), so inherited data/accessors, `in`,
+    for-in and setter writes work. Corpus unchanged. Test
+    `d0_object_literal_inherits_object_prototype`.
+
+994. **D1 RegExp round 5** (swarm d1regex5): runtime invalid flags throw
+    catchably at construction (across functions too; the thrown value is
+    the message string - D1 has no Error constructor), safe exec
+    `.index`/`.input` accessors. Recorded: no-match length/element access,
+    function replacements. Tests `d1_regexp_invalid_runtime_flags`,
+    updated no-match/gaps.
+
+995. **T0 throw + try/finally** (swarm t0throw): TIR `Throw`,
+    TryBegin/TryEnd/EnterFinally, CatchValue, SlotGet/SlotSet,
+    FieldGetDyn and JumpFinally/EndFinally terminators; T0 handler
+    stack/completion/resume; return/break/continue unwind through
+    finalizers; slot-backed values across exception edges; for-of close
+    on throw. LIR rejects the T0-only surface. Recorded: var hoisting,
+    general let shadowing, Error shape/prototype, Map/Set.
+    Differential `t0_d0_try_catch_finally_parity`.
+
+996. **JSON replacer/reviver** (swarm jsontoJSON): PropertyList via
+    `json_property_list` (numbers, duplicates, wrappers, order),
+    `JSON.parse(text, reviver)` bottom-up with holder `this`, deletion and
+    root replacement. Recorded: HashMap key order, Proxy holders, lone
+    surrogates. Test `d0_json_replacer_reviver_matrix`.
+
+997. **Generic sort family + HOF this-arg** (swarm sortgeneric): sort/
+    toSorted/toReversed/toSpliced/with on array-like receivers
+    (ToObject/ToLength/Has/Get/Set/Delete), HOF callback's third argument
+    is a String wrapper. Recorded: Object.keys heuristic on wrapper-shaped
+    plain objects. Test `d0_sort_and_copy_methods_array_like_generic`.
+
+998. **Corpus round 45** (swarm corpus45): 6 npm libs -> 460 libs
+    (329 run, 131 Err): lowercase-keys, map-obj, wordwrap run; trim,
+    is-utf8, concat-map pinned Err. Dropped callsites (silent divergence).
+    Recorded losses per entry.
+
+999. **Test262 expansion 7** (swarm t262typed7): 15 D0 cases (async
+    declarations/class methods, Proxy traps, Error cause/stack shape,
+    BigInt radix, array-like HOFs, primitive this). D0 subset 250 cases
+    Node-exact; typed stays 67 (tsgo absent). Dropped with reasons:
+    Error subclass message (landed separately), sloppy this boxing
+    (ESM oracle), codePointAt locals (sealed), array-like slice/join/
+    concat, proxy `.call`, Reflect.apply on proxy.
+
+1000. **Swarm-10 integration**: twelve branches merged. Conflicts:
+    HOF receiver lists, TIR op unions (`UndefNumFlag`/`SameBits`/
+    `CanonNan`), interp/LIR/repr arms, and differential test appends.
+    Post-merge: unified the two NaN-marker designs on one payload,
+    renumbered colliding sentinels (valueOf FE77, Proxy.revocable FE78),
+    deduplicated CanonNan arms, updated for-of tier fallbacks and corpus
+    pins, fixed clippy lints. Final gate: fmt, clippy -D warnings,
+    workspace lib tests, test262 29, differential 22, corpus 460.
 
 975. **Async function declarations/methods** (swarm asyncdecl): async
     declarations and async class methods desugar through
