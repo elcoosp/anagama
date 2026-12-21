@@ -9081,6 +9081,121 @@
         "TypeError: undefined is not a function"
       ],
       "losses": "Host `util` module exposes no `deprecate`, so util-deprecate's node entry exports undefined."
+    },
+    {
+      "name": "object-inspect",
+      "version": "1.14.0",
+      "integrity_sha512": "sha512-IVgHNlp/jwQX271+Xzoq9LZNTWXxZK+cEOrGBOBxXNbn7fapnZ+Ts6TVMgNOuAezwG2wdtnMX97tTPK6VEnuOQ==",
+      "entry": "vendor/object-inspect/index.js",
+      "entry_bytes": 31752,
+      "entry_sha256": "cd323ce8e1d1a16742117f2330b5b56cd2f3ca5cd0720d283d68be2ebe22ecd3",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst inspect = __lib;\nconsole.log(typeof inspect);\n})();\n",
+      "expected_node_output": [
+        "function"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "TypeError: Cannot read properties of undefined (reading 'call')"
+      ],
+      "losses": "D0 host call on an undefined value while evaluating object-inspect's entry (stringWidth/util.inspect path); the probe only loads the module.",
+      "multi_file": true
+    },
+    {
+      "name": "filesize",
+      "version": "11.0.39",
+      "integrity_sha512": "sha512-3r7OGxsXFNaD/AZl/oSdmXwm4Umst/3H9TNP/9sE/S/m4BvrJLgoDixJ4ic4a4h1pFZGqyv5CkXQXKRKb/LELg==",
+      "entry": "vendor/filesize/dist/filesize.cjs",
+      "entry_bytes": 35985,
+      "entry_sha256": "e2b5069650b92646a2225bce3942d16ccd9ac853b68169a5b74245126a57d85f",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst { filesize, partial } = module.exports;\nconsole.log(filesize(1024));\nconsole.log(partial({base: 2})(2048));\n})();\n",
+      "expected_node_output": [
+        "1.02 kB",
+        "2 KiB"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported parameter pattern in filesize",
+        "unsupported parameter pattern in partial"
+      ],
+      "losses": "D0 converter rejects filesize/partial parameter patterns, so the entry never lowers."
+    },
+    {
+      "name": "through",
+      "version": "2.3.8",
+      "integrity_sha512": "sha512-w89qg7PI8wAdvX60bMDP+bFoD5Dvhm9oLheFp5O4a2QF0cSBGsBX4qZmadPMvVqlLJBBci+WqGGOAPvcDeNSVg==",
+      "entry": "vendor/through/index.js",
+      "entry_bytes": 2619,
+      "entry_sha256": "c53f67abb99a87ea75015125e71042731e4cb5f6632fdf0c55a4e73cd75bcb3f",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst through = module.exports;\nconsole.log(typeof through);\n})();\n",
+      "expected_node_output": [
+        "function"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0: assignment to undeclared name exports (strict)"
+      ],
+      "losses": "D0 rejects through's strict-mode `exports = module.exports = through` assignment."
+    },
+    {
+      "name": "html-entities",
+      "version": "2.6.1",
+      "integrity_sha512": "sha512-mmxyZh6DfbtWaS80qiA4FmM74U9SxM72m/MYy27Dz4B/VL2vQ+vIf732aolGGUAlkFlz+yG5YGueGwObLRI06w==",
+      "entry": "vendor/html-entities/dist/commonjs/index.js",
+      "entry_bytes": 6760,
+      "entry_sha256": "832d83218026c4fd3e13ef8453241792134e1e2849185cc460802609f137ea94",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst he = __lib;\nconsole.log(he.decode('&lt;p&gt;caf&eacute;&lt;/p&gt;'));\nconsole.log(he.decode('&#x1F600;'));\nconsole.log(he.decodeEntity('&amp;'));\nconsole.log(he.decode('a&amp;b', {level:'html5'}));\n})();\n",
+      "expected_node_output": [
+        "<p>café</p>",
+        "😀",
+        "&",
+        "a&b"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Probe covers decode/decodeEntity; encode trips the same D0 host call-on-undefined loss (not exercised).",
+      "multi_file": true
+    },
+    {
+      "name": "humanize-duration",
+      "version": "3.36.1",
+      "integrity_sha512": "sha512-bbbopuTnTvONUt3jFcYkxOnMmQL3XlYpi1zCE9h3GgjrwvoYZ3FGE5T0BTmp+QPNvfVOg/rmRfU+oTNr2eQfhQ==",
+      "entry": "vendor/humanize-duration/humanize-duration.js",
+      "entry_bytes": 46953,
+      "entry_sha256": "1d460019c4ad44402c0c528524317ef4b1a2b0c7d6fa8026e27c397492f6f7f5",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst h = module.exports;\nconsole.log(h(1000));\nconsole.log(h(3600000));\n})();\n",
+      "expected_node_output": [
+        "1 second",
+        "1 hour"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "TypeError: Cannot read properties of undefined (reading 'length')"
+      ],
+      "losses": "Calling the exported humanizer trips D0 while resolving language/unit options (reads 'length' of undefined)."
+    },
+    {
+      "name": "rfdc",
+      "version": "1.4.1",
+      "integrity_sha512": "sha512-q1b3N5QkRUWUl7iyylaaj3kOpIT0N2i9MqIEQXP73GVsN9cw3fdx8X63cEmWhJGi2PPCF23Ijp7ktmd39rawIA==",
+      "entry": "vendor/rfdc/index.js",
+      "entry_bytes": 5847,
+      "entry_sha256": "276defbca175e8293ccaa08fcf1de4d8071c096e606bd8e156976c7550bdb0b7",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst clone = module.exports();\nconst o = {a:1,b:2};\nconst x = clone(o);\nconsole.log(JSON.stringify(x), x !== o);\nconst arr = [1,2];\nconst y = clone(arr);\nconsole.log(JSON.stringify(y), y !== arr);\nconsole.log(clone(42), clone('s'), clone(null));\nconst withCircles = module.exports({circles:true});\nconsole.log(typeof withCircles);\n})();\n",
+      "expected_node_output": [
+        "{\"a\":1,\"b\":2} true",
+        "[1,2] true",
+        "42 s null",
+        "function"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flat objects/arrays and primitives clone; nested objects/arrays trip D0 (`undefined is not a function`), so the probe stays flat."
     }
   ]
 }
