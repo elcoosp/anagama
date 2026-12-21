@@ -716,118 +716,142 @@ fn is_ident_continue(c: char) -> bool {
 }
 
 /// Very small JS tokenizer for CJS export detection. It skips comments,
-/// strings, template literals and regex literals so patterns inside them
-/// never count as exports.
+/// strings, template text and regex literals so patterns inside them
+/// never count as exports, but tokenizes `${ ... }` substitutions: their
+/// code is real JS and cjs-module-lexer sees exports inside it.
 fn cjs_tokens(src: &str) -> Vec<CjsTok> {
     let chars: Vec<char> = src.chars().collect();
     let mut out: Vec<CjsTok> = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    cjs_scan(&chars, &mut i, &mut out, false);
+    out
+}
+
+/// Scan tokens until EOF, or (inside a template substitution) the `}`
+/// that closes it. `brace_depth` tracks nested `{}` so an object literal
+/// inside `${ ... }` does not end the substitution early.
+fn cjs_scan(chars: &[char], i: &mut usize, out: &mut Vec<CjsTok>, in_subst: bool) {
+    let mut brace_depth = 0usize;
+    while *i < chars.len() {
+        let c = chars[*i];
+        if in_subst && c == '}' && brace_depth == 0 {
+            *i += 1;
+            return;
+        }
         if c.is_whitespace() {
-            i += 1;
+            *i += 1;
             continue;
         }
-        if c == '/' && chars.get(i + 1) == Some(&'/') {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
+        if c == '/' && chars.get(*i + 1) == Some(&'/') {
+            while *i < chars.len() && chars[*i] != '\n' {
+                *i += 1;
             }
             continue;
         }
-        if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
+        if c == '/' && chars.get(*i + 1) == Some(&'*') {
+            *i += 2;
+            while *i + 1 < chars.len() && !(chars[*i] == '*' && chars[*i + 1] == '/') {
+                *i += 1;
             }
-            i = (i + 2).min(chars.len());
+            *i = (*i + 2).min(chars.len());
             continue;
         }
         if c == '\'' || c == '"' {
             let quote = c;
-            i += 1;
+            *i += 1;
             let mut s = String::new();
-            while i < chars.len() {
-                let ch = chars[i];
+            while *i < chars.len() {
+                let ch = chars[*i];
                 if ch == '\\' {
-                    if let Some(&n) = chars.get(i + 1) {
+                    if let Some(&n) = chars.get(*i + 1) {
                         s.push(n);
                     }
-                    i += 2;
+                    *i += 2;
                 } else if ch == quote {
-                    i += 1;
+                    *i += 1;
                     break;
                 } else {
                     s.push(ch);
-                    i += 1;
+                    *i += 1;
                 }
             }
             out.push(CjsTok::Str(s));
             continue;
         }
         if c == '`' {
-            i += 1;
-            while i < chars.len() {
-                match chars[i] {
-                    '\\' => i += 2,
+            *i += 1;
+            while *i < chars.len() {
+                match chars[*i] {
+                    '\\' => *i += 2,
                     '`' => {
-                        i += 1;
+                        *i += 1;
                         break;
                     }
-                    _ => i += 1,
+                    '$' if chars.get(*i + 1) == Some(&'{') => {
+                        *i += 2;
+                        cjs_scan(chars, i, out, true);
+                    }
+                    _ => *i += 1,
                 }
             }
             continue;
         }
         if c == '/' && regex_can_start(out.last()) {
-            i += 1;
+            *i += 1;
             let mut in_class = false;
-            while i < chars.len() {
-                match chars[i] {
-                    '\\' => i += 2,
+            while *i < chars.len() {
+                match chars[*i] {
+                    '\\' => *i += 2,
                     '[' => {
                         in_class = true;
-                        i += 1;
+                        *i += 1;
                     }
                     ']' => {
                         in_class = false;
-                        i += 1;
+                        *i += 1;
                     }
                     '/' if !in_class => {
-                        i += 1;
-                        while i < chars.len() && is_ident_continue(chars[i]) {
-                            i += 1;
+                        *i += 1;
+                        while *i < chars.len() && is_ident_continue(chars[*i]) {
+                            *i += 1;
                         }
                         break;
                     }
                     '\n' => break,
-                    _ => i += 1,
+                    _ => *i += 1,
                 }
             }
             continue;
         }
         if is_ident_start(c) {
-            let start = i;
-            i += 1;
-            while i < chars.len() && is_ident_continue(chars[i]) {
-                i += 1;
+            let start = *i;
+            *i += 1;
+            while *i < chars.len() && is_ident_continue(chars[*i]) {
+                *i += 1;
             }
-            out.push(CjsTok::Ident(chars[start..i].iter().collect()));
+            out.push(CjsTok::Ident(chars[start..*i].iter().collect()));
             continue;
         }
         if c.is_ascii_digit() {
-            i += 1;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            *i += 1;
+            while *i < chars.len()
+                && (chars[*i].is_ascii_alphanumeric() || chars[*i] == '.' || chars[*i] == '_')
             {
-                i += 1;
+                *i += 1;
             }
             out.push(CjsTok::Num);
             continue;
         }
+        if in_subst {
+            match c {
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
         out.push(CjsTok::Punct(c));
-        i += 1;
+        *i += 1;
     }
-    out
 }
 
 /// `/` starts a regex literal (not division) after an operator, opening
@@ -912,6 +936,16 @@ fn cjs_object_shorthand(toks: &[CjsTok], mut j: usize, names: &mut Vec<String>) 
                 push_cjs_name(names, name);
                 return;
             }
+            Some(CjsTok::Ident(_)) => {
+                // cjs-module-lexer quirk for method prefixes:
+                // `{ async m() {} }` reports `async` and `{ set x(v) {} }`
+                // reports `set`, while `{ get x() {} }` reports nothing.
+                // Match it so import() names agree with Node.
+                if name == "async" || name == "set" {
+                    push_cjs_name(names, name);
+                }
+                return;
+            }
             _ => return,
         }
     }
@@ -930,6 +964,33 @@ pub fn cjs_named_exports(source: &str) -> Vec<String> {
         if tok_ident(toks.get(i), "exports") {
             if let Some(name) = cjs_member_target(&toks, i + 1) {
                 push_cjs_name(&mut names, &name);
+            }
+        } else if tok_ident(toks.get(i), "Object")
+            && tok_punct(toks.get(i + 1), '.')
+            && tok_ident(toks.get(i + 2), "defineProperty")
+            && tok_punct(toks.get(i + 3), '(')
+        {
+            // cjs-module-lexer also sees
+            // `Object.defineProperty(exports, "name", ...)` (and the
+            // module.exports receiver).
+            let mut j = i + 4;
+            let receiver = if tok_ident(toks.get(j), "exports") {
+                j += 1;
+                true
+            } else if tok_ident(toks.get(j), "module")
+                && tok_punct(toks.get(j + 1), '.')
+                && tok_ident(toks.get(j + 2), "exports")
+            {
+                j += 3;
+                true
+            } else {
+                false
+            };
+            if receiver
+                && tok_punct(toks.get(j), ',')
+                && let Some(CjsTok::Str(name)) = toks.get(j + 1)
+            {
+                push_cjs_name(&mut names, name);
             }
         } else if tok_ident(toks.get(i), "module")
             && tok_punct(toks.get(i + 1), '.')
@@ -9208,6 +9269,39 @@ mod tests {
         assert_eq!(
             cjs_named_exports("const s = 'exports.fake'; exports.real = 1;"),
             vec!["real"]
+        );
+    }
+
+    #[test]
+    fn cjs_named_exports_scans_template_substitutions_and_lexer_quirks() {
+        // `${...}` is code, not template text.
+        assert_eq!(
+            cjs_named_exports("const s = `x${exports.inner = 1}y`;"),
+            vec!["inner"]
+        );
+        // Nested template substitutions keep scanning after their `}`.
+        assert_eq!(
+            cjs_named_exports("const s = `${`${exports.deep = 1}`}`; exports.after = 2;"),
+            vec!["deep", "after"]
+        );
+        // Plain template text and escapes stay inert.
+        assert!(cjs_named_exports("const s = `exports.nope ${1}`;").is_empty());
+        // cjs-module-lexer's method-prefix behavior.
+        assert_eq!(
+            cjs_named_exports("module.exports = { async m() {} };"),
+            vec!["async"]
+        );
+        assert_eq!(
+            cjs_named_exports("module.exports = { set x(v) {} };"),
+            vec!["set"]
+        );
+        assert!(cjs_named_exports("module.exports = { get x() {} };").is_empty());
+        // Object.defineProperty on either exports receiver.
+        assert_eq!(
+            cjs_named_exports(
+                "Object.defineProperty(exports, \"dp\", { value: 1 }); Object.defineProperty(module.exports, 'dq', { value: 2 });"
+            ),
+            vec!["dp", "dq"]
         );
     }
 

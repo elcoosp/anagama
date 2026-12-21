@@ -6862,6 +6862,33 @@ fn accessor_parts(v: &Value) -> Option<(Value, Value)> {
     ))
 }
 
+/// Export name -> local binding name pairs from an ESM module's lowered
+/// toplevel: the `module.exports.<name> = <local>` assignments the syntax
+/// layer emits for named exports. Values that are not bare identifiers
+/// (default expressions) are skipped - they are not live aliases.
+fn named_export_locals(module: &anagama_syntax::SyntaxModule) -> Vec<(String, String)> {
+    use anagama_syntax::{Expr, StmtKind};
+    let mut out = Vec::new();
+    for s in &module.toplevel {
+        let StmtKind::ExprStmt(Expr::AssignVal(target, value)) = &s.kind else {
+            continue;
+        };
+        let Expr::Member(obj, name) = target.as_ref() else {
+            continue;
+        };
+        let Expr::Member(base, exports) = obj.as_ref() else {
+            continue;
+        };
+        if !matches!(base.as_ref(), Expr::Ident(m) if m == "module") || exports != "exports" {
+            continue;
+        }
+        if let Expr::Ident(local) = value.as_ref() {
+            out.push((name.clone(), local.clone()));
+        }
+    }
+    out
+}
+
 fn dyn_eq(a: &Value, b: &Value) -> bool {
     // Strict equality incl. reference identity for aggregates (indexOf).
     match (a, b) {
@@ -24878,25 +24905,79 @@ impl<'m> DynVm<'m> {
         Ok(ns)
     }
 
-    /// CJS namespace shape for dynamic import: `default` is the whole
-    /// `module.exports`, plus the statically detected named exports read
-    /// from that same surface. Node sorts namespace keys.
+    /// PAH58: replace the ESM namespace's data properties with getters that
+    /// read the module's live global slots. Node's ESM namespace properties
+    /// are accessors over the module bindings, so a mutation after import
+    /// (`export let n = 1; n++`) is observable through `import()`. Each
+    /// getter is a tiny synthetic template `LoadGlobal(i); Return`; the
+    /// module's globals stay appended to the VM global table after its
+    /// execution, so the read stays live.
+    fn install_live_export_getters(
+        &mut self,
+        ns: &Value,
+        named: &[(String, String)],
+        globals: &[String],
+        gbase: u32,
+        has_default_export: bool,
+    ) {
+        for (export_name, local) in named {
+            // `export default <expr>` is a snapshot binding, not a live
+            // alias; `export { x as default }` (has_default_export false)
+            // stays live.
+            if export_name == "default" && has_default_export {
+                continue;
+            }
+            let Some(gi) = globals.iter().position(|g| g == local) else {
+                continue;
+            };
+            let func = (self.module.functions.len() + self.extra_fns.len()) as u32;
+            self.extra_fns.push(DynFn {
+                name: format!("__export_get_{export_name}"),
+                params: Vec::new(),
+                locals: Vec::new(),
+                cell_locals: Vec::new(),
+                rest_index: None,
+                this_offset: 0,
+                non_constructible: true,
+                strict: true,
+                home_exports: None,
+                source: None,
+                generator: false,
+                code: vec![ByteInst::LoadGlobal(gbase + gi as u32), ByteInst::Return],
+            });
+            let getter = Value::Fn(Rc::new(anagama_interp::ClosureVal {
+                func,
+                proto: Rc::new(RefCell::new(None)),
+                props: Rc::new(RefCell::new(Vec::new())),
+                captures: Rc::new(RefCell::new(Vec::new())),
+            }));
+            let mut av = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
+            av.set_prop("__anagama_accessor", Value::Bool(true));
+            let _ = self.dyn_field_set(ns, export_name, Value::Arr(Rc::new(RefCell::new(av))));
+        }
+    }
+
+    /// CJS namespace shape for dynamic import, matching Node: `default`
+    /// and the synthetic `module.exports` key both hold the whole
+    /// `module.exports`, plus the named exports cjs-module-lexer detected.
+    /// Only the lexer's set is exposed - Node does not surface every own
+    /// key of an object-literal `module.exports`. Node sorts namespace keys.
     fn cjs_namespace(&mut self, surface: Value, named: &[String]) -> Result<Value, DynFlow> {
         let ns = self.empty_obj();
         let mut keys: Vec<String> = named.iter().filter(|k| *k != "default").cloned().collect();
-        // D0 pre-existing surface: every own key was reachable through
-        // import(); keep that superset so require-based fixtures stay
-        // green. Node's lexer is the (smaller) named set above.
-        keys.extend(self.surface_entries(&surface)?.into_iter().map(|(k, _)| k));
-        keys.retain(|k| k != "default");
         keys.push("default".to_string());
+        keys.push("module.exports".to_string());
         keys.sort();
         keys.dedup();
         for k in keys {
-            let v = if k == "default" {
+            let v = if k == "default" || k == "module.exports" {
                 surface.clone()
+            } else if Self::is_object_value(&surface) {
+                // Ordinary Get: an accessor named export is read once
+                // here (Node's CJS named exports are snapshots).
+                self.reflect_get_value(&surface, &Value::Str(k.clone()), None)?
             } else {
-                self.field_get_value(&surface, &k)
+                Value::Void
             };
             let _ = self.dyn_field_set(&ns, &k, v);
         }
@@ -25213,11 +25294,20 @@ impl<'m> DynVm<'m> {
                 // import sees Node's namespace shape (ESM: sorted exports
                 // with a lone default wrapped; CJS: `{ default, ...named }`).
                 let namespace = if loaded.is_module {
-                    self.esm_namespace(
+                    let ns = self.esm_namespace(
                         exports.clone(),
                         loaded.has_default_export,
                         loaded.default_export_named,
-                    )?
+                    )?;
+                    let named = named_export_locals(&out.module);
+                    self.install_live_export_getters(
+                        &ns,
+                        &named,
+                        &loaded.globals,
+                        gbase,
+                        loaded.has_default_export,
+                    );
+                    ns
                 } else {
                     let named = anagama_syntax::cjs_named_exports(&text);
                     self.cjs_namespace(exports.clone(), &named)?
@@ -32807,7 +32897,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
         let m = lower_dyn(&out.module).unwrap();
         let host = anagama_host::SimHost::new(0).with_file(
             "/modtest/dep.js",
-            "module.exports = { dbl: function(x) { return x * 2; } };\n",
+            "exports.dbl = function(x) { return x * 2; };\n",
         );
         let mut vm = DynVm::new(&m)
             .with_host(Box::new(host))
@@ -32837,7 +32927,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
                 r#"{"name":"pkg","exports":{".":{"require":"./cjs.js","import":"./esm.js","default":"./def.js"},"./feature":"./feature.js"}}"#,
             )
             .with_file("/modtest/node_modules/pkg/cjs.js", "module.exports = { which: 'cjs' };")
-            .with_file("/modtest/node_modules/pkg/esm.js", "module.exports = { which: 'esm' };")
+            .with_file("/modtest/node_modules/pkg/esm.js", "exports.which = 'esm';")
             .with_file("/modtest/node_modules/pkg/def.js", "module.exports = { which: 'def' };")
             .with_file(
                 "/modtest/node_modules/pkg/feature.js",
@@ -32848,7 +32938,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
                 "module.exports = { which: 'secret' };",
             )
             .with_file("/modtest/cjs-dep.js", "module.exports = { which: 'cjs-dep' };")
-            .with_file("/modtest/esm-dep.js", "module.exports = { which: 'esm-dep' };")
+            .with_file("/modtest/esm-dep.js", "exports.which = 'esm-dep';")
             .with_file("/modtest/def-dep.js", "module.exports = { which: 'def-dep' };");
         let mut vm = DynVm::new(&m)
             .with_host(Box::new(host))
@@ -32960,8 +33050,9 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
 
     #[test]
     fn d0_dynamic_import_cjs_named_synthesis() {
-        // Node's CJS interop: `default` is module.exports plus the
-        // statically detected named exports, sorted.
+        // Node's CJS interop: `default` and `module.exports` both hold
+        // module.exports, plus the statically detected named exports
+        // (cjs-module-lexer), sorted.
         let out = anagama_syntax::parse_source(
             "import(\"./assign.cjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.default.a, ns.a, ns.b); });\n\
              import(\"./shorthand.cjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.x, ns.y, ns.method()); });\n\
@@ -32983,14 +33074,51 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
         assert_eq!(
             vm.output,
             vec![
-                "a,b,default",
+                "a,b,default,module.exports",
                 "1 1 2",
-                "default,method,x,y",
+                "default,method,module.exports,x,y",
                 "4 5 3",
                 "true",
                 "9"
             ]
         );
+    }
+
+    #[test]
+    fn d0_dynamic_import_cjs_namespace_matches_lexer_subset() {
+        // Node's CJS namespace: `default` and the synthetic
+        // `module.exports` key are the same surface, and an object-literal
+        // `module.exports` does NOT expose its keys as named exports.
+        let out = anagama_syntax::parse_source(
+            "import(\"./obj.cjs\").then(ns => { console.log(Object.keys(ns).join(',')); console.log(ns.default === ns['module.exports']); console.log(ns.x === undefined); });\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/obj.cjs", "module.exports = { x: 1 };\n");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["default,module.exports", "true", "true"]);
+    }
+
+    #[test]
+    fn d0_dynamic_import_esm_named_exports_are_live() {
+        // Node's ESM namespace properties are getters over the module's
+        // live bindings: a mutation after import is observable.
+        let out = anagama_syntax::parse_source(
+            "import(\"./live.mjs\").then(ns => { console.log(ns.n); ns.inc(); console.log(ns.n); console.log(ns.alias); });\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/live.mjs",
+            "export let n = 1;\nexport function inc() { n++; }\nexport { n as alias };\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["1", "2", "2"]);
     }
 
     #[test]
@@ -33030,7 +33158,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
                 r#"{"exports":{".":{"default":"./def.js","import":"./esm.js","require":"./cjs.js"}}}"#,
             )
             .with_file("/modtest/node_modules/pkg/def.js", "module.exports={which:'def'};")
-            .with_file("/modtest/node_modules/pkg/esm.js", "module.exports={which:'esm'};")
+            .with_file("/modtest/node_modules/pkg/esm.js", "exports.which='esm';")
             .with_file("/modtest/node_modules/pkg/cjs.js", "module.exports={which:'cjs'};");
         let mut vm = DynVm::new(&m)
             .with_host(Box::new(host))
@@ -33055,7 +33183,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
                 r#"{"name":"mypkg","exports":{".":"./index.js","./sub":"./sub.js"}}"#,
             )
             .with_file("/modtest/index.js", "module.exports = { v: 1 };")
-            .with_file("/modtest/sub.js", "module.exports = { s: 2 };");
+            .with_file("/modtest/sub.js", "exports.s = 2;");
         let mut vm = DynVm::new(&m)
             .with_host(Box::new(host))
             .with_base_dir(std::path::PathBuf::from("/modtest"));
