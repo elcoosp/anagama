@@ -8737,6 +8737,126 @@
         "Cannot read properties of undefined (reading 'apply')"
       ],
       "losses": "First probe call runs ([2,4,6]); the second Errs when the mapper returns an array and res.push.apply(res, x) reads push as undefined. Loss: Function.prototype.apply on array methods."
+    },
+    {
+      "name": "ansi-colors",
+      "version": "4.1.3",
+      "integrity_sha512": "sha512-/6w/C21Pm1A7aZitlI5Ni/2J6FFQN8i1Cvz3kHABAAbw93v/NlvKdVOqz7CCWz/3iv/JplRSEEZ83XION15ovw==",
+      "entry": "vendor/ansi-colors/index.js",
+      "entry_bytes": 5905,
+      "entry_sha256": "d87bda51ed4af1d0d2bf10c2b19bb9a54d5857cc1292cdec2e1a35ff903fd53f",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(JSON.stringify(__lib.red(\"x\")));\nconsole.log(__lib.enabled);\nconsole.log(typeof __lib.create);\n",
+      "expected_node_output": [
+        "\"\\u001b[31mx\\u001b[39m\"",
+        "true",
+        "function"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file package executed via absolute require of the vendored entry (index.js requires ./symbols)."
+    },
+    {
+      "name": "decode-uri-component",
+      "version": "0.5.1",
+      "integrity_sha512": "sha512-vWHQkXgg2cE3BB4rR0c+PYw9BCQzLoNIRMI7AunIkZst74tw/vpPp7VLoYtsR/cy1f55g3XDWUslfeCZjiZJyA==",
+      "entry": "vendor/decode-uri-component/index.js",
+      "entry_bytes": 3761,
+      "entry_sha256": "6a86ac891edf15c5efa0841ebb31935e3669d58b98318b57d7b08a4530317cb0",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst fn = __lib.default || __lib;\nconsole.log(fn(\"%20%2C\"));\nconsole.log(fn(\"%E4%B8%AD\"));\nconsole.log(fn(\"%zz\"));\n",
+      "expected_node_output": [
+        " ,",
+        "中",
+        "%zz"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry (package type module), multi-file harness mode; require() returns the ESM namespace, so the probe unwraps .default."
+    },
+    {
+      "name": "json5",
+      "version": "2.2.3",
+      "integrity_sha512": "sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==",
+      "entry": "vendor/json5/lib/index.js",
+      "entry_bytes": 143,
+      "entry_sha256": "e7b7e397d488b168e08e867d599f2ea4ce8e64a65a94cb91bb26584df3234700",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst v = __lib.parse('{a:1, b:[2,3], /*c*/ s:\"x\"}');\nconsole.log(JSON.stringify(v));\nconsole.log(__lib.stringify({a:[1,2], b:\"x\"}));\n",
+      "expected_node_output": [
+        "{\"a\":1,\"b\":[2,3],\"s\":\"x\"}",
+        "{a:[1,2],b:'x'}"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Multi-file package executed via absolute require of the vendored entry (lib/index.js requires ./parse and ./stringify)."
+    },
+    {
+      "name": "dequal",
+      "version": "2.0.3",
+      "integrity_sha512": "sha512-0je+qPKHEMohvfRTCEo3CrPG6cAzAYgmzKyxRiYSSDkS6eGJdyVJm7WaYA5ECaAD9wLB2T4EEeymA5aFVcYXCA==",
+      "entry": "vendor/dequal/dist/index.js",
+      "entry_bytes": 1928,
+      "entry_sha256": "3275d8ab222476b133728732ab891a246b2ca032827593139a2c5ea032ac32f1",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports.dequal({a:[1,2]}, {a:[1,2]}));\nconsole.log(module.exports.dequal(new Date(0), new Date(0)));\nconsole.log(module.exports.dequal({a:1}, {a:2}));\nconsole.log(module.exports.dequal(NaN, NaN));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported for-of left (only a binding declaration)"
+      ],
+      "losses": "D0 converter rejects `for (key of iter.keys())` (for-of left must be a binding declaration), used by the Map/Set walk."
+    },
+    {
+      "name": "picomatch",
+      "version": "2.3.1",
+      "integrity_sha512": "sha512-JU3teHTNjmE2VCGFzuY8EXzCDVwEqB2a8fsIvwaStHhAWJEeVd1o1QD80CU6+ZdEXXSLbSsuLwJjkCBWqRQUVA==",
+      "entry": "vendor/picomatch/index.js",
+      "entry_bytes": 60,
+      "entry_sha256": "5695ff5dfcd5a338a40630bd506056f2950bcb08fe1cc068519cbbfe60add480",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst pm = __lib;\nconsole.log(pm(\"*.js\")(\"a.js\"));\nconsole.log(pm(\"*.js\")(\"a.ts\"));\nconsole.log(pm.isMatch(\"src/a.js\",\"**/*.js\"));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported parameter pattern in function expression"
+      ],
+      "losses": "D0 converter rejects destructured/default parameter patterns in lib/picomatch.js."
+    },
+    {
+      "name": "semver",
+      "version": "7.6.3",
+      "integrity_sha512": "sha512-oVekP1cKtI+CTDvHWYFUcMtsK/00wmAEfyqKfNdARm8u1wNVhSgaX7A8d4UuIlUI5e84iEwOhs7ZPYRmzU9U6A==",
+      "entry": "vendor/semver/index.js",
+      "entry_bytes": 2616,
+      "entry_sha256": "02d8461fc6158ed3fdd4dad17905bee651a1638218db1fb5fbb84e83144aa3a9",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconsole.log(__lib.valid(\"1.2.3\"));\nconsole.log(__lib.satisfies(\"1.2.3\",\"^1.0.0\"));\nconsole.log(__lib.major(\"4.5.6\"));\nconsole.log(__lib.compare(\"1.2.3\",\"1.2.4\"));\n",
+      "expected_node_output": [
+        "1.2.3",
+        "true",
+        "4",
+        "-1"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0: assignment to undeclared name exports (strict)"
+      ],
+      "losses": "D0 lowers internal/re.js with a CommonJS `exports` assignment in strict mode that has no declared binding."
     }
   ]
 }
