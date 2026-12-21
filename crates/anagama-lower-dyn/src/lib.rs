@@ -28290,16 +28290,16 @@ impl<'m> DynVm<'m> {
                             let mut out = String::new();
                             let mut last = 0usize;
                             for caps in &caps_list {
-                                let m = caps.get(0).unwrap();
-                                out.push_str(&s[last..m.start()]);
+                                let (ms, me) = caps.span(0).unwrap();
+                                out.push_str(&anagama_interp::regex::unit_slice(&s, last, ms));
                                 let mut cargs: Vec<Value> = Vec::new();
                                 for i in 0..caps.len() {
                                     match caps.get(i) {
-                                        Some(g) => cargs.push(Value::Str(g.as_str().to_string())),
+                                        Some(g) => cargs.push(Value::Str(g.to_string())),
                                         None => cargs.push(Value::Void),
                                     }
                                 }
-                                cargs.push(Value::Num(m.start() as f64));
+                                cargs.push(Value::Num(ms as f64));
                                 cargs.push(Value::Str(s.clone()));
                                 // Named groups are passed as a trailing
                                 // object, only when the pattern has them.
@@ -28309,9 +28309,13 @@ impl<'m> DynVm<'m> {
                                 }
                                 let rv = self.call_fn_value(&repl, &cargs)?;
                                 out.push_str(&rv.to_display());
-                                last = m.end();
+                                last = me;
                             }
-                            out.push_str(&s[last..]);
+                            out.push_str(&anagama_interp::regex::unit_slice(
+                                &s,
+                                last,
+                                anagama_interp::regex::utf16_len(&s),
+                            ));
                             out
                         } else if let Value::Str(tmpl) = &repl {
                             // Batch NP: per-match JS $-expansion
@@ -28320,19 +28324,18 @@ impl<'m> DynVm<'m> {
                             let mut out = String::new();
                             let mut last = 0usize;
                             for caps in &caps_list {
-                                let m = caps.get(0).unwrap();
-                                out.push_str(&s[last..m.start()]);
+                                let (ms, me) = caps.span(0).unwrap();
+                                out.push_str(&anagama_interp::regex::unit_slice(&s, last, ms));
                                 out.push_str(&anagama_interp::regex::expand_replacement(
-                                    &re,
-                                    tmpl,
-                                    caps,
-                                    &s,
-                                    m.start(),
-                                    m.end(),
+                                    &re, tmpl, caps, &s, ms, me,
                                 )?);
-                                last = m.end();
+                                last = me;
                             }
-                            out.push_str(&s[last..]);
+                            out.push_str(&anagama_interp::regex::unit_slice(
+                                &s,
+                                last,
+                                anagama_interp::regex::utf16_len(&s),
+                            ));
                             out
                         } else {
                             // Batch PAH3: catchable TypeError.
@@ -28522,16 +28525,16 @@ impl<'m> DynVm<'m> {
                             let mut out = String::new();
                             let mut last = 0usize;
                             for caps in &caps_list {
-                                let m = caps.get(0).unwrap();
-                                out.push_str(&s[last..m.start()]);
+                                let (ms, me) = caps.span(0).unwrap();
+                                out.push_str(&anagama_interp::regex::unit_slice(&s, last, ms));
                                 let mut cargs: Vec<Value> = Vec::new();
                                 for i in 0..caps.len() {
                                     match caps.get(i) {
-                                        Some(g) => cargs.push(Value::Str(g.as_str().to_string())),
+                                        Some(g) => cargs.push(Value::Str(g.to_string())),
                                         None => cargs.push(Value::Void),
                                     }
                                 }
-                                cargs.push(Value::Num(m.start() as f64));
+                                cargs.push(Value::Num(ms as f64));
                                 cargs.push(Value::Str(s.clone()));
                                 // Named groups are passed as a trailing
                                 // object, only when the pattern has them.
@@ -28541,9 +28544,13 @@ impl<'m> DynVm<'m> {
                                 }
                                 let rv = self.call_fn_value(&repl, &cargs)?;
                                 out.push_str(&rv.to_display());
-                                last = m.end();
+                                last = me;
                             }
-                            out.push_str(&s[last..]);
+                            out.push_str(&anagama_interp::regex::unit_slice(
+                                &s,
+                                last,
+                                anagama_interp::regex::utf16_len(&s),
+                            ));
                             out
                         } else if let Value::Str(tmpl) = &repl {
                             // Batch NP: per-match JS $-expansion
@@ -28552,19 +28559,18 @@ impl<'m> DynVm<'m> {
                             let mut out = String::new();
                             let mut last = 0usize;
                             for caps in &caps_list {
-                                let m = caps.get(0).unwrap();
-                                out.push_str(&s[last..m.start()]);
+                                let (ms, me) = caps.span(0).unwrap();
+                                out.push_str(&anagama_interp::regex::unit_slice(&s, last, ms));
                                 out.push_str(&anagama_interp::regex::expand_replacement(
-                                    &re,
-                                    tmpl,
-                                    caps,
-                                    &s,
-                                    m.start(),
-                                    m.end(),
+                                    &re, tmpl, caps, &s, ms, me,
                                 )?);
-                                last = m.end();
+                                last = me;
                             }
-                            out.push_str(&s[last..]);
+                            out.push_str(&anagama_interp::regex::unit_slice(
+                                &s,
+                                last,
+                                anagama_interp::regex::utf16_len(&s),
+                            ));
                             out
                         } else {
                             // Batch PAH3: catchable TypeError.

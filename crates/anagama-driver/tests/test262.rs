@@ -1896,6 +1896,22 @@ const D0_CASES: &[(&str, &str)] = &[
         "const re = new RegExp(\"a+\", \"g\");\nconsole.log(re.source, re.global, re.flags);\nconsole.log(re.test(\"baaac\"), re.lastIndex);\nre.lastIndex = 0;\nconst m = re.exec(\"baaac\");\nconsole.log(m[0], m.index, re.lastIndex);\nconst r2 = new RegExp(\"(\\\\d+)\", \"i\");\nconsole.log(r2.flags);\nconsole.log(\"A12\".match(r2)[1]);\nconsole.log(RegExp(\"b\").test(\"abc\"));\nconsole.log(new RegExp(/x/).source);\nconsole.log(new RegExp(\"a.c\", \"s\").test(\"a\\nc\"));\n",
     ),
     (
+        "d0-regexp-codeunit-dot",
+        "console.log(\"dot-units\", \"a😀b\".match(/./g).map(x => x.length).join(\",\"));\nconsole.log(\"dot-dot\", \"a😀b\".match(/../g).map(x => x.length).join(\",\"));\nconsole.log(\"anchors\", /^/.exec(\"😀\").index, /$/.exec(\"😀\").index);\nconsole.log(\"group\", /(.)(.)/.exec(\"😀\").map(x => x.length).join(\",\"));\n",
+    ),
+    (
+        "d0-regexp-codeunit-classes",
+        "console.log(\"hs\", \"😀\".match(/[\\uD800-\\uDBFF]/)[0].length, \"😀\".match(/[\\uD800-\\uDBFF]/).index);\nconsole.log(\"ls-index\", \"a😀b\".match(/[\\uDE00]/).index);\nconsole.log(\"astral-class\", \"😀\".match(/[😀]/g).length);\nconsole.log(\"neg\", \"😀\".match(/[^\\uD800-\\uDBFF]/g).length);\nconsole.log(\"plus\", \"😀😀\".match(/😀+/g).length);\nconsole.log(\"quant2\", \"😀😀\".match(/😀{2}/));\n",
+    ),
+    (
+        "d0-regexp-codeunit-offsets",
+        "console.log(\"replace\", \"a😀b\".replace(/./g, \"X\"));\nconsole.log(\"split\", \"a😀b\".split(/./).join(\",\"), \"a😀b\".split(/./).length);\nconst r = /./g;\nconst li = [];\nr.exec(\"a😀b\"); li.push(r.lastIndex);\nr.exec(\"a😀b\"); li.push(r.lastIndex);\nconsole.log(\"lastIndex\", li.join(\",\"));\nconsole.log(\"search\", \"a😀b\".search(/b/));\n",
+    ),
+    (
+        "d0-regexp-unicode-scalar",
+        "console.log(\"u-dot\", \"a😀b\".match(/./gu).length);\nconsole.log(\"u-class\", \"😀\".match(/[\\u{1F600}]/gu)[0].length);\nconsole.log(\"u-index\", \"a😀b\".match(/b/u).index);\n",
+    ),
+    (
         "d0-super-accessor-receiver",
         "class Base {\n  constructor(v) { this._v = v; }\n  get val() { return this._v * 2; }\n  set val(x) { this._v = x + 1; }\n  static get kind() { return \"base:\" + this.tag; }\n}\nclass Derived extends Base {\n  constructor(v) { super(v); }\n  get val() { return super.val + 1; }\n  set val(x) { super.val = x; }\n  read() { return super.val; }\n  static get kind() { return super.kind + \"!\"; }\n}\nconst d = new Derived(10);\nconsole.log(d.val);\nd.val = 20;\nconsole.log(d.val);\nconsole.log(d.read());\nconsole.log(d._v);\nDerived.tag = \"D\";\nconsole.log(Derived.kind);\nconst desc = Object.getOwnPropertyDescriptor(Base.prototype, \"val\");\nconsole.log(desc.get.call({ _v: 5 }));\n",
     ),
