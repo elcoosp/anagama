@@ -638,6 +638,14 @@ fn lower_function(
                 else_block: els.block,
                 else_args: els.args.iter().map(|tid| idmap[tid]).collect(),
             },
+            anagama_tir::Terminator::Throw(_)
+            | anagama_tir::Terminator::JumpFinally { .. }
+            | anagama_tir::Terminator::EndFinally { .. } => {
+                return Err(
+                    "try/catch/finally and throw are T0-only (run --tier t0; D0 for dynamic tiers)"
+                        .into(),
+                );
+            }
         };
         em.blocks[bi].term = term;
         blocks = em.blocks.clone();
@@ -1080,6 +1088,21 @@ fn lower_inst(
                     0,
                 ));
             }
+        }
+        T::TryBegin { .. }
+        | T::TryEnd
+        | T::EnterFinally { .. }
+        | T::CatchValue
+        | T::SlotGet { .. }
+        | T::SlotSet { .. }
+        | T::FieldGetDyn { .. } => {
+            // T0 exception regions own runtime handler/slot state that
+            // only the TIR interpreter has; D0 implements the same
+            // semantics over its own bytecode.
+            return Err(
+                "try/catch/finally and throw are T0-only (run --tier t0; D0 for dynamic tiers)"
+                    .into(),
+            );
         }
         T::ObjectIntegrity { .. } | T::ObjectDefineProperties { .. } => {
             // Batch PAH48: the integrity statics own a runtime attribute

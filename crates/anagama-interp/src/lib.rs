@@ -1110,6 +1110,105 @@ enum ObjToken {
     Fn(std::rc::Weak<ClosureVal>),
 }
 
+/// T0 runtime handler: a catch entry or a finally entry (mirrors the D0
+/// completion design in anagama-lower-dyn).
+#[derive(Debug)]
+enum Handler {
+    Catch { block: usize },
+    Finally { block: usize, site: u32 },
+}
+
+/// What an abrupt exit carries across finalizers.
+#[derive(Debug, Clone)]
+enum Completion {
+    Normal,
+    Return(Option<Value>),
+    Throw(Value),
+    Jump { target: usize, unwind_to: usize },
+}
+
+/// Per-frame handler stack plus one completion slot per finally site.
+#[derive(Debug, Default)]
+struct HandlerStack {
+    entries: Vec<Handler>,
+    pending: Vec<Option<Completion>>,
+}
+
+impl HandlerStack {
+    fn push(&mut self, h: Handler) {
+        self.entries.push(h);
+    }
+    fn pop(&mut self) -> Option<Handler> {
+        self.entries.pop()
+    }
+    fn set_pending(&mut self, site: u32, c: Completion) {
+        let i = site as usize;
+        if self.pending.len() <= i {
+            self.pending.resize(i + 1, None);
+        }
+        self.pending[i] = Some(c);
+    }
+    fn take_pending(&mut self, site: u32) -> Option<Completion> {
+        self.pending.get_mut(site as usize).and_then(|s| s.take())
+    }
+}
+
+/// Where a resumed completion sends the frame.
+enum Resume {
+    Block(usize),
+    Return(Value),
+    /// The thrown value escaped the frame (the caller may still catch it).
+    Abort(Value),
+}
+
+/// Resume an abrupt completion against the handler stack: pop catch
+/// handlers it leaves, run the next finally (saving the completion for
+/// its EndFinally), or finish it.
+fn resume_completion(
+    handlers: &mut HandlerStack,
+    caught: &mut Option<Value>,
+    c: Completion,
+) -> Result<Resume, String> {
+    match c {
+        Completion::Normal => Err("normal completion is not abrupt".into()),
+        Completion::Return(v) => {
+            while let Some(h) = handlers.pop() {
+                match h {
+                    Handler::Catch { .. } => {}
+                    Handler::Finally { block, site } => {
+                        handlers.set_pending(site, Completion::Return(v));
+                        return Ok(Resume::Block(block));
+                    }
+                }
+            }
+            Ok(Resume::Return(v.unwrap_or(Value::Void)))
+        }
+        Completion::Throw(v) => match handlers.pop() {
+            Some(Handler::Catch { block }) => {
+                *caught = Some(v);
+                Ok(Resume::Block(block))
+            }
+            Some(Handler::Finally { block, site }) => {
+                handlers.set_pending(site, Completion::Throw(v));
+                Ok(Resume::Block(block))
+            }
+            None => Ok(Resume::Abort(v)),
+        },
+        Completion::Jump { target, unwind_to } => {
+            while handlers.entries.len() > unwind_to {
+                match handlers.pop().expect("entries non-empty") {
+                    Handler::Catch { .. } => {}
+                    Handler::Finally { block, site } => {
+                        handlers.set_pending(site, Completion::Jump { target, unwind_to });
+                        return Ok(Resume::Block(block));
+                    }
+                }
+            }
+            Ok(Resume::Block(target))
+        }
+    }
+}
+
 pub struct Vm<'m> {
     module: &'m Module,
     pub output: Vec<String>,
@@ -1125,6 +1224,10 @@ pub struct Vm<'m> {
     /// PAH53: canonical function values for T0 `FnRef` (identity is
     /// observable: `f === f` must hold for the same function).
     fn_cache: HashMap<u32, Rc<ClosureVal>>,
+    /// The value of the last throw that escaped a frame: `exec_function`
+    /// reports errors as strings, but a caller's catch must receive the
+    /// original thrown value (an Error object, a number, ...).
+    thrown: Option<Value>,
 }
 
 impl<'m> Vm<'m> {
@@ -1142,6 +1245,7 @@ impl<'m> Vm<'m> {
             prop_attrs: HashMap::new(),
             non_extensible: HashMap::new(),
             fn_cache: HashMap::new(),
+            thrown: None,
         }
         .with_rt()
     }
@@ -1824,6 +1928,7 @@ impl<'m> Vm<'m> {
         if self.depth > 4096 {
             return Err("call depth exceeded".into());
         }
+        self.thrown = None;
         let f = self
             .module
             .function(name)
@@ -1844,19 +1949,46 @@ impl<'m> Vm<'m> {
         for (i, a) in args.iter().enumerate() {
             vals[i] = a.clone();
         }
+        let mut slots: Vec<Value> = vec![Value::Void; f.slots as usize];
+        let mut handlers = HandlerStack::default();
+        let mut caught: Option<Value> = None;
         let mut block_idx: usize = 0;
         let mut partial_line = String::new();
-        loop {
+        'outer: loop {
             let block = &f.blocks[block_idx];
             for inst in &block.insts {
-                self.exec_inst(inst, &mut vals, &mut partial_line)?;
-            }
-            match &block.term {
-                Terminator::Return(v) => {
-                    if !partial_line.is_empty() {
-                        self.output.push(std::mem::take(&mut partial_line));
+                if let Err(e) = self.exec_inst(
+                    inst,
+                    &mut vals,
+                    &mut slots,
+                    &mut caught,
+                    &mut handlers,
+                    &mut partial_line,
+                ) {
+                    let tv = self.thrown.take().unwrap_or_else(|| Value::Str(e.clone()));
+                    match resume_completion(&mut handlers, &mut caught, Completion::Throw(tv))? {
+                        Resume::Block(b) => {
+                            block_idx = b;
+                            continue 'outer;
+                        }
+                        Resume::Return(v) => {
+                            if !partial_line.is_empty() {
+                                self.output.push(std::mem::take(&mut partial_line));
+                            }
+                            return Ok(v);
+                        }
+                        Resume::Abort(v) => {
+                            let msg = self.error_display(&v);
+                            self.thrown = Some(v);
+                            return Err(msg);
+                        }
                     }
-                    return Ok(v.map(|id| vals[id as usize].clone()).unwrap_or(Value::Void));
+                }
+            }
+            let resume = match &block.term {
+                Terminator::Return(v) => {
+                    let val = v.map(|id| vals[id as usize].clone());
+                    resume_completion(&mut handlers, &mut caught, Completion::Return(val))?
                 }
                 Terminator::Branch(t) => {
                     let argvals: Vec<Value> =
@@ -1866,6 +1998,7 @@ impl<'m> Vm<'m> {
                         vals[*id as usize] = v;
                     }
                     block_idx = t.block;
+                    continue;
                 }
                 Terminator::CondBranch { cond, then, els } => {
                     let take_then = vals[*cond as usize].truthy();
@@ -1877,8 +2010,79 @@ impl<'m> Vm<'m> {
                         vals[*id as usize] = v;
                     }
                     block_idx = t.block;
+                    continue;
+                }
+                Terminator::Throw(v) => {
+                    let val = v.map(|id| vals[id as usize].clone()).unwrap_or(Value::Void);
+                    resume_completion(&mut handlers, &mut caught, Completion::Throw(val))?
+                }
+                Terminator::JumpFinally { target, unwind_to } => resume_completion(
+                    &mut handlers,
+                    &mut caught,
+                    Completion::Jump {
+                        target: *target,
+                        unwind_to: *unwind_to,
+                    },
+                )?,
+                Terminator::EndFinally { site, normal } => {
+                    match handlers.take_pending(*site).unwrap_or(Completion::Normal) {
+                        Completion::Normal => {
+                            block_idx = *normal;
+                            continue;
+                        }
+                        other => resume_completion(&mut handlers, &mut caught, other)?,
+                    }
+                }
+            };
+            match resume {
+                Resume::Block(b) => block_idx = b,
+                Resume::Return(v) => {
+                    if !partial_line.is_empty() {
+                        self.output.push(std::mem::take(&mut partial_line));
+                    }
+                    return Ok(v);
+                }
+                Resume::Abort(v) => {
+                    let msg = self.error_display(&v);
+                    self.thrown = Some(v);
+                    return Err(msg);
                 }
             }
+        }
+    }
+
+    /// Human-readable text for an escaping thrown value. Error-shaped
+    /// objects render as `Name: message` like Node; everything else uses
+    /// the ordinary value display.
+    fn error_display(&mut self, v: &Value) -> String {
+        let is_error = |module: &Module, shape: u32| {
+            module
+                .shapes
+                .get(shape as usize)
+                .map(|s| s.name == "Error")
+                .unwrap_or(false)
+        };
+        match v {
+            Value::Obj { shape, fields } if is_error(self.module, shape.get()) => {
+                let f = fields.borrow();
+                let name = f.first().map(|x| x.to_display()).unwrap_or_default();
+                let msg = f.get(1).map(|x| x.to_display()).unwrap_or_default();
+                if msg.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {msg}")
+                }
+            }
+            Value::ObjRt { rref, shape, .. } if is_error(self.module, shape.get()) => {
+                let name = self.rt_decode(*rref, 0, &Ty::Str).to_display();
+                let msg = self.rt_decode(*rref, 1, &Ty::Str).to_display();
+                if msg.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {msg}")
+                }
+            }
+            other => other.to_display(),
         }
     }
 
@@ -1929,6 +2133,9 @@ impl<'m> Vm<'m> {
         &mut self,
         inst: &Inst,
         vals: &mut [Value],
+        slots: &mut [Value],
+        caught: &mut Option<Value>,
+        handlers: &mut HandlerStack,
         partial: &mut String,
     ) -> Result<(), String> {
         let dst = inst.dst;
@@ -3014,6 +3221,59 @@ impl<'m> Vm<'m> {
                     partial.push_str(&s);
                 }
             }
+            Op::TryBegin {
+                catch,
+                finally,
+                site,
+            } => {
+                if let Some(b) = catch {
+                    handlers.push(Handler::Catch { block: *b });
+                } else if let Some(b) = finally {
+                    handlers.push(Handler::Finally {
+                        block: *b,
+                        site: *site,
+                    });
+                } else {
+                    return Err("try region with no handler".into());
+                }
+            }
+            Op::TryEnd => {
+                handlers
+                    .pop()
+                    .ok_or_else(|| "try end without handler".to_string())?;
+            }
+            Op::EnterFinally { site } => match handlers.pop() {
+                Some(Handler::Finally { .. }) => {
+                    handlers.set_pending(*site, Completion::Normal);
+                }
+                _ => return Err("enter finally without a finally handler".into()),
+            },
+            Op::CatchValue => set(caught.take().unwrap_or(Value::Void), vals),
+            Op::SlotGet { slot } => {
+                let v = slots
+                    .get(*slot as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("slot {slot} out of range"))?;
+                set(v, vals);
+            }
+            Op::SlotSet { slot, value } => {
+                let v = vals[*value as usize].clone();
+                let s = slots
+                    .get_mut(*slot as usize)
+                    .ok_or_else(|| format!("slot {slot} out of range"))?;
+                *s = v;
+            }
+            Op::FieldGetDyn { obj, name } => {
+                let v = vals[*obj as usize].clone();
+                let r = match (&v, name.as_str()) {
+                    // VM errors caught as strings still expose the Error
+                    // surface that catch handlers read.
+                    (Value::Str(s), "message") => Value::Str(s.clone()),
+                    (Value::Str(_), "name") => Value::Str("Error".into()),
+                    _ => self.get_field(&v, name)?.unwrap_or(Value::Void),
+                };
+                set(r, vals);
+            }
         }
         Ok(())
     }
@@ -3554,6 +3814,50 @@ mod tests {
         );
         assert_eq!(lines, vec!["1", "2", "4", "3"]);
     }
+    #[test]
+    fn throw_catch_finally_completions() {
+        // T0 exception regions: catch sees writes made before the throw,
+        // finally runs on every exit, and a finally completion overrides
+        // return/break/continue (the D0 completion rules).
+        let (_, lines) = run_src(
+            "let out = \"\";\n\
+             try { throw 1; } catch (e) { out = out + \"c\"; } finally { out = out + \"f\"; }\n\
+             console.log(out);\n\
+             function f(): number { try { return 1; } finally { return 2; } }\n\
+             console.log(f());\n\
+             function g(): number { let x = 0; try { x = 5; throw 1; } catch (e) { console.log(x); } finally { console.log(\"fin\"); } return x; }\n\
+             console.log(g());\n\
+             function h(): string { let log = \"\"; for (let i = 0; i < 3; i++) { try { if (i === 1) { continue; } if (i === 2) { break; } log = log + \"b\"; } finally { log = log + \"f\"; } } return log; }\n\
+             console.log(h());\n\
+             function n(): string { let log = \"\"; try { try { throw 1; } finally { log = log + \"i\"; } } catch (e) { log = log + \"c\"; } finally { log = log + \"o\"; } return log; }\n\
+             console.log(n());\n",
+        );
+        assert_eq!(lines, vec!["cf", "2", "5", "fin", "5", "bfff", "ico"]);
+    }
+
+    #[test]
+    fn throw_error_object_surface() {
+        let (_, lines) = run_src(
+            "try { throw new Error(\"x\"); } catch (e) { console.log(e.message); console.log(e.name); } finally { console.log(\"fin\"); }\n\
+             function boom(): void { throw new Error(\"y\"); }\n\
+             try { boom(); } catch (e) { console.log(e.message); }\n",
+        );
+        assert_eq!(lines, vec!["x", "Error", "fin", "y"]);
+    }
+
+    #[test]
+    fn throw_runs_finally_then_aborts() {
+        let out =
+            anagama_syntax::parse_source("try { throw 1; } finally { console.log(\"fin\"); }\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let m = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        let mut vm = Vm::new(&m);
+        let err = vm.call("main", &[]).unwrap_err();
+        assert_eq!(err, "1");
+        assert_eq!(vm.output, vec!["fin"]);
+    }
+
     fn run_src_native(src: &str) -> (Value, Vec<String>) {
         let out = anagama_syntax::parse_source_with_for_of(
             src,
@@ -3674,6 +3978,23 @@ mod tests {
              console.log(\"after\");\n",
         );
         assert_eq!(lines, vec!["inner", "outer", "1", "after"]);
+    }
+    #[test]
+    fn for_of_close_on_body_throw() {
+        // IteratorClose also runs when the body throws: the loop close is
+        // now a finally, so an exception unwinds through it.
+        let (_, lines) = run_src_native(
+            "const it = {\n\
+               i: 0,\n\
+               log: \"\",\n\
+               next() { this.i = this.i + 1; return { value: this.i, done: this.i > 3 }; },\n\
+               return() { this.log = this.log + \"close\"; return { done: true }; },\n\
+               [Symbol.iterator]() { return this; }\n\
+             };\n\
+             try { for (const v of it) { throw 1; } } catch (e) { console.log(\"caught\"); }\n\
+             console.log(it.log);\n",
+        );
+        assert_eq!(lines, vec!["caught", "close"]);
     }
     #[test]
     fn for_of_non_iterable_object_errs() {

@@ -1633,6 +1633,66 @@ fn t0_d0_for_of_method_iterator_parity() {
 }
 
 #[test]
+fn t0_d0_try_catch_finally_parity() {
+    // T0 exception regions (throw/catch/finally, completion override,
+    // break/continue through finally, iterator close on throw) against
+    // D0's completion VM and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-try-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "let out = \"\";\n\
+         try { throw new Error(\"x\"); } catch (e) { console.log(e.message); } finally { out = out + \"f\"; }\n\
+         console.log(out);\n\
+         function f(): number { try { return 1; } finally { return 2; } }\n\
+         console.log(f());\n\
+         function g(): number { let x = 0; try { x = 5; throw 1; } catch (e) { console.log(x); } finally { console.log(\"fin\"); } return x; }\n\
+         console.log(g());\n\
+         function boom(): void { throw new Error(\"y\"); }\n\
+         try { boom(); } catch (e) { console.log(e.message); }\n\
+         function h(): string { let log = \"\"; for (let i = 0; i < 3; i++) { try { if (i === 1) { continue; } if (i === 2) { break; } log = log + \"b\"; } finally { log = log + \"f\"; } } return log; }\n\
+         console.log(h());\n\
+         const it = {\n\
+           i: 0,\n\
+           log: \"\",\n\
+           next() { this.i = this.i + 1; return { value: this.i, done: this.i > 3 }; },\n\
+           return() { this.log = this.log + \"close\"; return { done: true }; },\n\
+           [Symbol.iterator]() { return this; }\n\
+         };\n\
+         try { for (const v of it) { throw 1; } } catch (e) { console.log(\"caught\"); }\n\
+         console.log(it.log);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0);
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn t0_clif_astral_string_parity() {
     // Astral string operations: T0, D0, Clif and Node must agree on
     // UTF-16 code-unit indexing/search wherever the result is a

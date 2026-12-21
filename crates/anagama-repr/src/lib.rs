@@ -177,7 +177,10 @@ pub fn analyze(f: &Function) -> HashMap<u32, Interval> {
             let targets: Vec<&anagama_tir::BranchTarget> = match &b.term {
                 anagama_tir::Terminator::Branch(t) => vec![t],
                 anagama_tir::Terminator::CondBranch { then, els, .. } => vec![then, els],
-                anagama_tir::Terminator::Return(_) => vec![],
+                anagama_tir::Terminator::Return(_)
+                | anagama_tir::Terminator::Throw(_)
+                | anagama_tir::Terminator::JumpFinally { .. }
+                | anagama_tir::Terminator::EndFinally { .. } => vec![],
             };
             for t in targets {
                 let tb = &f.blocks[t.block];

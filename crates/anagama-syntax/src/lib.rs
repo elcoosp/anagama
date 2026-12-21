@@ -5768,9 +5768,9 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
 /// loop (break and fallthrough both reach it). PAH53 also admits user
 /// iterator objects: `@@iterator` is the internal `__sym_iterator`
 /// field, `next`/`return` are function-valued fields, and `close` calls
-/// `return` only on abrupt exit. A `return` out of the body skips
-/// `close` (the sealed tier has no try/finally) - unobservable for
-/// built-in iterators, a recorded gap for user ones.
+/// `return` only on abrupt exit. The close rides in a `finally`, so
+/// `return` and `throw` out of the body close the iterator too
+/// (IteratorClose on every abrupt completion).
 fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKind> {
     let coll_expr = convert_expr(ctx, &f.right)?;
     ctx.push_scope();
@@ -5862,16 +5862,26 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
                     init: call("__t0_iter_init", vec![coll_expr]),
                 },
             },
+            // The close is a finalizer, so it runs on normal exit, break,
+            // return and throw alike (IteratorClose on abrupt exit).
             Stmt {
                 id: ctx.id(),
-                kind: StmtKind::While {
-                    cond: Expr::Bool(true),
-                    body: loop_body,
+                kind: StmtKind::TryFinally {
+                    body: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::While {
+                            cond: Expr::Bool(true),
+                            body: loop_body,
+                        },
+                    }],
+                    finalizer: vec![Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::ExprStmt(call(
+                            "__t0_iter_close",
+                            vec![Expr::Ident(iter_name)],
+                        )),
+                    }],
                 },
-            },
-            Stmt {
-                id: ctx.id(),
-                kind: StmtKind::ExprStmt(call("__t0_iter_close", vec![Expr::Ident(iter_name)])),
             },
         ]))
     })();
@@ -5881,8 +5891,10 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
 
 /// PAH54: prepend `__t0_iter_close(iter)` to every `return` in a for-of body
 /// (recursively, but not into nested function bodies, whose returns belong to
-/// that function). A return skips the loop's post-close; closing first keeps
-/// IteratorClose observable on the same path as `break`.
+/// that function). The loop close is now a finally as well; pre-closing keeps
+/// IteratorClose observable before the return value is evaluated, and
+/// IterClose is idempotent (done is latched) so the finalizer does not repeat
+/// the `return()` call.
 fn close_on_return(ctx: &mut Ctx, stmts: &mut [Stmt], iter: &str) {
     for s in stmts.iter_mut() {
         match &mut s.kind {

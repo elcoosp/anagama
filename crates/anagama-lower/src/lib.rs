@@ -229,6 +229,21 @@ fn f64_slot(ty: &Ty) -> bool {
     matches!(ty, Ty::Num)
 }
 
+/// T0 Error constructors: built as a static `{name, message}` shape so
+/// `catch (e) { e.message }` is a normal field read.
+fn is_error_ctor(name: &str) -> bool {
+    matches!(
+        name,
+        "Error"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "ReferenceError"
+            | "EvalError"
+            | "URIError"
+    )
+}
+
 fn env_get(env: &Env, name: &str) -> Option<(Ty, u32)> {
     env.iter()
         .rev()
@@ -250,6 +265,10 @@ struct LoopCtx {
     exit: usize,
     exit_vars: Vec<String>,
     update: Option<Stmt>,
+    /// T0 exception handlers active when the loop was entered: a
+    /// break/continue from a deeper try region must unwind through
+    /// them (running finalizers) before jumping.
+    handler_depth: usize,
 }
 
 struct FnLower<'a> {
@@ -272,6 +291,15 @@ struct FnLower<'a> {
     /// Functions whose Num return may carry the sentinel (syntactic
     /// summary over the call graph).
     undef_fns: &'a BTreeSet<String>,
+    /// T0-only: frame slots for variables that cross exception edges.
+    slots: u32,
+    slot_stack: Vec<(String, u32)>,
+    /// Number of runtime exception handlers active at the current point.
+    handler_depth: usize,
+    finally_sites: u32,
+    /// Abrupt jumps that left a finally: the resume block they target,
+    /// the real destination, and the variables its block params need.
+    pending_resumes: Vec<(usize, usize, Vec<String>)>,
 }
 
 enum Flow {
@@ -316,6 +344,103 @@ impl<'a> FnLower<'a> {
     fn fresh_unreachable(&mut self) {
         let (b, _) = self.new_block(vec![]);
         self.cur = b;
+    }
+
+    // ---- T0 exception regions: frame slots ----------------------
+    //
+    // Sealed TIR carries locals as SSA values, but an exception edge
+    // can leave a block before its later assignments run. Names that
+    // survive a try/catch/finally edge live in frame slots instead:
+    // every read becomes SlotGet and every write SlotSet, so the
+    // handler sees exactly the values written on the throwing path.
+
+    fn slot_of(&self, name: &str) -> Option<u32> {
+        self.slot_stack
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, s)| *s)
+            .filter(|s| *s != u32::MAX)
+    }
+
+    /// Shadow a name's slot for a lexical binding (a catch parameter):
+    /// pushes a sentinel that `slot_of` ignores.
+    fn shadow_slot(&mut self, name: Option<&String>) -> bool {
+        match name {
+            Some(n) if self.slot_of(n).is_some() => {
+                self.slot_stack.push((n.clone(), u32::MAX));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Enter a try region: give every visible name a slot (if it does
+    /// not have one from an enclosing region) and initialize it.
+    fn begin_region(&mut self, env: &Env) -> Vec<(String, u32)> {
+        let mut added = Vec::new();
+        for (name, (_, id)) in env.clone() {
+            if self.slot_of(&name).is_some() {
+                continue;
+            }
+            let slot = self.slots;
+            self.slots += 1;
+            self.slot_stack.push((name.clone(), slot));
+            self.emit(Op::SlotSet { slot, value: id }, false);
+            added.push((name, slot));
+        }
+        added
+    }
+
+    /// Environment for a handler body: every active slot read fresh
+    /// (catch/finally see the values written before the abrupt exit).
+    fn region_env(&mut self, base: &Env) -> Env {
+        let mut env = base.clone();
+        for (name, slot) in self.slot_stack.clone() {
+            let ty = env_get(&env, &name).map(|(t, _)| t).unwrap_or(Ty::Any);
+            let v = self.emit(Op::SlotGet { slot }, true);
+            env_set(&mut env, &name, ty, v);
+        }
+        env
+    }
+
+    /// Leave a region: publish slot values into the continuation env
+    /// and drop this region's mappings.
+    fn end_region(&mut self, env: &mut Env, added: &[(String, u32)]) {
+        for (name, slot) in added {
+            let v = self.emit(Op::SlotGet { slot: *slot }, true);
+            let ty = env_get(env, name).map(|(t, _)| t).unwrap_or(Ty::Any);
+            env_set(env, name, ty, v);
+        }
+        for _ in added {
+            self.slot_stack.pop();
+        }
+    }
+
+    /// Emit a resume block for each break/continue that left a finally
+    /// while lowering this region. The block runs after every crossed
+    /// finalizer and branches to the real destination with the loop
+    /// variables read back from their slots.
+    fn gen_resumes(&mut self, start: usize, env: &Env) -> Result<(), String> {
+        let pending: Vec<_> = self.pending_resumes.drain(start..).collect();
+        let saved = self.cur;
+        for (resume, target, vars) in pending {
+            self.cur = resume;
+            let mut args = Vec::new();
+            for name in &vars {
+                match self.slot_of(name) {
+                    Some(slot) => args.push(self.emit(Op::SlotGet { slot }, true)),
+                    None => {
+                        let (_, id) =
+                            env_get(env, name).ok_or_else(|| format!("resume: unknown {name}"))?;
+                        args.push(id);
+                    }
+                }
+            }
+            self.branch_cur(target, args);
+        }
+        self.cur = saved;
+        Ok(())
     }
 
     fn resolve(&mut self, ty: &TyExpr) -> Ty {
@@ -670,7 +795,16 @@ impl<'a> FnLower<'a> {
             Expr::AssignVal(..) => Ty::Any,
             Expr::LogicalAssign { .. } => Ty::Any,
             Expr::Typeof(_) => Ty::Str,
-            Expr::New(_, _) => Ty::Any,
+            Expr::New(callee, _) => match &**callee {
+                Expr::Ident(n) if is_error_ctor(n) => Ty::Obj(self.sb.intern(
+                    "Error",
+                    vec![
+                        ("name".to_string(), Ty::Str),
+                        ("message".to_string(), Ty::Str),
+                    ],
+                )),
+                _ => Ty::Any,
+            },
             Expr::FnExpr { .. } => Ty::Any,
         }
     }
@@ -774,7 +908,10 @@ impl<'a> FnLower<'a> {
                     Ok(self.emit(Op::ConstUndef, true))
                 } else {
                     match env_get(env, name) {
-                        Some((_, id)) => Ok(id),
+                        Some((_, id)) => match self.slot_of(name) {
+                            Some(slot) => Ok(self.emit(Op::SlotGet { slot }, true)),
+                            None => Ok(id),
+                        },
                         // PAH53: a top-level function used as a value is a
                         // T0 function reference (no captures).
                         None if self.sigs.contains_key(name) => {
@@ -848,6 +985,10 @@ impl<'a> FnLower<'a> {
             } => {
                 let (ty, old) =
                     env_get(env, name).ok_or_else(|| format!("unknown identifier {name}"))?;
+                let old = match self.slot_of(name) {
+                    Some(slot) => self.emit(Op::SlotGet { slot }, true),
+                    None => old,
+                };
                 let one = self.emit(Op::ConstNum(delta.abs()), true);
                 let binop = if *delta >= 0.0 {
                     BinOp::Add
@@ -855,6 +996,9 @@ impl<'a> FnLower<'a> {
                     BinOp::Sub
                 };
                 let nv = self.emit(Op::BinOp(binop, old, one), true);
+                if let Some(slot) = self.slot_of(name) {
+                    self.emit(Op::SlotSet { slot, value: nv }, false);
+                }
                 env_set(env, name, ty, nv);
                 Ok(if *prefix { nv } else { old })
             }
@@ -1003,7 +1147,29 @@ impl<'a> FnLower<'a> {
                     other => Err(format!("typeof on {:?} unsupported in sealed tier", other)),
                 }
             }
-            Expr::New(_, _) => Err("new expressions unsupported in sealed tier (D0 only)".into()),
+            Expr::New(callee, args) => {
+                let Expr::Ident(name) = &**callee else {
+                    return Err("new expressions unsupported in sealed tier (D0 only)".into());
+                };
+                if !is_error_ctor(name) {
+                    return Err("new expressions unsupported in sealed tier (D0 only)".into());
+                }
+                let msg = match args.first() {
+                    Some(a) => self.lower_expr(env, a, Some(&Ty::Str))?,
+                    None => self.emit(Op::ConstStr(String::new()), true),
+                };
+                let shape = self
+                    .sb
+                    .intern("Error", vec![("name".to_string(), Ty::Str), ("message".to_string(), Ty::Str)]);
+                let nm = self.emit(Op::ConstStr(name.clone()), true);
+                Ok(self.emit(
+                    Op::ObjectNew {
+                        shape,
+                        values: vec![nm, msg],
+                    },
+                    true,
+                ))
+            }
             Expr::FnExpr { .. } => {
                 Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
             }
@@ -1073,7 +1239,13 @@ impl<'a> FnLower<'a> {
                         }
                         Ok(id)
                     }
-                    Ty::Any => Err(format!("field access .{field} on any-typed value")),
+                    Ty::Any => Ok(self.emit(
+                        Op::FieldGetDyn {
+                            obj: ov,
+                            name: field.clone(),
+                        },
+                        true,
+                    )),
                     _ => Err(format!("field access .{field} on non-object")),
                 }
             }
@@ -2915,6 +3087,9 @@ impl<'a> FnLower<'a> {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let vty = declared.clone().unwrap_or_else(|| self.infer(env, init));
                 let v = self.lower_expr(env, init, Some(&vty))?;
+                if let Some(slot) = self.slot_of(name) {
+                    self.emit(Op::SlotSet { slot, value: v }, false);
+                }
                 env_set(env, name, vty, v);
                 Ok(Flow::Falls)
             }
@@ -2924,6 +3099,9 @@ impl<'a> FnLower<'a> {
                         let (ty, _) = env_get(env, name)
                             .ok_or_else(|| format!("assign to unknown {name}"))?;
                         let v = self.lower_expr(env, value, Some(&ty))?;
+                        if let Some(slot) = self.slot_of(name) {
+                            self.emit(Op::SlotSet { slot, value: v }, false);
+                        }
                         env_set(env, name, ty, v);
                     }
                     Expr::Member(obj, field) => {
@@ -3012,20 +3190,135 @@ impl<'a> FnLower<'a> {
                 self.lower_stmt(env, init)?;
                 self.lower_while(env, cond, body, Some((**update).clone()))
             }
-            StmtKind::Throw(_) | StmtKind::TryCatch { .. } | StmtKind::TryFinally { .. } => Err(
-                "try/catch/finally and throw unsupported in sealed tier (D0 dynamic tier only)"
-                    .into(),
-            ),
+            StmtKind::Throw(e) => {
+                let v = self.lower_expr(env, e, None)?;
+                self.set_term(Terminator::Throw(Some(v)));
+                self.fresh_unreachable();
+                Ok(Flow::Diverges)
+            }
+            StmtKind::TryCatch {
+                body,
+                param,
+                catch_body,
+            } => {
+                let pre = env.clone();
+                let added = self.begin_region(env);
+                let mark = self.pending_resumes.len();
+                let (catch_b, _) = self.new_block(vec![]);
+                self.emit(
+                    Op::TryBegin {
+                        catch: Some(catch_b),
+                        finally: None,
+                        site: 0,
+                    },
+                    false,
+                );
+                self.handler_depth += 1;
+                let mut env_t = env.clone();
+                let ft = self.lower_stmts(&mut env_t, body)?;
+                self.handler_depth -= 1;
+                let body_end = self.cur;
+                let body_falls = matches!(ft, Flow::Falls);
+                if body_falls {
+                    self.emit(Op::TryEnd, false);
+                }
+                // Catch body: not protected by the handler it caught.
+                self.cur = catch_b;
+                let mut env_c = self.region_env(&pre);
+                let shadow = self.shadow_slot(param.as_ref());
+                if let Some(p) = param {
+                    let ev = self.emit(Op::CatchValue, true);
+                    env_set(&mut env_c, p, Ty::Any, ev);
+                }
+                let fc = self.lower_stmts(&mut env_c, catch_body)?;
+                if shadow {
+                    self.slot_stack.pop();
+                }
+                let catch_falls = matches!(fc, Flow::Falls);
+                let catch_end = self.cur;
+                if !body_falls && !catch_falls {
+                    self.gen_resumes(mark, &pre)?;
+                    self.end_region(env, &added);
+                    return Ok(Flow::Diverges);
+                }
+                let (after_b, _) = self.new_block(vec![]);
+                if body_falls {
+                    self.cur = body_end;
+                    self.branch_cur(after_b, vec![]);
+                }
+                if catch_falls {
+                    self.cur = catch_end;
+                    self.branch_cur(after_b, vec![]);
+                }
+                self.cur = after_b;
+                self.gen_resumes(mark, &pre)?;
+                self.end_region(env, &added);
+                Ok(Flow::Falls)
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                let pre = env.clone();
+                let added = self.begin_region(env);
+                let mark = self.pending_resumes.len();
+                let site = self.finally_sites;
+                self.finally_sites += 1;
+                let (fin_b, _) = self.new_block(vec![]);
+                self.emit(
+                    Op::TryBegin {
+                        catch: None,
+                        finally: Some(fin_b),
+                        site,
+                    },
+                    false,
+                );
+                self.handler_depth += 1;
+                let mut env_t = env.clone();
+                let ft = self.lower_stmts(&mut env_t, body)?;
+                self.handler_depth -= 1;
+                let body_falls = matches!(ft, Flow::Falls);
+                if body_falls {
+                    self.emit(Op::EnterFinally { site }, false);
+                    self.branch_cur(fin_b, vec![]);
+                }
+                // Finalizer: entered normally or by an abrupt completion.
+                self.cur = fin_b;
+                let mut env_f = self.region_env(&pre);
+                let ff = self.lower_stmts(&mut env_f, finalizer)?;
+                let (after_b, _) = self.new_block(vec![]);
+                if matches!(ff, Flow::Falls) {
+                    self.set_term(Terminator::EndFinally {
+                        site,
+                        normal: after_b,
+                    });
+                }
+                self.cur = after_b;
+                self.gen_resumes(mark, &pre)?;
+                self.end_region(env, &added);
+                Ok(if body_falls && matches!(ff, Flow::Falls) {
+                    Flow::Falls
+                } else {
+                    Flow::Diverges
+                })
+            }
             StmtKind::Break => {
                 let Some(ctx) = self.loops.last().cloned() else {
                     return Err("break outside loop".into());
                 };
-                let args: Vec<u32> = ctx
-                    .exit_vars
-                    .iter()
-                    .map(|n| env_get(env, n).map(|(_, i)| i).unwrap_or(0))
-                    .collect();
-                self.branch_cur(ctx.exit, args);
+                if self.handler_depth > ctx.handler_depth {
+                    let (resume, _) = self.new_block(vec![]);
+                    self.pending_resumes
+                        .push((resume, ctx.exit, ctx.exit_vars.clone()));
+                    self.set_term(Terminator::JumpFinally {
+                        target: resume,
+                        unwind_to: ctx.handler_depth,
+                    });
+                } else {
+                    let args: Vec<u32> = ctx
+                        .exit_vars
+                        .iter()
+                        .map(|n| env_get(env, n).map(|(_, i)| i).unwrap_or(0))
+                        .collect();
+                    self.branch_cur(ctx.exit, args);
+                }
                 self.fresh_unreachable();
                 Ok(Flow::Diverges)
             }
@@ -3036,12 +3329,22 @@ impl<'a> FnLower<'a> {
                 if let Some(up) = &ctx.update {
                     self.lower_stmt(env, up)?;
                 }
-                let args: Vec<u32> = ctx
-                    .header_vars
-                    .iter()
-                    .map(|n| env_get(env, n).map(|(_, i)| i).unwrap_or(0))
-                    .collect();
-                self.branch_cur(ctx.header, args);
+                if self.handler_depth > ctx.handler_depth {
+                    let (resume, _) = self.new_block(vec![]);
+                    self.pending_resumes
+                        .push((resume, ctx.header, ctx.header_vars.clone()));
+                    self.set_term(Terminator::JumpFinally {
+                        target: resume,
+                        unwind_to: ctx.handler_depth,
+                    });
+                } else {
+                    let args: Vec<u32> = ctx
+                        .header_vars
+                        .iter()
+                        .map(|n| env_get(env, n).map(|(_, i)| i).unwrap_or(0))
+                        .collect();
+                    self.branch_cur(ctx.header, args);
+                }
                 self.fresh_unreachable();
                 Ok(Flow::Diverges)
             }
@@ -3185,6 +3488,7 @@ impl<'a> FnLower<'a> {
             exit: exit_b,
             exit_vars: hvars.clone(),
             update: update.clone(),
+            handler_depth: self.handler_depth,
         });
         let flow = self.lower_stmts(&mut env_b, body)?;
         self.loops.pop();
@@ -3311,6 +3615,19 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
                     stmt(x, out);
                 }
             }
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                for x in body.iter().chain(catch_body) {
+                    stmt(x, out);
+                }
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                for x in body.iter().chain(finalizer) {
+                    stmt(x, out);
+                }
+            }
+            StmtKind::Throw(e) => expr(e, out),
             _ => {}
         }
     }
@@ -3595,6 +3912,7 @@ pub fn lower_module(
                             ret: Ty::Void,
                             blocks: vec![],
                             value_count: 0,
+                            slots: 0,
                         },
                     ));
                 }
@@ -3658,6 +3976,11 @@ fn lower_function(
         undef_flags: BTreeMap::new(),
         marker_id: None,
         undef_fns,
+        slots: 0,
+        slot_stack: Vec::new(),
+        handler_depth: 0,
+        finally_sites: 0,
+        pending_resumes: Vec::new(),
     };
     let mut env: Env = Vec::new();
     for (i, (n, ty)) in param_names.iter().zip(param_tys.iter()).enumerate() {
@@ -3690,6 +4013,7 @@ fn lower_function(
         ret: ret_ty,
         blocks: lower.blocks,
         value_count,
+        slots: lower.slots,
     })
 }
 

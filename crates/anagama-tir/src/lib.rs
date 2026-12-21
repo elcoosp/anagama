@@ -346,6 +346,39 @@ pub enum Op {
         kind: u8,
         args: Vec<u32>,
     },
+    /// T0 exception region entry: push a runtime handler. Exactly one of
+    /// `catch`/`finally` is set (the syntax tier desugars
+    /// try/catch/finally into nested TryCatch inside TryFinally).
+    /// `catch` is the handler block; `finally` is the finalizer block and
+    /// `site` names its completion slot. Sealed-tier only.
+    TryBegin {
+        catch: Option<usize>,
+        finally: Option<usize>,
+        site: u32,
+    },
+    /// Pop the innermost handler on normal completion of the region.
+    TryEnd,
+    /// Normal completion of a try/finally body: pop the handler, save a
+    /// Normal completion for `site`, then branch to the finalizer.
+    EnterFinally {
+        site: u32,
+    },
+    /// The exception value delivered to the current catch block.
+    CatchValue,
+    /// T0 frame slot read/write (variables that survive exception edges).
+    SlotGet {
+        slot: u32,
+    },
+    SlotSet {
+        slot: u32,
+        value: u32,
+    },
+    /// T0-only dynamic field read (`any`-typed receiver): the runtime
+    /// looks the name up on the value. The sealed LIR tier rejects it.
+    FieldGetDyn {
+        obj: u32,
+        name: String,
+    },
 }
 
 /// PAH56: reserved quiet-NaN payload that carries JS `undefined` in a
@@ -394,6 +427,22 @@ pub enum Terminator {
         then: BranchTarget,
         els: BranchTarget,
     },
+    /// Throw a value (JS `throw` or a propagated VM error). The runtime
+    /// unwinds to the innermost handler or aborts the call. Sealed-tier
+    /// only: the LIR tier rejects it.
+    Throw(Option<u32>),
+    /// `break`/`continue` that leaves `unwind_to` handlers (each finally
+    /// runs first with a saved Jump completion). Sealed-tier only.
+    JumpFinally {
+        target: usize,
+        unwind_to: usize,
+    },
+    /// Finalizer tail: resume the completion saved for `site`. A Normal
+    /// completion continues at `normal`.
+    EndFinally {
+        site: u32,
+        normal: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +462,10 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// Value ids of block params are allocated before inst dsts; ids are dense.
     pub value_count: u32,
+    /// T0 frame slots for variables that cross exception edges (sealed
+    /// tiers carry these through block params instead).
+    #[serde(default)]
+    pub slots: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -549,6 +602,18 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                         _ => errs.push(format!("{} bb{bi}: object arity vs shape{shape}", f.name)),
                     }
                 }
+                match &inst.op {
+                    Op::SlotGet { slot } | Op::SlotSet { slot, .. } if *slot >= f.slots => {
+                        errs.push(format!("{} bb{bi}: slot {slot} >= slots", f.name));
+                    }
+                    Op::TryBegin { catch: Some(t), .. }
+                    | Op::TryBegin {
+                        finally: Some(t), ..
+                    } if *t >= f.blocks.len() => {
+                        errs.push(format!("{} bb{bi}: try handler bb{t} missing", f.name));
+                    }
+                    _ => {}
+                }
             }
             let check_target = |t: &BranchTarget, errs: &mut Vec<String>| {
                 match f.blocks.get(t.block) {
@@ -577,6 +642,24 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                     check_ids(&[*cond], "cond", &mut errs);
                     check_target(then, &mut errs);
                     check_target(els, &mut errs);
+                }
+                Terminator::Throw(v) => {
+                    if let Some(id) = v {
+                        check_ids(&[*id], "throw", &mut errs);
+                    }
+                }
+                Terminator::JumpFinally { target, .. } => {
+                    if *target >= f.blocks.len() {
+                        errs.push(format!(
+                            "{} bb{bi}: jump-finally bb{target} missing",
+                            f.name
+                        ));
+                    }
+                }
+                Terminator::EndFinally { normal, .. } => {
+                    if *normal >= f.blocks.len() {
+                        errs.push(format!("{} bb{bi}: end-finally bb{normal} missing", f.name));
+                    }
                 }
             }
         }
@@ -731,5 +814,8 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::JsonParse { src, .. } => out.push(*src),
         Op::JsonDecodeInto { src, dst, .. } => out.extend([*src, *dst]),
         Op::Intrinsic { args, .. } | Op::HostCall { args, .. } => out.extend(args.iter().copied()),
+        Op::TryBegin { .. } | Op::TryEnd | Op::EnterFinally { .. } | Op::CatchValue => {}
+        Op::SlotGet { .. } => {}
+        Op::SlotSet { value, .. } | Op::FieldGetDyn { obj: value, .. } => out.push(*value),
     }
 }
