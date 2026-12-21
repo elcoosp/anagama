@@ -8857,6 +8857,116 @@
         "D0: assignment to undeclared name exports (strict)"
       ],
       "losses": "D0 lowers internal/re.js with a CommonJS `exports` assignment in strict mode that has no declared binding."
+    },
+    {
+      "name": "js-tokens",
+      "version": "4.0.0",
+      "integrity_sha512": "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==",
+      "entry": "vendor/js-tokens/index.js",
+      "entry_bytes": 1448,
+      "entry_sha256": "b6f81c0531fc09be2f8a26059a5cb9f47150e550471da0ace5705a26d3c6268e",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst jt = module.exports;\nconsole.log(jt.default.source.length > 0);\nconst num = jt.default.exec(\"42\"); jt.default.lastIndex = 0;\nconsole.log(JSON.stringify(jt.matchToToken(num)));\nconst str = jt.default.exec(\"'hi'\"); jt.default.lastIndex = 0;\nconsole.log(JSON.stringify(jt.matchToToken(str)));\n",
+      "expected_node_output": [
+        "true",
+        "{\"type\":\"number\",\"value\":\"42\"}",
+        "{\"type\":\"string\",\"value\":\"'hi'\",\"closed\":true}"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "look-around, including look-ahead and look-behind, is not supported"
+      ],
+      "losses": "D0's regex engine rejects the look-ahead in the js-tokens master tokenizer regex (look-around unsupported)."
+    },
+    {
+      "name": "to-fast-properties",
+      "version": "2.0.0",
+      "integrity_sha512": "sha512-/OaKK0xYrs3DmxRYqL/yDc+FxFUVYhDlXMhRmv3z915w2HF1tnN1omB354j8VUGO/hbRzyD6Y3sA7v7GS/ceog==",
+      "entry": "vendor/to-fast-properties/index.js",
+      "entry_bytes": 1001,
+      "entry_sha256": "b5366ea937d6371e6cff26b97c58a60bc6f49bb9d27c6f05dc4090d78526a82b",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst tfp = module.exports;\nconst o = { x: 1, y: 2 };\nconst fast = tfp(o);\nconsole.log(fast.x, fast.y);\nconsole.log(fast instanceof Object);\n",
+      "expected_node_output": [
+        "1 2",
+        "true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "deep-is",
+      "version": "0.1.4",
+      "integrity_sha512": "sha512-oIPzksmTg4/MriiaYGO+okXDT7ztn/w3Eptv/+gSIdMdKsJo0u4CfYNFJPy+4SKMuCqGw2wxnA+URMg3t8a/bQ==",
+      "entry": "vendor/deep-is/index.js",
+      "entry_bytes": 3104,
+      "entry_sha256": "07518b0fdc381fa83e14506eafe54921c98c9035823a8a373904ba9adcdc6f50",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst is = module.exports;\nconsole.log(is({a:[1,2]}, {a:[1,2]}));\nconsole.log(is({a:1}, {a:2}));\nconsole.log(is(NaN, NaN));\nconsole.log(is(0, -0));\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "true",
+        "false"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "estraverse",
+      "version": "5.3.0",
+      "integrity_sha512": "sha512-MMdARuVEQziNTeJD8DgMqmhwR11BRQ/cBP+pLtYdSTnf3MIO8fFeiINEbX36ZdNlfU/7A9f3gUw49B3oQsvwBA==",
+      "entry": "vendor/estraverse/estraverse.js",
+      "entry_bytes": 26957,
+      "entry_sha256": "818578222a4686be24197cac7e9ea00a6b32a0312c86a2bb946ec4b7faeee93c",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst es = module.exports;\nconst ast = {type:\"Program\", body:[{type:\"ExpressionStatement\", expression:{type:\"Literal\", value:1}}]};\nconst seen = [];\nes.traverse(ast, { enter: function(n) { seen.push(n.type); } });\nconsole.log(seen.join(\",\"));\nconsole.log(es.Syntax.Identifier);\nconsole.log(es.VisitorKeys.Program.join(\",\"));\n",
+      "expected_node_output": [
+        "Program,ExpressionStatement,Literal",
+        "Identifier",
+        "body"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "json-parse-better-errors",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-mrqyZKfX5EhL7hvqcV6WG1yYjnjeuYDzDhhcAAUrq8Po85NBQBJP+ZDUT75qZQ98IkUoBqdkExkukOU7Ts2wrw==",
+      "entry": "vendor/json-parse-better-errors/index.js",
+      "entry_bytes": 1086,
+      "entry_sha256": "89216d9ffcaf22326ee03bf4ace9e0dda0125e65f1563ad856627d239c8cdd9f",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconst parse = module.exports;\nconsole.log(JSON.stringify(parse('{ \"a\": 1 }')));\nconsole.log(parse(42));\ntry { parse('{ \"a\": }') } catch (e) { console.log(e.name); console.log(/ while parsing /.test(e.message)); }\n",
+      "expected_node_output": [
+        "{\"a\":1}",
+        "42",
+        "SyntaxError",
+        "true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "css-what",
+      "version": "6.1.0",
+      "integrity_sha512": "sha512-HTUrgRJ7r4dsZKU6GjmpfRK1O76h97Z8MfS1G0FozR+oF2kG6Vfe8JE6zwrkbxigziPHinCJ+gCPjA9EaBDtRw==",
+      "entry": "vendor/css-what/lib/commonjs/index.js",
+      "entry_bytes": 1287,
+      "entry_sha256": "13ed42cec28538351928e3a991da8feaa6f9007263da29fb0fb98da785f8664a",
+      "node_ext": "cjs",
+      "multi_file": true,
+      "probe_suffix": "\nconst cw = __lib;\nconst sel = cw.parse('a.b#c[href=x] > span');\nconsole.log(sel.length);\nconsole.log(JSON.stringify(sel));\nconsole.log(cw.stringify(sel));\n",
+      "expected_node_output": [
+        "1",
+        "[[{\"type\":\"tag\",\"name\":\"a\",\"namespace\":null},{\"type\":\"attribute\",\"name\":\"class\",\"action\":\"element\",\"value\":\"b\",\"namespace\":null,\"ignoreCase\":\"quirks\"},{\"type\":\"attribute\",\"name\":\"id\",\"action\":\"equals\",\"value\":\"c\",\"namespace\":null,\"ignoreCase\":\"quirks\"},{\"type\":\"attribute\",\"name\":\"href\",\"action\":\"equals\",\"value\":\"x\",\"namespace\":null,\"ignoreCase\":null},{\"type\":\"child\"},{\"type\":\"tag\",\"name\":\"span\",\"namespace\":null}]]",
+        "a.b#c[href=\"x\"] > span"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0 array method concat on non-array value"
+      ],
+      "losses": "D0 host array method `concat` receives a non-array value in css-what's token accumulation."
     }
   ]
 }
