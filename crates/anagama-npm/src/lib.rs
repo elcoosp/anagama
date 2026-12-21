@@ -224,17 +224,18 @@ fn resolve_target(
             Ok(None)
         }
         Json::Object(map) => {
-            // Node matches condition keys in insertion order; the JSON
-            // value type here is unordered (or source-ordered), so use
-            // the documented priority: node, mode condition, custom
-            // conditions, then `default`.
-            for c in conditions {
-                if let Some(val) = map.get(c) {
-                    return resolve_target(val, conditions, capture, pkg_path);
+            // Node's PACKAGE_TARGET_RESOLVE walks condition keys in
+            // source order: unknown keys are skipped, `default`
+            // always matches, and the first key whose target
+            // resolves wins. The value type preserves order
+            // (serde_json `preserve_order`).
+            for (k, val) in map {
+                if k != "default" && !conditions.iter().any(|c| c == k) {
+                    continue;
                 }
-            }
-            if let Some(val) = map.get("default") {
-                return resolve_target(val, conditions, capture, pkg_path);
+                if let Some(t) = resolve_target(val, conditions, capture, pkg_path)? {
+                    return Ok(Some(t));
+                }
             }
             Ok(None)
         }
@@ -721,6 +722,59 @@ mod tests {
     }
 
     #[test]
+    fn exports_conditions_follow_source_order() {
+        // Node's PACKAGE_TARGET_RESOLVE walks condition keys in the
+        // order written. `default` first therefore wins over
+        // `import`/`require`, even though it is the fallback.
+        let t = Tree::new("cond-order");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","exports":{".":{"default":"./def.js","import":"./esm.js","require":"./cjs.cjs"}}}"#,
+        );
+        t.w("node_modules/pkg/def.js", "module.exports = 1");
+        t.w("node_modules/pkg/esm.js", "export default 1");
+        t.w("node_modules/pkg/cjs.cjs", "module.exports = 1");
+        let ri = resolve("pkg", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(ri.path.ends_with("def.js"), "{ri:?}");
+        let rr = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
+        assert!(rr.path.ends_with("def.js"), "{rr:?}");
+        // Reverse the order: the mode condition now comes first.
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","exports":{".":{"require":"./cjs.cjs","default":"./def.js"}}}"#,
+        );
+        let rr = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
+        assert!(rr.path.ends_with("cjs.cjs"), "{rr:?}");
+        let ri = resolve("pkg", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(ri.path.ends_with("def.js"), "{ri:?}");
+    }
+
+    #[test]
+    fn exports_unknown_condition_skipped_and_nested_fallthrough() {
+        let t = Tree::new("cond-skip");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","exports":{".":{"browser":"./browser.js","import":"./esm.js"}}}"#,
+        );
+        t.w("node_modules/pkg/browser.js", "module.exports = 1");
+        t.w("node_modules/pkg/esm.js", "export default 1");
+        // `browser` is not active: skipped, not an error.
+        let ri = resolve("pkg", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(ri.path.ends_with("esm.js"), "{ri:?}");
+        let err = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap_err();
+        assert!(matches!(err, ResolveError::NotExported { .. }), "{err:?}");
+        // A matched key whose nested object resolves to nothing falls
+        // through to the next key (Node continues on undefined).
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","exports":{".":{"import":{"browser":"./browser.js"},"default":"./def.js"}}}"#,
+        );
+        t.w("node_modules/pkg/def.js", "module.exports = 1");
+        let ri = resolve("pkg", &t.from(), Mode::Import, &[]).unwrap();
+        assert!(ri.path.ends_with("def.js"), "{ri:?}");
+    }
+
+    #[test]
     fn pattern_exports_and_imports() {
         let t = Tree::new("pattern");
         t.w(
@@ -876,9 +930,9 @@ mod tests {
     }
 
     #[test]
-    fn conditional_exports_priority_not_source_order() {
-        // Source order puts `default` first; Node's condition set is
-        // matched in priority order (node > require/import > default).
+    fn conditional_exports_source_order() {
+        // Node walks condition keys in source order: `default` first
+        // wins for both modes even though it is the fallback.
         let t = Tree::new("condprio");
         t.w(
             "node_modules/pkg/package.json",
@@ -888,9 +942,9 @@ mod tests {
         t.w("node_modules/pkg/esm.js", "1");
         t.w("node_modules/pkg/cjs.cjs", "1");
         let rr = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
-        assert!(rr.path.ends_with("cjs.cjs"), "{rr:?}");
+        assert!(rr.path.ends_with("def.js"), "{rr:?}");
         let ri = resolve("pkg", &t.from(), Mode::Import, &[]).unwrap();
-        assert!(ri.path.ends_with("esm.js"), "{ri:?}");
+        assert!(ri.path.ends_with("def.js"), "{ri:?}");
     }
 
     #[test]

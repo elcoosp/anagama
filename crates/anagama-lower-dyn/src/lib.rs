@@ -3879,9 +3879,9 @@ enum SpecMode {
 }
 
 impl SpecMode {
-    /// Active conditions in Node priority order for the supported
-    /// subset. `default` is last; source key order is unavailable
-    /// (the JSON value type is an unordered map).
+    /// Active conditions. Matching follows Node's source-order rule
+    /// (see `resolve_condition_target`), so membership is all that
+    /// matters: `default` is handled there, not listed here.
     fn conditions(self) -> [&'static str; 3] {
         match self {
             SpecMode::Require => ["node", "require", "default"],
@@ -8631,10 +8631,7 @@ impl<'m> DynVm<'m> {
                         }
                     }
                 };
-                let fields: Vec<Value> = names
-                    .iter()
-                    .map(|n| self.dyn_json_to_value(&m[n]))
-                    .collect();
+                let fields: Vec<Value> = m.values().map(|v| self.dyn_json_to_value(v)).collect();
                 Value::Obj {
                     shape: Rc::new(std::cell::Cell::new(shape_id)),
                     fields: Rc::new(RefCell::new(fields)),
@@ -25224,9 +25221,10 @@ impl<'m> DynVm<'m> {
 
     /// Resolve an exports/imports target value (string/array/conditional
     /// object) against the active conditions. `Err` is an invalid config
-    /// message. Condition-object keys are matched in Node priority order
-    /// for the subset we support (node, require/import, default) because
-    /// the JSON value type does not preserve source key order.
+    /// message. Condition objects follow Node's source-order algorithm:
+    /// keys are tried in the order written, unknown keys are skipped,
+    /// `default` always matches, and the first key whose target resolves
+    /// wins.
     fn resolve_condition_target(
         target: &anagama_interp::Json,
         conditions: &[&str],
@@ -25248,9 +25246,12 @@ impl<'m> DynVm<'m> {
                 Ok(None)
             }
             Json::Obj(map) => {
-                for c in conditions {
-                    if let Some(v) = map.get(*c) {
-                        return Self::resolve_condition_target(v, conditions, capture);
+                for (k, v) in map {
+                    if k != "default" && !conditions.contains(&k.as_str()) {
+                        continue;
+                    }
+                    if let Some(t) = Self::resolve_condition_target(v, conditions, capture)? {
+                        return Ok(Some(t));
                     }
                 }
                 Ok(None)
@@ -33785,9 +33786,11 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
     }
 
     #[test]
-    fn d0_exports_conditions_use_priority_order() {
-        // `default` sorts first in source order but loses to the active
-        // mode condition (node > require/import > default).
+    fn d0_exports_conditions_source_order() {
+        // Condition keys are tried in the order written: with
+        // require/import ahead of `default` the mode condition wins.
+        // `default` listed first wins instead (see
+        // d0_exports_condition_source_order).
         let out = anagama_syntax::parse_source(
             "console.log(require(\"pkg\").which);\n\
              import(\"pkg\").then(ns => console.log(ns.which));\n",
@@ -33796,7 +33799,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
         let host = anagama_host::SimHost::new(0)
             .with_file(
                 "/modtest/node_modules/pkg/package.json",
-                r#"{"exports":{".":{"default":"./def.js","import":"./esm.js","require":"./cjs.js"}}}"#,
+                r#"{"exports":{".":{"require":"./cjs.js","import":"./esm.js","default":"./def.js"}}}"#,
             )
             .with_file("/modtest/node_modules/pkg/def.js", "module.exports={which:'def'};")
             .with_file("/modtest/node_modules/pkg/esm.js", "exports.which='esm';")
@@ -34670,6 +34673,54 @@ console.log(r.w);
         let mut vm = DynVm::new(&m).with_host(Box::new(host));
         let e = vm.call("main", &[]).unwrap_err();
         assert!(e.contains("Cannot find module"), "{e}");
+    }
+
+    #[test]
+    fn d0_exports_condition_source_order() {
+        // Node walks exports condition keys in source order: a
+        // `default` listed first beats `require`, unknown condition
+        // keys are skipped.
+        let run = |pkg_json: &str| -> Vec<String> {
+            let out = anagama_syntax::parse_source(
+                "const a = require('pkg');\nconst b = require('pkg2');\nconsole.log(a);\nconsole.log(b);\n",
+            );
+            let m = lower_dyn(&out.module).unwrap();
+            let host = anagama_host::SimHost::new(0)
+                .with_file("/modtest/node_modules/pkg/package.json", pkg_json)
+                .with_file(
+                    "/modtest/node_modules/pkg/def.js",
+                    "module.exports = 'default';\n",
+                )
+                .with_file(
+                    "/modtest/node_modules/pkg/cjs.js",
+                    "module.exports = 'require';\n",
+                )
+                .with_file(
+                    "/modtest/node_modules/pkg2/package.json",
+                    r#"{"name":"pkg2","exports":{".":{"browser":"./b.js","require":"./c.js"}}}"#,
+                )
+                .with_file(
+                    "/modtest/node_modules/pkg2/b.js",
+                    "module.exports = 'browser';\n",
+                )
+                .with_file(
+                    "/modtest/node_modules/pkg2/c.js",
+                    "module.exports = 'require';\n",
+                );
+            let mut vm = DynVm::new(&m)
+                .with_host(Box::new(host))
+                .with_base_dir(std::path::PathBuf::from("/modtest"));
+            vm.call("main", &[]).unwrap();
+            vm.output
+        };
+        assert_eq!(
+            run(r#"{"name":"pkg","exports":{".":{"default":"./def.js","require":"./cjs.js"}}}"#),
+            vec!["default", "require"]
+        );
+        assert_eq!(
+            run(r#"{"name":"pkg","exports":{".":{"require":"./cjs.js","default":"./def.js"}}}"#),
+            vec!["require", "require"]
+        );
     }
 
     #[test]

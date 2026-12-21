@@ -223,6 +223,54 @@ fn hello_binary_both_tiers() {
 }
 
 #[test]
+fn d0_exports_conditions_follow_source_order() {
+    // Node's PACKAGE_TARGET_RESOLVE tries condition keys in source
+    // order: `default` listed first beats `require` (verified with
+    // node: prints "def", then "cjs" once the keys are reversed).
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-exports-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+    std::fs::write(dir.join("main.ts"), "console.log(require('pkg'));\n").unwrap();
+    std::fs::write(
+        dir.join("node_modules/pkg/def.js"),
+        "module.exports = 'def';",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("node_modules/pkg/cjs.js"),
+        "module.exports = 'cjs';",
+    )
+    .unwrap();
+    let run = |exports: &str| -> String {
+        std::fs::write(
+            dir.join("node_modules/pkg/package.json"),
+            format!(r#"{{"name":"pkg","exports":{{".":{exports}}}}}"#),
+        )
+        .unwrap();
+        let out = Command::new(bin)
+            .args(["run", dir.join("main.ts").to_str().unwrap(), "--tier", "d0"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "d0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(
+        run(r#"{"default":"./def.js","require":"./cjs.js"}"#),
+        "def\n"
+    );
+    assert_eq!(
+        run(r#"{"require":"./cjs.js","default":"./def.js"}"#),
+        "cjs\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn array_store_oob_tiers() {
     // D6: one message everywhere. Interpreted tiers (t0/lir) surface
     // it as an Err (exit 1); CG tiers abort through the shared host

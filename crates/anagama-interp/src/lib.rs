@@ -3703,8 +3703,47 @@ pub enum Json {
     Bool(bool),
     Str(String),
     Arr(Vec<Json>),
-    Obj(HashMap<String, Json>),
+    Obj(JsonObj),
     Void,
+}
+
+/// Insertion-ordered JSON object. Source key order is observable
+/// (package.json condition matching, `JSON.parse` key order), so a
+/// `HashMap` is not enough. `insert` replaces a duplicate key in place,
+/// matching `JSON.parse` (last value wins, first position kept).
+#[derive(Debug, Clone, Default)]
+pub struct JsonObj(Vec<(String, Json)>);
+
+impl JsonObj {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+    pub fn insert(&mut self, key: String, value: Json) {
+        match self.0.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v = value,
+            None => self.0.push((key, value)),
+        }
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Json> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+impl<'a> IntoIterator for &'a JsonObj {
+    type Item = &'a (String, Json);
+    type IntoIter = std::slice::Iter<'a, (String, Json)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
 }
 
 impl Json {
@@ -3837,7 +3876,7 @@ impl JsonParser<'_> {
         match self.peek()? {
             b'{' => {
                 self.i += 1;
-                let mut m = HashMap::new();
+                let mut m = JsonObj::new();
                 if self.peek()? == b'}' {
                     self.i += 1;
                     return Ok(Json::Obj(m));
