@@ -934,6 +934,8 @@ impl Lower {
                     || n == "Proxy"
                     || n == "TextEncoder"
                     || n == "TextDecoder"
+                    || n == "atob"
+                    || n == "btoa"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -989,8 +991,10 @@ impl Lower {
                             "Boolean" => 21,
                             "BigInt" => 49,
                             "Proxy" => 50,
-                            "TextEncoder" => 52,
-                            "TextDecoder" => 53,
+                            "atob" => 52,
+                            "btoa" => 53,
+                            "TextEncoder" => 54,
+                            "TextDecoder" => 55,
                             _ => 4,
                         },
                     });
@@ -1966,6 +1970,8 @@ impl Lower {
                             | "Proxy"
                             | "TextEncoder"
                             | "TextDecoder"
+                            | "atob"
+                            | "btoa"
                     ) || name.starts_with("__anagama_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -4540,6 +4546,63 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// `btoa` byte-string conversion: every UTF-16 code unit must fit in
+/// one byte (latin1). `None` is the InvalidCharacterError case.
+fn btoa_bytes(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for u in s.encode_utf16() {
+        if u > 0xFF {
+            return None;
+        }
+        out.push(u as u8);
+    }
+    Some(out)
+}
+
+/// `atob` decoding over UTF-16 code units with Node's (simdutf)
+/// rules: ASCII whitespace is skipped, only the standard alphabet and
+/// a terminal `=` padding run are accepted, a remainder of one data
+/// character is rejected, and the result is a latin1 binary string.
+/// `Err` carries the InvalidCharacterError message.
+fn atob_decode(s: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "Invalid character";
+    const SINGLE: &str = "The string to be decoded is not correctly encoded.";
+    let units: Vec<u16> = s.encode_utf16().filter(|u| !is_b64_ws(*u)).collect();
+    let pad = units.iter().rev().take_while(|u| **u == '=' as u16).count();
+    if pad > 2 {
+        return Err(INVALID);
+    }
+    let data = &units[..units.len() - pad];
+    let mut vals: Vec<u8> = Vec::with_capacity(data.len());
+    for &u in data {
+        match b64_value(u, false) {
+            Some(v) => vals.push(v),
+            None => return Err(INVALID),
+        }
+    }
+    let rem = vals.len() % 4;
+    if rem == 1 {
+        return Err(SINGLE);
+    }
+    // Padding must complete the final quantum exactly when present
+    // (Node rejects "YQ=" but accepts "YQ==" and "abc="; unpadded
+    // remainders of 2 or 3 are fine).
+    if pad > 0 && pad != (4 - rem) % 4 {
+        return Err(INVALID);
+    }
+    let mut out = String::new();
+    for c in vals.chunks(4) {
+        out.push(((c[0] << 2) | (c[1] >> 4)) as char);
+        if c.len() > 2 {
+            out.push((((c[1] & 15) << 4) | (c[2] >> 2)) as char);
+        }
+        if c.len() > 3 {
+            out.push((((c[2] & 3) << 6) | c[3]) as char);
+        }
+    }
+    Ok(out)
+}
 
 /// Uint8Array base64/hex last-chunk policy (`lastChunkHandling`).
 #[derive(Clone, Copy, PartialEq)]
@@ -11771,6 +11834,35 @@ impl<'m> DynVm<'m> {
         self.call_json_hook(target, this_arg, a2)
     }
 
+    /// DOMException-like InvalidCharacterError: an Error object whose
+    /// `name` is overridden (Node throws a DOMException here).
+    fn invalid_character_error(&mut self, msg: &str) -> DynFlow {
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg.to_string())]);
+        let _ = self.dyn_field_set(&e, "name", Value::Str("InvalidCharacterError".to_string()));
+        DynFlow::Throw(e)
+    }
+
+    /// `atob`/`btoa` web globals. The first argument is
+    /// ToString-coerced (Node does `${input}`); extra arguments are
+    /// ignored. Missing argument is a TypeError, bad input an
+    /// InvalidCharacterError.
+    fn web_base64(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let Some(first) = argv.first() else {
+            return Err(self.throw_class_str("TypeError: The \"input\" argument must be specified"));
+        };
+        let s = self.to_string_vm(first)?;
+        if code == 0xFFFF_FEA5 {
+            return match btoa_bytes(&s) {
+                Some(bytes) => Ok(Value::Str(base64_encode(&bytes))),
+                None => Err(self.invalid_character_error("Invalid character")),
+            };
+        }
+        match atob_decode(&s) {
+            Ok(out) => Ok(Value::Str(out)),
+            Err(msg) => Err(self.invalid_character_error(msg)),
+        }
+    }
+
     fn dispatch_sentinel(
         &mut self,
         cl: &anagama_interp::ClosureVal,
@@ -12049,6 +12141,8 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            // Web base64 globals: atob/btoa.
+            0xFFFF_FEA4 | 0xFFFF_FEA5 => return self.web_base64(code, argv),
             // PAH59: Iterator constructor/namespace and Iterator.prototype
             // (and helper/wrapper prototype) methods.
             0xFFFF_FE80..=0xFFFF_FE90 => return self.iterator_sentinel(code, argv),
@@ -19908,6 +20002,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF95 => "URIError",
             0xFFFF_FE54 => "AggregateError",
             0xFFFF_FE9E => "isError",
+            0xFFFF_FEA4 => "atob",
+            0xFFFF_FEA5 => "btoa",
             0xFFFF_FFAF => "Buffer",
             0xFFFF_FFC8 => "Promise",
             0xFFFF_FFEB => "Map",
@@ -20117,6 +20213,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF94 => "ReferenceError",
             0xFFFF_FF95 => "URIError",
             0xFFFF_FE9E => "isError",
+            0xFFFF_FEA4 => "atob",
+            0xFFFF_FEA5 => "btoa",
             0xFFFF_FF98 => "alloc",
             0xFFFF_FF99 => "from",
             0xFFFF_FF9A => "concat",
@@ -25557,6 +25655,11 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "TextDecoder", td_v);
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
+        // Web base64 globals (Node exposes these on globalThis too).
+        let atob_v = self.sentinel_cached(0xFFFF_FEA4);
+        let _ = self.dyn_field_set(&o, "atob", atob_v);
+        let btoa_v = self.sentinel_cached(0xFFFF_FEA5);
+        let _ = self.dyn_field_set(&o, "btoa", btoa_v);
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
         o
     }
@@ -30726,8 +30829,10 @@ impl<'m> DynVm<'m> {
                         49 => self.bigint_ctor(),
                         50 => self.proxy_ctor(),
                         51 => self.iterator_ctor(),
-                        52 => self.text_encoder_ctor(),
-                        53 => self.text_decoder_ctor(),
+                        52 => self.sentinel_cached(0xFFFF_FEA4),
+                        53 => self.sentinel_cached(0xFFFF_FEA5),
+                        54 => self.text_encoder_ctor(),
+                        55 => self.text_decoder_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -41940,6 +42045,51 @@ console.log("own encoding " + Object.prototype.hasOwnProperty.call(new TextEncod
                 "instanceof true true",
                 "keys [] []",
                 "own encoding false",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_atob_btoa_web_globals() {
+        // Web base64 globals (Node 26.15.0 exposes them on globalThis):
+        // btoa takes a latin1 string and pads standard base64; atob
+        // skips ASCII whitespace, validates the standard alphabet and
+        // Node's padding rule, and returns a latin1 binary string.
+        // Both ToString-coerce their first argument. Expected output
+        // verified against Node on the same source.
+        let (_v, out) = run(
+            r#"function t(f: any): any { try { f(); return "OK"; } catch (e: any) { return e.name; } }
+console.log(btoa("hello"), atob("aGVsbG8="));
+console.log(btoa(String.fromCharCode(255)), atob(btoa(String.fromCharCode(255))).charCodeAt(0));
+console.log(btoa(123), btoa(undefined), btoa(null));
+console.log(atob(123).charCodeAt(0), atob(123).charCodeAt(1));
+console.log(atob(" aG Vs\tbG8=\n"));
+console.log(t(() => btoa(String.fromCharCode(256))));
+console.log(t(() => atob("a*")));
+console.log(t(() => atob("aGVsb")));
+console.log(t(() => atob(undefined)));
+console.log(t(() => atob("YQ=")));
+console.log(atob("YQ=="), atob("abc="));
+console.log(globalThis.atob === atob, globalThis.btoa === btoa);
+console.log(atob.name, btoa.name);
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "aGVsbG8= hello",
+                "/w== 255",
+                "MTIz dW5kZWZpbmVk bnVsbA==",
+                "215 109",
+                "hello",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "a i·",
+                "true true",
+                "atob btoa",
             ]
         );
     }
