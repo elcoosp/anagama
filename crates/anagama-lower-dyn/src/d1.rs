@@ -53,24 +53,33 @@
 //! Constant invalid flags throw the same way at runtime; patterns the
 //! regex engine cannot compile stay a lowering error.
 //!
-//! Error slice (PAH57/PAH58): `Kind::Error` is a minimal Error value -
-//! a Ptr to a three-slot array `[name, message, class tag]` - built by
-//! `Error`, `TypeError`, `RangeError` and `SyntaxError` (call or `new`,
-//! one optional message argument ToString'd, plus an optional options
-//! object whose `cause` is not modeled). One kind covers every class,
-//! so a catch variable may hold any of them; `.name`/`.message` read
-//! the payload, `.stack` is the first stack line (`name`, or
-//! `name: message`, recomputed from the current fields), and
-//! `String(e)`/template text/whole-Error print use the same text.
-//! `instanceof Error` is true for every Error and `instanceof <class>`
-//! compares the class tag, so `new TypeError("t") instanceof TypeError`
-//! and `... instanceof Error` both hold. `.name = ...`/`.message = ...`
-//! stores update the payload, so `String(e)` follows. The Error
-//! constructors are recognized as direct callees of `LoadBuiltin` and
-//! through a local/global holding one (`let C = Error; new C(...)`).
-//! Recorded gaps: `.cause` reads/stores, `.stack` stores, `var`-declared
-//! constructor locals (the general union-local gap), and Node's
-//! multi-line stack trace.
+//! Error slice (PAH57/PAH58/PAH60): `Kind::Error` is a minimal Error value
+//! - a Ptr to a five-slot array `[name, message, class tag, stack text,
+//! stack cached]` - built by `Error`, `TypeError`, `RangeError` and
+//! `SyntaxError` (call or `new`, one optional message argument ToString'd,
+//! plus an optional options argument of any kind, whose `cause` is not
+//! modeled). One kind covers every class, so a catch variable may hold any
+//! of them; `.name`/`.message` read the payload, and `String(e)`/template
+//! text/whole-Error print use `name` or `name: message`. `.stack` follows
+//! Node's accessor: the first access formats the then-current name/message
+//! and caches it, later accesses (after `e.name = ...`) return the cached
+//! text, and `e.stack = <string>` overwrites it; only the first line is
+//! modeled (no trace). `instanceof Error` is true for every Error,
+//! `instanceof <class>` compares the class tag, so
+//! `new TypeError("t") instanceof TypeError` and `... instanceof Error`
+//! both hold, and `instanceof Object` is true for every heap value
+//! (Error/array/object/RegExp, and constructor markers) and false for
+//! primitives. `.name = ...`/`.message = ...` stores update the payload,
+//! so `String(e)` follows. The Error constructors are recognized as
+//! direct callees of `LoadBuiltin` and through a local/global holding one
+//! (`let C = Error; new C(...)`). Recorded gaps: `.cause` reads/stores
+//! (a read site cannot recover the stored value's static kind: the
+//! payload is homogeneous, typed per instruction, and D1 has no dynamic
+//! kind dispatch, so an arbitrary cause cannot be reloaded), non-string
+//! `.name`/`.message`/`.stack` stores (same reason: the slots reload as
+//! Str), `var`-declared constructor locals (the general union-local gap),
+//! Node's multi-line stack trace, and `console.log(e)` not populating
+//! the stack cache (print uses the first line directly).
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
 //! are elements 1/2, not properties). A no-match exec is JS null; D1's
@@ -207,11 +216,11 @@ pub(crate) enum Kind {
     /// runtime-constructed RegExp (`new RegExp(runtimePattern)`) whose
     /// pattern/flags live only in the runtime payload.
     Regex(Option<u32>),
-    /// Minimal JS Error value (PAH57/PAH58): a Ptr to a three-slot
-    /// array `[name, message, class tag]`. One kind covers
-    /// Error/TypeError/RangeError/SyntaxError so a catch variable can
-    /// hold any of them; `instanceof` is answered from the class tag
-    /// (see the module header).
+    /// Minimal JS Error value (PAH57/PAH58/PAH60): a Ptr to a five-slot
+    /// array `[name, message, class tag, stack text, stack cached]`.
+    /// One kind covers Error/TypeError/RangeError/SyntaxError so a catch
+    /// variable can hold any of them; `instanceof` is answered from the
+    /// class tag (see the module header).
     Error,
 }
 
@@ -426,8 +435,9 @@ struct FnLower {
     /// PAH53: SSA ids holding the builtin RegExp constructor
     /// (`LoadBuiltin { kind: 24 }`).
     regex_ctor: std::collections::HashSet<u32>,
-    /// PAH57: SSA ids holding a builtin Error class constructor
-    /// (LoadBuiltin kind 13-16), mapped to its static class name.
+    /// PAH57: SSA ids holding a builtin constructor recognized for
+    /// `instanceof`/`new`: Error classes (LoadBuiltin kind 13-16) and
+    /// `Object` (kind 12, PAH60), mapped to the static class name.
     err_ctor: HashMap<u32, &'static str>,
     /// PAH58: local index -> Error class constructor stored there, so a
     /// constructor kept in a local still folds at a later call.
@@ -634,12 +644,16 @@ impl FnLower {
         let ii = self.const_i(i as i64);
         self.fresh(op::LOAD_ARR, LTy::Ptr, rv, ii, 0, 0, 0)
     }
-    /// PAH57/PAH58: runtime Error payload is a three-slot array holding
-    /// the name and the message (both strings) plus the class tag used by
-    /// `instanceof`. The class tag is a number (see `error_class_id`), so
-    /// renaming an Error never changes what it is an instance of.
+    /// PAH57/PAH58: runtime Error payload is a five-slot array holding
+    /// the name and the message (both strings), the class tag used by
+    /// `instanceof`, the cached `.stack` text and a flag saying whether
+    /// that text has been computed yet. The class tag is a number (see
+    /// `error_class_id`), so renaming an Error never changes what it is
+    /// an instance of. PAH60: Node formats `.stack` lazily on first
+    /// access from the then-current name/message and caches it (later
+    /// stores do not change it), so the slot starts empty with flag 0.
     fn new_error_value(&mut self, name: u32, msg: u32, class: &str) -> u32 {
-        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 3);
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 5);
         let i0 = self.const_i(0);
         self.emit(LInst::new(
             op::STORE_ARR,
@@ -674,9 +688,34 @@ impl FnLower {
             0,
             0,
         ));
+        let i3 = self.const_i(3);
+        let empty = self.const_str("");
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i3,
+            empty,
+            0,
+            0,
+        ));
+        let i4 = self.const_i(4);
+        let zero = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i4,
+            zero,
+            0,
+            0,
+        ));
         arr
     }
-    /// Load slot `i` of an Error payload (0 name, 1 message, 2 class tag).
+    /// Load slot `i` of an Error payload (0 name, 1 message, 2 class tag,
+    /// 3 cached stack text, 4 stack-cached flag).
     fn error_field(&mut self, ev: u32, i: u32) -> u32 {
         let ii = self.const_i(i as i64);
         self.fresh(op::LOAD_ARR, LTy::Ptr, ev, ii, 0, 0, 0)
@@ -685,6 +724,101 @@ impl FnLower {
     fn error_class_tag(&mut self, ev: u32) -> u32 {
         let i2 = self.const_i(2);
         self.fresh(op::LOAD_ARR, LTy::I64, ev, i2, 0, 0, 0)
+    }
+    /// PAH60: `.stack` read with Node's lazy-format-then-cache semantics
+    /// (ES2026 20.5.3.4 stack accessor): on first access the text is
+    /// formatted from the current name/message and stored in slot 3 with
+    /// the flag in slot 4 set; later accesses return the cached text even
+    /// after `e.name = ...`. Only the first line is modeled - D1 has no
+    /// call stack, so Node's trace lines stay a recorded gap.
+    fn error_stack_get(&mut self, ev: u32) -> Result<u32, String> {
+        let i4 = self.const_i(4);
+        let flag = self.fresh(op::LOAD_ARR, LTy::I64, ev, i4, 0, 0, 0);
+        let zero = self.const_i(0);
+        // CMP_I aux 0 is Eq: compute while the cache flag is still 0.
+        let uncached = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (compute_b, cached_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: uncached,
+            then_block: compute_b,
+            then_args: vec![],
+            else_block: cached_b,
+            else_args: vec![],
+        };
+        self.cur_block = compute_b;
+        // display_error splits blocks itself and leaves cur_block at its
+        // join, so the cache stores are emitted there (do not overwrite
+        // compute_b's term afterwards).
+        let text = self.display_error(ev)?;
+        let i3 = self.const_i(3);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            ev,
+            i3,
+            text,
+            0,
+            0,
+        ));
+        let one = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            ev,
+            i4,
+            one,
+            0,
+            0,
+        ));
+        self.store_local(tmp, text);
+        let tail = self.cur_block;
+        self.blocks[tail].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = cached_b;
+        let i3c = self.const_i(3);
+        let cached = self.fresh(op::LOAD_ARR, LTy::Ptr, ev, i3c, 0, 0, 0);
+        self.store_local(tmp, cached);
+        self.blocks[cached_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// PAH60: `.stack = <string>` store: slot 3 holds the text and the
+    /// flag marks it cached, so later reads (and name/message stores)
+    /// keep it. Non-string stores need a per-slot kind the payload does
+    /// not carry (see the recorded gaps).
+    fn error_stack_set(&mut self, ev: u32, val: u32) {
+        let i3 = self.const_i(3);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            ev,
+            i3,
+            val,
+            0,
+            0,
+        ));
+        let i4 = self.const_i(4);
+        let one = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            ev,
+            i4,
+            one,
+            0,
+            0,
+        ));
     }
     /// PAH57: `String(error)` / template text: the name alone when the
     /// message is empty, else `name: message` (ES2026 20.5.3.4).
@@ -761,23 +895,24 @@ impl FnLower {
     /// PAH58: a second options argument is accepted (an object or
     /// undefined) but its `cause` is not modeled - the payload has no
     /// per-instance field kind, so `.cause` reads stay an explicit Err.
+    /// PAH60: Node ignores a non-object options value (null, number,
+    /// string, ...): only `Get(options, "cause")` would observe it and
+    /// cause is unmodeled, so every options kind is accepted.
     fn fold_error_ctor(
         &mut self,
         argvk: &[(u32, Kind)],
         class: &'static str,
     ) -> Result<(), String> {
+        // PAH60: the constructor marker map also holds `Object` (for
+        // instanceof), which is not an Error constructor.
+        if !matches!(class, "Error" | "TypeError" | "RangeError" | "SyntaxError") {
+            return Err(format!("D1 v0: constructor {class} unsupported"));
+        }
         let name = self.const_str(class);
         let msg = match argvk {
             [] => self.const_str(""),
             [(v, k)] => self.error_message_str(*v, *k)?,
-            [(v, k), (_, ok)] => {
-                if !matches!(ok, Kind::Obj { .. } | Kind::Void) {
-                    return Err(format!(
-                        "D1 v0: {class} options argument kind {ok:?} unsupported"
-                    ));
-                }
-                self.error_message_str(*v, *k)?
-            }
+            [(v, k), (_, _ok)] => self.error_message_str(*v, *k)?,
             _ => {
                 return Err(format!(
                     "D1 v0: {class} constructor arity {} unsupported",
@@ -3909,13 +4044,44 @@ fn lower_fn_full(
                         // every Error is an `instanceof Error`, a class is
                         // only its own tag, and any non-Error D1 value is
                         // false (D1 has no other Error-like objects).
+                        // PAH60: `Object` is answered from the kind instead
+                        // (every heap value is an object, no primitive is).
                         let Some(class) = lo.err_ctor.get(&y).copied() else {
                             return Err(format!(
                                 "D1 v0: instanceof unsupported (D0-only, Batch FP) in {}",
                                 f.name
                             ));
                         };
-                        let r = if kx != Kind::Error {
+                        let r = if class == "Object" {
+                            match kx {
+                                Kind::Error
+                                | Kind::Arr { .. }
+                                | Kind::Obj { .. }
+                                | Kind::Regex(_) => lo.const_f(1.0),
+                                Kind::Num => {
+                                    // A constructor marker is a Num but is a
+                                    // function, i.e. an object.
+                                    if lo.err_ctor.contains_key(&x) || lo.regex_ctor.contains(&x) {
+                                        lo.const_f(1.0)
+                                    } else {
+                                        lo.const_f(0.0)
+                                    }
+                                }
+                                Kind::Bool
+                                | Kind::Str
+                                | Kind::IdxStr
+                                | Kind::Void
+                                | Kind::Null
+                                | Kind::VoidNum
+                                | Kind::NumStr => lo.const_f(0.0),
+                                _ => {
+                                    return Err(format!(
+                                        "D1 v0: instanceof Object on kind {kx:?} unsupported in {}",
+                                        f.name
+                                    ));
+                                }
+                            }
+                        } else if kx != Kind::Error {
                             lo.const_f(0.0)
                         } else if class == "Error" {
                             lo.const_f(1.0)
@@ -5903,6 +6069,10 @@ fn lower_fn_full(
                     } else if let Some(class) = match kind {
                         // PAH57: Error class constructors (Error,
                         // TypeError, RangeError, SyntaxError).
+                        // PAH60: `Object` is tracked too so
+                        // `e instanceof Object` can be answered
+                        // (fold_error_ctor rejects it as a constructor).
+                        12 => Some("Object"),
                         13 => Some("Error"),
                         14 => Some("TypeError"),
                         15 => Some("RangeError"),
@@ -5920,6 +6090,15 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
+                }
+                ByteInst::BuiltinObject => {
+                    // Batch FP/PAH60: the RHS of `x instanceof Object`
+                    // (the converter emits this only there). Same Num
+                    // marker as the Error constructors, recorded so the
+                    // instanceof arm can answer it.
+                    let v = lo.const_f(0.0);
+                    lo.err_ctor.insert(v, "Object");
+                    lo.push_k(v, Kind::Num);
                 }
                 ByteInst::CallValue { argc } => {
                     let mut argvk = Vec::new();
@@ -6843,10 +7022,9 @@ fn lower_fn_full(
                         continue;
                     }
                     if kobj == Kind::Error {
-                        // PAH57/PAH58: name/message live in the payload;
-                        // `.stack` is the first stack line (Node's stack
-                        // has trace lines D1 does not model) and is
-                        // computed from the current fields. `.cause` is
+                        // PAH57/PAH58/PAH60: name/message live in the
+                        // payload; `.stack` is the cached first stack line
+                        // (Node's trace lines are not modeled). `.cause` is
                         // a recorded gap: the payload has no per-instance
                         // field kind, so an arbitrary cause value cannot
                         // be reloaded with its own kind.
@@ -6860,7 +7038,9 @@ fn lower_fn_full(
                                 lo.push_k(v, Kind::Str);
                             }
                             "stack" => {
-                                let v = lo.display_error(obj)?;
+                                // PAH60: lazy first-access format + cache,
+                                // so a later `e.name = ...` does not change it.
+                                let v = lo.error_stack_get(obj)?;
                                 lo.push_k(v, Kind::Str);
                             }
                             _ => {
@@ -7040,9 +7220,27 @@ fn lower_fn_full(
                     }
                     // PAH58: `e.name = ...` / `e.message = ...` write the
                     // payload slots, so later `e.name` and `String(e)`
-                    // reflect the store. `.stack`/`.cause` stores stay
-                    // recorded gaps.
+                    // reflect the store. PAH60: `e.stack = ...` writes the
+                    // cached stack text (string stores only: the slot is
+                    // read as Ptr, so a non-string value would need a
+                    // per-slot kind the payload does not carry). `.cause`
+                    // stores stay recorded gaps.
                     if kobj == Kind::Error {
+                        if fname == "stack" {
+                            if !matches!(kval, Kind::Str | Kind::IdxStr) {
+                                return Err(format!(
+                                    "D1 v0: Error field store stack kind {kval:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            lo.error_stack_set(obj, val);
+                            if keep_old {
+                                lo.push_k(old_v, kold);
+                            } else if dup_val {
+                                lo.push_k(val, kval);
+                            }
+                            continue;
+                        }
                         let slot = match fname.as_str() {
                             "name" => 0,
                             "message" => 1,
@@ -11535,9 +11733,11 @@ console.log(new RangeError(""));
 
     #[test]
     fn d1_error_recorded_gaps_err() {
-        // PAH58 recorded gaps: `.cause` (the payload has no per-instance
-        // field kind), `.stack` stores, non-string field stores, non-object
-        // options, and instanceof against a non-Error constructor.
+        // PAH58/PAH60 recorded gaps: `.cause` reads and stores (the
+        // homogeneous payload cannot hold an arbitrary value: a read
+        // site cannot recover the stored value's static kind), non-string
+        // field stores (slots reload as Str), and instanceof against a
+        // non-Error, non-Object constructor.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
@@ -11549,16 +11749,24 @@ console.log(new RangeError(""));
                 "Error field cause",
             ),
             (
-                "try { throw new Error(\"x\"); } catch (e) { e.stack = \"s\"; }\n",
-                "Error field store stack",
+                "try { throw new Error(\"x\"); } catch (e) { e.cause = 1; }\n",
+                "Error field store cause",
+            ),
+            (
+                "try { throw new Error(\"x\"); } catch (e) { e.stack = 42; }\n",
+                "Error field store stack kind Num",
             ),
             (
                 "try { throw new Error(\"x\"); } catch (e) { e.name = 42; }\n",
                 "Error field store name kind Num",
             ),
             (
-                "function f() { return new Error(\"x\", null).message; }\n",
-                "options argument kind Null",
+                "try { throw new Error(\"x\"); } catch (e) { e.message = true; }\n",
+                "Error field store message kind Bool",
+            ),
+            (
+                "function f() { return new Error(\"x\", 1, 2).message; }\n",
+                "constructor arity",
             ),
             (
                 "try { throw new Error(\"x\"); } catch (e) { console.log(e instanceof RegExp); }\n",
@@ -11568,6 +11776,77 @@ console.log(new RangeError(""));
             let e = err_of(src);
             assert!(e.contains(needle), "{src}: got {e}");
         }
+    }
+
+    #[test]
+    fn d1_error_stack_cache_and_store() {
+        // PAH60: Node's `.stack` accessor formats lazily on first access
+        // and caches; a later `e.name = ...` does not change it, while a
+        // rename before the first access does. `e.stack = ...` overwrites
+        // the cached text (and an empty store is a real cached value, not
+        // the uncached sentinel). Node-verified.
+        let src = r#"var e = new Error("x");
+console.log(e.stack.startsWith("Error: x"));
+e.name = "X";
+console.log(e.stack.startsWith("Error: x"));
+console.log(e.stack.startsWith("X"));
+console.log(String(e));
+var e2 = new Error("y");
+e2.name = "Z";
+console.log(e2.stack.startsWith("Z: y"));
+var e3 = new Error("w");
+e3.stack = "custom";
+console.log(e3.stack);
+console.log(String(e3));
+var e4 = new Error("m");
+e4.message = "changed";
+console.log(e4.stack.startsWith("Error: changed"));
+var e5 = new Error("q");
+e5.stack = "";
+console.log(e5.stack === "");
+var e6 = new Error("r");
+e6.stack = "one";
+e6.name = "N";
+console.log(e6.stack);
+"#;
+        d1_string_backends(
+            src,
+            "true\ntrue\nfalse\nX: x\ntrue\ncustom\nError: w\ntrue\ntrue\none\n",
+        );
+    }
+
+    #[test]
+    fn d1_error_options_and_object_instanceof() {
+        // PAH60: a non-object options argument is accepted like Node (only
+        // `cause` would observe it, and cause is not modeled); every heap
+        // value is an `instanceof Object` while primitives are not, and the
+        // Object constructor marker is tracked through a local. Node-verified.
+        let src = r#"var e = new Error("x", {cause: 42});
+console.log(e.message);
+var e2 = new Error("n", null);
+console.log(e2.message);
+var e3 = new Error("n2", 5);
+console.log(e3.message);
+var e4 = new TypeError("t");
+console.log(e4 instanceof Object);
+console.log(e4 instanceof Error);
+console.log(e4 instanceof TypeError);
+console.log(e4 instanceof RangeError);
+var p = new Error("p");
+console.log(p instanceof Object);
+console.log((42) instanceof Object);
+console.log("s" instanceof Object);
+console.log([1] instanceof Object);
+console.log({a:1} instanceof Object);
+var r = /a/;
+console.log(r instanceof Object);
+var O = Object;
+console.log(e4 instanceof O);
+"#;
+        d1_string_backends(
+            src,
+            "x\nn\nn2\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\n",
+        );
     }
 
     #[test]
