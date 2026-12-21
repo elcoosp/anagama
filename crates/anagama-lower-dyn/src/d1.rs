@@ -48,9 +48,23 @@
 //! provenance follows a module-global store/load.
 //! Runtime RegExp flags are validated at construction (PAH56): a static
 //! pattern matching exactly the invalid flag strings is searched in the
-//! runtime flags, and a hit throws the message string, so a `catch (e)`
-//! sees the same text as Node's `String(e)` for the SyntaxError.
-//! Constant operands stay a lowering error.
+//! runtime flags, and a hit throws a real SyntaxError (PAH57), so a
+//! `catch (e)` reads `e.name`/`e.message` and `String(e)` matches Node.
+//! Constant invalid flags throw the same way at runtime; patterns the
+//! regex engine cannot compile stay a lowering error.
+//!
+//! Error slice (PAH57): `Kind::Error` is a minimal Error value - a Ptr
+//! to a two-slot array `[name, message]` - built by `Error`,
+//! `TypeError`, `RangeError` and `SyntaxError` (call or `new`, one
+//! optional message argument ToString'd). One kind covers every class,
+//! so a catch variable may hold any of them; `.name`/`.message` read
+//! the payload and `String(e)`/template text is `name` when the message
+//! is empty, else `name: message`. Recorded gaps: no prototype chain
+//! (so no `instanceof Error`), no `.stack`, no `.cause`, no whole-Error
+//! print (Node prints a stack), and `e.name = ...` field stores Err.
+//! The Error constructors are recognized only as direct callees of
+//! `LoadBuiltin` (like RegExp): storing one in a local and calling it
+//! later is an explicit Err.
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
 //! are elements 1/2, not properties) and a no-match exec still supports
@@ -176,6 +190,12 @@ pub(crate) enum Kind {
     /// runtime-constructed RegExp (`new RegExp(runtimePattern)`) whose
     /// pattern/flags live only in the runtime payload.
     Regex(Option<u32>),
+    /// Minimal JS Error value (PAH57): a Ptr to a two-slot array
+    /// `[name, message]`. One kind covers Error/TypeError/RangeError/
+    /// SyntaxError so a catch variable can hold any of them; there is
+    /// no prototype chain, so `instanceof` and `.stack` are recorded
+    /// gaps (see the module header).
+    Error,
 }
 
 impl Kind {
@@ -377,6 +397,9 @@ struct FnLower {
     /// PAH53: SSA ids holding the builtin RegExp constructor
     /// (`LoadBuiltin { kind: 24 }`).
     regex_ctor: std::collections::HashSet<u32>,
+    /// PAH57: SSA ids holding a builtin Error class constructor
+    /// (LoadBuiltin kind 13-16), mapped to its static class name.
+    err_ctor: HashMap<u32, &'static str>,
     /// PAH53: SSA ids of exec-shaped match arrays (FieldGet
     /// `.index`/`.input` provenance).
     exec_sites: std::collections::HashSet<u32>,
@@ -442,6 +465,12 @@ impl FnLower {
                 let p = self.const_str("");
                 let fl = self.const_str("");
                 self.new_regex_value(p, fl)
+            }
+            // PAH57: an Error slot is a Ptr; carry a fresh payload.
+            Kind::Error => {
+                let n = self.const_str("Error");
+                let msg = self.const_str("");
+                self.new_error_value(n, msg)
             }
             // Batch PJ: Arr slots need a real empty array (null
             // faults on ARR_LEN/LOAD_ARR header reads on CG tiers).
@@ -570,6 +599,138 @@ impl FnLower {
         let ii = self.const_i(i as i64);
         self.fresh(op::LOAD_ARR, LTy::Ptr, rv, ii, 0, 0, 0)
     }
+    /// PAH57: runtime Error payload is a two-slot array holding the
+    /// name and the message (both strings).
+    fn new_error_value(&mut self, name: u32, msg: u32) -> u32 {
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 2);
+        let i0 = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i0,
+            name,
+            0,
+            0,
+        ));
+        let i1 = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i1,
+            msg,
+            0,
+            0,
+        ));
+        arr
+    }
+    /// Load slot `i` of an Error payload (0 name, 1 message).
+    fn error_field(&mut self, ev: u32, i: u32) -> u32 {
+        let ii = self.const_i(i as i64);
+        self.fresh(op::LOAD_ARR, LTy::Ptr, ev, ii, 0, 0, 0)
+    }
+    /// PAH57: `String(error)` / template text: the name alone when the
+    /// message is empty, else `name: message` (ES2026 20.5.3.4).
+    fn display_error(&mut self, ev: u32) -> Result<u32, String> {
+        let name = self.error_field(ev, 0);
+        let msg = self.error_field(ev, 1);
+        let len = self.fresh(op::STR_LEN, LTy::I64, msg, 0, 0, 0, 0);
+        let zero = self.const_i(0);
+        let empty = self.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, 0);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (empty_b, full_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: empty,
+            then_block: empty_b,
+            then_args: vec![],
+            else_block: full_b,
+            else_args: vec![],
+        };
+        self.cur_block = empty_b;
+        self.store_local(tmp, name);
+        self.blocks[empty_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = full_b;
+        let colon = self.const_str(": ");
+        let head = self.fresh(op::STR_CONCAT, LTy::Ptr, name, colon, 0, 0, 0);
+        let text = self.fresh(op::STR_CONCAT, LTy::Ptr, head, msg, 0, 0, 0);
+        self.store_local(tmp, text);
+        self.blocks[full_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// PAH57: ToString a value for an Error message (ES2026 20.5.1.1
+    /// only converts a non-undefined argument).
+    fn error_message_str(&mut self, v: u32, k: Kind) -> Result<u32, String> {
+        match k {
+            Kind::Str | Kind::IdxStr => Ok(v),
+            Kind::Num => Ok(self.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0)),
+            Kind::Bool => {
+                let ii = self.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                Ok(self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0))
+            }
+            Kind::Void => Ok(self.const_str("")),
+            Kind::Null => Ok(self.const_str("null")),
+            Kind::Error => self.display_error(v),
+            _ => Err(format!("D1 v0: Error message kind {k:?} unsupported")),
+        }
+    }
+    /// PAH57: string form of a scalar value for multi-argument print
+    /// (Node joins console.log arguments with one space).
+    fn print_str_of(&mut self, v: u32, k: Kind, fname: &str) -> Result<u32, String> {
+        match k {
+            Kind::Str | Kind::IdxStr => Ok(v),
+            Kind::Num => Ok(self.fresh(op::NUM_TO_STR, LTy::Ptr, v, 0, 0, 0, 0)),
+            Kind::Bool => {
+                let ii = self.fresh(op::TO_INT_F, LTy::I64, v, 0, 0, 0, 0);
+                Ok(self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0))
+            }
+            Kind::Void => Ok(self.const_str("undefined")),
+            Kind::Null => Ok(self.const_str("null")),
+            Kind::Error => self.display_error(v),
+            _ => Err(format!(
+                "D1 v0: multi-arg print of kind {k:?} unsupported in {fname}"
+            )),
+        }
+    }
+    /// PAH57: lower `Error(msg)` / `new TypeError(msg)` etc. The
+    /// payload carries the class name and the (optional) message.
+    fn fold_error_ctor(
+        &mut self,
+        argvk: &[(u32, Kind)],
+        class: &'static str,
+    ) -> Result<(), String> {
+        let name = self.const_str(class);
+        let msg = match argvk {
+            [] => self.const_str(""),
+            [(v, k)] => self.error_message_str(*v, *k)?,
+            _ => {
+                return Err(format!(
+                    "D1 v0: {class} constructor arity {} unsupported",
+                    argvk.len()
+                ));
+            }
+        };
+        let ev = self.new_error_value(name, msg);
+        self.push_k(ev, Kind::Error);
+        Ok(())
+    }
+    /// PAH57: throw a named Error with a constant message.
+    fn throw_error(&mut self, class: &'static str, msg: &str, fname: &str) -> Result<(), String> {
+        let n = self.const_str(class);
+        let m = self.const_str(msg);
+        let ev = self.new_error_value(n, m);
+        self.emit_throw(ev, Kind::Error, fname)
+    }
     /// PAH53/PAH54: lower `RegExp(pattern[, flags])` / `new RegExp(...)`.
     /// With a compile-time constant pattern and flags it folds to a
     /// static literal; otherwise the payload carries the runtime
@@ -583,9 +744,9 @@ impl FnLower {
             self.probe_used = true;
             // A runtime flags operand may be invalid in the strict pass:
             // record the thrown kind now so call-site exception dispatch
-            // (which reads pass A's throw kinds) loads the cell as Str.
+            // (which reads pass A's throw kinds) loads the cell as Ptr.
             if argvk.get(1).is_some_and(|(_, k)| *k == Kind::Num) {
-                self.throw_kinds.push(Kind::Str);
+                self.throw_kinds.push(Kind::Error);
             }
             let p = self.const_str("");
             let fl = self.const_str("");
@@ -624,15 +785,29 @@ impl FnLower {
             }
         };
         match (pat_txt, flags_txt.clone()) {
-            (Some(pat), Some(flags)) => {
-                let flags = anagama_lir::regex_engine::normalize_flags(&flags)?;
-                anagama_lir::regex_engine::compile(&pat, &flags)?;
-                let idx = self.intern_regex(&pat, &flags);
-                let p = self.const_str(&pat);
-                let fl = self.const_str(&flags);
-                let v = self.new_regex_value(p, fl);
-                self.push_k(v, Kind::Regex(Some(idx)));
-            }
+            (Some(pat), Some(flags)) => match anagama_lir::regex_engine::normalize_flags(&flags) {
+                Ok(flags) => {
+                    anagama_lir::regex_engine::compile(&pat, &flags)?;
+                    let idx = self.intern_regex(&pat, &flags);
+                    let p = self.const_str(&pat);
+                    let fl = self.const_str(&flags);
+                    let v = self.new_regex_value(p, fl);
+                    self.push_k(v, Kind::Regex(Some(idx)));
+                }
+                Err(msg) => {
+                    // PAH57: invalid constant flags are a runtime
+                    // SyntaxError in JS, not a compile error. Throw it
+                    // here, then continue with a dummy RegExp so the
+                    // (unreachable) rest of the expression still
+                    // validates.
+                    let text = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+                    self.throw_error("SyntaxError", text, fname)?;
+                    let p = self.const_str("");
+                    let fl = self.const_str("");
+                    let v = self.new_regex_value(p, fl);
+                    self.push_k(v, Kind::Regex(None));
+                }
+            },
             _ => {
                 // Runtime pattern/flags: only the payload knows them.
                 // Constant flags were validated above; runtime flags
@@ -650,10 +825,9 @@ impl FnLower {
     /// PAH56: validate runtime RegExp flags before the payload is built.
     /// No host op validates flags, but the regex engine can: search a
     /// static pattern matching exactly the invalid flag strings in the
-    /// runtime flags and throw on a hit. The thrown value is the message
-    /// string - D1 has no Error object (the Error constructor is an
-    /// unsupported builtin global), so `catch (e)` binds a Str whose
-    /// text equals Node's `String(e)`.
+    /// runtime flags and throw on a hit. PAH57: the thrown value is a
+    /// real SyntaxError object (name/message), catchable and readable as
+    /// `e.name`/`e.message`; `String(e)` yields the same text as before.
     fn validate_runtime_flags(&mut self, flags_v: u32, fname: &str) -> Result<(), String> {
         let pat = self.const_str(INVALID_FLAGS_PATTERN);
         let noflags = self.const_str("");
@@ -686,11 +860,13 @@ impl FnLower {
         let saved_kinds = self.kinds.clone();
         let saved_handlers = self.handlers.clone();
         self.cur_block = throw_b;
-        let pre = self.const_str("SyntaxError: Invalid flags supplied to RegExp constructor '");
+        let ename = self.const_str("SyntaxError");
+        let pre = self.const_str("Invalid flags supplied to RegExp constructor '");
         let msg = self.fresh(op::STR_CONCAT, LTy::Ptr, pre, flags_v, 0, 0, 0);
         let post = self.const_str("'");
         let msg = self.fresh(op::STR_CONCAT, LTy::Ptr, msg, post, 0, 0, 0);
-        self.emit_throw(msg, Kind::Str, fname)?;
+        let ev = self.new_error_value(ename, msg);
+        self.emit_throw(ev, Kind::Error, fname)?;
         // emit_throw leaves a dead continuation block whose term is an
         // untyped Return; point it at the join so the block stays
         // well-formed (it is unreachable, but every block is verified).
@@ -872,6 +1048,11 @@ impl FnLower {
                     Kind::Str | Kind::IdxStr => self.const_str(""),
                     Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
                     Kind::Obj { .. } => self.const_i(0),
+                    Kind::Error => {
+                        let n = self.const_str("Error");
+                        let msg = self.const_str("");
+                        self.new_error_value(n, msg)
+                    }
                     _ => self.const_f(0.0),
                 };
                 let dk = if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
@@ -1711,7 +1892,11 @@ impl FnLower {
                 PhiSlot::One(s, k) => {
                     let ty = if matches!(
                         k,
-                        Kind::Str | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+                        Kind::Str
+                            | Kind::Arr { .. }
+                            | Kind::Obj { .. }
+                            | Kind::Regex(_)
+                            | Kind::Error
                     ) {
                         LTy::Ptr
                     } else {
@@ -1748,6 +1933,7 @@ impl FnLower {
                 | Kind::NumStr
                 | Kind::VoidNum
                 | Kind::Regex(_)
+                | Kind::Error
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -2894,7 +3080,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                             | Kind::IdxStr
                             | Kind::Arr { .. }
                             | Kind::Obj { .. }
-                            | Kind::Regex(_) => anagama_lir::LTy::Ptr,
+                            | Kind::Regex(_)
+                            | Kind::Error => anagama_lir::LTy::Ptr,
                             _ => anagama_lir::LTy::F64,
                         },
                     )
@@ -3091,6 +3278,7 @@ fn lower_fn_full(
         regex_lits: seeds.regex_lits.to_vec(),
         str_consts: HashMap::new(),
         regex_ctor: std::collections::HashSet::new(),
+        err_ctor: HashMap::new(),
         exec_sites: std::collections::HashSet::new(),
         local_exec: std::collections::HashSet::new(),
         global_exec: seeds.global_exec.clone(),
@@ -3168,6 +3356,11 @@ fn lower_fn_full(
                 Kind::Str | Kind::IdxStr => lo.const_str(""),
                 Kind::Arr { .. } => lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
                 Kind::Obj { .. } => lo.const_i(0),
+                Kind::Error => {
+                    let n = lo.const_str("Error");
+                    let msg = lo.const_str("");
+                    lo.new_error_value(n, msg)
+                }
                 _ => lo.const_f(0.0),
             };
             lo.push_k(d, ek);
@@ -3253,6 +3446,7 @@ fn lower_fn_full(
                             | Kind::Arr { .. }
                             | Kind::Obj { .. }
                             | Kind::Regex(_)
+                            | Kind::Error
                     ) {
                         LTy::Ptr
                     } else {
@@ -4879,6 +5073,7 @@ fn lower_fn_full(
                         Kind::Null => "object",
                         Kind::Obj { .. } | Kind::ObjNull { .. } => "object",
                         Kind::Regex(_) => "object",
+                        Kind::Error => "object",
                         _ => {
                             return Err(format!(
                                 "D1 v0: typeof of kind {k:?} unsupported in {}",
@@ -5222,8 +5417,8 @@ fn lower_fn_full(
                         // Objects are always truthy in JS.
                         let z = lo.const_i(0);
                         (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
-                    } else if matches!(kc, Kind::Regex(_)) {
-                        // RegExp values are objects: always truthy.
+                    } else if matches!(kc, Kind::Regex(_) | Kind::Error) {
+                        // RegExp/Error values are objects: always truthy.
                         let z = lo.const_i(0);
                         (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
                     } else if kc == Kind::Str {
@@ -5529,6 +5724,18 @@ fn lower_fn_full(
                         let v = lo.const_i(0);
                         lo.regex_ctor.insert(v);
                         lo.push_k(v, Kind::Num);
+                    } else if let Some(class) = match kind {
+                        // PAH57: Error class constructors (Error,
+                        // TypeError, RangeError, SyntaxError).
+                        13 => Some("Error"),
+                        14 => Some("TypeError"),
+                        15 => Some("RangeError"),
+                        16 => Some("SyntaxError"),
+                        _ => None,
+                    } {
+                        let v = lo.const_i(0);
+                        lo.err_ctor.insert(v, class);
+                        lo.push_k(v, Kind::Num);
                     } else {
                         return Err(format!(
                             "D1 v0: builtin global kind {kind} unsupported in {}",
@@ -5543,7 +5750,9 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (callee, _) = lo.pop_k()?;
-                    if lo.regex_ctor.contains(&callee) {
+                    if let Some(class) = lo.err_ctor.get(&callee).copied() {
+                        lo.fold_error_ctor(&argvk, class)?;
+                    } else if lo.regex_ctor.contains(&callee) {
                         lo.fold_regex_ctor(&argvk, &f.name)?;
                     } else {
                         return Err(format!(
@@ -5561,7 +5770,9 @@ fn lower_fn_full(
                     }
                     argvk.reverse();
                     let (callee, _) = lo.pop_k()?;
-                    if lo.regex_ctor.contains(&callee) {
+                    if let Some(class) = lo.err_ctor.get(&callee).copied() {
+                        lo.fold_error_ctor(&argvk, class)?;
+                    } else if lo.regex_ctor.contains(&callee) {
                         lo.fold_regex_ctor(&argvk, &f.name)?;
                     } else {
                         return Err(format!(
@@ -6217,6 +6428,10 @@ fn lower_fn_full(
                             let s = lo.voidnum_str_value(v)?;
                             lo.push_k(s, Kind::Str);
                         }
+                        Kind::Error => {
+                            let s = lo.display_error(v)?;
+                            lo.push_k(s, Kind::Str);
+                        }
                         _ => {
                             return Err(format!(
                                 "D1 v0: String() of kind {k:?} unsupported in {}",
@@ -6435,6 +6650,28 @@ fn lower_fn_full(
                             raw
                         };
                         lo.push_k(v, fk);
+                        continue;
+                    }
+                    if kobj == Kind::Error {
+                        // PAH57: name/message live in the two-slot
+                        // payload; stack and any prototype surface are
+                        // recorded gaps.
+                        match name.as_str() {
+                            "name" => {
+                                let v = lo.error_field(obj, 0);
+                                lo.push_k(v, Kind::Str);
+                            }
+                            "message" => {
+                                let v = lo.error_field(obj, 1);
+                                lo.push_k(v, Kind::Str);
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "D1 v0: Error field {name} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                        }
                         continue;
                     }
                     if let Kind::Regex(idx) = kobj {
@@ -8394,7 +8631,38 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+                                Kind::Error => {
+                                    // Node prints an Error's stack; D1 has
+                                    // no stack. String(e) is supported.
+                                    return Err(format!(
+                                        "D1 v0: printing an Error value unsupported in {} (use String(e))",
+                                        f.name
+                                    ));
+                                }
                             }
+                        }
+                        2 => {
+                            // PAH57: two-argument print (Node joins with a
+                            // single space). Both args fold into one string
+                            // so every backend prints identical text (RefVm
+                            // word-joins separate PRINT_STR calls).
+                            let mut args = [lo.pop_k()?, lo.pop_k()?];
+                            args.reverse();
+                            let s0 = lo.print_str_of(args[0].0, args[0].1, &f.name)?;
+                            let sp = lo.const_str(" ");
+                            let h = lo.fresh(op::STR_CONCAT, LTy::Ptr, s0, sp, 0, 0, 0);
+                            let s1 = lo.print_str_of(args[1].0, args[1].1, &f.name)?;
+                            let text = lo.fresh(op::STR_CONCAT, LTy::Ptr, h, s1, 0, 0, 0);
+                            lo.emit(LInst::new(
+                                op::PRINT_STR,
+                                LTy::Void,
+                                u32::MAX,
+                                text,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ));
                         }
                         _ => {
                             return Err(format!(
@@ -8891,6 +9159,11 @@ fn lower_fn_full(
                         Ok((_v, Kind::Regex(_))) => {
                             return Err(format!("D1 v0: RegExp return unsupported in {}", f.name));
                         }
+                        // PAH57: an Error value is Ptr-backed; return
+                        // slots never infer Error, so keep the clean Err.
+                        Ok((_v, Kind::Error)) => {
+                            return Err(format!("D1 v0: Error return unsupported in {}", f.name));
+                        }
                         // Str returned from a fn whose return slot is
                         // not Str (mixed returns): keep the clean Err.
                         // (The probe pass is handled by the guarded arm.)
@@ -9232,7 +9505,8 @@ fn lower_fn_full(
                         | Kind::Str
                         | Kind::IdxStr
                         | Kind::Arr { .. }
-                        | Kind::Regex(_),
+                        | Kind::Regex(_)
+                        | Kind::Error,
                     ) => LTy::Ptr,
                     _ => LTy::F64,
                 })
@@ -10679,14 +10953,6 @@ console.log(/b/i);
                 "const o = {r: /b/};\no.r.flags = \"x\";\n",
                 "RegExp field store",
             ),
-            // PAH55/PAH56: constant invalid flags stay a lowering error
-            // (the compiler knows them); runtime flags are caught at
-            // construction and thrown as the SyntaxError message string
-            // (see d1_regexp_invalid_runtime_flags).
-            (
-                "try { new RegExp(\"a\", \"zz\"); } catch (e) { console.log(e.name); }\n",
-                "Invalid flags",
-            ),
         ] {
             let e = err_of(src);
             assert!(e.contains(needle), "{src}: got {e}");
@@ -10903,6 +11169,69 @@ console.log(m.index);
 console.log(m.input);
 "#;
         d1_string_backends(src, "0\nundefined\nNaN\nundefined\n");
+    }
+
+    #[test]
+    fn d1_error_objects() {
+        // PAH57: minimal Error/TypeError/RangeError/SyntaxError values.
+        // Each try lives in its own function: D1's within-fn handler phi
+        // does not support two catch blocks in one function (recorded).
+        // Node-verified output.
+        let src = r#"function constFlags() { try { new RegExp("a", "zz"); } catch (e) { console.log(e.name, e.message); } }
+function runtimeFlags(fl) { try { new RegExp("a", fl); } catch (e) { console.log(e.name); } }
+function typeErr() { try { throw new TypeError("t"); } catch (e) { console.log(e.name, e.message); } }
+function displays() {
+  console.log(String(new Error("x")));
+  console.log(String(new RangeError("")));
+  console.log(String(new SyntaxError("bad")));
+}
+function dynamicMsg() {
+  const msg = "dyn";
+  try { throw new Error(msg); } catch (e) { console.log(e.name); console.log(e.message); console.log(String(e)); }
+}
+function kinds() { console.log(typeof new Error("z")); }
+function show(e) { console.log(e.name); console.log(e.message); }
+function passesOut() { try { throw new TypeError("p"); } catch (e) { show(e); } }
+constFlags();
+runtimeFlags("zz");
+typeErr();
+displays();
+dynamicMsg();
+kinds();
+passesOut();
+"#;
+        d1_string_backends(
+            src,
+            "SyntaxError Invalid flags supplied to RegExp constructor 'zz'\nSyntaxError\nTypeError t\nError: x\nRangeError\nSyntaxError: bad\nError\ndyn\nError: dyn\nobject\nTypeError\np\n",
+        );
+    }
+
+    #[test]
+    fn d1_error_recorded_gaps_err() {
+        // PAH57 recorded gaps: no prototype chain (instanceof/stack),
+        // no whole-Error print (Node prints a stack), no field stores.
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        for (src, needle) in [
+            (
+                "console.log(new Error(\"x\"));\n",
+                "printing an Error value",
+            ),
+            (
+                "try { throw new Error(\"x\"); } catch (e) { console.log(e.stack); }\n",
+                "Error field stack",
+            ),
+            (
+                "try { throw new Error(\"x\"); } catch (e) { e.name = \"y\"; }\n",
+                "field store on kind Error",
+            ),
+        ] {
+            let e = err_of(src);
+            assert!(e.contains(needle), "{src}: got {e}");
+        }
     }
 
     #[test]
