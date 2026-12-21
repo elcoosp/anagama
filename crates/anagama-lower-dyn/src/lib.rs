@@ -1519,6 +1519,41 @@ impl Lower {
                         self.emit(ByteInst::ConstVoid);
                         return;
                     }
+                    // performance.now() reads the Host time seam (the
+                    // deterministic SimHost clock in tests); mark and
+                    // measure are recorded no-ops that still evaluate
+                    // their arguments for effect.
+                    if matches!(&**obj, Expr::Ident(n) if n == "performance")
+                        && self.global_slot("performance").is_none()
+                        && !self.locals.iter().any(|x| x == "performance")
+                        && !self.fn_index.contains_key("performance")
+                    {
+                        match m.as_str() {
+                            "now" => {
+                                for a in args {
+                                    match a {
+                                        Expr::Spread(inner) => self.expr(inner),
+                                        other => self.expr(other),
+                                    }
+                                    self.emit(ByteInst::Pop);
+                                }
+                                self.emit(ByteInst::HostIo(anagama_host::HOST_NOW_MS));
+                                return;
+                            }
+                            "mark" | "measure" => {
+                                for a in args {
+                                    match a {
+                                        Expr::Spread(inner) => self.expr(inner),
+                                        other => self.expr(other),
+                                    }
+                                    self.emit(ByteInst::Pop);
+                                }
+                                self.emit(ByteInst::ConstVoid);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     if matches!(&**obj, Expr::Ident(n) if n == "Math")
                         && let Some(kind) = anagama_std::IntrinsicKind::from_math_name(m)
                         // Batch NF: the fixed-arity Intrinsic
@@ -2174,6 +2209,18 @@ impl Lower {
                 });
             }
             Expr::Member(obj, field) => {
+                // performance.timeOrigin is an epoch-ms number from the
+                // Host time seam (SimHost starts at its virtual epoch,
+                // so tests stay deterministic).
+                if field == "timeOrigin"
+                    && matches!(&**obj, Expr::Ident(n) if n == "performance")
+                    && self.global_slot("performance").is_none()
+                    && !self.locals.iter().any(|x| x == "performance")
+                    && !self.fn_index.contains_key("performance")
+                {
+                    self.emit(ByteInst::HostIo(anagama_host::HOST_NOW_MS));
+                    return;
+                }
                 // Batch FR: unshadowed `module.exports` reads the
                 // exports slot.
                 if field == "exports"
@@ -3250,7 +3297,13 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
         if fn_index.contains_key(name)
             || matches!(
                 name,
-                "console" | "JSON" | "require" | "eval" | "Function" | "__anagama_dynamic_import__"
+                "console"
+                    | "JSON"
+                    | "require"
+                    | "eval"
+                    | "Function"
+                    | "performance"
+                    | "__anagama_dynamic_import__"
             )
         {
             return;
@@ -44154,5 +44207,25 @@ console.log(new URL("mailto:a@b.c").protocol, new URL("mailto:a@b.c").pathname);
                 "mailto: a@b.c",
             ]
         );
+    }
+
+    #[test]
+    fn d0_performance_now_and_time_origin() {
+        // Node 26 shape probe (values are host-dependent, the shape is
+        // not):
+        //   var a = performance.now(); var b = performance.now();
+        //   console.log(typeof a, b >= a, typeof performance.timeOrigin);
+        //   console.log(performance.now() >= 0);
+        // Node prints "number true number" / "true". D0 binds the
+        // deterministic SimHost clock (virtual epoch, +1ms per read),
+        // so the same shape holds without depending on wall time.
+        let out = anagama_syntax::parse_source(
+            "var a = performance.now(); var b = performance.now(); console.log(typeof a, b >= a, typeof performance.timeOrigin);\nconsole.log(performance.now() >= 0);\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0);
+        let mut vm = DynVm::new(&m).with_host(Box::new(host));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["number true number", "true"]);
     }
 }
