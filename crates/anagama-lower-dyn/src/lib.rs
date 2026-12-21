@@ -3776,6 +3776,17 @@ struct IterState {
     regex: Option<RegExpStringIterSource>,
 }
 
+/// Set-like argument record for the ES2025 Set methods (GetSetRecord):
+/// the source object plus its `size`, `has` and `keys` properties,
+/// read once before any iteration.
+struct SetLikeRecord {
+    obj: Value,
+    /// ToIntegerOrInfinity(size); may be +Infinity.
+    size: f64,
+    has: Value,
+    keys: Value,
+}
+
 /// What a suspended generator frame is resumed with (PAH57):
 /// `next(v)` delivers `v` as the yield result, `throw(v)` raises at the
 /// yield point, `return(v)` runs finally blocks and completes.
@@ -13446,6 +13457,138 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Void);
             }
+            c @ 0xFFFF_FE7D..=0xFFFF_FE83 => {
+                // ES2025 Set.prototype.union/intersection/difference/
+                // symmetricDifference/isSubsetOf/isSupersetOf/
+                // isDisjointFrom. The argument is any set-like object
+                // (size/has/keys); a Map qualifies structurally. Results
+                // are ordinary Sets. Recorded subset: `this` is walked
+                // from a snapshot, and an early exit does not run
+                // IteratorClose on the other keys iterator.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(this_id) = self.coll_key(&recv, "__anagama_set_id") else {
+                    return Err(self
+                        .throw_class_str("TypeError: Set method called on incompatible receiver"));
+                };
+                let this_vals = self.set_states.get(&this_id).cloned().unwrap_or_default();
+                let this_size = this_vals.len();
+                let other = argv.get(1).cloned().unwrap_or(Value::Void);
+                let rec = self.get_set_record(&other)?;
+                match c {
+                    0xFFFF_FE7D => {
+                        // union: copy this, then append unseen other keys.
+                        let result = self.new_set(None)?;
+                        for v in &this_vals {
+                            self.set_add_value(&result, v.clone());
+                        }
+                        let (iter, next) = self.setlike_keys_iter(&rec)?;
+                        while let Some(v) = self.setlike_next(&iter, &next)? {
+                            if !self.set_has_value(&result, &v) {
+                                self.set_add_value(&result, v);
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    0xFFFF_FE7E => {
+                        // intersection: walk the smaller side.
+                        let result = self.new_set(None)?;
+                        if (this_size as f64) <= rec.size {
+                            for v in &this_vals {
+                                if self.setlike_has(&rec, v)? {
+                                    self.set_add_value(&result, v.clone());
+                                }
+                            }
+                        } else {
+                            let (iter, next) = self.setlike_keys_iter(&rec)?;
+                            while let Some(v) = self.setlike_next(&iter, &next)? {
+                                if self.set_has_value(&recv, &v) {
+                                    self.set_add_value(&result, v);
+                                }
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    0xFFFF_FE7F => {
+                        // difference: copy this, then remove other members.
+                        let result = self.new_set(None)?;
+                        for v in &this_vals {
+                            self.set_add_value(&result, v.clone());
+                        }
+                        if (this_size as f64) <= rec.size {
+                            for v in &this_vals {
+                                if self.setlike_has(&rec, v)? {
+                                    self.set_delete_value(&result, v);
+                                }
+                            }
+                        } else {
+                            let (iter, next) = self.setlike_keys_iter(&rec)?;
+                            while let Some(v) = self.setlike_next(&iter, &next)? {
+                                self.set_delete_value(&result, &v);
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    0xFFFF_FE80 => {
+                        // symmetricDifference: copy this, toggle other keys.
+                        let result = self.new_set(None)?;
+                        for v in &this_vals {
+                            self.set_add_value(&result, v.clone());
+                        }
+                        let (iter, next) = self.setlike_keys_iter(&rec)?;
+                        while let Some(v) = self.setlike_next(&iter, &next)? {
+                            if self.set_has_value(&result, &v) {
+                                self.set_delete_value(&result, &v);
+                            } else {
+                                self.set_add_value(&result, v);
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    0xFFFF_FE81 => {
+                        // isSubsetOf: this ⊆ other.
+                        if (this_size as f64) > rec.size {
+                            return Ok(Value::Bool(false));
+                        }
+                        for v in &this_vals {
+                            if !self.setlike_has(&rec, v)? {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        return Ok(Value::Bool(true));
+                    }
+                    0xFFFF_FE82 => {
+                        // isSupersetOf: other ⊆ this.
+                        if (this_size as f64) < rec.size {
+                            return Ok(Value::Bool(false));
+                        }
+                        let (iter, next) = self.setlike_keys_iter(&rec)?;
+                        while let Some(v) = self.setlike_next(&iter, &next)? {
+                            if !self.set_has_value(&recv, &v) {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        return Ok(Value::Bool(true));
+                    }
+                    _ => {
+                        // isDisjointFrom: no shared member.
+                        if (this_size as f64) <= rec.size {
+                            for v in &this_vals {
+                                if self.setlike_has(&rec, v)? {
+                                    return Ok(Value::Bool(false));
+                                }
+                            }
+                        } else {
+                            let (iter, next) = self.setlike_keys_iter(&rec)?;
+                            while let Some(v) = self.setlike_next(&iter, &next)? {
+                                if self.set_has_value(&recv, &v) {
+                                    return Ok(Value::Bool(false));
+                                }
+                            }
+                        }
+                        return Ok(Value::Bool(true));
+                    }
+                }
+            }
             0xFFFF_FE4D..=0xFFFF_FE51 => {
                 // Array.prototype.fill/copyWithin/keys/values/entries
                 // (Batch D0-missing). Subset: Arr receivers only;
@@ -15259,6 +15402,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                        || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
@@ -15309,6 +15453,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                        || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
@@ -19155,6 +19300,13 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFA => "keys",
             0xFFFF_FFFB => "entries",
             0xFFFF_FFFC => "forEach",
+            0xFFFF_FE7D => "union",
+            0xFFFF_FE7E => "intersection",
+            0xFFFF_FE7F => "difference",
+            0xFFFF_FE80 => "symmetricDifference",
+            0xFFFF_FE81 => "isSubsetOf",
+            0xFFFF_FE82 => "isSupersetOf",
+            0xFFFF_FE83 => "isDisjointFrom",
             0xFFFF_FFFD => "WeakMap",
             0xFFFF_FFFE => "WeakSet",
             _ => return None,
@@ -22202,7 +22354,8 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
-                || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func);
+                || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
@@ -24380,6 +24533,13 @@ impl<'m> DynVm<'m> {
             ("values", 0xFFFF_FFFA),
             ("entries", 0xFFFF_FFFB),
             ("forEach", 0xFFFF_FFFC),
+            ("union", 0xFFFF_FE7D),
+            ("intersection", 0xFFFF_FE7E),
+            ("difference", 0xFFFF_FE7F),
+            ("symmetricDifference", 0xFFFF_FE80),
+            ("isSubsetOf", 0xFFFF_FE81),
+            ("isSupersetOf", 0xFFFF_FE82),
+            ("isDisjointFrom", 0xFFFF_FE83),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -24504,6 +24664,116 @@ impl<'m> DynVm<'m> {
             }
         }
         Ok(obj)
+    }
+
+    /// ES2025 Set methods: GetSetRecord for a set-like argument
+    /// (union/intersection/...). `size` goes through ToNumber (NaN is a
+    /// TypeError, a negative integer size a RangeError), `has`/`keys`
+    /// must be callable. Real Map/Set size comes from the side-table
+    /// intercept; plain objects read own/inherited properties with
+    /// getters invoked (get_method). Recorded subset: object `size`
+    /// values do not run ToPrimitive (valueOf/toString).
+    fn get_set_record(&mut self, obj: &Value) -> Result<SetLikeRecord, DynFlow> {
+        if !matches!(obj, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: Set method argument must be an object"));
+        }
+        let raw_size = match self.coll_size_value(obj) {
+            Some(v) => v,
+            None => self.get_method(obj, "size")?.unwrap_or(Value::Void),
+        };
+        if symbol_desc(&raw_size).is_some() {
+            return Err(self.symbol_type_error("number"));
+        }
+        let num_size = to_number_js(&raw_size);
+        if num_size.is_nan() {
+            return Err(self.throw_class_str("TypeError: The .size property is NaN"));
+        }
+        let int_size = if num_size.is_infinite() {
+            num_size
+        } else {
+            num_size.trunc()
+        };
+        if int_size < 0.0 {
+            return Err(self.throw_class_str("RangeError: invalid set-like size"));
+        }
+        let has = self.get_method(obj, "has")?.unwrap_or(Value::Void);
+        if !matches!(has, Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: set-like has is not a function"));
+        }
+        let keys = self.get_method(obj, "keys")?.unwrap_or(Value::Void);
+        if !matches!(keys, Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: set-like keys is not a function"));
+        }
+        Ok(SetLikeRecord {
+            obj: obj.clone(),
+            size: int_size,
+            has,
+            keys,
+        })
+    }
+
+    /// `other.has(value)` for a set-like record, coerced to boolean.
+    fn setlike_has(&mut self, rec: &SetLikeRecord, v: &Value) -> Result<bool, DynFlow> {
+        let r = self.call_fn_value_this(&rec.has, &rec.obj, std::slice::from_ref(v))?;
+        Ok(truthy(&r))
+    }
+
+    /// Start `other.keys()` and fetch its `next` once (IteratorRecord).
+    fn setlike_keys_iter(&mut self, rec: &SetLikeRecord) -> Result<(Value, Value), DynFlow> {
+        let iter = self.call_fn_value_this(&rec.keys, &rec.obj, &[])?;
+        if !matches!(iter, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: set-like keys did not return an object"));
+        }
+        let next = self.get_method(&iter, "next")?.unwrap_or(Value::Void);
+        if !matches!(next, Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: iterator next is not a function"));
+        }
+        Ok((iter, next))
+    }
+
+    /// One key from a started set-like keys iterator; `None` when done.
+    fn setlike_next(&mut self, iter: &Value, next: &Value) -> Result<Option<Value>, DynFlow> {
+        let res = self.call_fn_value_this(next, iter, &[])?;
+        if !matches!(res, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: iterator result is not an object"));
+        }
+        if truthy(&self.get_method(&res, "done")?.unwrap_or(Value::Void)) {
+            return Ok(None);
+        }
+        Ok(Some(self.get_method(&res, "value")?.unwrap_or(Value::Void)))
+    }
+
+    /// Append `v` to a Set side table (SameValueZero, normalized key).
+    fn set_add_value(&mut self, set: &Value, v: Value) {
+        if let Some(id) = self.coll_key(set, "__anagama_set_id") {
+            let v = normalize_map_key(v);
+            if let Some(st) = self.set_states.get_mut(&id)
+                && !st.iter().any(|e| same_value_zero(e, &v))
+            {
+                st.push(v);
+            }
+        }
+    }
+
+    /// `set.has(v)` against the side table.
+    fn set_has_value(&self, set: &Value, v: &Value) -> bool {
+        self.coll_key(set, "__anagama_set_id")
+            .and_then(|id| {
+                self.set_states
+                    .get(&id)
+                    .map(|st| st.iter().any(|e| same_value_zero(e, v)))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Remove `v` from a Set side table.
+    fn set_delete_value(&mut self, set: &Value, v: &Value) {
+        if let Some(id) = self.coll_key(set, "__anagama_set_id")
+            && let Some(st) = self.set_states.get_mut(&id)
+            && let Some(pos) = st.iter().position(|e| same_value_zero(e, v))
+        {
+            st.remove(pos);
+        }
     }
 
     /// Accessor invocation (Batch HY): like a method call with
@@ -29158,6 +29428,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                            || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -29302,6 +29573,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                            || (0xFFFF_FE7D..=0xFFFF_FE83).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
@@ -32341,6 +32613,85 @@ p('fn-undef-arr', JSON.stringify([function(){}, undefined, Symbol('y')]));
                 "{\"a\":1,\"b\":2}",
                 "[[\"a\",1],[\"b\",2]]",
                 "[1,2]",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_set_methods_es2025() {
+        // ES2025 Set methods (union/intersection/difference/
+        // symmetricDifference/isSubsetOf/isSupersetOf/isDisjointFrom)
+        // over real Sets, a Map (structurally set-like) and a custom
+        // {size, has, keys} object. Results are real Sets (instanceof,
+        // size, has, insertion-order iteration). Node v26.15.0 was
+        // probed: it has no Set.prototype.getOrInsert, so it stays
+        // absent. Expected output verified against Node v26.15.0.
+        let (_v, out) = run(r#"const a = new Set([1, 2]);
+const b = new Set([2, 3]);
+function show(label, s) {
+  console.log(label, s instanceof Set, s.size, s.has(2), [...s].join(","));
+}
+show("union", a.union(b));
+show("intersection", new Set([1, 2, 3]).intersection(new Set([2, 3, 4])));
+show("difference", new Set([1, 2, 3]).difference(new Set([2])));
+show("symmetricDifference", new Set([1, 2]).symmetricDifference(new Set([2, 3])));
+console.log("isSubsetOf", new Set([1, 2]).isSubsetOf(new Set([1, 2, 3])));
+console.log("isSubsetOf2", new Set([1, 4]).isSubsetOf(new Set([1, 2, 3])));
+console.log("isSupersetOf", new Set([1, 2, 3]).isSupersetOf(new Set([1, 2])));
+console.log("isSupersetOf2", new Set([1, 2]).isSupersetOf(new Set([1, 4])));
+console.log("isDisjointFrom", new Set([1, 2]).isDisjointFrom(new Set([3, 4])));
+console.log("isDisjointFrom2", new Set([1, 2]).isDisjointFrom(new Set([2, 4])));
+console.log("map union", [...new Set([1, 2]).union(new Map([[2, "x"], [3, "y"]]))].join(","));
+console.log("map intersection", [...new Set([1, 2]).intersection(new Map([[2, "x"], [3, "y"]]))].join(","));
+const sl = { size: 2, has(v) { return v === 2 || v === 9; }, keys() { return [2, 9][Symbol.iterator](); } };
+console.log("sl union", [...new Set([1, 2]).union(sl)].join(","));
+console.log("sl intersection small", [...new Set([1, 2]).intersection(sl)].join(","));
+console.log("sl intersection large", [...new Set([1, 2, 3, 4]).intersection(sl)].join(","));
+console.log("sl difference", [...new Set([1, 2, 3]).difference(sl)].join(","));
+console.log("sl symmetricDifference", [...new Set([1, 2, 3]).symmetricDifference(sl)].join(","));
+console.log("sl isSubsetOf", new Set([2]).isSubsetOf(sl));
+console.log("sl isSupersetOf", new Set([2, 9, 10]).isSupersetOf(sl));
+console.log("sl isDisjointFrom", new Set([1, 3]).isDisjointFrom(sl));
+const order = new Set([9, 1, 2]).intersection(new Set([2, 1]));
+console.log("intersection order", [...order].join(","));
+console.log("set order", [...new Set([3, 1, 3, 2, 1])].join(","));
+const g = Map.groupBy([1, 2, 3, 4], (n) => (n % 2 === 0 ? "even" : "odd"));
+console.log("groupBy", [...g.keys()].join(","), g.get("even").join(","), g.get("odd").join(","));
+try { a.union(42); } catch (e) { console.log("err42", e.name); }
+try { a.union({ size: "x", has() {}, keys() {} }); } catch (e) { console.log("errsize", e.name); }
+try { a.union({ size: -1, has() {}, keys() {} }); } catch (e) { console.log("errneg", e.name); }
+console.log("getOrInsert", typeof Set.prototype.getOrInsert);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "union true 3 true 1,2,3",
+                "intersection true 2 true 2,3",
+                "difference true 2 false 1,3",
+                "symmetricDifference true 2 false 1,3",
+                "isSubsetOf true",
+                "isSubsetOf2 false",
+                "isSupersetOf true",
+                "isSupersetOf2 false",
+                "isDisjointFrom true",
+                "isDisjointFrom2 false",
+                "map union 1,2,3",
+                "map intersection 2",
+                "sl union 1,2,9",
+                "sl intersection small 2",
+                "sl intersection large 2",
+                "sl difference 1,3",
+                "sl symmetricDifference 1,3,9",
+                "sl isSubsetOf true",
+                "sl isSupersetOf true",
+                "sl isDisjointFrom true",
+                "intersection order 2,1",
+                "set order 3,1,2",
+                "groupBy odd,even 2,4 1,3",
+                "err42 TypeError",
+                "errsize TypeError",
+                "errneg RangeError",
+                "getOrInsert undefined",
             ]
         );
     }
