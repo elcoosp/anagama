@@ -8627,6 +8627,116 @@
         "D0 object has no method match"
       ],
       "losses": "Entry parses and the first line matches, then addr.match(ipaddr.parseCIDR(...)) Errs: D0 object has no method match. Loss: method dispatch on parsed address/CIDR objects."
+    },
+    {
+      "name": "trim",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-3JVP2YVqITUisXblCDq/Bi4P9457G/sdEamInkyvCsjbTcXLXIiG7XCb4kGMFWh6JGXesS3TKxOPtrncN/xe8w==",
+      "entry": "vendor/trim/index.js",
+      "entry_bytes": 467,
+      "entry_sha256": "c850725eeb36ea751fe73dce56ef9b79295d1d9ab46ce8ec0975f601080fccae",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(trim(\"  hi  \")));\nconsole.log(JSON.stringify(trim.left(\"  x\")));\nconsole.log(JSON.stringify(trim.right(\"y  \")));\n",
+      "expected_node_output": [
+        "\"hi\"",
+        "\"x\"",
+        "\"y\""
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "assignment to undeclared name exports (strict)"
+      ],
+      "losses": "Entry assigns exports = module.exports = trim at top level; D0 rejects the undeclared exports assignment (strict). Loss: CommonJS exports reassignment pattern."
+    },
+    {
+      "name": "is-utf8",
+      "version": "0.2.1",
+      "integrity_sha512": "sha512-rMYPYvCzsXywIsldgLaSoPlw5PfoB/ssr7hY4pLfcodrA5M/eArza1a9VmTiNIBNMjOGr1Ow9mTyU2o69U6U9Q==",
+      "entry": "vendor/is-utf8/is-utf8.js",
+      "entry_bytes": 2508,
+      "entry_sha256": "635be415f93491eb3ebf52fad3f68bd59621d6b53a1b9fd1d66b189f1767d05d",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports([0x68, 0x69]));\nconsole.log(module.exports([0xC3, 0xA9]));\nconsole.log(module.exports([0xFF]));\n",
+      "expected_node_output": [
+        "true",
+        "true",
+        "false"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "assignment to undeclared name exports (strict)"
+      ],
+      "losses": "Entry starts with exports = module.exports = function; D0 rejects the undeclared exports assignment (strict). Loss: CommonJS exports reassignment pattern."
+    },
+    {
+      "name": "lowercase-keys",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-G2Lj61tXDnVFFOi8VZds+SoQjtQC3dgokKdDG2mTm1tx4m50NUHBOZSBwQQHyy0V12A0JTG4icfZQH+xPyh8VA==",
+      "entry": "vendor/lowercase-keys/index.js",
+      "entry_bytes": 208,
+      "entry_sha256": "cb3197cc93dea8c87f95def58797c8b544ba1d780ec8591133147b224e1e8a34",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports({FOO: 1, Bar: 2})));\nconsole.log(JSON.stringify(module.exports({})));\n",
+      "expected_node_output": [
+        "{\"foo\":1,\"bar\":2}",
+        "{}"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "None: plain module.exports function, Object.keys, index loop and dynamic key assignment all run in D0."
+    },
+    {
+      "name": "map-obj",
+      "version": "1.0.1",
+      "integrity_sha512": "sha512-7N/q3lyZ+LVCp7PzuxrJr4KMbBE2hW7BT7YNia330OFxIf4d3r5zVpicP2650l7CPN6RM9zOJRl3NGpqSiw3Eg==",
+      "entry": "vendor/map-obj/index.js",
+      "entry_bytes": 240,
+      "entry_sha256": "adbaf1e5f89a4ef93c1b75a1cdeba68d700b88af1d431a9d4b1dd581dbd57c80",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports({a: 1, b: 2}, function (k, v) { return [k.toUpperCase(), v * 2]; })));\nconsole.log(JSON.stringify(module.exports({x: 3}, function (k, v) { return [k + \"!\", v + 1]; })));\n",
+      "expected_node_output": [
+        "{\"A\":2,\"B\":4}",
+        "{\"x!\":4}"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "None: module.exports function with Object.keys, callback invocation and array-indexed results runs in D0."
+    },
+    {
+      "name": "wordwrap",
+      "version": "1.0.0",
+      "integrity_sha512": "sha512-gvVzJFlPycKc5dZN4yPkP8w7Dc37BtP1yczEneOb4uq34pXZcvrtRTmWV8W+Ume+XCxKgbjM+nevkyFPMybd4Q==",
+      "entry": "vendor/wordwrap/index.js",
+      "entry_bytes": 2231,
+      "entry_sha256": "b687288b778d80976d3eba128fb51ef4b38e3055c75027bc42399f92bd7f7949",
+      "node_ext": "cjs",
+      "probe_suffix": "\nvar wrap = module.exports(4);\nconsole.log(JSON.stringify(wrap(\"foo bar baz\")));\nconsole.log(JSON.stringify(module.exports.hard(2, 5)(\"abcdefgh\")));\n",
+      "expected_node_output": [
+        "\"foo\\nbar\\nbaz\"",
+        "\"  abc\\n  def\\n  gh\""
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "None: regex split/replace, reduce with closures, array joins and property assignment on the exported function all run in D0."
+    },
+    {
+      "name": "concat-map",
+      "version": "0.0.1",
+      "integrity_sha512": "sha512-/Srv4dswyQNBfohGpz9o6Yb3Gz3SrUDqBH5rTuhGR7ahtlbYKnVxw2bCFMRljaA7EXHaXZ8wsHdodFvbkhKmqg==",
+      "entry": "vendor/concat-map/index.js",
+      "entry_bytes": 345,
+      "entry_sha256": "091b65d778337599d0140b35d53c038603d1732d27c33bfe39e03871a96926b2",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports([1, 2, 3], function (x) { return x * 2; })));\nconsole.log(JSON.stringify(module.exports([1, 2], function (x) { return [x, x]; })));\n",
+      "expected_node_output": [
+        "[2,4,6]",
+        "[1,1,2,2]"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "Cannot read properties of undefined (reading 'apply')"
+      ],
+      "losses": "First probe call runs ([2,4,6]); the second Errs when the mapper returns an array and res.push.apply(res, x) reads push as undefined. Loss: Function.prototype.apply on array methods."
     }
   ]
 }
