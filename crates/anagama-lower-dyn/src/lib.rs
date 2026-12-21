@@ -130,8 +130,12 @@ pub enum ByteInst {
         has_replacer: bool,
         space: bool,
     },
-    /// JSON.parse pop Str -> Value (SyntaxError-class Err on bad input).
-    JsonParse,
+    /// JSON.parse pop Str [-> reviver] -> Value (SyntaxError-class Err
+    /// on bad input). `has_reviver` means a reviver value sits above the
+    /// text on the stack; it is applied bottom-up when callable.
+    JsonParse {
+        has_reviver: bool,
+    },
     /// JSON.parse with a static cast shape (Batch FD): D0 parses
     /// dynamically (ignores the shape); D1 emits JSON_PARSE with
     /// the interned dyn shape id.
@@ -1705,13 +1709,17 @@ impl Lower {
                         return;
                     }
                     if m == "parse" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
-                        if args.len() != 1 {
+                        if args.is_empty() || args.len() > 2 {
                             self.errors.push("D0: JSON.parse arity unsupported".into());
                             self.emit(ByteInst::ConstVoid);
                             return;
                         }
                         self.expr(&args[0]);
-                        self.emit(ByteInst::JsonParse);
+                        let has_reviver = args.len() == 2;
+                        if has_reviver {
+                            self.expr(&args[1]);
+                        }
+                        self.emit(ByteInst::JsonParse { has_reviver });
                         return;
                     }
                 }
@@ -7450,38 +7458,59 @@ impl<'m> DynVm<'m> {
     /// unwrap (a plain object is no indent), numeric space is
     /// ToIntegerOrInfinity-clamped to 0..=10, string space is cut to its
     /// first 10 chars. Everything else yields the empty gap.
+    /// Number-wrapper value (`new Number(n)`) stored as the internal
+    /// `__anagama_number` field, else None.
+    fn json_number_wrapper(&self, v: &Value) -> Option<f64> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        if names.len() == 1 && names[0] == "__anagama_number" {
+            if let Some(Value::Num(n)) = fields.borrow().first() {
+                return Some(*n);
+            }
+        }
+        None
+    }
+    /// String-wrapper value (`new String(s)`) stored as index fields
+    /// 0..n-1 plus `length`, else None.
+    fn json_string_wrapper(&self, v: &Value) -> Option<String> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let core: Vec<usize> = (0..names.len())
+            .filter(|&i| !names[i].starts_with("__sym_"))
+            .collect();
+        let cn = core.len();
+        let is_str_wrapper = cn >= 1
+            && names[core[cn - 1]] == "length"
+            && (0..cn - 1).all(|j| names[core[j]] == j.to_string());
+        if !is_str_wrapper {
+            return None;
+        }
+        Some(
+            (0..cn - 1)
+                .map(|j| {
+                    fields
+                        .borrow()
+                        .get(core[j])
+                        .map(|v| v.to_display())
+                        .unwrap_or_default()
+                })
+                .collect(),
+        )
+    }
     fn json_gap(&self, space: &Value) -> String {
         let space = match space {
             Value::Cell(c) => return self.json_gap(&c.borrow()),
-            Value::Obj { shape, fields } => {
-                let names = self.shape_names(shape.get());
-                if names.len() == 1 && names[0] == "__anagama_number" {
-                    match fields.borrow().first() {
-                        Some(Value::Num(n)) => Value::Num(*n),
-                        _ => return String::new(),
-                    }
-                } else {
-                    // String wrapper: index fields 0..n-1 plus length.
-                    let core: Vec<usize> = (0..names.len())
-                        .filter(|&i| !names[i].starts_with("__sym_"))
-                        .collect();
-                    let cn = core.len();
-                    let is_str_wrapper = cn >= 1
-                        && names[core[cn - 1]] == "length"
-                        && (0..cn - 1).all(|j| names[core[j]] == j.to_string());
-                    if !is_str_wrapper {
-                        return String::new();
-                    }
-                    let s: String = (0..cn - 1)
-                        .map(|j| {
-                            fields
-                                .borrow()
-                                .get(core[j])
-                                .map(|v| v.to_display())
-                                .unwrap_or_default()
-                        })
-                        .collect();
+            Value::Obj { .. } => {
+                if let Some(n) = self.json_number_wrapper(space) {
+                    Value::Num(n)
+                } else if let Some(s) = self.json_string_wrapper(space) {
                     Value::Str(s)
+                } else {
+                    return String::new();
                 }
             }
             v => v.clone(),
@@ -7500,12 +7529,51 @@ impl<'m> DynVm<'m> {
             _ => String::new(),
         }
     }
+    /// ECMA-262 PropertyList from a replacer array: String and Number
+    /// entries (plus String/Number wrapper objects) coerced with
+    /// ToString, duplicates dropped, order preserved. Non-array
+    /// replacers yield None (the function/absent cases).
+    fn json_property_list(&mut self, replacer: &Value) -> Result<Option<Vec<String>>, DynFlow> {
+        let Value::Arr(_) = replacer else {
+            return Ok(None);
+        };
+        let mut out: Vec<String> = Vec::new();
+        for e in live_elems(replacer) {
+            let item = match &e {
+                Value::Str(s) => Some(s.clone()),
+                Value::Num(n) => Some(Value::Num(*n).to_display()),
+                Value::Obj { .. } => {
+                    if let Some(n) = self.json_number_wrapper(&e) {
+                        Some(Value::Num(n).to_display())
+                    } else {
+                        self.json_string_wrapper(&e)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(s) = item
+                && !out.contains(&s)
+            {
+                out.push(s);
+            }
+        }
+        Ok(Some(out))
+    }
     fn json_stringify_top(
         &mut self,
         v: &Value,
         indent: &str,
         replacer: &Value,
     ) -> Result<Value, DynFlow> {
+        // A replacer array becomes its PropertyList once, so recursion
+        // only sees the normalized string list (spec step 4).
+        let replacer = match self.json_property_list(replacer)? {
+            Some(list) => Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(
+                list.into_iter().map(Value::Str).collect(),
+            )))),
+            None => replacer.clone(),
+        };
+        let replacer = &replacer;
         // Holder for the root call is a synthetic {"": v} object.
         let holder_names = vec!["".to_string()];
         let shape_id = {
@@ -7767,32 +7835,43 @@ impl<'m> DynVm<'m> {
                 // Batch NK: integer-like keys first (ascending),
                 // symbol-keyed fields excluded.
                 let order = ordered_field_indices(&names);
+                let prop_list: Option<Vec<String>> = match replacer {
+                    Value::Arr(wl) => Some(
+                        wl.borrow()
+                            .elems
+                            .iter()
+                            .filter_map(|e| match e {
+                                Value::Str(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
                 // Batch PAD (S2): snapshot entries first (borrow
                 // ends), then invoke accessor getters (spec Get)
-                // instead of serializing the raw tagged pair.
-                let entries: Vec<(String, Value)> = {
-                    let b = fields.borrow();
-                    order
+                // instead of serializing the raw tagged pair. With a
+                // PropertyList the list drives both membership and
+                // order (spec SerializeJSONObject).
+                let entries: Vec<(String, Value)> = match &prop_list {
+                    Some(list) => list
                         .iter()
-                        .filter(|&&i| !names[i].starts_with("__sym_"))
-                        .filter(|&&i| self.prop_attrs_of(v, &names[i]).enumerable)
-                        .map(|&i| (names[i].clone(), b.get(i).cloned().unwrap_or(Value::Void)))
-                        .collect()
+                        .map(|name| (name.clone(), self.field_get_value(v, name)))
+                        .collect(),
+                    None => {
+                        let b = fields.borrow();
+                        order
+                            .iter()
+                            .filter(|&&i| !names[i].starts_with("__sym_"))
+                            .filter(|&&i| self.prop_attrs_of(v, &names[i]).enumerable)
+                            .map(|&i| (names[i].clone(), b.get(i).cloned().unwrap_or(Value::Void)))
+                            .collect()
+                    }
                 };
                 let mut parts = Vec::new();
                 let mut ser_err: Option<DynFlow> = None;
                 for (name_s, fv0) in &entries {
                     let name = name_s.as_str();
-                    if let Value::Arr(wl) = replacer {
-                        let allowed = wl
-                            .borrow()
-                            .elems
-                            .iter()
-                            .any(|e| matches!(e, Value::Str(s) if s == name));
-                        if !allowed {
-                            continue;
-                        }
-                    }
                     let fv = match accessor_parts(fv0) {
                         Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
                             match self.call_accessor(&getter, v, &[]) {
@@ -7870,28 +7949,34 @@ impl<'m> DynVm<'m> {
             }
             ancestors.push(id);
         }
-        let names = match self.proxy_enumerable_keys(v) {
-            Ok(n) => n,
-            Err(e) => {
-                if id.is_some() {
-                    ancestors.pop();
+        let prop_list: Option<Vec<String>> = match replacer {
+            Value::Arr(wl) => Some(
+                wl.borrow()
+                    .elems
+                    .iter()
+                    .filter_map(|e| match e {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let names = match prop_list {
+            Some(list) => list,
+            None => match self.proxy_enumerable_keys(v) {
+                Ok(n) => n,
+                Err(e) => {
+                    if id.is_some() {
+                        ancestors.pop();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            },
         };
         let mut parts: Vec<String> = Vec::new();
         let mut ser_err: Option<DynFlow> = None;
         for name in &names {
-            if let Value::Arr(wl) = replacer {
-                let allowed = wl
-                    .borrow()
-                    .elems
-                    .iter()
-                    .any(|e| matches!(e, Value::Str(s) if s == name));
-                if !allowed {
-                    continue;
-                }
-            }
             let fv = match self.proxy_get(v, &Value::Str(name.clone())) {
                 Ok(fv) => fv,
                 Err(e) => {
@@ -8046,6 +8131,95 @@ impl<'m> DynVm<'m> {
                 }
             }
         }
+    }
+
+    /// Shared JSON.parse runtime: ToString the argument, parse, and
+    /// materialize the D0 value (SyntaxError-class Throw on bad text).
+    fn json_parse_runtime(&mut self, v: &Value) -> Result<Value, DynFlow> {
+        let text = self.to_string_vm(v)?;
+        let parsed = anagama_interp::parse_json(&text)
+            .map_err(|e| DynFlow::Throw(self.make_error(0xFFFF_FF93, &[Value::Str(e)])))?;
+        Ok(self.dyn_json_to_value(&parsed))
+    }
+    /// JSON.parse reviver (spec InternalizeJSONProperty): walk bottom-up
+    /// with `this` bound to the holder, deleting keys when the callback
+    /// returns undefined.
+    fn json_revive_top(&mut self, parsed: &Value, reviver: &Value) -> Result<Value, DynFlow> {
+        let holder_names = vec!["".to_string()];
+        let shape_id = {
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.iter().position(|s| *s == holder_names) {
+                Some(i) => i as u32,
+                None => {
+                    shapes.push(holder_names);
+                    (shapes.len() - 1) as u32
+                }
+            }
+        };
+        let holder = Value::Obj {
+            shape: Rc::new(std::cell::Cell::new(shape_id)),
+            fields: Rc::new(RefCell::new(vec![parsed.clone()])),
+        };
+        self.json_revive(&holder, "", reviver)
+    }
+    fn json_holder_get(&self, holder: &Value, key: &str) -> Value {
+        if let Value::Arr(_) = holder {
+            if let Ok(i) = key.parse::<usize>() {
+                match live_elems(holder).get(i) {
+                    Some(Value::Hole) | None => return Value::Void,
+                    Some(v) => return v.clone(),
+                }
+            }
+            if let Value::Arr(a) = holder {
+                return a.borrow().prop(key).unwrap_or(Value::Void);
+            }
+        }
+        self.field_get_value(holder, key)
+    }
+    fn json_revive(
+        &mut self,
+        holder: &Value,
+        key: &str,
+        reviver: &Value,
+    ) -> Result<Value, DynFlow> {
+        let val = self.json_holder_get(holder, key);
+        match &val {
+            Value::Arr(_) => {
+                let len = live_elems(&val).len();
+                for i in 0..len {
+                    let k = i.to_string();
+                    let newv = self.json_revive(&val, &k, reviver)?;
+                    let del = matches!(newv, Value::Void);
+                    if let Value::Arr(a) = &val {
+                        let mut b = a.borrow_mut();
+                        if i < b.elems.len() {
+                            b.elems[i] = if del { Value::Hole } else { newv };
+                        }
+                    }
+                }
+            }
+            Value::Obj { shape, .. } => {
+                let names = self.shape_names(shape.get());
+                let order = ordered_field_indices(&names);
+                let keys: Vec<String> = order
+                    .iter()
+                    .filter(|&&i| !names[i].starts_with("__sym_"))
+                    .filter(|&&i| self.prop_attrs_of(&val, &names[i]).enumerable)
+                    .map(|&i| names[i].clone())
+                    .collect();
+                for name in keys {
+                    let newv = self.json_revive(&val, &name, reviver)?;
+                    let del = matches!(newv, Value::Void);
+                    if del {
+                        self.dyn_delete_field(&val, &name)?;
+                    } else {
+                        self.dyn_field_set(&val, &name, newv)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.call_json_hook(reviver, holder, vec![Value::Str(key.to_string()), val])
     }
 
     /// Batch PAH48: a rejected [[Set]]/[[Delete]] (non-writable or
@@ -25684,33 +25858,44 @@ impl<'m> DynVm<'m> {
                     let a = stack.pop().ok_or("D0 stack underflow")?;
                     stack.push(Value::Bool(same_value(&a, &b)));
                 }
-                ByteInst::JsonParse | ByteInst::JsonParseShape { .. } => {
+                ByteInst::JsonParse { has_reviver } => {
+                    let reviver = if has_reviver {
+                        Some(stack.pop().ok_or("D0 stack underflow")?)
+                    } else {
+                        None
+                    };
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    // Batch PAH25: JS ToString's the argument
-                    // (JSON.parse(42) is 42; undefined parses as
-                    // "undefined" -> SyntaxError).
-                    let text = match self.to_string_vm(&v) {
-                        Ok(s) => s,
+                    let mut result = match self.json_parse_runtime(&v) {
+                        Ok(r) => r,
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
                             continue;
                         }
                         Err(e) => return Err(e),
                     };
-                    let text = &text;
-                    let parsed = match anagama_interp::parse_json(text) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            unwind(
-                                &mut handlers,
-                                &mut stack,
-                                &mut pc,
-                                self.make_error(0xFFFF_FF93, &[Value::Str(e)]),
-                            )?;
-                            continue;
+                    if let Some(rv) = reviver
+                        && matches!(&rv, Value::Fn(_))
+                    {
+                        match self.json_revive_top(&result, &rv) {
+                            Ok(r) => result = r,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
                         }
-                    };
-                    stack.push(self.dyn_json_to_value(&parsed));
+                    }
+                    stack.push(result);
+                }
+                ByteInst::JsonParseShape { .. } => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    match self.json_parse_runtime(&v) {
+                        Ok(r) => stack.push(r),
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::HostIoSpread { kind, counts } => {
                     let argv = expand_spread_counts(self, &mut stack, &counts)?;
@@ -29533,6 +29718,73 @@ mod tests {
     }
 
     #[test]
+    fn d0_json_replacer_reviver_matrix() {
+        // toJSON (key argument, Date), function replacer (root key "",
+        // this = holder), replacer-array PropertyList (numbers,
+        // duplicates, wrapper objects, list order), space after toJSON,
+        // reviver (bottom-up order, this = holder, undefined deletes,
+        // array holes, root replacement), and primitive omission.
+        // Expected output Node-verified (node --experimental-strip-types).
+        // Recorded subset: JSON.parse objects come from a HashMap, so
+        // object key order after a reviver is unspecified; the matrix
+        // uses single-key objects and explicit key-order logs. Proxy
+        // holders are not covered.
+        let (_v, out) = run(r#"function p(l, v) { console.log(l + '=' + v); }
+p('toJSON', JSON.stringify({toJSON(){ return {a:1}; }}));
+p('toJSON-key', JSON.stringify({x: {toJSON(k){ return 'K:' + k; }}}));
+p('date', JSON.stringify({d: new Date(0)}));
+p('replacer-fn', JSON.stringify({a:1,b:2}, (k, v) => typeof v === 'number' ? v*2 : v));
+p('replacer-this', JSON.stringify({a:1}, function(k, v){ return k === '' ? v : this.a + ':' + k; }));
+const seen = [];
+JSON.stringify({a:1}, function(k, v){ seen.push(k); return v; });
+p('replacer-keys', seen.join(','));
+p('replacer-arr', JSON.stringify({a:1,b:2}, ['b']));
+p('replacer-arr-num', JSON.stringify({1:'one',2:'two',b:'bee'}, [2,'b',2]));
+p('replacer-arr-order', JSON.stringify({b:2,a:1}, ['a','b']));
+p('replacer-arr-wrap', JSON.stringify({1:'a',b:'y'}, [new Number(1), new String('b')]));
+p('space-toJSON', JSON.stringify({a:{toJSON(){return {x:1}; }}}, null, 2).split('\n').join('|'));
+p('parse-reviver', JSON.stringify(JSON.parse('{"a":1}', (k, v) => typeof v === 'number' ? v+1 : v)));
+p('parse-reviver-nest', JSON.stringify(JSON.parse('{"b":{"c":2}}', (k, v) => typeof v === 'number' ? v+1 : v)));
+p('parse-reviver-del', JSON.stringify(JSON.parse('{"a":1,"b":2}', (k, v) => k === 'b' ? undefined : v)));
+p('parse-reviver-root', String(JSON.parse('{"a":1}', (k, v) => k === '' ? undefined : v)));
+p('parse-reviver-arr', JSON.stringify(JSON.parse('[1,2,3]', (k, v) => k === '1' ? undefined : v)));
+p('parse-this', JSON.stringify(JSON.parse('{"a":{"b":1}}', function(k, v){ return typeof v === 'number' ? this.b + ':' + k : v; })));
+const order = [];
+JSON.parse('{"b":{"c":2}}', (k, v) => { order.push(k); return v; });
+p('parse-order', order.join(','));
+p('undef', String(JSON.stringify(undefined)));
+p('fn-sym-obj', JSON.stringify({f: function(){}, s: Symbol('x'), a:1}));
+p('fn-undef-arr', JSON.stringify([function(){}, undefined, Symbol('y')]));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "toJSON={\"a\":1}",
+                "toJSON-key={\"x\":\"K:x\"}",
+                "date={\"d\":\"1970-01-01T00:00:00.000Z\"}",
+                "replacer-fn={\"a\":2,\"b\":4}",
+                "replacer-this={\"a\":\"1:a\"}",
+                "replacer-keys=,a",
+                "replacer-arr={\"b\":2}",
+                "replacer-arr-num={\"2\":\"two\",\"b\":\"bee\"}",
+                "replacer-arr-order={\"a\":1,\"b\":2}",
+                "replacer-arr-wrap={\"1\":\"a\",\"b\":\"y\"}",
+                "space-toJSON={|  \"a\": {|    \"x\": 1|  }|}",
+                "parse-reviver={\"a\":2}",
+                "parse-reviver-nest={\"b\":{\"c\":3}}",
+                "parse-reviver-del={\"a\":1}",
+                "parse-reviver-root=undefined",
+                "parse-reviver-arr=[1,null,3]",
+                "parse-this={\"a\":{\"b\":\"1:b\"}}",
+                "parse-order=c,b,",
+                "undef=undefined",
+                "fn-sym-obj={\"a\":1}",
+                "fn-undef-arr=[null,null,null]",
+            ]
+        );
+    }
+
+    #[test]
     fn d0_date_local_semantics() {
         // Batch D0: constructor components and zone-less ISO
         // date-times are LOCAL; Date.UTC defaults the month; the
@@ -32161,7 +32413,7 @@ console.log(r.w);
             let out = anagama_syntax::parse_source(src);
             lower_dyn(&out.module).unwrap_err().join(";")
         };
-        let e = err_of("function f() { return JSON.parse(\"{}\", null); }\n");
+        let e = err_of("function f() { return JSON.parse(\"{}\", null, null); }\n");
         assert!(e.contains("JSON.parse arity"), "got: {e}");
         let e = err_of("foo: while (true) { break bar; }\n");
         assert!(e.contains("unknown label"), "got: {e}");
