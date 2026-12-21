@@ -936,6 +936,8 @@ impl Lower {
                     || n == "TextDecoder"
                     || n == "atob"
                     || n == "btoa"
+                    || n == "AbortController"
+                    || n == "AbortSignal"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -995,6 +997,8 @@ impl Lower {
                             "btoa" => 53,
                             "TextEncoder" => 54,
                             "TextDecoder" => 55,
+                            "AbortController" => 56,
+                            "AbortSignal" => 57,
                             _ => 4,
                         },
                     });
@@ -1972,6 +1976,8 @@ impl Lower {
                             | "TextDecoder"
                             | "atob"
                             | "btoa"
+                            | "AbortController"
+                            | "AbortSignal"
                     ) || name.starts_with("__anagama_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -10876,7 +10882,7 @@ impl<'m> DynVm<'m> {
         matches!(
             cl.func,
             u32::MAX | 0xFFFF_FF11 | 0xFFFF_FF90
-                ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F
+                ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F | 0xFFFF_FEA4
         )
     }
 
@@ -10982,6 +10988,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF90..=0xFFFF_FF95 => return Ok(self.make_error(cl.func, args)),
             0xFFFF_FFEB => return self.new_map(args.first()),
             0xFFFF_FFEC => return self.new_set(args.first()),
+            0xFFFF_FEA4 => return Ok(self.new_abort_controller()),
+            0xFFFF_FEA5 => return Err(self.throw_class_str("TypeError: Illegal constructor")),
             0xFFFF_FF4F => {
                 let ms = Self::date_ctor_ms(self, args);
                 return Ok(self.make_date(ms));
@@ -11868,6 +11876,19 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if cl.func == 0xFFFF_FEAE {
+            // Internal AbortSignal.any() source listener: captures =
+            // [composite signal, source signal]. The abort event is
+            // argv[0] (unused; the source carries the reason).
+            let caps = cl.captures.borrow().clone();
+            let sink = caps.first().cloned().unwrap_or(Value::Void);
+            let source = caps.get(1).cloned().unwrap_or(Value::Void);
+            if !truthy(&self.field_get_value(&sink, "aborted")) {
+                let reason = self.field_get_value(&source, "reason");
+                self.abort_signal_value(&sink, reason)?;
+            }
+            return Ok(Value::Void);
+        }
         if cl.func == 0xFFFF_FE78 {
             // Proxy.revocable(target, handler).
             let target = argv.first().cloned().unwrap_or(Value::Void);
@@ -12143,6 +12164,7 @@ impl<'m> DynVm<'m> {
         match code {
             // Web base64 globals: atob/btoa.
             0xFFFF_FEA4 | 0xFFFF_FEA5 => return self.web_base64(code, argv),
+            0xFFFF_FEA4..=0xFFFF_FEAD => return self.abort_dispatch(code, argv),
             // PAH59: Iterator constructor/namespace and Iterator.prototype
             // (and helper/wrapper prototype) methods.
             0xFFFF_FE80..=0xFFFF_FE90 => return self.iterator_sentinel(code, argv),
@@ -15946,6 +15968,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -15999,6 +16022,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -20032,6 +20056,15 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE8E => "return",
             0xFFFF_FE8F => "next",
             0xFFFF_FE90 => "return",
+            0xFFFF_FEA4 => "AbortController",
+            0xFFFF_FEA5 => "AbortSignal",
+            0xFFFF_FEA6 => "abort",
+            0xFFFF_FEA7 => "addEventListener",
+            0xFFFF_FEA8 => "removeEventListener",
+            0xFFFF_FEA9 => "throwIfAborted",
+            0xFFFF_FEAA => "abort",
+            0xFFFF_FEAB => "any",
+            0xFFFF_FEAC => "timeout",
             _ => return None,
         })
     }
@@ -20299,6 +20332,15 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFD => "WeakMap",
             0xFFFF_FFFE => "WeakSet",
             0xFFFF_FE9F => "fromAsync",
+            0xFFFF_FEA4 => "AbortController",
+            0xFFFF_FEA5 => "AbortSignal",
+            0xFFFF_FEA6 => "abort",
+            0xFFFF_FEA7 => "addEventListener",
+            0xFFFF_FEA8 => "removeEventListener",
+            0xFFFF_FEA9 => "throwIfAborted",
+            0xFFFF_FEAA => "abort",
+            0xFFFF_FEAB => "any",
+            0xFFFF_FEAC => "timeout",
             _ => return None,
         })
     }
@@ -23342,6 +23384,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                 || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
                 || cl.func == 0xFFFF_FE0F
                 || cl.func == 0xFFFF_FE11
@@ -25612,6 +25655,306 @@ impl<'m> DynVm<'m> {
         Ok(Self::arr_value(items))
     }
 
+    // ---- AbortController / AbortSignal (D0 subset) ----
+    // Sentinel codes: FEA4 controller ctor, FEA5 signal namespace,
+    // FEA6 abort(), FEA7 addEventListener, FEA8 removeEventListener,
+    // FEA9 throwIfAborted, FEAA AbortSignal.abort, FEAB .any,
+    // FEAC .timeout, FEAD timeout timer callback, FEAE any() source
+    // listener (dispatched with captures available).
+    fn abort_controller_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA4) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FEA4);
+        self.closure_cache0.insert(0xFFFF_FEA4, v.clone());
+        v
+    }
+
+    fn abort_signal_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEA5) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FEA5);
+        let _ = self.dyn_field_set(&v, "abort", Self::sentinel_fn(0xFFFF_FEAA));
+        let _ = self.dyn_field_set(&v, "any", Self::sentinel_fn(0xFFFF_FEAB));
+        let _ = self.dyn_field_set(&v, "timeout", Self::sentinel_fn(0xFFFF_FEAC));
+        self.closure_cache0.insert(0xFFFF_FEA5, v.clone());
+        v
+    }
+
+    fn new_abort_signal(&mut self) -> Value {
+        let s = self.empty_obj();
+        let _ = self.dyn_field_set(&s, "__anagama_abort_signal", Value::Bool(true));
+        let _ = self.dyn_field_set(&s, "aborted", Value::Bool(false));
+        let _ = self.dyn_field_set(&s, "reason", Value::Void);
+        let _ = self.dyn_field_set(&s, "onabort", Value::Null);
+        let _ = self.dyn_field_set(&s, "__anagama_abort_listeners", Self::arr_value(vec![]));
+        let _ = self.dyn_field_set(&s, "addEventListener", Self::sentinel_fn(0xFFFF_FEA7));
+        let _ = self.dyn_field_set(&s, "removeEventListener", Self::sentinel_fn(0xFFFF_FEA8));
+        let _ = self.dyn_field_set(&s, "throwIfAborted", Self::sentinel_fn(0xFFFF_FEA9));
+        s
+    }
+
+    fn new_abort_controller(&mut self) -> Value {
+        let c = self.empty_obj();
+        let s = self.new_abort_signal();
+        let _ = self.dyn_field_set(&c, "signal", s);
+        let _ = self.dyn_field_set(&c, "abort", Self::sentinel_fn(0xFFFF_FEA6));
+        c
+    }
+
+    fn abort_error_value(&mut self, name: &str, msg: &str, code: f64) -> Value {
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg.to_string())]);
+        let _ = self.dyn_field_set(&e, "name", Value::Str(name.to_string()));
+        let _ = self.dyn_field_set(&e, "code", Value::Num(code));
+        e
+    }
+
+    fn abort_default_reason(&mut self) -> Value {
+        self.abort_error_value("AbortError", "This operation was aborted", 20.0)
+    }
+
+    fn abort_timeout_reason(&mut self) -> Value {
+        self.abort_error_value(
+            "TimeoutError",
+            "The operation was aborted due to timeout",
+            23.0,
+        )
+    }
+
+    fn abort_event(&mut self, target: &Value) -> Value {
+        let e = self.empty_obj();
+        let _ = self.dyn_field_set(&e, "type", Value::Str("abort".to_string()));
+        let _ = self.dyn_field_set(&e, "target", target.clone());
+        let _ = self.dyn_field_set(&e, "currentTarget", target.clone());
+        let _ = self.dyn_field_set(&e, "bubbles", Value::Bool(false));
+        let _ = self.dyn_field_set(&e, "cancelable", Value::Bool(false));
+        let _ = self.dyn_field_set(&e, "defaultPrevented", Value::Bool(false));
+        let _ = self.dyn_field_set(&e, "eventPhase", Value::Num(2.0));
+        let _ = self.dyn_field_set(&e, "isTrusted", Value::Bool(false));
+        e
+    }
+
+    fn abort_listener_call(&mut self, f: &Value, event: &Value) -> Result<(), DynFlow> {
+        if let Value::Fn(cl) = f
+            && cl.func >= 0xFFFF_FE00
+        {
+            self.dispatch_sentinel(cl, std::slice::from_ref(event))?;
+            return Ok(());
+        }
+        match self.call_fn_value(f, std::slice::from_ref(event)) {
+            Ok(_) => Ok(()),
+            // Event dispatch reports listener exceptions instead of
+            // propagating them to the abort() caller.
+            Err(DynFlow::Throw(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn abort_signal_value(&mut self, sig: &Value, reason: Value) -> Result<(), DynFlow> {
+        if truthy(&self.field_get_value(sig, "aborted")) {
+            return Ok(());
+        }
+        let _ = self.dyn_field_set(sig, "aborted", Value::Bool(true));
+        let _ = self.dyn_field_set(sig, "reason", reason);
+        let list = self.field_get_value(sig, "__anagama_abort_listeners");
+        let recs = match &list {
+            Value::Arr(a) => a.borrow().elems.clone(),
+            _ => Vec::new(),
+        };
+        // `once` listeners are removed before invocation, like Node.
+        if let Value::Arr(a) = &list {
+            let mut b = a.borrow_mut();
+            b.elems.retain(|r| match r {
+                Value::Arr(ra) => {
+                    let e = ra.borrow();
+                    !(matches!(e.elems.first(), Some(Value::Str(t)) if t == "abort")
+                        && matches!(e.elems.get(2), Some(Value::Bool(true))))
+                }
+                _ => true,
+            });
+        }
+        let event = self.abort_event(sig);
+        for rec in recs {
+            let Value::Arr(ra) = rec else { continue };
+            let (ty, f) = {
+                let e = ra.borrow();
+                (e.elems.first().cloned(), e.elems.get(1).cloned())
+            };
+            if !matches!(&ty, Some(Value::Str(t)) if t == "abort") {
+                continue;
+            }
+            if let Some(f) = f {
+                self.abort_listener_call(&f, &event)?;
+            }
+        }
+        // Recorded subset: onabort always runs after the listeners,
+        // while Node honors the assignment position in the list.
+        let handler = self.field_get_value(sig, "onabort");
+        if matches!(handler, Value::Fn(_)) {
+            self.abort_listener_call(&handler, &event)?;
+        }
+        Ok(())
+    }
+
+    fn abort_add_listener(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let ty = match argv.get(1) {
+            Some(v) => self.to_string_vm(v)?,
+            None => "undefined".to_string(),
+        };
+        let cb = argv.get(2).cloned().unwrap_or(Value::Void);
+        if !matches!(cb, Value::Fn(_)) {
+            return Ok(Value::Void);
+        }
+        let once = match argv.get(3) {
+            Some(Value::Bool(_)) | None => false,
+            Some(o) => truthy(&self.field_get_value(o, "once")),
+        };
+        let list = self.field_get_value(&recv, "__anagama_abort_listeners");
+        if let Value::Arr(a) = &list {
+            let dup = a.borrow().elems.iter().any(|r| match r {
+                Value::Arr(ra) => {
+                    let e = ra.borrow();
+                    matches!(e.elems.first(), Some(Value::Str(t)) if *t == ty)
+                        && e.elems.get(1).map(|f| dyn_eq(f, &cb)).unwrap_or(false)
+                }
+                _ => false,
+            });
+            if !dup {
+                a.borrow_mut().elems.push(Self::arr_value(vec![
+                    Value::Str(ty),
+                    cb,
+                    Value::Bool(once),
+                ]));
+            }
+        }
+        Ok(Value::Void)
+    }
+
+    fn abort_remove_listener(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let ty = match argv.get(1) {
+            Some(v) => self.to_string_vm(v)?,
+            None => "undefined".to_string(),
+        };
+        let cb = argv.get(2).cloned().unwrap_or(Value::Void);
+        let list = self.field_get_value(&recv, "__anagama_abort_listeners");
+        if let Value::Arr(a) = &list {
+            a.borrow_mut().elems.retain(|r| match r {
+                Value::Arr(ra) => {
+                    let e = ra.borrow();
+                    !(matches!(e.elems.first(), Some(Value::Str(t)) if *t == ty)
+                        && e.elems.get(1).map(|f| dyn_eq(f, &cb)).unwrap_or(false))
+                }
+                _ => true,
+            });
+        }
+        Ok(Value::Void)
+    }
+
+    fn abort_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        match code {
+            0xFFFF_FEA4 => Err(self.throw_class_str(
+                "TypeError: Class constructor AbortController cannot be invoked without 'new'",
+            )),
+            0xFFFF_FEA5 => Err(self.throw_class_str("TypeError: Illegal constructor")),
+            0xFFFF_FEA6 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let sig = self.field_get_value(&recv, "signal");
+                let reason = match argv.get(1) {
+                    Some(Value::Void) | None => self.abort_default_reason(),
+                    Some(v) => v.clone(),
+                };
+                self.abort_signal_value(&sig, reason)?;
+                Ok(Value::Void)
+            }
+            0xFFFF_FEA7 => self.abort_add_listener(argv),
+            0xFFFF_FEA8 => self.abort_remove_listener(argv),
+            0xFFFF_FEA9 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if truthy(&self.field_get_value(&recv, "aborted")) {
+                    let reason = self.field_get_value(&recv, "reason");
+                    return Err(DynFlow::Throw(reason));
+                }
+                Ok(Value::Void)
+            }
+            0xFFFF_FEAA => {
+                let s = self.new_abort_signal();
+                let reason = match argv.first() {
+                    Some(Value::Void) | None => self.abort_default_reason(),
+                    Some(v) => v.clone(),
+                };
+                self.abort_signal_value(&s, reason)?;
+                Ok(s)
+            }
+            0xFFFF_FEAB => self.abort_signal_any(argv.first().cloned().unwrap_or(Value::Void)),
+            0xFFFF_FEAC => self.abort_signal_timeout(argv.first()),
+            0xFFFF_FEAD => {
+                let s = argv.first().cloned().unwrap_or(Value::Void);
+                let reason = self.abort_timeout_reason();
+                self.abort_signal_value(&s, reason)?;
+                Ok(Value::Void)
+            }
+            _ => Ok(Value::Void),
+        }
+    }
+
+    fn abort_signal_any(&mut self, source: Value) -> Result<Value, DynFlow> {
+        let elems = self.iterable_elems(&source)?;
+        for s in &elems {
+            if !truthy(&self.field_get_value(s, "__anagama_abort_signal")) {
+                return Err(self.throw_class_str(
+                    "TypeError: Expected signal to be an instance of AbortSignal",
+                ));
+            }
+        }
+        let composite = self.new_abort_signal();
+        for s in elems {
+            if truthy(&self.field_get_value(&s, "aborted")) {
+                let reason = self.field_get_value(&s, "reason");
+                self.abort_signal_value(&composite, reason)?;
+                break;
+            }
+            let listener = Self::fn_with_captures(0xFFFF_FEAE, vec![composite.clone(), s.clone()]);
+            let list = self.field_get_value(&s, "__anagama_abort_listeners");
+            if let Value::Arr(a) = &list {
+                a.borrow_mut().elems.push(Self::arr_value(vec![
+                    Value::Str("abort".to_string()),
+                    listener,
+                    Value::Bool(false),
+                ]));
+            }
+        }
+        Ok(composite)
+    }
+
+    fn abort_signal_timeout(&mut self, delay: Option<&Value>) -> Result<Value, DynFlow> {
+        let Value::Num(ms) = delay.cloned().unwrap_or(Value::Void) else {
+            return Err(
+                self.throw_class_str("TypeError: The \"delay\" argument must be of type number")
+            );
+        };
+        if ms.is_nan() || ms < 0.0 || ms > 4_294_967_295.0 || ms.fract() != 0.0 {
+            return Err(self.throw_class_str("RangeError: The value of \"delay\" is out of range"));
+        }
+        let s = self.new_abort_signal();
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        let seq = self.next_timer_seq;
+        self.next_timer_seq += 1;
+        self.timers.push(TimerState {
+            id,
+            due: self.timer_clock + ms as i64,
+            seq,
+            interval: None,
+            cb: Self::sentinel_fn(0xFFFF_FEAD),
+            args: vec![s.clone()],
+            immediate: false,
+        });
+        Ok(s)
+    }
+
     /// The global object singleton (Batch HN): `global` /
     /// `globalThis` and the `Function('return this')()` idiom.
     /// Fields: Object, global, globalThis (self-refs).
@@ -25660,6 +26003,10 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "atob", atob_v);
         let btoa_v = self.sentinel_cached(0xFFFF_FEA5);
         let _ = self.dyn_field_set(&o, "btoa", btoa_v);
+        let abort_controller_v = self.abort_controller_ctor();
+        let _ = self.dyn_field_set(&o, "AbortController", abort_controller_v);
+        let abort_signal_v = self.abort_signal_ctor();
+        let _ = self.dyn_field_set(&o, "AbortSignal", abort_signal_v);
         self.closure_cache0.insert(0xFFFF_FF09, o.clone());
         o
     }
@@ -30833,6 +31180,8 @@ impl<'m> DynVm<'m> {
                         53 => self.sentinel_cached(0xFFFF_FEA5),
                         54 => self.text_encoder_ctor(),
                         55 => self.text_decoder_ctor(),
+                        56 => self.abort_controller_ctor(),
+                        57 => self.abort_signal_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -31164,6 +31513,26 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
+                    if cl.func == 0xFFFF_FEA4 {
+                        // `new AbortController()`: controller with a
+                        // fresh, non-aborted signal.
+                        stack.push(self.new_abort_controller());
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FEA5 {
+                        // AbortSignal is not constructible (Node:
+                        // TypeError: Illegal constructor).
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Illegal constructor".to_string())],
+                            ),
+                        )?;
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FE80 {
                         // PAH59: Iterator is abstract; only a subclass
                         // (with a different newTarget) may construct.
@@ -31707,6 +32076,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -31855,6 +32225,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEA5..=0xFFFF_FEA8).contains(&cl.func)
+                            || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -34381,6 +34752,37 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_abort_controller_signal() {
+        // AbortController/AbortSignal core: signal state, listener
+        // dispatch, onabort handler, abort reason, statics. Node-verified
+        // on the same source with types stripped: prints
+        //   false function undefined
+        //   aborted abort true
+        //   onabort
+        //   true why
+        //   true has-timeout
+        //   1
+        // Recorded subsets: AbortSignal.timeout's timer is unref'd in
+        // Node (it fires in D0's drained timer queue), and onabort always
+        // runs after the registered listeners here while Node honors the
+        // assignment position.
+        let (_v, out) = run(
+            "var c = new AbortController(); var s = c.signal;\nconsole.log(s.aborted, typeof s.addEventListener, s.reason);\ns.addEventListener(\"abort\", e => console.log(\"aborted\", e.type, e.target === s));\ns.onabort = () => console.log(\"onabort\");\nc.abort(\"why\"); console.log(s.aborted, s.reason);\nconsole.log(AbortSignal.abort(\"x\").aborted, AbortSignal.timeout ? \"has-timeout\" : \"no-timeout\");\nconsole.log(AbortSignal.any([AbortSignal.abort(1)]).reason);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "false function undefined",
+                "aborted abort true",
+                "onabort",
+                "true why",
+                "true has-timeout",
+                "1",
+            ]
         );
     }
 
