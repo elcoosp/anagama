@@ -14347,32 +14347,76 @@ impl<'m> DynVm<'m> {
                 return Ok(target);
             }
             0xFFFF_FFBE => {
-                // RegExp.escape (Batch NJ): SyntaxCharacters
-                // backslash-escaped; leading ASCII printable
-                // (except '_') hex-escaped (\xHH lowercase);
-                // \t\n\r\f\v named escapes.
+                // RegExp.escape (Batch NJ, ES2025 final): non-strings
+                // throw; SyntaxCharacters and '/' are backslash-escaped;
+                // a leading ASCII alphanumeric becomes \xHH (so it can't
+                // start a backreference or class); whitespace and line
+                // terminators use \t\n\v\f\r or \xHH/\uHHHH; the other
+                // printable ASCII punctuation is \xHH; everything else
+                // is copied verbatim. Node-verified over every code
+                // point.
                 let s = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
-                    Some(other) => other.to_display(),
-                    None => "undefined".to_string(),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: input argument must be a string")
+                        );
+                    }
                 };
                 let mut out = String::new();
                 for (i, c) in s.chars().enumerate() {
-                    match c {
-                        '\t' => out.push_str("\\t"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\x0C' => out.push_str("\\f"),
-                        '\x0B' => out.push_str("\\v"),
-                        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{'
-                        | '}' | '|' | '/' => {
-                            out.push('\\');
-                            out.push(c);
+                    let cp = c as u32;
+                    if i == 0 && c.is_ascii_alphanumeric() {
+                        out.push_str(&format!("\\x{:02x}", cp));
+                    } else if matches!(
+                        c,
+                        '^' | '$'
+                            | '\\'
+                            | '.'
+                            | '*'
+                            | '+'
+                            | '?'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '|'
+                            | '/'
+                    ) {
+                        out.push('\\');
+                        out.push(c);
+                    } else if c == '\t' {
+                        out.push_str("\\t");
+                    } else if c == '\n' {
+                        out.push_str("\\n");
+                    } else if c == '\x0B' {
+                        out.push_str("\\v");
+                    } else if c == '\x0C' {
+                        out.push_str("\\f");
+                    } else if c == '\r' {
+                        out.push_str("\\r");
+                    } else if matches!(
+                        c,
+                        ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                            ..='\u{200A}'
+                                | '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{202F}'
+                                | '\u{205F}'
+                                | '\u{3000}'
+                                | '\u{FEFF}'
+                    ) {
+                        if cp <= 0xFF {
+                            out.push_str(&format!("\\x{:02x}", cp));
+                        } else {
+                            out.push_str(&format!("\\u{:04x}", cp));
                         }
-                        _ if i == 0 && (' '..='~').contains(&c) && c != '_' => {
-                            out.push_str(&format!("\\x{:02x}", c as u32));
-                        }
-                        _ => out.push(c),
+                    } else if (' '..='~').contains(&c) && !c.is_ascii_alphanumeric() && c != '_' {
+                        out.push_str(&format!("\\x{:02x}", cp));
+                    } else {
+                        out.push(c);
                     }
                 }
                 return Ok(Value::Str(out));
@@ -38737,6 +38781,45 @@ console.log("w-call:" + b.writeUInt8.call(b, 7, 0) + ":" + b[0]);
                 "w-off:RangeError:TypeError",
                 "r-bad:RangeError:RangeError:TypeError",
                 "w-call:1:7",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_regexp_escape_matches_node26() {
+        // PAH59: ES2025 RegExp.escape. Expected output is Node 26
+        // (v26.15.0) on the same source with types stripped. Probed
+        // subsets: syntax characters and '/', the leading-character
+        // hex escape (\x61, \x2d, \x20), '_' left alone, the \t\n\r\v\f
+        // named escapes, \xHH for whitespace below 0x100 (NBSP) and
+        // \uHHHH for the rest (U+1680..U+3000, U+FEFF, line
+        // separators), control characters (NUL/SOH/DEL) copied
+        // verbatim, astral code points untouched, the empty string,
+        // and the TypeError for a non-string argument.
+        let (_v, out) = run(r#"console.log(RegExp.escape("a.b*c"));
+console.log(RegExp.escape("-a_1"));
+console.log(RegExp.escape("\n\r\t"));
+console.log(RegExp.escape("😀"));
+console.log(new RegExp(RegExp.escape("a.b")).test("a.b"), new RegExp(RegExp.escape("a.b")).test("axb"));
+console.log(JSON.stringify(RegExp.escape("^$\\.*+?()[]{}|/-_ !~")));
+console.log(JSON.stringify(RegExp.escape("\t\n\r\v\f\u00a0\u1680\u2000\u2028\u2029\u202f\u205f\u3000\ufeff")));
+console.log(RegExp.escape("\x00\x01\x7f") === "\x00\x01\x7f", RegExp.escape("\x00\x01\x7f").length);
+console.log(RegExp.escape(""));
+try { RegExp.escape(1); } catch (e) { console.log(e.name + ":" + e.message); }
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "\\x61\\.b\\*c",
+                "\\x2da_1",
+                "\\n\\r\\t",
+                "😀",
+                "true false",
+                r#""\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/\\x2d_\\x20\\x21\\x7e""#,
+                r#""\\t\\n\\r\\v\\f\\xa0\\u1680\\u2000\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff""#,
+                "true 3",
+                "",
+                "TypeError:input argument must be a string",
             ]
         );
     }
