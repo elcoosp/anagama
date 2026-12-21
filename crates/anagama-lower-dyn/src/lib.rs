@@ -14616,6 +14616,39 @@ impl<'m> DynVm<'m> {
                     .collect();
                 return Ok(Value::Str(s));
             }
+            0xFFFF_FE39 => {
+                // ES2025 Math.sumPrecise: exact sum of an iterable of
+                // Numbers (no coercion; a non-number element is a
+                // TypeError, as in Node).
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(src, Value::Void | Value::Null) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Math.sumPrecise called on null or undefined",
+                    ));
+                }
+                let elems = match self.iterable_elems(&src) {
+                    Ok(elems) => elems,
+                    Err(DynFlow::Error(msg)) => return Err(self.throw_class_str(&msg)),
+                    Err(e) => return Err(e),
+                };
+                let mut nums = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let e = match e {
+                        Value::Cell(c) => c.borrow().clone(),
+                        other => other,
+                    };
+                    match e {
+                        Value::Num(n) => nums.push(n),
+                        other => {
+                            return Err(self.throw_class_str(&format!(
+                                "TypeError: Type of 'Iterator value' must be 'number', found '{}'",
+                                other.kind_name()
+                            )));
+                        }
+                    }
+                }
+                return Ok(Value::Num(anagama_std::js_sum_precise(nums)));
+            }
             0xFFFF_FFBF => {
                 // __anagama_iter_array__ spread conversion (Batch NK).
                 let elems = self.iterable_elems(&argv.first().cloned().unwrap_or(Value::Void))?;
@@ -19162,6 +19195,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE33 => "acosh",
             0xFFFF_FE34 => "atanh",
             0xFFFF_FE35 => "imul",
+            0xFFFF_FE38 => "f16round",
+            0xFFFF_FE39 => "sumPrecise",
             0xFFFF_FE48 => "toDateString",
             0xFFFF_FE49 => "toTimeString",
             0xFFFF_FE4A => "toUTCString",
@@ -19611,6 +19646,10 @@ impl<'m> DynVm<'m> {
             ("atanh", 0xFFFF_FE34),
             // D0 sweep-v3: Math.imul (32-bit wrapping integer product).
             ("imul", 0xFFFF_FE35),
+            // ES2025: Math.f16round (nearest binary16) and
+            // Math.sumPrecise (exact sum of an iterable of Numbers).
+            ("f16round", 0xFFFF_FE38),
+            ("sumPrecise", 0xFFFF_FE39),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -19764,6 +19803,8 @@ impl<'m> DynVm<'m> {
                 let b = anagama_interp::to_int32_js(&Value::Num(n1));
                 Value::Num(a.wrapping_mul(b) as f64)
             }
+            // ES2025 Math.f16round: nearest binary16, returned as f64.
+            0xFFFF_FE38 => Value::Num(anagama_std::js_f16round(n0)),
             0xFFFF_FFE4 => Value::Num(n0.trunc()),
             // Batch OJ: exp/sin/cos/tan (codes reused from
             // cache-key-only space; see builtin_math).
@@ -39707,5 +39748,42 @@ try { RegExp.escape(1); } catch (e) { console.log(e.name + ":" + e.message); }
             let (_v, out) = run(src);
             assert_eq!(out, vec![want.to_string()], "source: {src}");
         }
+    }
+
+    #[test]
+    fn d0_math_f16round_sum_precise() {
+        // ES2025 Math.f16round / Math.sumPrecise. Node-verified on the
+        // same source (types stripped, `--js-sum-precise`): f16round
+        // rounds to binary16, sumPrecise is exact over any iterable of
+        // Numbers and rejects non-number elements and non-iterables
+        // (including null/undefined) with TypeError.
+        let (_v, out) = run(
+            "console.log(Math.f16round(1.0000001), Math.f16round(65520), 1 / Math.f16round(-0));\n\
+             console.log(Math.sumPrecise([0.1, 0.2, 0.3]), 1 / Math.sumPrecise([]));\n\
+             console.log(Math.sumPrecise(new Set([1, 2, 3])));\n\
+             function* g() { yield 1; yield 2; }\n\
+             console.log(Math.sumPrecise(g()), Math.sumPrecise([1e308, 1e308, -1e308]));\n\
+             for (const v of [1, null, undefined, \"12\", [1, \"x\"]]) {\n\
+               try { Math.sumPrecise(v as any); } catch (e) { console.log(e.name); }\n\
+             }\n\
+             try { Math.sumPrecise(); } catch (e) { console.log(e.name); }\n\
+             console.log(Math.f16round.name, Math.sumPrecise.name);\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "1 Infinity -Infinity",
+                "0.6 -Infinity",
+                "6",
+                "3 1e+308",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "f16round sumPrecise",
+            ]
+        );
     }
 }

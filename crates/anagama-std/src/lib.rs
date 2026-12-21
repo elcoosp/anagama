@@ -217,6 +217,242 @@ pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
     }
 }
 
+/// ES2025 `Math.f16round`: round to the nearest IEEE half (binary16)
+/// value, returned as an f64. Round-to-nearest, ties-to-even; values at
+/// or above the 65520 overflow threshold become ±Infinity, and
+/// half-subnormal results round on the 2^-24 grid.
+pub fn js_f16round(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let sign = bits & (1u64 << 63);
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let with_sign = |b: u64| f64::from_bits(sign | b);
+    if exp == 0x7FF {
+        // ±Infinity keeps its value; NaN keeps only its sign.
+        return if frac == 0 {
+            x
+        } else {
+            with_sign(0x7FF8_0000_0000_0000)
+        };
+    }
+    if exp == 0 {
+        // f64 subnormal (and ±0): every magnitude is far below the
+        // half min subnormal 2^-24, so it rounds to the signed zero.
+        return with_sign(0);
+    }
+    let unbiased = exp - 1023;
+    if unbiased > 15 {
+        return with_sign(0x7FF0_0000_0000_0000);
+    }
+    let field = if unbiased >= -14 {
+        // Normal half: 10 mantissa bits from the top of the 52.
+        let mant = frac >> 42;
+        let rem = frac & ((1u64 << 42) - 1);
+        let half = 1u64 << 41;
+        let mut field = (((unbiased + 15) as u64) << 10) | mant;
+        if rem > half || (rem == half && (field & 1) == 1) {
+            field += 1; // may carry into exponent 31 => Infinity
+        }
+        field
+    } else {
+        // Subnormal half: round the 53-bit significand onto the
+        // 2^-24 grid (ties to even); 0x400 is the min normal.
+        let m = (1u64 << 52) | frac;
+        let shift = (28 - unbiased) as u32;
+        round_shift_even(m, shift)
+    };
+    with_sign(half_field_to_f64_bits(field))
+}
+
+/// Round `v` right by `shift` bits, nearest with ties to even.
+fn round_shift_even(v: u64, shift: u32) -> u64 {
+    if shift == 0 {
+        return v;
+    }
+    if shift >= 64 {
+        // v < 2^53 here, so it lies below half of 2^shift.
+        return 0;
+    }
+    let truncated = v >> shift;
+    let rem = v & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && (truncated & 1) == 1) {
+        truncated + 1
+    } else {
+        truncated
+    }
+}
+
+/// Re-encode a binary16 field (sign excluded) as positive f64 bits.
+fn half_field_to_f64_bits(field: u64) -> u64 {
+    if field >= 0x7C00 {
+        return 0x7FF0_0000_0000_0000;
+    }
+    let e = ((field >> 10) & 0x1F) as i32;
+    let m = field & 0x3FF;
+    let v = if e == 0 {
+        (m as f64) * 2.0f64.powi(-24)
+    } else {
+        ((1024 + m) as f64) * 2.0f64.powi(e - 25)
+    };
+    v.to_bits()
+}
+
+/// Accumulator width in u64 words: covers the whole f64 exponent range
+/// (2^-1074 .. 2^1024, ~2098 bits) plus carry headroom.
+const SUM_ACC_WORDS: usize = 40;
+
+/// ES2025 `Math.sumPrecise`: the exact sum of the values, rounded once
+/// to the nearest f64 (ties to even). The accumulator is a fixed-point
+/// superaccumulator in units of 2^-1074, so intermediate overflow or
+/// cancellation (e.g. `1e308 + 1e308 - 1e308`) cannot drop bits. Empty
+/// input is -0, matching Node; +Inf and -Inf together (or any NaN) is
+/// NaN.
+pub fn js_sum_precise<I: IntoIterator<Item = f64>>(values: I) -> f64 {
+    let mut pos = [0u64; SUM_ACC_WORDS];
+    let mut neg = [0u64; SUM_ACC_WORDS];
+    // ±0 terms never enter the magnitude accumulator; IEEE addition
+    // keeps their sign (-0 for empty or all-negative-zero input).
+    let mut zero = -0.0f64;
+    let mut saw_nonzero = false;
+    let mut has_nan = false;
+    let mut has_pos_inf = false;
+    let mut has_neg_inf = false;
+    for x in values {
+        if x.is_nan() {
+            has_nan = true;
+        } else if x == f64::INFINITY {
+            has_pos_inf = true;
+        } else if x == f64::NEG_INFINITY {
+            has_neg_inf = true;
+        } else if x == 0.0 {
+            zero += x;
+        } else {
+            saw_nonzero = true;
+            let bits = x.to_bits();
+            let exp = ((bits >> 52) & 0x7FF) as usize;
+            let frac = bits & ((1u64 << 52) - 1);
+            // Value = sig * 2^(shift - 1074): subnormals sit at 0,
+            // normals at exp-1 (their exponent already carries the
+            // implicit bit offset).
+            let (sig, shift) = if exp == 0 {
+                (frac, 0)
+            } else {
+                ((1u64 << 52) | frac, exp - 1)
+            };
+            if bits >> 63 == 0 {
+                sum_acc_add(&mut pos, shift, sig);
+            } else {
+                sum_acc_add(&mut neg, shift, sig);
+            }
+        }
+    }
+    if has_nan || (has_pos_inf && has_neg_inf) {
+        return f64::NAN;
+    }
+    if has_pos_inf {
+        return f64::INFINITY;
+    }
+    if has_neg_inf {
+        return f64::NEG_INFINITY;
+    }
+    match sum_acc_cmp(&pos, &neg) {
+        std::cmp::Ordering::Greater => sum_acc_round(&sum_acc_sub(&pos, &neg)),
+        std::cmp::Ordering::Less => -sum_acc_round(&sum_acc_sub(&neg, &pos)),
+        std::cmp::Ordering::Equal => {
+            if saw_nonzero {
+                0.0 // exact cancellation of nonzero terms is +0
+            } else {
+                zero
+            }
+        }
+    }
+}
+
+/// Add a 53-bit significand at bit position `shift` of the accumulator.
+fn sum_acc_add(words: &mut [u64; SUM_ACC_WORDS], shift: usize, sig: u64) {
+    let mut add = (sig as u128) << (shift % 64);
+    let mut i = shift / 64;
+    while add != 0 {
+        let cur = words[i] as u128 + (add & 0xFFFF_FFFF_FFFF_FFFF);
+        words[i] = cur as u64;
+        add = (add >> 64) + (cur >> 64);
+        i += 1;
+    }
+}
+
+fn sum_acc_cmp(a: &[u64; SUM_ACC_WORDS], b: &[u64; SUM_ACC_WORDS]) -> std::cmp::Ordering {
+    for i in (0..SUM_ACC_WORDS).rev() {
+        match a[i].cmp(&b[i]) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn sum_acc_sub(a: &[u64; SUM_ACC_WORDS], b: &[u64; SUM_ACC_WORDS]) -> [u64; SUM_ACC_WORDS] {
+    let mut out = [0u64; SUM_ACC_WORDS];
+    let mut borrow = 0u64;
+    for i in 0..SUM_ACC_WORDS {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        out[i] = d2;
+        borrow = b1 as u64 + b2 as u64;
+    }
+    out
+}
+
+/// Round the fixed-point magnitude (units of 2^-1074) to the nearest
+/// f64, ties to even. Overflow yields +Infinity.
+fn sum_acc_round(m: &[u64; SUM_ACC_WORDS]) -> f64 {
+    let mut h = match (0..SUM_ACC_WORDS)
+        .rev()
+        .find(|&i| m[i] != 0)
+        .map(|i| i * 64 + 63 - m[i].leading_zeros() as usize)
+    {
+        Some(h) => h,
+        None => return 0.0,
+    };
+    if h <= 51 {
+        // Half-subnormal range: the magnitude is exactly the fraction.
+        return f64::from_bits(m[0]);
+    }
+    let shift = h - 52;
+    let wi = shift / 64;
+    let off = shift % 64;
+    let mut top = m[wi] >> off;
+    if off != 0 && wi + 1 < SUM_ACC_WORDS {
+        top |= m[wi + 1] << (64 - off);
+    }
+    top &= (1u64 << 53) - 1;
+    // Round bit (bit shift-1) and sticky (any lower bit set).
+    let (round_bit, sticky) = if off == 0 {
+        if wi == 0 {
+            (0, false)
+        } else {
+            ((m[wi - 1] >> 63) & 1, m[..wi - 1].iter().any(|&w| w != 0))
+        }
+    } else {
+        let rb = (m[wi] >> (off - 1)) & 1;
+        let low_mask = (1u64 << (off - 1)) - 1;
+        let sticky = (m[wi] & low_mask) != 0 || m[..wi].iter().any(|&w| w != 0);
+        (rb, sticky)
+    };
+    if round_bit == 1 && (sticky || (top & 1) == 1) {
+        top += 1;
+        if top == (1u64 << 53) {
+            top >>= 1;
+            h += 1;
+        }
+    }
+    let biased = h - 51;
+    if biased >= 0x7FF {
+        return f64::INFINITY;
+    }
+    f64::from_bits(((biased as u64) << 52) | (top & ((1u64 << 52) - 1)))
+}
+
 // fdlibm ports for Math functions where the platform libm rounds differently
 // from V8. Node/V8's results are the compatibility target; these reproduce
 // them bit for bit (Node-exact tables in the tests below). The algorithms are
@@ -1060,5 +1296,184 @@ mod tests {
         assert_eq!(m1, 200, "log1p Node-exact matches");
         assert_eq!(m10, 200, "log10 Node-exact matches");
         assert_eq!(m2, 200, "log2 Node-exact matches");
+    }
+
+    #[test]
+    fn f16round_node_exact() {
+        // Inputs recorded from Node 26 (`Math.f16round`) and compared
+        // bit for bit: round to nearest binary16, ties to even. The
+        // table spans ±0, normals, subnormals, the 2^-24 grid, the
+        // 65504/65520 overflow boundary, ties, and random in-range
+        // values. NaN/Infinity specials are checked after the table.
+        #[rustfmt::skip]
+        const F16_TABLE: [(f64, u64); 64] = [
+            (0.0, 0x0000000000000000),
+            (-0.0, 0x8000000000000000),
+            (1.0, 0x3ff0000000000000),
+            (-1.0, 0xbff0000000000000),
+            (1.0000001, 0x3ff0000000000000),
+            (65504.0, 0x40effc0000000000),
+            (65519.999, 0x40effc0000000000),
+            (65520.0, 0x7ff0000000000000),
+            (65535.0, 0x7ff0000000000000),
+            (65536.0, 0x7ff0000000000000),
+            (10000000000.0, 0x7ff0000000000000),
+            (5.96e-8, 0x3e70000000000000),
+            (2.98e-8, 0x0000000000000000),
+            (1e-8, 0x0000000000000000),
+            (1e-7, 0x3e80000000000000),
+            (0.000061, 0x3f0ff80000000000),
+            (0.00006097555160522461, 0x3f0ff80000000000),
+            (0.5, 0x3fe0000000000000),
+            (0.3333333333333333, 0x3fd5540000000000),
+            (2049.0, 0x40a0000000000000),
+            (2053.0, 0x40a0080000000000),
+            (2054.0, 0x40a00c0000000000),
+            (0.1, 0x3fb9980000000000),
+            (-0.1, 0xbfb9980000000000),
+            (2.9802322387695312e-8, 0x0000000000000000),
+            (5.960464477539063e-8, 0x3e70000000000000),
+            (8.940696716308594e-8, 0x3e80000000000000),
+            (0.00006103515625, 0x3f10000000000000),
+            (0.000030517578125, 0x3f00000000000000),
+            (0.0000152587890625, 0x3ef0000000000000),
+            (1023.5, 0x408ffc0000000000),
+            (1024.5, 0x4090000000000000),
+            (2048.5, 0x40a0000000000000),
+            (2047.5, 0x40a0000000000000),
+            (0.0021057862964514833, 0x3f61400000000000),
+            (-191.72916132319335, 0xc067f80000000000),
+            (-17980.60424122749, 0xc0d1900000000000),
+            (-0.3992132303611222, 0xbfd98c0000000000),
+            (0.028558789690361627, 0x3f9d400000000000),
+            (0.004766914808132593, 0x3f73880000000000),
+            (-51540.820220612695, 0xc0e92c0000000000),
+            (6.029924286032355, 0x4018200000000000),
+            (2.434430829081738, 0x4003780000000000),
+            (3053.6918313386136, 0x40a7dc0000000000),
+            (-682.1330706542595, 0xc085500000000000),
+            (0.002217895671375798, 0x3f622c0000000000),
+            (-40.39701285202922, 0xc044340000000000),
+            (-0.027152794542463932, 0xbf9bcc0000000000),
+            (1244.9966904637752, 0x4093740000000000),
+            (-6.848821830997913, 0xc01b640000000000),
+            (-4.247817768713571, 0xc010fc0000000000),
+            (15.67435028733583, 0x402f580000000000),
+            (1826.1265368742108, 0x409c880000000000),
+            (12.956930099219237, 0x4029e80000000000),
+            (0.00021894186708150206, 0x3f2cb40000000000),
+            (0.1382058688497372, 0x3fc1b00000000000),
+            (-0.0006983170651030643, 0xbf46e00000000000),
+            (77.40300726966043, 0x4053580000000000),
+            (-7.066372401973223, 0xc01c440000000000),
+            (-18.712978966696138, 0xc032b80000000000),
+            (26742.23569540201, 0x40da1c0000000000),
+            (24.950049256184922, 0x4038f40000000000),
+            (0.008077899543727195, 0x3f808c0000000000),
+            (-0.011538459920515979, 0xbf87a00000000000),
+        ];
+        let mut matched = 0;
+        for (x, want) in F16_TABLE {
+            let got = js_f16round(x);
+            if got.to_bits() == want {
+                matched += 1;
+            } else {
+                eprintln!(
+                    "f16round({x:?}) = {got:?} ({:016x}), Node {want:016x}",
+                    got.to_bits()
+                );
+            }
+        }
+        assert_eq!(matched, 64, "f16round Node-exact matches");
+        assert_eq!(js_f16round(f64::INFINITY), f64::INFINITY);
+        assert_eq!(js_f16round(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(js_f16round(65520.0), f64::INFINITY);
+        assert_eq!(js_f16round(-65520.0), f64::NEG_INFINITY);
+        // NaN keeps only its sign; Node canonicalizes the payload.
+        assert_eq!(js_f16round(f64::NAN).to_bits(), 0x7FF8_0000_0000_0000);
+        assert_eq!(js_f16round(-f64::NAN).to_bits(), 0xFFF8_0000_0000_0000);
+    }
+
+    #[test]
+    fn sum_precise_node_exact() {
+        // Cases recorded from Node 26 (`Math.sumPrecise` under
+        // --js-sum-precise) and compared bit for bit. The exact sum is
+        // accumulated in a 2^-1074 superaccumulator and rounded once,
+        // so these cover naive-sum error (0.1+0.2+0.3 -> 0.6), massive
+        // cancellation after intermediate overflow, subnormals, ±0
+        // seeding, and Infinity/NaN. u64::MAX marks an expected NaN.
+        #[rustfmt::skip]
+        const SUM_TABLE: [(&[f64], u64); 47] = [
+            (&[], 0x8000000000000000),
+            (&[-0.0], 0x8000000000000000),
+            (&[0.0], 0x0000000000000000),
+            (&[-0.0, -0.0], 0x8000000000000000),
+            (&[-0.0, 0.0], 0x0000000000000000),
+            (&[0.0, -0.0], 0x0000000000000000),
+            (&[0.1, 0.2, 0.3], 0x3fe3333333333333),
+            (&[0.1, 0.2, -0.3], 0x3c80000000000000),
+            (&[0.1, -0.1], 0x0000000000000000),
+            (&[-0.0, 0.1, -0.1], 0x0000000000000000),
+            (&[1e+308, 1e+308], 0x7ff0000000000000),
+            (&[-1e+308, -1e+308], 0xfff0000000000000),
+            (&[1e+308, 1e+308, -1e+308], 0x7fe1ccf385ebc8a0),
+            (&[1.7976931348623157e+308, 1.7976931348623157e+308], 0x7ff0000000000000),
+            (&[1.7976931348623157e+308, -1.7976931348623157e+308], 0x0000000000000000),
+            (&[f64::INFINITY], 0x7ff0000000000000),
+            (&[f64::NEG_INFINITY], 0xfff0000000000000),
+            (&[f64::INFINITY, f64::NEG_INFINITY], u64::MAX),
+            (&[f64::NAN], u64::MAX),
+            (&[1.0, f64::NAN], u64::MAX),
+            (&[f64::INFINITY, f64::NAN], u64::MAX),
+            (&[10000000000000000.0, 1.0, -10000000000000000.0], 0x3ff0000000000000),
+            (&[1e+100, 1.0, -1e+100], 0x3ff0000000000000),
+            (&[5e-324, 5e-324, 5e-324], 0x0000000000000003),
+            (&[9007199254740992.0, 1.0, 1.0], 0x4340000000000001),
+            (&[9007199254740992.0, 1.0], 0x4340000000000000),
+            (&[1.5, 2.5], 0x4010000000000000),
+            (&[1e-10, 10000000000.0, -10000000000.0], 0x3ddb7cdfd9d7bdbb),
+            (&[-0.0, 1.0, -1.0], 0x0000000000000000),
+            (&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], 0x4012000000000000),
+            (&[1e+300, 1e+300, 1e+300, -1e+300, -1e+300, -1e+300], 0x0000000000000000),
+            (&[1.7976931348623157e+308, 1.7976931348623157e+308, -1.7976931348623157e+308, 1.0], 0x7fefffffffffffff),
+            (&[5e-324, 5e-324, 5e-324, 5e-324], 0x0000000000000004),
+            (&[123456789.12345679, -123456789.12345679, 1e-300], 0x01a56e1fc2f8f359),
+            (&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], 0x404b800000000000),
+            (&[-147502.10869174995], 0xc1020170de99c7bb),
+            (&[-3.553524081039868e+295, 6.312821463879858e-258], 0xfd4bd1dc4bad7dc3),
+            (&[-312031.71780907543, -3.082673697247884e-254, 12132.540263221857], 0xc1124decb5ce948b),
+            (&[-0.033050673297936095, -4.139664114572517e-274, 409291.2629740245, -2.220190271223921e+256], 0xf527a88789e6af5e),
+            (&[-4.333491776065317e-168, -4.194915346100023e+297, 299591.4146081676, -3.035215745149136e+61, -1.2728565554169657e-270], 0xfdb9a8375268f3e4),
+            (&[1.375871162510236e+89, -0.39672691781935454, -2.542161209798408e+207, -4.15939236231525, 380892.54982685606, 340970.19869919], 0xeaffac3aaf79f4a5),
+            (&[494007.86186146195, -31941915457948132.0, 0.3495206287826068, -0.41424606017663634, 146969.30399913754, -317199.4727949039, 1.4106587606351984e-156], 0xc35c5ec02f130649),
+            (&[186503.41271842775], 0x4106c43b4d3f51ad),
+            (&[-41016.49289273324, 310290.5579991929], 0x41106f6842ab448c),
+            (&[0.2052903497436419, 1.3740741969708658e-41, 488756.3158667385], 0x411dd4d215aa3428),
+            (&[3.2075855373064114e-143, 89515.84105013777, 9.657443552368638e+244, 63245.935595283794], 0x72cc499e60b1a483),
+            (&[-6.640796002822157e-38, -0.1606670857896102, -0.17931072053567432, -8.757622868808579e+62, 2.102111583722952e+167], 0x62ac84c2c41b9155),
+        ];
+        let mut matched = 0;
+        for (xs, want) in SUM_TABLE {
+            let got = js_sum_precise(xs.iter().copied());
+            let ok = if want == u64::MAX {
+                got.is_nan()
+            } else {
+                got.to_bits() == want
+            };
+            if ok {
+                matched += 1;
+            } else {
+                eprintln!(
+                    "sumPrecise({xs:?}) = {got:?} ({:016x}), Node {want:016x}",
+                    got.to_bits()
+                );
+            }
+        }
+        assert_eq!(matched, 47, "sumPrecise Node-exact matches");
+        // Exactness beyond the table: the classic naive-error case and
+        // a value that overflows every intermediate naive sum.
+        assert_eq!(js_sum_precise([0.1, 0.2, 0.3]), 0.6);
+        assert_eq!(js_sum_precise([1e308, 1e308, -1e308]), 1e308);
+        assert_eq!(js_sum_precise([]).to_bits(), (-0.0f64).to_bits());
     }
 }
