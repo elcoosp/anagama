@@ -36527,6 +36527,50 @@ mod tests {
     }
 
     #[test]
+    fn d0_async_eager_if_condition() {
+        // PAH60: `if (await p)` binds the awaited condition first and
+        // branches on the temporary - no lazy branch lowering is needed
+        // because the await is unconditional. A ternary condition still
+        // goes through the lazy normalization. Node-verified on the
+        // same source (types stripped): t f y a
+        let (_v, out) = run(
+            "async function f(){ if (await Promise.resolve(true)) return \"t\"; return \"f\" }\n\
+             async function k(){ if (await Promise.resolve(false)) return \"t\"; return \"f\" }\n\
+             async function q(){ if (await Promise.resolve(1)) { await 0; return \"y\"; } else { await 0; return \"n\"; } }\n\
+             async function u(){ if ((await Promise.resolve(true)) ? await Promise.resolve(1) : await Promise.resolve(0)) return \"a\"; return \"b\" }\n\
+             async function seq(){ console.log(await f()); console.log(await k()); console.log(await q()); console.log(await u()); }\n\
+             seq();\n",
+        );
+        assert_eq!(out, vec!["t", "f", "y", "a"]);
+    }
+
+    #[test]
+    fn d0_async_for_init_and_update_await() {
+        // PAH60: await in a for-init is hoisted ahead of the loop (the
+        // init runs once, before the first condition) and await in the
+        // update sequences the recursive tail between iterations.
+        // Node-verified on the same source (types stripped):
+        //   ok 1 012 012 02 012 12:3 0
+        // Recorded remains: a labeled jump from a nested loop to an
+        // outer label is still rejected ("labeled break/continue in
+        // awaited loop unsupported"), as are multiple awaits in one
+        // init statement.
+        let (_v, out) = run(
+            "async function g(){ for (let i = await Promise.resolve(0); i < 2; i = await Promise.resolve(i+1)) {} return \"ok\" }\n\
+             async function h(){ let s=0; for (let i=0; i<2; i = await Promise.resolve(i+1)) s += i; return s }\n\
+             async function a(){ let s=\"\"; for (let i = await Promise.resolve(0); i < 3; i++) { s += i; } return s }\n\
+             async function b(){ let s=\"\"; for (var i = await Promise.resolve(0); i < 3; i++) { s += i; } return s }\n\
+             async function c(){ let s=\"\"; for (let i=0; i<5; i = await Promise.resolve(i+1)) { if (i===1) continue; if (i===3) break; s += i; } return s }\n\
+             async function d(){ let s=\"\"; for (let i=0; i<3; i = await Promise.resolve(i+1)) { s += i; await 0; } return s }\n\
+             async function e(){ let i = await Promise.resolve(0); let s=\"\"; for (i = await Promise.resolve(1); i < 3; i++) s += i; return s + \":\" + i }\n\
+             async function t(){ let s=\"\"; for (let i=0;i<3;i = (await Promise.resolve(i)) ? await Promise.resolve(i+1) : 9) s += i; return s }\n\
+             async function seq(){ console.log(await g()); console.log(await h()); console.log(await a()); console.log(await b()); console.log(await c()); console.log(await d()); console.log(await e()); console.log(await t()); }\n\
+             seq();\n",
+        );
+        assert_eq!(out, vec!["ok", "1", "012", "012", "02", "012", "12:3", "0"]);
+    }
+
+    #[test]
     fn d0_symbol_gaps_computed_keys_and_native_to_string() {
         // Batch PAH53: computed object-literal keys (and numeric keys)
         // preserve key/value evaluation order and insertion order, and

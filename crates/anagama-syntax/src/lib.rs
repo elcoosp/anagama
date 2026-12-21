@@ -2798,6 +2798,35 @@ fn build_segments(
                 None,
             ),
         };
+        // Await in a for-init: the init runs once before the first
+        // condition, so hoist it ahead of the loop and leave an empty
+        // init behind. The awaited loop lowering then only has to
+        // sequence the body/update.
+        if let StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } = &stmt.kind
+            && stmt_contains_await(init)
+        {
+            let init_stmt = (**init).clone();
+            let for_stmt = Stmt {
+                id: sid,
+                kind: StmtKind::For {
+                    init: Box::new(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Block(Vec::new()),
+                    }),
+                    cond: cond.clone(),
+                    update: update.clone(),
+                    body: body.clone(),
+                },
+            };
+            queue.push_front(for_stmt);
+            queue.push_front(init_stmt);
+            continue;
+        }
         // Await in a loop condition: move the condition into the body
         // (`let c = <cond>; if (!c) break;`) so the loop-arrow path
         // sequences it before each iteration (continue still reaches
@@ -2926,10 +2955,13 @@ fn build_segments(
             }
             continue;
         }
-        // Await in an if condition's ternary/logical branch: bind the
-        // condition first, then branch on the temporary.
+        // Await in an if condition: bind the condition first, then
+        // branch on the temporary. An eager `if (await p)` needs no
+        // branch lowering (the await is unconditional); a ternary or
+        // logical condition still goes through the lazy normalization
+        // so the untaken branch is not evaluated.
         let if_branch = match &stmt.kind {
-            StmtKind::If { cond, then, els } if expr_await_in_branch(cond) => {
+            StmtKind::If { cond, then, els } if expr_contains_await(cond) => {
                 Some((cond.clone(), then.clone(), els.clone()))
             }
             _ => None,
@@ -3122,9 +3154,26 @@ fn build_segments(
                         vec![],
                     ))),
                 });
+                // Await in the update: the recursive tail is itself a
+                // statement list, so chain it - the update sequences
+                // between iterations, before the next condition.
+                let (recurse_body, update_frame) = if stmt_contains_await(update) {
+                    let decls = stmts_toplevel_decls(&after_body);
+                    let (chain, frame) =
+                        chain_from_stmts(ctx, name, after_body, Some(&decls), ret)?;
+                    (
+                        vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Return(Some(chain)),
+                        }],
+                        frame,
+                    )
+                } else {
+                    (after_body, Vec::new())
+                };
                 let recurse = Expr::FnExpr {
                     params: Vec::new(),
-                    body: after_body,
+                    body: recurse_body,
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
@@ -3138,6 +3187,7 @@ fn build_segments(
                 ];
                 arrow_body.extend(predeclare_stmts(ctx, &body_decls));
                 arrow_body.extend(predeclare_stmts(ctx, &body_frame));
+                arrow_body.extend(predeclare_stmts(ctx, &update_frame));
                 arrow_body.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::Return(Some(Expr::Ternary(
