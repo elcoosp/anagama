@@ -4489,6 +4489,220 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Uint8Array base64/hex last-chunk policy (`lastChunkHandling`).
+#[derive(Clone, Copy, PartialEq)]
+enum LastChunk {
+    Loose,
+    Strict,
+    Stop,
+}
+
+const B64_BAD_CHAR: &str =
+    "SyntaxError: Found a character that cannot be part of a valid base64 string.";
+const B64_SINGLE: &str =
+    "SyntaxError: The base64 input terminates with a single character, excluding padding (=).";
+const HEX_INPUT_ERR: &str = "SyntaxError: Input string must contain hex characters in even length.";
+
+/// Base64 decoding skips exactly this ASCII whitespace set (no VT).
+fn is_b64_ws(u: u16) -> bool {
+    matches!(u, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+fn b64_value(u: u16, url: bool) -> Option<u8> {
+    Some(match u {
+        0x41..=0x5A => (u - 0x41) as u8,
+        0x61..=0x7A => (u - 0x61 + 26) as u8,
+        0x30..=0x39 => (u - 0x30 + 52) as u8,
+        0x2B if !url => 62,
+        0x2F if !url => 63,
+        0x2D if url => 62,
+        0x5F if url => 63,
+        _ => return None,
+    })
+}
+
+fn hex_value(u: u16) -> Option<u8> {
+    Some(match u {
+        0x30..=0x39 => (u - 0x30) as u8,
+        0x61..=0x66 => (u - 0x61 + 10) as u8,
+        0x41..=0x46 => (u - 0x41 + 10) as u8,
+        _ => return None,
+    })
+}
+
+/// Base64 encode with the ES2026 options (`alphabet`, `omitPadding`).
+fn base64_encode_opts(bytes: &[u8], url: bool, omit_padding: bool) -> String {
+    let alpha = if url { B64URL_ALPHABET } else { B64_ALPHABET };
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(alpha[(b[0] >> 2) as usize] as char);
+        out.push(alpha[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(alpha[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+        } else if !omit_padding {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(alpha[(b[2] & 63) as usize] as char);
+        } else if !omit_padding {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// One chunked base64 decode run: committed `read` index, bytes
+/// written and the decoded bytes.
+struct B64Set {
+    read: usize,
+    written: usize,
+    bytes: Vec<u8>,
+}
+
+/// Shared `fromBase64`/`setFromBase64` decoder. Validates exactly like
+/// Node 26 (V8): ASCII whitespace is skipped, padding must be terminal,
+/// `lastChunkHandling` governs a trailing partial chunk, and a chunk is
+/// only written when it fits whole in `capacity`.
+fn base64_set_from(s: &str, url: bool, last: LastChunk, capacity: usize) -> Result<B64Set, String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut res = B64Set {
+        read: 0,
+        written: 0,
+        bytes: Vec::new(),
+    };
+    if capacity == 0 {
+        return Ok(res);
+    }
+    loop {
+        let mut pos = res.read;
+        while pos < units.len() && is_b64_ws(units[pos]) {
+            pos += 1;
+        }
+        if pos >= units.len() {
+            res.read = pos;
+            break;
+        }
+        let mut vals: Vec<u8> = Vec::new();
+        let mut pad = 0usize;
+        let mut chunk_end = pos;
+        let mut padded = false;
+        while pos < units.len() {
+            let u = units[pos];
+            if is_b64_ws(u) {
+                pos += 1;
+                continue;
+            }
+            if u == '=' as u16 {
+                if vals.len() == 1 {
+                    return Err(B64_SINGLE.into());
+                }
+                if vals.len() < 2 {
+                    return Err(B64_BAD_CHAR.into());
+                }
+                pad += 1;
+                pos += 1;
+                chunk_end = pos;
+                let need = 4 - vals.len();
+                if pad > need {
+                    return Err(B64_BAD_CHAR.into());
+                }
+                if pad == need {
+                    padded = true;
+                    break;
+                }
+                continue;
+            }
+            if pad > 0 {
+                return Err(B64_BAD_CHAR.into());
+            }
+            let Some(v) = b64_value(u, url) else {
+                return Err(B64_BAD_CHAR.into());
+            };
+            vals.push(v);
+            pos += 1;
+            chunk_end = pos;
+            if vals.len() == 4 {
+                break;
+            }
+        }
+        if pad > 0 && !padded {
+            return Err(if vals.len() == 1 {
+                B64_SINGLE.into()
+            } else {
+                B64_BAD_CHAR.into()
+            });
+        }
+        let nbytes = if padded {
+            for &u in &units[pos..] {
+                if !is_b64_ws(u) {
+                    return Err(B64_BAD_CHAR.into());
+                }
+            }
+            vals.len() - 1
+        } else if vals.len() == 4 {
+            3
+        } else if vals.is_empty() {
+            res.read = pos;
+            break;
+        } else if vals.len() == 1 {
+            match last {
+                LastChunk::Stop => break,
+                _ => return Err(B64_SINGLE.into()),
+            }
+        } else {
+            match last {
+                LastChunk::Strict => return Err(B64_SINGLE.into()),
+                LastChunk::Stop => break,
+                LastChunk::Loose => vals.len() - 1,
+            }
+        };
+        if nbytes > capacity - res.written {
+            break;
+        }
+        let mut buf = [0u8; 3];
+        if vals.len() >= 2 {
+            buf[0] = (vals[0] << 2) | (vals[1] >> 4);
+        }
+        if vals.len() >= 3 {
+            buf[1] = ((vals[1] & 15) << 4) | (vals[2] >> 2);
+        }
+        if vals.len() == 4 {
+            buf[2] = ((vals[2] & 3) << 6) | vals[3];
+        }
+        res.bytes.extend_from_slice(&buf[..nbytes]);
+        res.written += nbytes;
+        res.read = chunk_end;
+    }
+    Ok(res)
+}
+
+/// Shared `fromHex`/`setFromHex` decoder: odd UTF-16 length is always a
+/// SyntaxError, pairs are validated only while they fit in `capacity`.
+fn hex_set_from(s: &str, capacity: usize) -> Result<(usize, Vec<u8>), String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if units.len() % 2 != 0 {
+        return Err(HEX_INPUT_ERR.into());
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < units.len() && out.len() < capacity {
+        let (Some(h), Some(l)) = (hex_value(units[i]), hex_value(units[i + 1])) else {
+            return Err(HEX_INPUT_ERR.into());
+        };
+        out.push(h * 16 + l);
+        i += 2;
+    }
+    Ok((i, out))
+}
+
 /// Buffer.from argument conversion (Batch GI).
 /// JS ToUint8 (Batch NT): truncate then wrap mod 256
 /// (NaN/Infinity -> 0). Replaces saturating `as u8` casts.
@@ -14954,6 +15168,110 @@ impl<'m> DynVm<'m> {
                 let bytes: Vec<u8> = argv.iter().map(to_uint8).collect();
                 return Ok(self.make_uint8(&bytes));
             }
+            0xFFFF_FE80 => {
+                // Uint8Array.prototype.toBase64(options) (ES2026),
+                // recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::byte_bytes(&recv) else {
+                    return Err(
+                        self.throw_class_str("TypeError: toBase64 on incompatible receiver")
+                    );
+                };
+                let (url, omit) = self.to_base64_options(argv.get(1))?;
+                return Ok(Value::Str(base64_encode_opts(&bytes, url, omit)));
+            }
+            0xFFFF_FE81 => {
+                // Uint8Array.prototype.toHex() (ES2026), recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(bytes) = Self::byte_bytes(&recv) else {
+                    return Err(self.throw_class_str("TypeError: toHex on incompatible receiver"));
+                };
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                return Ok(Value::Str(hex));
+            }
+            0xFFFF_FE82 => {
+                // Uint8Array.prototype.setFromBase64(string, options)
+                // (ES2026): {read, written}, recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(cap) = Self::byte_bytes(&recv).map(|b| b.len()) else {
+                    return Err(
+                        self.throw_class_str("TypeError: setFromBase64 on incompatible receiver")
+                    );
+                };
+                let s = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: input argument must be a string")
+                        );
+                    }
+                };
+                let (url, last) = self.from_base64_options(argv.get(2))?;
+                let r = match base64_set_from(&s, url, last, cap) {
+                    Ok(r) => r,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
+                Self::byte_window_write(&recv, 0, &r.bytes);
+                return Ok(self.b64_pair_result(r.read, r.written));
+            }
+            0xFFFF_FE83 => {
+                // Uint8Array.prototype.setFromHex(string) (ES2026):
+                // {read, written}, recv-prefixed.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(cap) = Self::byte_bytes(&recv).map(|b| b.len()) else {
+                    return Err(
+                        self.throw_class_str("TypeError: setFromHex on incompatible receiver")
+                    );
+                };
+                let s = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: input argument must be a string")
+                        );
+                    }
+                };
+                let (read, bytes) = match hex_set_from(&s, cap) {
+                    Ok(r) => r,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
+                let written = bytes.len();
+                Self::byte_window_write(&recv, 0, &bytes);
+                return Ok(self.b64_pair_result(read, written));
+            }
+            0xFFFF_FE84 => {
+                // Uint8Array.fromBase64(string, options) (ES2026).
+                let s = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: input argument must be a string")
+                        );
+                    }
+                };
+                let (url, last) = self.from_base64_options(argv.get(1))?;
+                let r = match base64_set_from(&s, url, last, usize::MAX) {
+                    Ok(r) => r,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
+                return Ok(self.make_uint8(&r.bytes));
+            }
+            0xFFFF_FE85 => {
+                // Uint8Array.fromHex(string) (ES2026).
+                let s = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return Err(
+                            self.throw_class_str("TypeError: input argument must be a string")
+                        );
+                    }
+                };
+                let (_, bytes) = match hex_set_from(&s, usize::MAX) {
+                    Ok(r) => r,
+                    Err(e) => return Err(self.throw_class_str(&e)),
+                };
+                return Ok(self.make_uint8(&bytes));
+            }
             0xFFFF_FFA6 => {
                 // crypto.randomUUID (Batch NM): v4 UUID from
                 // the Math.random splitmix source (subset).
@@ -15474,6 +15792,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -15525,6 +15844,7 @@ impl<'m> DynVm<'m> {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -16386,6 +16706,8 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&v, "BYTES_PER_ELEMENT", Value::Num(1.0));
         let _ = self.dyn_field_set(&v, "from", Self::sentinel_fn(0xFFFF_FFDA));
         let _ = self.dyn_field_set(&v, "of", Self::sentinel_fn(0xFFFF_FFDB));
+        let _ = self.dyn_field_set(&v, "fromBase64", Self::sentinel_fn(0xFFFF_FE84));
+        let _ = self.dyn_field_set(&v, "fromHex", Self::sentinel_fn(0xFFFF_FE85));
         self.closure_cache0.insert(0xFFFF_FFA9, v.clone());
         v
     }
@@ -16410,6 +16732,10 @@ impl<'m> DynVm<'m> {
             ("slice", 0xFFFF_FFAC),
             ("fill", 0xFFFF_FFAD),
             ("toString", 0xFFFF_FFDC),
+            ("toBase64", 0xFFFF_FE80),
+            ("toHex", 0xFFFF_FE81),
+            ("setFromBase64", 0xFFFF_FE82),
+            ("setFromHex", 0xFFFF_FE83),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -16466,6 +16792,82 @@ impl<'m> DynVm<'m> {
                 Ok(out)
             }
         }
+    }
+
+    /// GetOptionsObject for the base64 helpers: undefined means no
+    /// options, objects pass through, everything else is the Node
+    /// `invalid_argument` TypeError.
+    fn options_object(&mut self, opts: Option<&Value>) -> Result<Option<Value>, DynFlow> {
+        match opts {
+            None | Some(Value::Void) => Ok(None),
+            Some(
+                v @ (Value::Obj { .. }
+                | Value::ObjRt { .. }
+                | Value::Arr(_)
+                | Value::Fn(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iter(_)),
+            ) => Ok(Some(v.clone())),
+            Some(_) => Err(self.throw_class_str("TypeError: invalid_argument")),
+        }
+    }
+
+    fn invalid_option(&mut self, v: &Value) -> DynFlow {
+        self.throw_class_str(&format!("TypeError: invalid option {}", v.to_display()))
+    }
+
+    /// `alphabet` option: base64 (default) or base64url.
+    fn b64_alphabet(&mut self, o: Option<&Value>) -> Result<bool, DynFlow> {
+        let Some(o) = o else { return Ok(false) };
+        match self.field_get_value(o, "alphabet") {
+            Value::Void => Ok(false),
+            Value::Str(s) if s == "base64" => Ok(false),
+            Value::Str(s) if s == "base64url" => Ok(true),
+            other => Err(self.invalid_option(&other)),
+        }
+    }
+
+    /// `lastChunkHandling` option: loose (default), strict or
+    /// stop-before-partial.
+    fn b64_last_chunk(&mut self, o: Option<&Value>) -> Result<LastChunk, DynFlow> {
+        let Some(o) = o else {
+            return Ok(LastChunk::Loose);
+        };
+        match self.field_get_value(o, "lastChunkHandling") {
+            Value::Void => Ok(LastChunk::Loose),
+            Value::Str(s) if s == "loose" => Ok(LastChunk::Loose),
+            Value::Str(s) if s == "strict" => Ok(LastChunk::Strict),
+            Value::Str(s) if s == "stop-before-partial" => Ok(LastChunk::Stop),
+            other => Err(self.invalid_option(&other)),
+        }
+    }
+
+    /// `toBase64(options)`: (base64url alphabet, omitPadding).
+    fn to_base64_options(&mut self, opts: Option<&Value>) -> Result<(bool, bool), DynFlow> {
+        let o = self.options_object(opts)?;
+        let url = self.b64_alphabet(o.as_ref())?;
+        let omit = o
+            .as_ref()
+            .map(|o| truthy(&self.field_get_value(o, "omitPadding")))
+            .unwrap_or(false);
+        Ok((url, omit))
+    }
+
+    /// `fromBase64`/`setFromBase64` options: (alphabet, last chunk).
+    fn from_base64_options(&mut self, opts: Option<&Value>) -> Result<(bool, LastChunk), DynFlow> {
+        let o = self.options_object(opts)?;
+        let url = self.b64_alphabet(o.as_ref())?;
+        let last = self.b64_last_chunk(o.as_ref())?;
+        Ok((url, last))
+    }
+
+    /// `{read, written}` result of setFromBase64/setFromHex.
+    fn b64_pair_result(&mut self, read: usize, written: usize) -> Value {
+        let o = self.empty_obj();
+        let _ = self.dyn_field_set(&o, "read", Value::Num(read as f64));
+        let _ = self.dyn_field_set(&o, "written", Value::Num(written as f64));
+        o
     }
 
     /// `new Uint8Array(...)` construction (Batch NT).
@@ -19376,6 +19778,12 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFDC => "toString",
             0xFFFF_FFDA => "from",
             0xFFFF_FFDB => "of",
+            0xFFFF_FE80 => "toBase64",
+            0xFFFF_FE81 => "toHex",
+            0xFFFF_FE82 => "setFromBase64",
+            0xFFFF_FE83 => "setFromHex",
+            0xFFFF_FE84 => "fromBase64",
+            0xFFFF_FE85 => "fromHex",
             0xFFFF_FFDE => "tan",
             0xFFFF_FFE0 => "Readable",
             0xFFFF_FFE1 => "Writable",
@@ -22456,6 +22864,7 @@ impl<'m> DynVm<'m> {
             let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
                 || cl.func == 0xFFFF_FE0F
                 || cl.func == 0xFFFF_FE11
@@ -29830,6 +30239,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -29975,6 +30385,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FE80..=0xFFFF_FE83).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF
                             || cl.func == 0xFFFF_FE0F
                             || cl.func == 0xFFFF_FE11
@@ -39783,6 +40194,83 @@ try { RegExp.escape(1); } catch (e) { console.log(e.name + ":" + e.message); }
                 "TypeError",
                 "TypeError",
                 "f16round sumPrecise",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_uint8_base64_hex_methods() {
+        // ES2026 Uint8Array base64/hex helpers: toBase64/toHex,
+        // setFromBase64/setFromHex and the fromBase64/fromHex statics.
+        // Expected output verified against Node 26.15.0 on the same
+        // source (types stripped).
+        let (_v, out) = run(
+            r#"function t(f: any): any { try { const r = f(); return "OK:" + r; } catch (e: any) { return e.name; } }
+console.log(new Uint8Array([1,2,255]).toHex());
+console.log(Uint8Array.fromHex("0102ff").join(","));
+console.log(new Uint8Array([104,105]).toBase64());
+console.log(new Uint8Array([104,105]).toBase64({omitPadding:true}));
+console.log(new Uint8Array([255,255]).toBase64({alphabet:"base64url"}));
+console.log(Uint8Array.fromBase64("aGk=").join(","));
+console.log(Uint8Array.fromBase64("aGk").join(","));
+console.log(Uint8Array.fromBase64("aGVsbG8=").join(","));
+console.log(Uint8Array.fromBase64("aGk=", {lastChunkHandling:"strict"}).join(","));
+console.log(Uint8Array.fromBase64("aGk", {lastChunkHandling:"stop-before-partial"}).length);
+console.log(Uint8Array.fromBase64("aGVsbG8", {lastChunkHandling:"stop-before-partial"}).join(","));
+console.log(t(() => Uint8Array.fromBase64("a!")));
+console.log(t(() => Uint8Array.fromBase64("a")));
+console.log(t(() => Uint8Array.fromBase64("aGk==")));
+console.log(t(() => Uint8Array.fromBase64("aGk=", {lastChunkHandling:"nope"})));
+console.log(t(() => Uint8Array.fromHex("abc")));
+console.log(t(() => Uint8Array.fromHex("zz")));
+var tgt = new Uint8Array(4);
+var r1 = tgt.setFromBase64("aGk=");
+console.log(r1.read + ":" + r1.written + ":" + tgt.join(","));
+var tgt2 = new Uint8Array(1);
+var r2 = tgt2.setFromBase64("aGk=");
+console.log(r2.read + ":" + r2.written + ":" + tgt2.join(","));
+var tgt3 = new Uint8Array(3);
+var r3 = tgt3.setFromHex("0102ff");
+console.log(r3.read + ":" + r3.written + ":" + tgt3.join(","));
+var tgt4 = new Uint8Array(1);
+var r4 = tgt4.setFromHex("0102ff");
+console.log(r4.read + ":" + r4.written + ":" + tgt4.join(","));
+var tgt5 = new Uint8Array(1);
+var r5 = tgt5.setFromBase64("aGVsbG8=");
+console.log(r5.read + ":" + r5.written + ":" + tgt5.join(","));
+console.log(t(() => new Uint8Array(2).setFromHex("0")));
+console.log(t(() => Uint8Array.prototype.toHex.call({})));
+console.log(Buffer.from([0,1,2,3]).subarray(1,3).toHex());
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "0102ff",
+                "1,2,255",
+                "aGk=",
+                "aGk",
+                "__8=",
+                "104,105",
+                "104,105",
+                "104,101,108,108,111",
+                "104,105",
+                "0",
+                "104,101,108",
+                "SyntaxError",
+                "SyntaxError",
+                "SyntaxError",
+                "TypeError",
+                "SyntaxError",
+                "SyntaxError",
+                "4:2:104,105,0,0",
+                "0:0:0",
+                "6:3:1,2,255",
+                "2:1:1",
+                "0:0:0",
+                "SyntaxError",
+                "TypeError",
+                "0102",
             ]
         );
     }
