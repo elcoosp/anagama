@@ -1880,6 +1880,92 @@ fn t0_clif_nan_join_marker_parity() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn t0_clif_code_point_at_oob_through_fields_elements() {
+    // PAH56: the codePointAt OOB tag survives object fields and array
+    // elements through the reserved quiet-NaN marker; a real NaN stored
+    // in the same slot is not mistaken for undefined. Node-verified.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-cp-slots-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const o = { x: \"a\".codePointAt(9), y: \"a\".codePointAt(0) };\n\
+         console.log(o.x);\n\
+         console.log(typeof o.x);\n\
+         console.log(o.x === undefined);\n\
+         console.log(o.x !== undefined);\n\
+         console.log(Object.is(o.x, undefined));\n\
+         console.log(String(o.x));\n\
+         console.log(`${o.x}`);\n\
+         console.log(o.y);\n\
+         console.log(typeof o.y);\n\
+         console.log(o.y === undefined);\n\
+         console.log(o.y < 98);\n\
+         const a = [\"a\".codePointAt(9), \"a\".codePointAt(0)];\n\
+         console.log(a[0]);\n\
+         console.log(typeof a[0]);\n\
+         console.log(a[0] === undefined);\n\
+         console.log(Object.is(a[0], undefined));\n\
+         console.log(String(a[0]));\n\
+         console.log(a[1]);\n\
+         console.log(typeof a[1]);\n\
+         console.log(a[1] === undefined);\n\
+         const b = [1];\n\
+         b[0] = \"a\".codePointAt(9);\n\
+         console.log(b[0]);\n\
+         console.log(typeof b[0]);\n\
+         console.log(b[0] === undefined);\n\
+         b[0] = NaN;\n\
+         console.log(b[0]);\n\
+         console.log(typeof b[0]);\n\
+         console.log(b[0] === undefined);\n\
+         console.log(Object.is(b[0], undefined));\n\
+         console.log(b[0] !== b[0]);\n\
+         const c = { z: 1 };\n\
+         c.z = \"a\".codePointAt(9);\n\
+         console.log(c.z);\n\
+         console.log(typeof c.z);\n\
+         console.log(c.z === undefined);\n\
+         c.z = NaN;\n\
+         console.log(c.z);\n\
+         console.log(typeof c.z);\n\
+         console.log(c.z === undefined);\n\
+         console.log(Object.is(c.z, undefined));\n\
+         const n = [[\"a\".codePointAt(9)]];\n\
+         console.log(n[0][0]);\n\
+         console.log(typeof n[0][0]);\n\
+         console.log(n[0][0] === undefined);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_build_concat_executes_under_wasmtime() {

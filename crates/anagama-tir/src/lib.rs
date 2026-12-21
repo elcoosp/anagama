@@ -277,8 +277,16 @@ pub enum Op {
     /// for it). Every real NaN is normalized by `CanonNan`, so this exact
     /// payload is unreachable as an ordinary number.
     UndefNumFlag(u32),
-    /// PAH56: NaN-normalize an f64 to the canonical quiet NaN, leaving
-    /// every non-NaN value (including -0) unchanged.
+    /// PAH56: exact bit-pattern equality of two F64 words -> Bool.
+    /// Unlike `Cmp(Eq, ..)`, NaNs compare equal when their payloads are
+    /// identical, so a reserved quiet-NaN marker stored in a bare F64
+    /// slot (object field / array element) can be decoded exactly.
+    /// Lowered as a bitcast `COPY` to I64 plus `CMP_I`; T0 compares the
+    /// value bits directly (Void reads as the marker bits).
+    SameBits(u32, u32),
+    /// PAH56: replace a numeric NaN payload with the canonical quiet NaN;
+    /// every other value is unchanged. Non-F64 operands pass through, so
+    /// storing `undefined` (a Ptr sentinel) into an F64 slot stays legal.
     CanonNan(u32),
     /// Batch PW: Object.keys(0)/values(1)/entries(2) on a static
     /// shape -> Arr; decomposed at LIR conversion (no new opcode).
@@ -338,6 +346,23 @@ pub enum Op {
         kind: u8,
         args: Vec<u32>,
     },
+}
+
+/// PAH56: reserved quiet-NaN payload that carries JS `undefined` in a
+/// bare F64 slot (object field / array element). All other numeric NaNs
+/// are normalized to [`CANON_NAN_BITS`] on store, so this exact pattern
+/// is unambiguous.
+pub const UNDEF_MARKER_BITS: u64 = 0x7ff8_0000_0000_0001;
+/// PAH56: canonical quiet NaN every numeric NaN store is normalized to.
+pub const CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+/// PAH56: the undefined marker as an f64 constant.
+pub fn undef_marker() -> f64 {
+    f64::from_bits(UNDEF_MARKER_BITS)
+}
+/// PAH56: the canonical NaN as an f64 constant.
+pub fn canon_nan() -> f64 {
+    f64::from_bits(CANON_NAN_BITS)
 }
 
 /// Batch PAH48: `Op::ObjectIntegrity` mode codes.
@@ -585,7 +610,8 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::StrConcat(a, b)
         | Op::StrEq(a, b)
         | Op::PtrEq(a, b)
-        | Op::ObjectIsNum(a, b) => {
+        | Op::ObjectIsNum(a, b)
+        | Op::SameBits(a, b) => {
             out.push(*a);
             out.push(*b);
         }

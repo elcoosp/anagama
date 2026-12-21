@@ -266,7 +266,9 @@ fn term_words(term: &LTerm, module: &LirModule) -> usize {
         args.len() * 2 + 1
     };
     match term {
-        LTerm::Return(_) => 6,
+        // A value-less return emits only the 5-word epilogue.
+        LTerm::Return(None) => 5,
+        LTerm::Return(Some(_)) => 6,
         LTerm::Branch { args, .. } => args.len() * 2 + 1,
         LTerm::CondBranch {
             then_args,
@@ -1921,6 +1923,58 @@ export function calc(): number {
 "#);
         let mut c = PatchBackend.compile(&m).unwrap();
         assert_eq!(c.call("calc", &[]).unwrap(), Scalar::F64(11111111.0));
+    }
+
+    #[test]
+    fn code_point_at_oob_through_fields_elements_stencil() {
+        // PAH56: the codePointAt OOB tag survives object fields and array
+        // elements via the reserved quiet-NaN marker; a real NaN in the
+        // same slot is not undefined. Bit-coded result (Node: 111111).
+        for (name, addr) in [
+            (
+                "anagama_str_char_code",
+                anagama_cg_clif::host::anagama_str_char_code as *const () as usize,
+            ),
+            (
+                "anagama_num_to_str",
+                anagama_cg_clif::host::anagama_num_to_str as *const () as usize,
+            ),
+            (
+                "anagama_str_eq",
+                anagama_cg_clif::host::anagama_str_eq as *const () as usize,
+            ),
+            (
+                "anagama_array_oob",
+                anagama_cg_clif::host::anagama_array_oob as *const () as usize,
+            ),
+            (
+                "anagama_alloc_arr",
+                anagama_cg_clif::host::anagama_alloc_arr as *const () as usize,
+            ),
+            (
+                "anagama_alloc_obj",
+                anagama_cg_clif::host::anagama_alloc_obj as *const () as usize,
+            ),
+        ] {
+            crate::register_host(name, addr);
+        }
+        let m = lir(r#"export function calc(): number {
+  let r: number = 0;
+  const o = { x: "a".codePointAt(9) };
+  if (o.x === undefined) { r = r + 1; }
+  if (typeof o.x === "undefined") { r = r + 10; }
+  const a = ["a".codePointAt(9)];
+  if (a[0] === undefined) { r = r + 100; }
+  if (typeof a[0] === "undefined") { r = r + 1000; }
+  o.x = "a".codePointAt(0);
+  if (o.x === 97) { r = r + 10000; }
+  a[0] = NaN;
+  if (a[0] !== undefined) { r = r + 100000; }
+  return r;
+}
+"#);
+        let mut c = PatchBackend.compile(&m).unwrap();
+        assert_eq!(c.call("calc", &[]).unwrap(), Scalar::F64(111111.0));
     }
 
     #[test]

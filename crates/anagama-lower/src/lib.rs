@@ -222,6 +222,13 @@ fn is_undefined_ident(e: &Expr) -> bool {
     matches!(e, Expr::Ident(n) if n == "undefined")
 }
 
+/// PAH56: a bare F64 numeric slot that can carry the reserved undefined
+/// marker. Restricted to `Num`: `Any`/`Union` slots also hold pointers and
+/// function values, which the numeric normalization must not touch.
+fn f64_slot(ty: &Ty) -> bool {
+    matches!(ty, Ty::Num)
+}
+
 fn env_get(env: &Env, name: &str) -> Option<(Ty, u32)> {
     env.iter()
         .rev()
@@ -260,6 +267,8 @@ struct FnLower<'a> {
     undef_vals: BTreeSet<u32>,
     /// Materialized runtime flag per tainted value id (lazy, cached).
     undef_flags: BTreeMap<u32, u32>,
+    /// PAH56: cached `ConstNum(undef_marker())` value id.
+    marker_id: Option<u32>,
     /// Functions whose Num return may carry the sentinel (syntactic
     /// summary over the call graph).
     undef_fns: &'a BTreeSet<String>,
@@ -1049,14 +1058,20 @@ impl<'a> FnLower<'a> {
                             .offset(field)
                             .ok_or_else(|| format!("no field {field}"))?
                             as u32;
-                        Ok(self.emit(
+                        let fty = self.sb.shape(sid).field_ty(field).unwrap_or(Ty::Any);
+                        let id = self.emit(
                             Op::FieldGet {
                                 obj: ov,
                                 shape: sid,
                                 offset: off,
                             },
                             true,
-                        ))
+                        );
+                        // PAH56: a bare F64 slot may carry the marker.
+                        if f64_slot(&fty) {
+                            self.mark_undef(id);
+                        }
+                        Ok(id)
                     }
                     Ty::Any => Err(format!("field access .{field} on any-typed value")),
                     _ => Err(format!("field access .{field} on non-object")),
@@ -1077,7 +1092,14 @@ impl<'a> FnLower<'a> {
                 Self::check_static_index(idx)?;
                 let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                 match oty {
-                    Ty::Arr(_) => Ok(self.emit(Op::ArrayGet { arr: ov, idx: iv }, true)),
+                    Ty::Arr(elem) => {
+                        let id = self.emit(Op::ArrayGet { arr: ov, idx: iv }, true);
+                        // PAH56: a bare F64 element slot may carry the marker.
+                        if f64_slot(&elem) {
+                            self.mark_undef(id);
+                        }
+                        Ok(id)
+                    }
                     _ => Err("indexing non-array in M1 subset".into()),
                 }
             }
@@ -1097,11 +1119,17 @@ impl<'a> FnLower<'a> {
                 }
                 let elem_ty = match expected {
                     Some(Ty::Arr(t)) => Some((**t).clone()),
-                    _ => None,
+                    _ => elems.first().map(|e| self.infer(env, e)),
                 };
                 let mut vals = Vec::new();
                 for el in elems {
-                    vals.push(self.lower_expr(env, el, elem_ty.as_ref())?);
+                    let v = self.lower_expr(env, el, elem_ty.as_ref())?;
+                    // PAH56: bare F64 element slots hold the marker or a
+                    // canonical NaN only.
+                    vals.push(match &elem_ty {
+                        Some(t) if f64_slot(t) => self.slot_encode(v),
+                        _ => v,
+                    });
                 }
                 Ok(self.emit(Op::ArrayNew { values: vals }, true))
             }
@@ -1166,7 +1194,16 @@ impl<'a> FnLower<'a> {
         let mut vals = Vec::new();
         for (fname, fty) in &shape_fields {
             match given.iter().find(|(n, _, _)| n == fname) {
-                Some((_, _, e)) => vals.push(self.lower_expr(env, e, Some(fty))?),
+                Some((_, _, e)) => {
+                    let v = self.lower_expr(env, e, Some(fty))?;
+                    // PAH56: bare F64 field slots hold the marker or a
+                    // canonical NaN only.
+                    vals.push(if f64_slot(fty) {
+                        self.slot_encode(v)
+                    } else {
+                        v
+                    });
+                }
                 None => vals.push(self.default_const(fty)),
             }
         }
@@ -1559,6 +1596,9 @@ impl<'a> FnLower<'a> {
             Expr::Ident(n) => env_get(env, n)
                 .map(|(_, id)| self.undef_vals.contains(&id))
                 .unwrap_or(false),
+            // PAH56: a field/element read from a bare F64 slot is decoded
+            // at the load, so it may carry the marker.
+            Expr::Member(..) | Expr::Index(..) => self.infer(env, e) == Ty::Num,
             Expr::TypeCast(inner, _) => self.maybe_undef_num(env, inner),
             Expr::Ternary(_, a, b) => self.maybe_undef_num(env, a) || self.maybe_undef_num(env, b),
             Expr::Logical { left, right, .. } => {
@@ -1580,9 +1620,77 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// PAH55: materialize (and cache) the runtime sentinel flag for a
-    /// tainted value. Returns None for values that cannot be the sentinel,
-    /// so in-range numbers keep their fast path.
+    /// PAH56: `ConstNum(undef_marker())`, emitted once per function.
+    fn marker_const(&mut self) -> u32 {
+        if let Some(v) = self.marker_id {
+            return v;
+        }
+        let v = self.emit(Op::ConstNum(anagama_tir::undef_marker()), true);
+        self.marker_id = Some(v);
+        v
+    }
+
+    /// PAH56: ternary over two numeric SSA values as an explicit phi.
+    fn select_num(&mut self, cond: u32, a: u32, b: u32) -> u32 {
+        let (join_b, ids) = self.new_block(vec![Ty::Num]);
+        let (then_b, _) = self.new_block(vec![]);
+        let (else_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = then_b;
+        self.branch_cur(join_b, vec![a]);
+        self.cur = else_b;
+        self.branch_cur(join_b, vec![b]);
+        self.cur = join_b;
+        ids[0]
+    }
+
+    /// PAH56: replace any numeric NaN payload with the canonical quiet NaN
+    /// (non-NaN values are returned byte-identically, and non-F64 words
+    /// pass through untouched).
+    fn norm_nan(&mut self, v: u32) -> u32 {
+        self.emit(Op::CanonNan(v), true)
+    }
+
+    /// PAH56: encode a value that may be the codePointAt/return sentinel
+    /// into the marker domain: `flag ? marker : normalize_nan(v)`. The
+    /// result is safe to store in a bare F64 slot or to join: undefined is
+    /// exactly the marker, every other NaN is canonical.
+    fn encode_undef_num(&mut self, v: u32) -> u32 {
+        let flag = self.is_undef_num_flag(v);
+        let marker = self.marker_const();
+        let norm = self.norm_nan(v);
+        self.select_num(flag, marker, norm)
+    }
+
+    /// PAH56: encode a value before storing it in a bare F64 field/element
+    /// slot. Tainted values store the marker when their flag is set;
+    /// every other NaN payload is canonicalized so the marker stays unique.
+    fn slot_encode(&mut self, v: u32) -> u32 {
+        let norm = self.norm_nan(v);
+        match self.undef_flag(v) {
+            Some(flag) => {
+                let marker = self.marker_const();
+                self.select_num(flag, marker, norm)
+            }
+            None => norm,
+        }
+    }
+
+    /// PAH56: the runtime flag for the undefined marker carried in a
+    /// tainted value. All tainted values are stored/joined in the encoded
+    /// domain (undefined is exactly `undef_marker()`), so exact bit
+    /// equality is the flag. Returns None for untainted values, keeping
+    /// in-range numbers on the fast path.
     fn undef_flag(&mut self, id: u32) -> Option<u32> {
         if !self.undef_vals.contains(&id) {
             return None;
@@ -1590,7 +1698,8 @@ impl<'a> FnLower<'a> {
         if let Some(f) = self.undef_flags.get(&id) {
             return Some(*f);
         }
-        let f = self.is_undef_num_flag(id);
+        let m = self.marker_const();
+        let f = self.emit(Op::SameBits(id, m), true);
         self.undef_flags.insert(id, f);
         Some(f)
     }
@@ -2398,10 +2507,13 @@ impl<'a> FnLower<'a> {
                     },
                     true,
                 );
-                // PAH55: codePointAt OOB may be the undefined sentinel;
-                // tag the value so it survives locals, phi and returns.
+                // PAH55/56: codePointAt OOB may be the undefined sentinel;
+                // encode it as the marker and tag the value so it survives
+                // locals, phi, returns and bare F64 slots.
                 if m == "codePointAt" {
+                    let id = self.encode_undef_num(id);
                     self.mark_undef(id);
+                    return Ok(id);
                 }
                 return Ok(id);
             }
@@ -2750,6 +2862,11 @@ impl<'a> FnLower<'a> {
             let mut vals = Vec::new();
             for (i, a) in args.iter().enumerate() {
                 let exp = ptys.get(i);
+                // PAH56 recorded subset: a direct Num argument carrying
+                // the marker is passed as a bare F64 and the callee's
+                // parameter is not tagged, so typeof/===/Object.is inside
+                // the callee still see a number. Object/array arguments
+                // are unaffected (their slots carry the marker).
                 vals.push(self.lower_expr(env, a, exp)?);
             }
             let id = self.emit(
@@ -2759,11 +2876,13 @@ impl<'a> FnLower<'a> {
                 },
                 true,
             );
-            // PAH55: a Num return from a function that may produce the
-            // codePointAt sentinel is tagged at the call boundary; the
-            // runtime flag is re-derived from the returned value.
+            // PAH55/56: a Num return from a function that may produce the
+            // codePointAt sentinel is encoded as the marker at the call
+            // boundary and tagged; consumers decode it by exact bits.
             if ret == Ty::Num && self.undef_fns.contains(name) {
+                let id = self.encode_undef_num(id);
                 self.mark_undef(id);
+                return Ok(id);
             }
             return Ok(id);
         }
@@ -2821,6 +2940,12 @@ impl<'a> FnLower<'a> {
                         let fty = self.sb.shape(sid).field_ty(field).unwrap_or(Ty::Any);
                         let ov = self.lower_expr(env, obj, None)?;
                         let v = self.lower_expr(env, value, Some(&fty))?;
+                        // PAH56: keep a bare F64 field slot unambiguous.
+                        let v = if f64_slot(&fty) {
+                            self.slot_encode(v)
+                        } else {
+                            v
+                        };
                         self.emit(
                             Op::FieldSet {
                                 obj: ov,
@@ -2840,6 +2965,12 @@ impl<'a> FnLower<'a> {
                         let ov = self.lower_expr(env, obj, None)?;
                         let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                         let v = self.lower_expr(env, value, Some(&elem))?;
+                        // PAH56: keep a bare F64 element slot unambiguous.
+                        let v = if f64_slot(&elem) {
+                            self.slot_encode(v)
+                        } else {
+                            v
+                        };
                         self.emit(
                             Op::ArraySet {
                                 arr: ov,
@@ -3525,6 +3656,7 @@ fn lower_function(
         loops: Vec::new(),
         undef_vals: BTreeSet::new(),
         undef_flags: BTreeMap::new(),
+        marker_id: None,
         undef_fns,
     };
     let mut env: Env = Vec::new();

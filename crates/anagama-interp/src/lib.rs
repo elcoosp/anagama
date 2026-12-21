@@ -723,6 +723,8 @@ fn arr_search_hit(e: &Value, needle: &Value, svz: bool) -> bool {
 fn arr_join_render(v: &Value, sep: &str, top: bool) -> String {
     match v {
         Value::Null | Value::Void | Value::Tdz => String::new(),
+        // PAH56: a marker element joins as undefined (empty string).
+        Value::Num(n) if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS => String::new(),
         Value::Arr(a) => {
             let use_sep = if top { sep } else { "," };
             a.borrow()
@@ -1019,7 +1021,15 @@ impl Value {
                 .borrow()
                 .elems
                 .iter()
-                .map(|v| v.to_display())
+                .map(|v| match v {
+                    // PAH56: the reserved NaN payload in a slot is JS
+                    // `undefined` for array display (a scalar NaN that
+                    // merely propagated through arithmetic stays NaN).
+                    Value::Num(n) if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS => {
+                        "undefined".into()
+                    }
+                    _ => v.to_display(),
+                })
                 .collect::<Vec<_>>()
                 .join(","),
             Value::Void | Value::Hole => "undefined".into(),
@@ -2004,6 +2014,15 @@ impl<'m> Vm<'m> {
                 let v = vals[*a as usize].as_num()?;
                 set(Value::Num(-v), vals);
             }
+            Op::CanonNan(a) => {
+                // PAH56: only a numeric NaN payload is rewritten; the
+                // canonical NaN keeps comparisons and display exact.
+                let v = match &vals[*a as usize] {
+                    Value::Num(n) if n.is_nan() => Value::Num(anagama_tir::canon_nan()),
+                    other => other.clone(),
+                };
+                set(v, vals);
+            }
             Op::Not(a) => {
                 let v = vals[*a as usize].truthy();
                 set(Value::Bool(!v), vals);
@@ -2801,15 +2820,22 @@ impl<'m> Vm<'m> {
                 };
                 set(Value::Bool(r), vals);
             }
-            // PAH56: canonicalize a NaN, leave non-NaN values (and the T0
-            // Void sentinel) untouched.
-            Op::CanonNan(a) => {
-                let r = match &vals[*a as usize] {
-                    Value::Void => Value::Void,
-                    Value::Num(n) if n.is_nan() => Value::Num(f64::from_bits(CANON_NAN_BITS)),
-                    other => Value::Num(other.as_num()?),
+            Op::SameBits(a, b) => {
+                // PAH56: exact bit comparison. `Void` is the T0 shape of
+                // the compiled undefined marker, so it compares equal to
+                // the marker constant and to nothing else.
+                let bits = |v: &Value| -> Option<u64> {
+                    match v {
+                        Value::Num(n) => Some(n.to_bits()),
+                        Value::Void => Some(UNDEF_NUM_BITS),
+                        Value::Null => Some(0),
+                        Value::Bool(b) => Some(*b as u64),
+                        _ => None,
+                    }
                 };
-                set(r, vals);
+                let x = bits(&vals[*a as usize]);
+                let y = bits(&vals[*b as usize]);
+                set(Value::Bool(x.is_some() && x == y), vals);
             }
             // Batch OQ: numeric predicates on the f64 operand
             // (strict forms; TIR NumPred only carries codes 0-3).
@@ -3749,9 +3775,10 @@ console.log(t.codePointAt(1));
         );
     }
     #[test]
-    fn code_point_at_oob_value_is_void() {
-        // PAH53: the OOB sentinel is Void at the interp value level, so
-        // typeof and identity agree with Node; in-range stays Num and
+    fn code_point_at_oob_value_is_marker() {
+        // PAH53/56: the OOB sentinel is carried as the reserved quiet-NaN
+        // marker (uniform across tiers so bare F64 slots can store it);
+        // it still displays as undefined, in-range stays Num and
         // charCodeAt OOB stays NaN.
         let out = anagama_syntax::parse_source(
             "function f(): number { return \"abc\".codePointAt(9); }\n\
@@ -3761,8 +3788,10 @@ console.log(t.codePointAt(1));
         let resolved = anagama_types::from_syntax(&out.module, "test");
         let m = anagama_lower::lower_module(&out.module, &resolved).unwrap();
         let f = run_entry(&m, "f").unwrap().0;
-        assert!(matches!(f, Value::Void));
-        assert_eq!(f.kind_name(), "undefined");
+        assert!(matches!(f, Value::Num(n) if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS));
+        // The raw word is a NaN; the lowered typeof/=== consumers decode
+        // the marker, so kind_name/to_display stay the numeric ones.
+        assert_eq!(f.kind_name(), "number");
         assert!(matches!(run_entry(&m, "g").unwrap().0, Value::Num(n) if n == 98.0));
         let h = run_entry(&m, "h").unwrap().0;
         assert!(matches!(h, Value::Num(n) if n.is_nan()));

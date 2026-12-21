@@ -1832,48 +1832,6 @@ fn lower_inst(
                 tymap.insert(d, LTy::I64);
             }
         }
-        // PAH56: replace any NaN by the canonical quiet NaN. Bits are
-        // normalized with integer ops on a reinterpreted view (the D1
-        // VoidNum array approach), so the reserved marker is unreachable
-        // as a real number.
-        T::CanonNan(x) => {
-            let lx = a(idmap, *x);
-            let d = dst_lid(em, idmap, tymap, LTy::F64);
-            let bits = em.alloc_id();
-            em.emit(Inst::new(op::BITCAST, LTy::I64, bits, lx, 0, 0, 0, 0));
-            let isnan = em.alloc_id();
-            em.emit(Inst::new(op::CMP_F, LTy::I64, isnan, lx, lx, 0, 0, 1)); // Ne self
-            let zero_f = em.const_num(0.0).plain().0;
-            let zero_i = em.alloc_id();
-            em.emit(Inst::new(op::BITCAST, LTy::I64, zero_i, zero_f, 0, 0, 0, 0));
-            let mask = em.alloc_id();
-            em.emit(Inst::new(op::SUB_I, LTy::I64, mask, zero_i, isnan, 0, 0, 0));
-            let canon_f = em
-                .const_num(f64::from_bits(anagama_interp::CANON_NAN_BITS))
-                .plain()
-                .0;
-            let canon_i = em.alloc_id();
-            em.emit(Inst::new(
-                op::BITCAST,
-                LTy::I64,
-                canon_i,
-                canon_f,
-                0,
-                0,
-                0,
-                0,
-            ));
-            let diff = em.alloc_id();
-            em.emit(Inst::new(op::XOR_I, LTy::I64, diff, bits, canon_i, 0, 0, 0));
-            let sel = em.alloc_id();
-            em.emit(Inst::new(op::AND_I, LTy::I64, sel, diff, mask, 0, 0, 0));
-            let out = em.alloc_id();
-            em.emit(Inst::new(op::XOR_I, LTy::I64, out, bits, sel, 0, 0, 0));
-            em.emit(Inst::new(op::BITCAST, LTy::F64, d, out, 0, 0, 0, 0));
-            if inst.dst.is_some() {
-                tymap.insert(d, LTy::F64);
-            }
-        }
         T::PtrEq(x, y) => {
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::I64);
@@ -1887,6 +1845,66 @@ fn lower_inst(
                 0,
                 cop_code(&anagama_tir::CmpOp::Eq),
             ));
+        }
+        T::SameBits(x, y) => {
+            // PAH56: bit-pattern equality. F64 words are reinterpreted
+            // through a cross-typed COPY (a raw word move in RefVm; a
+            // real bitcast in the CG backends), then compared as I64.
+            let word = |em: &mut LirEmitter, id: u32| -> u32 {
+                if tymap.get(&id) != Some(&LTy::F64) {
+                    return id;
+                }
+                let d = em.alloc_id();
+                em.emit(Inst::new(op::COPY, LTy::I64, d, id, 0, 0, 0, 0));
+                d
+            };
+            let lx = word(em, a(idmap, *x));
+            let ly = word(em, a(idmap, *y));
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            em.emit(Inst::new(
+                op::CMP_I,
+                LTy::I64,
+                d,
+                lx,
+                ly,
+                0,
+                0,
+                cop_code(&anagama_tir::CmpOp::Eq),
+            ));
+        }
+        T::CanonNan(x) => {
+            // PAH56: branchless NaN-payload canonicalization on the raw
+            // bits: mask = 0 - is_nan; result = (bits & !mask) | (mask &
+            // CANON). Non-F64 operands (the undefined Ptr sentinel) pass
+            // through untouched, so no F64 phi ever receives a Ptr.
+            let lx = a(idmap, *x);
+            if tymap.get(&lx) != Some(&LTy::F64) {
+                if let Some(tid) = inst.dst {
+                    idmap.insert(tid, lx);
+                }
+            } else {
+                let d = dst_lid(em, idmap, tymap, LTy::F64);
+                if d != NO_DST {
+                    let bits = em.alloc_id();
+                    em.emit(Inst::new(op::COPY, LTy::I64, bits, lx, 0, 0, 0, 0));
+                    let nan = em.alloc_id();
+                    em.emit(Inst::new(op::CMP_F, LTy::I64, nan, lx, lx, 0, 0, 1));
+                    let zero = em.const_int(0).plain().0;
+                    let mask = em.alloc_id();
+                    em.emit(Inst::new(op::SUB_I, LTy::I64, mask, zero, nan, 0, 0, 0));
+                    let m1 = em.const_int(-1).plain().0;
+                    let notmask = em.alloc_id();
+                    em.emit(Inst::new(op::XOR_I, LTy::I64, notmask, mask, m1, 0, 0, 0));
+                    let canon = em.const_int(anagama_tir::CANON_NAN_BITS as i64).plain().0;
+                    let kept = em.alloc_id();
+                    em.emit(Inst::new(op::AND_I, LTy::I64, kept, bits, notmask, 0, 0, 0));
+                    let repl = em.alloc_id();
+                    em.emit(Inst::new(op::AND_I, LTy::I64, repl, mask, canon, 0, 0, 0));
+                    let res = em.alloc_id();
+                    em.emit(Inst::new(op::OR_I, LTy::I64, res, kept, repl, 0, 0, 0));
+                    em.emit(Inst::new(op::COPY, LTy::F64, d, res, 0, 0, 0, 0));
+                }
+            }
         }
         T::HostCall { kind, args } => {
             let start = em.arg_pool.len() as i64;
@@ -2256,6 +2274,24 @@ fn fbits(v: f64) -> i64 {
 }
 fn frombits(v: i64) -> f64 {
     f64::from_bits(v as u64)
+}
+
+/// PAH56: display of a raw F64 slot; the reserved marker is `undefined`.
+pub fn fmt_slot_num(bits: i64) -> String {
+    if bits as u64 == anagama_tir::UNDEF_MARKER_BITS {
+        "undefined".into()
+    } else {
+        fmt_num(frombits(bits))
+    }
+}
+
+/// PAH56: join/ToString of a raw F64 slot; `undefined` is empty text.
+pub fn fmt_join_num(bits: i64) -> String {
+    if bits as u64 == anagama_tir::UNDEF_MARKER_BITS {
+        String::new()
+    } else {
+        fmt_num(frombits(bits))
+    }
 }
 
 impl<'m> RefVm<'m> {
@@ -2894,7 +2930,7 @@ impl<'m> RefVm<'m> {
                                         }
                                         _ => String::new(),
                                     },
-                                    _ => fmt_num(frombits(*v)),
+                                    _ => fmt_join_num(*v),
                                 })
                                 .collect::<Vec<_>>()
                                 .join(use_sep)
@@ -3088,7 +3124,7 @@ impl<'m> RefVm<'m> {
                                     }
                                     _ => String::new(),
                                 },
-                                _ => fmt_num(frombits(*v)),
+                                _ => fmt_slot_num(*v),
                             })
                             .collect::<Vec<_>>()
                             .join(","),
@@ -3231,7 +3267,7 @@ impl<'m> RefVm<'m> {
             Some(HeapObj::Slots(_)) => "[object Object]".into(),
             Some(HeapObj::Arr(a)) => a[1..]
                 .iter()
-                .map(|v| fmt_num(frombits(*v)))
+                .map(|v| fmt_join_num(*v))
                 .collect::<Vec<_>>()
                 .join(","),
             None => String::new(),
@@ -3791,6 +3827,44 @@ mod tests {
                 "false",
                 "number",
                 "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn code_point_at_oob_through_fields_elements_refvm() {
+        // PAH56: the codePointAt OOB tag survives object fields and array
+        // elements as the reserved quiet-NaN marker; a real NaN stored in
+        // the same slot is not mistaken for undefined. Node-verified.
+        let src = "const o = { x: \"a\".codePointAt(9) };\nconsole.log(o.x);\nconsole.log(typeof o.x);\nconsole.log(o.x === undefined);\nconsole.log(Object.is(o.x, undefined));\nconsole.log(String(o.x));\no.x = NaN;\nconsole.log(o.x);\nconsole.log(o.x === undefined);\nconst a = [\"a\".codePointAt(9)];\nconsole.log(a[0]);\nconsole.log(typeof a[0]);\nconsole.log(a[0] === undefined);\na[0] = NaN;\nconsole.log(a[0]);\nconsole.log(a[0] === undefined);\nconsole.log(Object.is(a[0], undefined));\n";
+        let out = anagama_syntax::parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+        assert_eq!(
+            lines1,
+            vec![
+                "undefined",
+                "undefined",
+                "true",
+                "true",
+                "undefined",
+                "NaN",
+                "false",
+                "undefined",
+                "undefined",
+                "true",
+                "NaN",
+                "false",
+                "false",
             ]
         );
     }

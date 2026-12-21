@@ -7465,10 +7465,11 @@ impl<'m> DynVm<'m> {
             return None;
         };
         let names = self.shape_names(shape.get());
-        if names.len() == 1 && names[0] == "__anagama_number" {
-            if let Some(Value::Num(n)) = fields.borrow().first() {
-                return Some(*n);
-            }
+        if names.len() == 1
+            && names[0] == "__anagama_number"
+            && let Some(Value::Num(n)) = fields.borrow().first()
+        {
+            return Some(*n);
         }
         None
     }
@@ -10583,7 +10584,7 @@ impl<'m> DynVm<'m> {
         // shares the FFC5 primitive formatter. Accessors users install
         // here are reached from primitive receivers by FieldGet.
         if matches!(cl.func, 0xFFFF_FF00 | 0xFFFF_FF48 | 0xFFFF_FFC6) {
-            let vo = self.sentinel_cached(0xFFFF_FE75);
+            let vo = self.sentinel_cached(0xFFFF_FE77);
             let _ = self.dyn_field_set(&v, "valueOf", vo);
             let ts = self.sentinel_cached(0xFFFF_FFC5);
             let _ = self.dyn_field_set(&v, "toString", ts);
@@ -10863,7 +10864,7 @@ impl<'m> DynVm<'m> {
             let mut a2 = vec![target.clone(), this_arg.clone()];
             a2.extend(preset.iter().cloned());
             a2.extend(argv.iter().cloned());
-            return if cl.func == 0xFFFF_FFDF {
+            return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE78 | 0xFFFF_FE76) {
                 self.dispatch_sentinel(cl, &a2)
             } else {
                 self.builtin_dispatch(cl.func, &a2)
@@ -10881,7 +10882,7 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
-        if cl.func == 0xFFFF_FE75 {
+        if cl.func == 0xFFFF_FE78 {
             // Proxy.revocable(target, handler).
             let target = argv.first().cloned().unwrap_or(Value::Void);
             let handler = argv.get(1).cloned().unwrap_or(Value::Void);
@@ -14515,7 +14516,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75)
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![fv.clone(), argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -14565,7 +14566,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75)
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -14947,7 +14948,7 @@ impl<'m> DynVm<'m> {
                     &argv.first().cloned().unwrap_or(Value::Void),
                 )));
             }
-            0xFFFF_FE75 => {
+            0xFFFF_FE77 => {
                 // Number/String/Boolean.prototype.valueOf: unbox a
                 // wrapper object, or return the primitive receiver.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -19374,7 +19375,7 @@ impl<'m> DynVm<'m> {
             return v.clone();
         }
         let v = Self::sentinel_fn(0xFFFF_FD01);
-        let _ = self.dyn_field_set(&v, "revocable", Self::sentinel_fn(0xFFFF_FE75));
+        let _ = self.dyn_field_set(&v, "revocable", Self::sentinel_fn(0xFFFF_FE78));
         self.closure_cache0.insert(0xFFFF_FD01, v.clone());
         v
     }
@@ -20568,7 +20569,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75)
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
@@ -20632,7 +20633,7 @@ impl<'m> DynVm<'m> {
             let preset: Vec<Value> = caps.iter().skip(2).cloned().collect();
             return self.bound_call(&target, &this_arg, &preset, argv);
         }
-        if cl.func == 0xFFFF_FE75 {
+        if cl.func == 0xFFFF_FE78 {
             // Proxy.revocable(target, handler) -> {proxy, revoke}.
             let target = argv.first().cloned().unwrap_or(Value::Void);
             let handler = argv.get(1).cloned().unwrap_or(Value::Void);
@@ -21212,7 +21213,7 @@ impl<'m> DynVm<'m> {
     /// nullish throws the sort-family TypeError, object-like values
     /// pass through and primitives box (String boxes to the exotic
     /// wrapper so index writes fail like Node's).
-    fn to_object_for_array(&mut self, v: &Value) -> Result<Value, DynFlow> {
+    fn object_for_array(&mut self, v: &Value) -> Result<Value, DynFlow> {
         match v {
             Value::Null | Value::Void | Value::Tdz => {
                 Err(self.throw_class_str("TypeError: Cannot convert undefined or null to object"))
@@ -21223,7 +21224,7 @@ impl<'m> DynVm<'m> {
             }
             Value::Cell(c) => {
                 let inner = c.borrow().clone();
-                self.to_object_for_array(&inner)
+                self.object_for_array(&inner)
             }
             _ => Ok(v.clone()),
         }
@@ -21339,7 +21340,7 @@ impl<'m> DynVm<'m> {
     /// LengthOfArrayLike, HasProperty/Get collection, stable sort, then
     /// [[Set]]/[[Delete]] with Throw=true (ES2026 23.1.3.29).
     fn sort_array_like(&mut self, recv: &Value, cmp: Option<&Value>) -> Result<Value, DynFlow> {
-        let obj = self.to_object_for_array(recv)?;
+        let obj = self.object_for_array(recv)?;
         let len = self.array_like_length(&obj)?;
         // V8 returns before any write for len < 2 (Node: sorting a
         // frozen one-element array succeeds).
@@ -21365,8 +21366,8 @@ impl<'m> DynVm<'m> {
 
     /// Array.prototype.toReversed on a non-array receiver: dense array
     /// of Get(len-1-i) (absent indices read undefined).
-    fn to_reversed_array_like(&mut self, recv: &Value) -> Result<Value, DynFlow> {
-        let obj = self.to_object_for_array(recv)?;
+    fn reversed_array_like(&mut self, recv: &Value) -> Result<Value, DynFlow> {
+        let obj = self.object_for_array(recv)?;
         let len = self.array_like_length(&obj)?;
         let mut out = Vec::with_capacity(len);
         for i in (0..len).rev() {
@@ -21380,12 +21381,8 @@ impl<'m> DynVm<'m> {
 
     /// Array.prototype.toSorted on a non-array receiver: dense array of
     /// Get(0..len), then sort it.
-    fn to_sorted_array_like(
-        &mut self,
-        recv: &Value,
-        cmp: Option<&Value>,
-    ) -> Result<Value, DynFlow> {
-        let obj = self.to_object_for_array(recv)?;
+    fn sorted_array_like(&mut self, recv: &Value, cmp: Option<&Value>) -> Result<Value, DynFlow> {
+        let obj = self.object_for_array(recv)?;
         let len = self.array_like_length(&obj)?;
         let mut items = Vec::with_capacity(len);
         for i in 0..len {
@@ -21399,8 +21396,8 @@ impl<'m> DynVm<'m> {
 
     /// Array.prototype.toSpliced on a non-array receiver: materialize a
     /// dense array, splice it, return it.
-    fn to_spliced_array_like(&mut self, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
-        let obj = self.to_object_for_array(recv)?;
+    fn spliced_array_like(&mut self, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
+        let obj = self.object_for_array(recv)?;
         let len = self.array_like_length(&obj)?;
         let mut items = Vec::with_capacity(len);
         for i in 0..len {
@@ -21422,7 +21419,7 @@ impl<'m> DynVm<'m> {
         if args.len() != 2 {
             return Err("D0 array with bad arity".into());
         }
-        let obj = self.to_object_for_array(recv)?;
+        let obj = self.object_for_array(recv)?;
         let len = self.array_like_length(&obj)? as i64;
         let raw = to_number_js(&args[0]);
         let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
@@ -24493,9 +24490,9 @@ impl<'m> DynVm<'m> {
                 } else {
                     // PAH56: array-like receiver (ToObject/Get).
                     let out = if method == "toReversed" {
-                        self.to_reversed_array_like(&recv)?
+                        self.reversed_array_like(&recv)?
                     } else {
-                        self.to_spliced_array_like(&recv, &argv0)?
+                        self.spliced_array_like(&recv, &argv0)?
                     };
                     stack.push(out);
                 }
@@ -24530,7 +24527,7 @@ impl<'m> DynVm<'m> {
                     stack.push(Self::arr_value(elems));
                 } else {
                     // PAH56: array-like receiver (ToObject/Get).
-                    let out = self.to_sorted_array_like(&recv, cmp.as_ref())?;
+                    let out = self.sorted_array_like(&recv, cmp.as_ref())?;
                     stack.push(out);
                 }
                 continue;
@@ -26972,8 +26969,10 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
+                            || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
                             || cl.func == 0xFFFF_FE75
+                            || cl.func == 0xFFFF_FE77
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -27112,8 +27111,10 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
+                            || cl.func == 0xFFFF_FE77
                             || cl.func == 0xFFFF_FE55
                             || cl.func == 0xFFFF_FE75
+                            || cl.func == 0xFFFF_FE77
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E

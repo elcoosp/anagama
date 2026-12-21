@@ -665,7 +665,27 @@ fn emit_inst<M: ClifModule>(
         }
         op::COPY => {
             let v = va.unwrap();
-            def!(v, cty(inst.ty()));
+            let want = cty(inst.ty());
+            // PAH56: a cross-typed copy between F64 and I64 is a bit
+            // reinterpretation (used to decode the reserved undefined
+            // marker); same-typed copies stay plain moves.
+            let have = builder.func.dfg.value_type(v);
+            let v = if have == want {
+                v
+            } else if have == cranelift_codegen::ir::types::F64 && want == i64t {
+                builder
+                    .ins()
+                    .bitcast(i64t, cranelift_codegen::ir::MemFlagsData::new(), v)
+            } else if have == i64t && want == cranelift_codegen::ir::types::F64 {
+                builder.ins().bitcast(
+                    cranelift_codegen::ir::types::F64,
+                    cranelift_codegen::ir::MemFlagsData::new(),
+                    v,
+                )
+            } else {
+                v
+            };
+            def!(v, want);
         }
         // PAH56: reinterpret 8-byte bits between F64 and I64.
         op::BITCAST => {
@@ -1551,6 +1571,33 @@ export function calc(): number {
         anagama_lir::validate(&lir).unwrap();
         let mut compiled = ClifBackend.compile(&lir).unwrap();
         assert_eq!(compiled.call("calc", &[]).unwrap(), Scalar::F64(11111111.0));
+    }
+
+    #[test]
+    fn code_point_at_oob_through_fields_elements_jit() {
+        // PAH56: the codePointAt OOB tag survives object fields and array
+        // elements via the reserved quiet-NaN marker; a real NaN in the
+        // same slot is not undefined. Bit-coded result (Node: 111111).
+        let lir = pipeline(
+            r#"export function calc(): number {
+  let r: number = 0;
+  const o = { x: "a".codePointAt(9) };
+  if (o.x === undefined) { r = r + 1; }
+  if (typeof o.x === "undefined") { r = r + 10; }
+  const a = ["a".codePointAt(9)];
+  if (a[0] === undefined) { r = r + 100; }
+  if (typeof a[0] === "undefined") { r = r + 1000; }
+  o.x = "a".codePointAt(0);
+  if (o.x === 97) { r = r + 10000; }
+  a[0] = NaN;
+  if (a[0] !== undefined) { r = r + 100000; }
+  return r;
+}
+"#,
+        );
+        anagama_lir::validate(&lir).unwrap();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        assert_eq!(compiled.call("calc", &[]).unwrap(), Scalar::F64(111111.0));
     }
 
     #[test]

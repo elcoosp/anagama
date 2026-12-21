@@ -404,7 +404,7 @@ fn arr_join_fmt(ptr: i64, sep: &[u8], aux: i64, top: bool) -> String {
                     )
                 }
             }
-            _ => anagama_lir::fmt_num(f64::from_bits(v as u64)),
+            _ => anagama_lir::fmt_join_num(v),
         })
         .collect::<Vec<_>>()
         .join(&String::from_utf8_lossy(use_sep))
@@ -611,7 +611,7 @@ pub extern "C" fn anagama_print_arr(ptr: i64, kind: i64) {
                         )
                     }
                 }
-                _ => anagama_lir::fmt_num(f64::from_bits(*v as u64)),
+                _ => anagama_lir::fmt_slot_num(*v),
             })
             .collect::<Vec<_>>()
             .join(",")
