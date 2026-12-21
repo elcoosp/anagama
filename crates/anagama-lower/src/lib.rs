@@ -845,7 +845,9 @@ impl<'a> FnLower<'a> {
                 )),
                 _ => Ty::Any,
             },
-            Expr::FnExpr { .. } => Ty::Any,
+            Expr::FnExpr { .. } | Expr::GeneratorFnExpr(_) => Ty::Any,
+            // Generator suspension has no sealed representation.
+            Expr::Yield { .. } => Ty::Any,
         }
     }
 
@@ -895,6 +897,12 @@ impl<'a> FnLower<'a> {
             Expr::Await(_) => {
                 Err("await unsupported in sealed tier (async desugars to Promise chains, D0 only, Batch GS)".into())
             }
+            Expr::Yield { .. } => Err(
+                "yield unsupported in sealed tier (generator function, D0 only)".into(),
+            ),
+            Expr::GeneratorFnExpr(_) => Err(
+                "generator function expression unsupported in sealed tier (D0 only)".into(),
+            ),
             Expr::RegExp { .. } => {
                 Err("regex literals unsupported in sealed tier (D0 only, Batch FT)".into())
             }
@@ -3923,6 +3931,12 @@ fn scan_undef_expr(e: &Expr, has_cp: &mut bool, calls: &mut BTreeSet<String>) {
             }
             scan_undef_stmts(body, has_cp, calls);
         }
+        Expr::GeneratorFnExpr(inner) => scan_undef_expr(inner, has_cp, calls),
+        Expr::Yield { argument, .. } => {
+            if let Some(a) = argument {
+                scan_undef_expr(a, has_cp, calls);
+            }
+        }
         Expr::Num(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
@@ -4032,6 +4046,11 @@ pub fn lower_module(
     // falling back per-function to explicit syntax annotations when absent.
     let mut sigs: BTreeMap<String, (Vec<Ty>, Ty)> = BTreeMap::new();
     for f in &syntax.functions {
+        if f.generator {
+            return Err(vec![
+                "generator functions unsupported in sealed tier (D0 only)".to_string(),
+            ]);
+        }
         if f.rest.is_some() {
             return Err(vec![
                 "rest parameters unsupported in sealed tier (D0 only)".to_string(),

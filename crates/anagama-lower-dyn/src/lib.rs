@@ -172,6 +172,12 @@ pub enum ByteInst {
     },
     EndTry,
     Throw,
+    /// Suspend a generator frame, yielding the top of stack. On resume
+    /// the value passed to `next`/`throw`/`return` is delivered as the
+    /// yield expression's result (PAH57).
+    Yield,
+    /// `yield* expr`: delegate to the iterator popped from the stack.
+    YieldDelegate,
     Return,
     Print {
         argc: u32,
@@ -337,6 +343,9 @@ pub struct DynFn {
     /// Original source slice (Function.prototype.toString); None for
     /// synthetic templates and runtime-compiled functions.
     pub source: Option<String>,
+    /// Generator template: calling it allocates a resumable frame
+    /// instead of running the body (PAH57).
+    pub generator: bool,
     pub code: Vec<ByteInst>,
 }
 
@@ -668,6 +677,7 @@ impl Lower {
         defaults: &[Option<Expr>],
         arrow: bool,
         strict: bool,
+        generator: bool,
         self_name: Option<&str>,
         source: Option<String>,
     ) -> Vec<String> {
@@ -782,6 +792,7 @@ impl Lower {
             strict,
             home_exports: None,
             source,
+            generator,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -2191,9 +2202,52 @@ impl Lower {
                     defaults,
                     *arrow,
                     *strict,
+                    false,
                     name.as_deref(),
                     source.clone(),
                 );
+            }
+            Expr::GeneratorFnExpr(inner) => {
+                if let Expr::FnExpr {
+                    params,
+                    body,
+                    rest,
+                    defaults,
+                    arrow,
+                    strict,
+                    name,
+                    source,
+                } = &**inner
+                {
+                    self.closure_expr(
+                        params,
+                        body,
+                        *rest,
+                        defaults,
+                        *arrow,
+                        *strict,
+                        true,
+                        name.as_deref(),
+                        source.clone(),
+                    );
+                } else {
+                    self.errors
+                        .push("D0: generator wrapper around a non-function".into());
+                    self.emit(ByteInst::ConstVoid);
+                }
+            }
+            Expr::Yield { argument, delegate } => {
+                match argument {
+                    Some(a) => self.expr(a),
+                    None => {
+                        self.emit(ByteInst::ConstVoid);
+                    }
+                }
+                self.emit(if *delegate {
+                    ByteInst::YieldDelegate
+                } else {
+                    ByteInst::Yield
+                });
             }
             Expr::TypeCast(inner, ty) => {
                 // Schema'd JSON.parse (Batch FD): `JSON.parse(s) as
@@ -2378,6 +2432,7 @@ impl Lower {
                 rest,
                 defaults,
                 strict,
+                generator,
                 source,
             } = &s.kind
             {
@@ -2388,6 +2443,7 @@ impl Lower {
                     defaults,
                     false,
                     *strict,
+                    *generator,
                     Some(name),
                     source.clone(),
                 );
@@ -2461,6 +2517,7 @@ impl Lower {
                     rest,
                     defaults,
                     strict,
+                    generator,
                     source,
                 } = &s.kind
                 {
@@ -2471,6 +2528,7 @@ impl Lower {
                         defaults,
                         false,
                         *strict,
+                        *generator,
                         Some(name),
                         source.clone(),
                     );
@@ -2997,6 +3055,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                          defaults: Vec<Option<Expr>>,
                          body: &[Stmt],
                          strict: bool,
+                         generator: bool,
                          source: Option<String>,
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
@@ -3064,6 +3123,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             strict,
             home_exports: None,
             source,
+            generator,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -3082,6 +3142,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             f.defaults.clone(),
             &f.body,
             f.strict,
+            f.generator,
             f.source.clone(),
             &fn_index,
         ));
@@ -3094,6 +3155,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             vec![],
             &module.toplevel,
             module.strict,
+            false,
             None,
             &fn_index,
         ));
@@ -3236,6 +3298,12 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 let inner = fn_free_vars(body, params, defaults, fn_index);
                 for n in inner {
                     use_name(&n, bound, free, fn_index);
+                }
+            }
+            Expr::GeneratorFnExpr(inner) => walk_expr(inner, bound, free, fn_index),
+            Expr::Yield { argument, .. } => {
+                if let Some(a) = argument {
+                    walk_expr(a, bound, free, fn_index);
                 }
             }
             _ => {}
@@ -3421,6 +3489,12 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
             } => {
                 let f = fn_free_vars(body, params, defaults, fn_index);
                 add(acc, &f);
+            }
+            Expr::GeneratorFnExpr(inner) => walk_expr(inner, acc, fn_index),
+            Expr::Yield { argument, .. } => {
+                if let Some(a) = argument {
+                    walk_expr(a, acc, fn_index);
+                }
             }
             Expr::BinOp(_, a, b) => {
                 walk_expr(a, acc, fn_index);
@@ -3696,6 +3770,47 @@ struct IterState {
     regex: Option<RegExpStringIterSource>,
 }
 
+/// What a suspended generator frame is resumed with (PAH57):
+/// `next(v)` delivers `v` as the yield result, `throw(v)` raises at the
+/// yield point, `return(v)` runs finally blocks and completes.
+enum GenIncoming {
+    Next(Value),
+    Return(Value),
+    Throw(Value),
+}
+
+/// A resumable generator frame (PAH57): the saved bytecode `pc`,
+/// operand stack, locals and handler stack, plus the template and call
+/// arguments needed to re-enter the ordinary D0 exec loop.
+struct GenState {
+    func: DynFn,
+    argv: Vec<Value>,
+    callee: Option<Value>,
+    locals: Vec<Value>,
+    stack: Vec<Value>,
+    handlers: HandlerStack,
+    pc: usize,
+    mapped_args: Option<MappedArgs>,
+    /// The frame has run to its first yield (later resumes restore the
+    /// saved state instead of starting fresh).
+    started: bool,
+    /// Completed (returned, threw, or was closed): next() reports done.
+    done: bool,
+    /// The frame is executing right now (a re-entrant next() throws
+    /// "Generator is already running" instead of corrupting state).
+    running: bool,
+    /// Active `yield*` delegate iterator while suspended inside one.
+    delegate: Option<Value>,
+}
+
+/// One pending resume of a generator frame, consumed by the exec
+/// prologue (PAH57).
+struct GenResume {
+    id: usize,
+    kind: GenIncoming,
+    resume: bool,
+}
+
 /// D0 sweep-v3: property attributes recorded by Object.defineProperty
 /// (and Reflect.defineProperty) for the documented subset: plain object
 /// fields, function props and array element/named descriptors. Entries
@@ -3883,6 +3998,13 @@ pub struct DynVm<'m> {
     /// Batch PAH50: pruned at the quiescent checkpoint when the
     /// iterator object is no longer reachable from the VM roots.
     iter_states: std::collections::HashMap<usize, IterState>,
+    /// Suspended generator frames by generator-object id (PAH57).
+    gen_states: std::collections::HashMap<usize, GenState>,
+    next_gen_id: usize,
+    /// Generator frame currently executing: its `Yield` saves here.
+    active_gen: Option<usize>,
+    /// Pending resume consumed by the exec prologue.
+    gen_resume: Option<GenResume>,
     /// Null-prototype marker (Batch HZ): Object.create(null)
     /// instances link here so implicit Object.prototype
     /// fallbacks (constructor/hasOwnProperty) do not apply.
@@ -3979,6 +4101,9 @@ fn expand_spread_counts(
                 Ok(es) => es,
                 Err(DynFlow::Error(s)) => return Err(s),
                 Err(DynFlow::Throw(tv)) => return Err(tv.to_display()),
+                Err(DynFlow::Yield(_)) => {
+                    return Err("D0: unexpected generator suspension".to_string());
+                }
             };
             parts_rev.push(elems);
         }
@@ -7211,6 +7336,9 @@ struct PromiseState {
 pub enum DynFlow {
     Throw(Value),
     Error(String),
+    /// A generator frame suspended at a yield (internal to D0; the
+    /// generator driver consumes it, it never escapes to user code).
+    Yield(Value),
 }
 impl From<String> for DynFlow {
     fn from(s: String) -> Self {
@@ -7528,6 +7656,10 @@ impl<'m> DynVm<'m> {
             next_map_id: 1,
             next_set_id: 1,
             iter_states: std::collections::HashMap::new(),
+            gen_states: std::collections::HashMap::new(),
+            next_gen_id: 1,
+            active_gen: None,
+            gen_resume: None,
         };
         // Reserve the main module's template-object cache slots
         // (Batch PAH48) before any require/eval can append its own.
@@ -11198,6 +11330,11 @@ impl<'m> DynVm<'m> {
                     if n.starts_with("__sym_") {
                         continue;
                     }
+                    // Hidden engine slots (Map/Set ids, generator ids)
+                    // are not own enumerable JS properties.
+                    if n.starts_with("__anagama_") {
+                        continue;
+                    }
                     if i == 0 && matches!(n.as_str(), "__anagama_number" | "__anagama_bool") {
                         continue;
                     }
@@ -12707,6 +12844,19 @@ impl<'m> DynVm<'m> {
                 let _ = self.dyn_field_set(&out, "value", value);
                 let _ = self.dyn_field_set(&out, "done", Value::Bool(done));
                 return Ok(out);
+            }
+            c @ (0xFFFF_FE79 | 0xFFFF_FE7A | 0xFFFF_FE7B) => {
+                // Generator.prototype.next/return/throw (PAH57):
+                // recv-prefixed; the resume value drives the saved
+                // frame.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let arg = argv.get(1).cloned().unwrap_or(Value::Void);
+                let kind = match c {
+                    0xFFFF_FE79 => GenIncoming::Next(arg),
+                    0xFFFF_FE7A => GenIncoming::Return(arg),
+                    _ => GenIncoming::Throw(arg),
+                };
+                return self.gen_step(&recv, kind);
             }
             0xFFFF_FE44 => {
                 // Iterator @@iterator: returns the receiver (this).
@@ -21303,7 +21453,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77)
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
@@ -21718,6 +21868,216 @@ impl<'m> DynVm<'m> {
         let proto = self.iter_proto(kind);
         self.set_proto_link(&obj, proto);
         obj
+    }
+
+    /// Prototype shared by every generator object (PAH57): `next`,
+    /// `return`, `throw` sentinels plus @@iterator (returns this), so
+    /// for-of drives a generator through the ordinary protocol.
+    fn generator_proto(&mut self) -> Value {
+        const CACHE_KEY: u32 = 0xFFFF_FE7C;
+        if let Some(v) = self.closure_cache0.get(&CACHE_KEY) {
+            return v.clone();
+        }
+        let p = self.empty_obj();
+        let _ = self.dyn_field_set(&p, "next", Self::sentinel_fn(0xFFFF_FE79));
+        let _ = self.dyn_field_set(&p, "return", Self::sentinel_fn(0xFFFF_FE7A));
+        let _ = self.dyn_field_set(&p, "throw", Self::sentinel_fn(0xFFFF_FE7B));
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
+        }
+        self.closure_cache0.insert(CACHE_KEY, p.clone());
+        p
+    }
+
+    /// Allocate a suspended generator object over a prepared call frame
+    /// (PAH57). The body runs on the first `next()`, never here.
+    fn new_generator(
+        &mut self,
+        f: &DynFn,
+        locals: Vec<Value>,
+        argv: &[Value],
+        callee: Option<Value>,
+    ) -> Value {
+        let id = self.next_gen_id;
+        self.next_gen_id += 1;
+        self.gen_states.insert(
+            id,
+            GenState {
+                func: f.clone(),
+                argv: argv.to_vec(),
+                callee,
+                locals,
+                stack: Vec::new(),
+                handlers: HandlerStack::new(),
+                pc: 0,
+                mapped_args: None,
+                started: false,
+                done: false,
+                running: false,
+                delegate: None,
+            },
+        );
+        let obj = self.empty_obj();
+        let _ = self.dyn_field_set(&obj, "__anagama_gen_id", Value::Num(id as f64));
+        let proto = self.generator_proto();
+        self.set_proto_link(&obj, proto);
+        obj
+    }
+
+    /// `{ value, done }` iterator result object (field order as Node).
+    fn gen_result(&mut self, value: Value, done: bool) -> Value {
+        let out = self.empty_obj();
+        let _ = self.dyn_field_set(&out, "value", value);
+        let _ = self.dyn_field_set(&out, "done", Value::Bool(done));
+        out
+    }
+
+    /// GetIterator (PAH57): arrays and strings get their native iterators
+    /// (mirroring the `ArrayGet` special case), everything else reads
+    /// @@iterator and calls it.
+    fn get_iterator(&mut self, v: &Value) -> Result<Value, DynFlow> {
+        match v {
+            Value::Arr(_) => return Ok(self.new_array_iter(v.clone(), ArrayIterKind::Values)),
+            Value::Str(s) => {
+                let items = s.chars().map(|c| Value::Str(c.to_string())).collect();
+                return Ok(self.new_iter(items, IterProtoKind::String));
+            }
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                return self.get_iterator(&inner);
+            }
+            _ => {}
+        }
+        let Some(sym) = symbol_key(&self.iterator_symbol()) else {
+            return Err(self.throw_class_str("TypeError: value is not iterable"));
+        };
+        let method = self.field_get_value(v, &sym);
+        if !matches!(method, Value::Fn(_)) {
+            return Err(
+                self.throw_class_str(&format!("TypeError: {} is not iterable", v.to_display()))
+            );
+        }
+        self.call_fn_value_this(&method, v, &[])
+    }
+
+    /// One step of a `yield*` delegate: call `method` on the delegate
+    /// and report `(value, done)`.
+    fn gen_delegate_step(
+        &mut self,
+        it: &Value,
+        method: &str,
+        arg: Value,
+    ) -> Result<(Value, bool), DynFlow> {
+        let m = self.field_get_value(it, method);
+        if !matches!(m, Value::Fn(_)) {
+            if method == "next" {
+                return Err(self.throw_class_str("TypeError: iterator next is not a function"));
+            }
+            if method == "throw" {
+                let ret = self.field_get_value(it, "return");
+                if matches!(ret, Value::Fn(_)) {
+                    let _ = self.call_fn_value_this(&ret, it, &[]);
+                }
+                return Err(
+                    self.throw_class_str("TypeError: iterator does not have a throw method")
+                );
+            }
+            return Err(self.throw_class_str("TypeError: iterator does not have a return method"));
+        }
+        let res = self.call_fn_value_this(&m, it, &[arg])?;
+        if !matches!(
+            res,
+            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+        ) {
+            return Err(self.throw_class_str("TypeError: iterator result is not an object"));
+        }
+        let done = truthy(&self.field_get_value(&res, "done"));
+        let value = self.field_get_value(&res, "value");
+        Ok((value, done))
+    }
+
+    /// `next`/`return`/`throw` on a generator object (PAH57): run the
+    /// saved frame until it yields, returns or throws.
+    fn gen_step(&mut self, recv: &Value, kind: GenIncoming) -> Result<Value, DynFlow> {
+        let Some(id) = self.coll_key(recv, "__anagama_gen_id") else {
+            return Err(
+                self.throw_class_str("TypeError: Generator method called on incompatible receiver")
+            );
+        };
+        let (started, done, running) = match self.gen_states.get(&id) {
+            Some(st) => (st.started, st.done, st.running),
+            None => {
+                return Err(self.throw_class_str(
+                    "TypeError: Generator method called on incompatible receiver",
+                ));
+            }
+        };
+        if running {
+            return Err(self.throw_class_str("TypeError: Generator is already running"));
+        }
+        if done {
+            return match kind {
+                GenIncoming::Next(_) => Ok(self.gen_result(Value::Void, true)),
+                GenIncoming::Return(v) => Ok(self.gen_result(v, true)),
+                GenIncoming::Throw(v) => Err(DynFlow::Throw(v)),
+            };
+        }
+        if !started {
+            match kind {
+                GenIncoming::Next(_) => {}
+                GenIncoming::Return(v) => {
+                    if let Some(st) = self.gen_states.get_mut(&id) {
+                        st.done = true;
+                    }
+                    return Ok(self.gen_result(v, true));
+                }
+                GenIncoming::Throw(v) => {
+                    if let Some(st) = self.gen_states.get_mut(&id) {
+                        st.done = true;
+                    }
+                    return Err(DynFlow::Throw(v));
+                }
+            }
+        }
+        let f = self.gen_states[&id].func.clone();
+        let locals = self.gen_states[&id].locals.clone();
+        let argv = self.gen_states[&id].argv.clone();
+        let callee = self.gen_states[&id].callee.clone();
+        self.gen_states.get_mut(&id).expect("checked").running = true;
+        let prev_active = self.active_gen.replace(id);
+        let prev_resume = self.gen_resume.take();
+        self.gen_resume = Some(GenResume {
+            id,
+            kind,
+            resume: started,
+        });
+        let r = self.exec_prepared(&f, locals, &argv, callee);
+        self.gen_resume = prev_resume;
+        self.active_gen = prev_active;
+        if let Some(st) = self.gen_states.get_mut(&id) {
+            st.running = false;
+        }
+        match r {
+            Ok(v) => {
+                if let Some(st) = self.gen_states.get_mut(&id) {
+                    st.done = true;
+                }
+                Ok(self.gen_result(v, true))
+            }
+            Err(DynFlow::Yield(v)) => Ok(self.gen_result(v, false)),
+            Err(DynFlow::Throw(v)) => {
+                if let Some(st) = self.gen_states.get_mut(&id) {
+                    st.done = true;
+                }
+                Err(DynFlow::Throw(v))
+            }
+            Err(e) => {
+                if let Some(st) = self.gen_states.get_mut(&id) {
+                    st.done = true;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Allocate a lazy RegExp String Iterator (PAH53) for
@@ -24916,6 +25276,7 @@ impl<'m> DynVm<'m> {
                 }
             }
             DynFlow::Error(e) => e,
+            DynFlow::Yield(_) => "D0: unexpected generator suspension".to_string(),
         }
     }
 
@@ -25052,6 +25413,12 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
         callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
+        // PAH57: calling a generator never runs its body - it allocates
+        // a suspended frame. A pending gen_resume means the frame is
+        // being resumed by its own driver, so it runs normally.
+        if f.generator && self.gen_resume.is_none() {
+            return Ok(self.new_generator(f, locals, argv, callee));
+        }
         // Batch GE: activate the template's home exports cell
         // for the duration (nested calls restore afterwards).
         let saved = self.active_exports.take();
@@ -25821,6 +26188,151 @@ impl<'m> DynVm<'m> {
         let mut pc: usize = 0;
         let mut steps: u64 = 0;
         let mut handlers = HandlerStack::new();
+        // PAH57: a resumed generator frame restores its saved pc/stack/
+        // locals/handler stack and delivers the value next/throw/return
+        // passed in. The prologue above ran only to reconstruct the
+        // frame shell; the saved state wins.
+        if let Some(inc) = self.gen_resume.take() {
+            if inc.resume {
+                let (saved_locals, saved_stack, saved_handlers, saved_pc, saved_mapped, delegate) = {
+                    let st = self.gen_states.get_mut(&inc.id).expect("active generator");
+                    (
+                        std::mem::take(&mut st.locals),
+                        std::mem::take(&mut st.stack),
+                        std::mem::take(&mut st.handlers),
+                        st.pc,
+                        st.mapped_args.take(),
+                        st.delegate.clone(),
+                    )
+                };
+                locals = saved_locals;
+                stack = saved_stack;
+                handlers = saved_handlers;
+                pc = saved_pc;
+                mapped_args = saved_mapped;
+                if let Some(it) = delegate {
+                    match inc.kind {
+                        GenIncoming::Next(v) => match self.gen_delegate_step(&it, "next", v) {
+                            Ok((val, done)) => {
+                                if done {
+                                    if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                        st.delegate = None;
+                                    }
+                                    stack.push(val);
+                                } else {
+                                    let st =
+                                        self.gen_states.get_mut(&inc.id).expect("active generator");
+                                    st.locals = std::mem::take(&mut locals);
+                                    st.stack = std::mem::take(&mut stack);
+                                    st.handlers = std::mem::take(&mut handlers);
+                                    st.pc = pc;
+                                    st.mapped_args = mapped_args.take();
+                                    return Err(DynFlow::Yield(val));
+                                }
+                            }
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        GenIncoming::Return(v) => {
+                            let m = self.field_get_value(&it, "return");
+                            if matches!(m, Value::Fn(_)) {
+                                let res = match self.call_fn_value_this(&m, &it, &[v]) {
+                                    Ok(r) => r,
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                        Value::Void
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                let done = truthy(&self.field_get_value(&res, "done"));
+                                let val = self.field_get_value(&res, "value");
+                                if done {
+                                    if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                        st.delegate = None;
+                                    }
+                                    return Ok(val);
+                                }
+                                let st =
+                                    self.gen_states.get_mut(&inc.id).expect("active generator");
+                                st.locals = std::mem::take(&mut locals);
+                                st.stack = std::mem::take(&mut stack);
+                                st.handlers = std::mem::take(&mut handlers);
+                                st.pc = pc;
+                                st.mapped_args = mapped_args.take();
+                                return Err(DynFlow::Yield(val));
+                            }
+                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                st.delegate = None;
+                            }
+                            return Ok(v);
+                        }
+                        GenIncoming::Throw(v) => {
+                            let has_throw =
+                                matches!(self.field_get_value(&it, "throw"), Value::Fn(_));
+                            if has_throw {
+                                match self.gen_delegate_step(&it, "throw", v) {
+                                    Ok((val, done)) => {
+                                        if done {
+                                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                                st.delegate = None;
+                                            }
+                                            stack.push(val);
+                                        } else {
+                                            let st = self
+                                                .gen_states
+                                                .get_mut(&inc.id)
+                                                .expect("active generator");
+                                            st.locals = std::mem::take(&mut locals);
+                                            st.stack = std::mem::take(&mut stack);
+                                            st.handlers = std::mem::take(&mut handlers);
+                                            st.pc = pc;
+                                            st.mapped_args = mapped_args.take();
+                                            return Err(DynFlow::Yield(val));
+                                        }
+                                    }
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            } else {
+                                let m = self.field_get_value(&it, "return");
+                                if matches!(m, Value::Fn(_)) {
+                                    let _ = self.call_fn_value_this(&m, &it, &[]);
+                                }
+                                if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                    st.delegate = None;
+                                    st.done = true;
+                                }
+                                return Err(DynFlow::Throw(self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(
+                                        "iterator does not have a throw method".to_string(),
+                                    )],
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    match inc.kind {
+                        GenIncoming::Next(v) => stack.push(v),
+                        GenIncoming::Throw(v) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        GenIncoming::Return(v) => {
+                            if let Some(v) = dispatch_completion(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                Completion::Return(v),
+                            )? {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         loop {
             steps += 1;
             if steps > 50_000_000 {
@@ -26782,6 +27294,17 @@ impl<'m> DynVm<'m> {
                                 self.reject_promise(k, e);
                             }
                         }
+                        Err(DynFlow::Yield(_)) => {
+                            let e = self.make_error(
+                                0xFFFF_FF90,
+                                &[Value::Str(
+                                    "D0: unexpected generator suspension".to_string(),
+                                )],
+                            );
+                            if let Some(k) = key {
+                                self.reject_promise(k, e);
+                            }
+                        }
                     }
                     stack.push(promise);
                 }
@@ -27566,6 +28089,19 @@ impl<'m> DynVm<'m> {
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
+                    if tmpl.generator {
+                        // PAH57: generator functions have no [[Construct]].
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(format!("{} is not a constructor", tmpl.name))],
+                            ),
+                        )?;
+                        continue;
+                    }
                     if tmpl.non_constructible {
                         // Batch PAH3: catchable TypeError.
                         unwind(
@@ -27761,6 +28297,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
+                            || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -27901,6 +28438,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
+                            || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
@@ -28104,6 +28642,53 @@ impl<'m> DynVm<'m> {
                     match call_res {
                         Ok(v) => stack.push(v),
                         Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::Yield => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let id = self.active_gen.ok_or("D0 yield outside generator")?;
+                    if let Some(st) = self.gen_states.get_mut(&id) {
+                        st.locals = std::mem::take(&mut locals);
+                        st.stack = std::mem::take(&mut stack);
+                        st.handlers = std::mem::take(&mut handlers);
+                        st.pc = pc;
+                        st.mapped_args = mapped_args.take();
+                        st.started = true;
+                    }
+                    return Err(DynFlow::Yield(v));
+                }
+                ByteInst::YieldDelegate => {
+                    let iterable = stack.pop().ok_or("D0 stack underflow")?;
+                    let it = match self.get_iterator(&iterable) {
+                        Ok(v) => v,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    match self.gen_delegate_step(&it, "next", Value::Void) {
+                        Ok((val, done)) => {
+                            if done {
+                                stack.push(val);
+                            } else {
+                                let id = self.active_gen.ok_or("D0 yield* outside generator")?;
+                                if let Some(st) = self.gen_states.get_mut(&id) {
+                                    st.locals = std::mem::take(&mut locals);
+                                    st.stack = std::mem::take(&mut stack);
+                                    st.handlers = std::mem::take(&mut handlers);
+                                    st.pc = pc;
+                                    st.mapped_args = mapped_args.take();
+                                    st.started = true;
+                                    st.delegate = Some(it);
+                                }
+                                return Err(DynFlow::Yield(val));
+                            }
+                        }
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -30964,6 +31549,172 @@ try { for (var q of noIter) {} } catch (e) { console.log("noiter:" + e.name); }
     }
 
     #[test]
+    fn d0_generator_yield_next_done_and_for_of() {
+        // PAH57: a generator call allocates a suspended frame; the body
+        // runs lazily on next() (the interleaved logs prove it is not an
+        // eager array), next() returns {value,done}, the final return
+        // value is done:true, and for-of drives the same object.
+        // Expected output verified with Node.
+        let (_v, out) = run(
+            r#"function* g() { console.log("start"); yield 1; console.log("mid"); yield 2; return 3; }
+const it = g();
+console.log("made");
+console.log(JSON.stringify(it.next()));
+console.log(JSON.stringify(it.next()));
+console.log(JSON.stringify(it.next()));
+console.log(JSON.stringify(it.next()));
+const out = [];
+for (const v of g()) out.push(v);
+console.log("forof:" + out.join(","));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "made",
+                "start",
+                "{\"value\":1,\"done\":false}",
+                "mid",
+                "{\"value\":2,\"done\":false}",
+                "{\"value\":3,\"done\":true}",
+                "{\"done\":true}",
+                "start",
+                "mid",
+                "forof:1,2",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_generator_sent_values_and_yield_delegate() {
+        // PAH57: `const x = yield v` evaluates to the value passed to
+        // the next next(), `yield*` delegates to another generator or
+        // iterator and evaluates to its return value. Expected output
+        // verified with Node.
+        let (_v, out) = run(
+            r#"function* echo() { const x = yield 10; console.log("got:" + x); const y = yield 20; console.log("got2:" + y); }
+const e = echo();
+console.log(JSON.stringify(e.next("ignored")));
+console.log(JSON.stringify(e.next("A")));
+console.log(JSON.stringify(e.next("B")));
+function* inner() { yield 1; yield 2; return "end"; }
+function* outer() { const r = yield* inner(); console.log("inner:" + r); yield 3; }
+const ov = [];
+for (const v of outer()) ov.push(v);
+console.log("outer:" + ov.join(","));
+function* arr() { const r = yield* [7, 8]; console.log("arr:" + r); yield 9; }
+const ar = arr();
+console.log(JSON.stringify(ar.next()));
+console.log(JSON.stringify(ar.next()));
+console.log(JSON.stringify(ar.next()));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "{\"value\":10,\"done\":false}",
+                "got:A",
+                "{\"value\":20,\"done\":false}",
+                "got2:B",
+                "{\"done\":true}",
+                "inner:end",
+                "outer:1,2,3",
+                "{\"value\":7,\"done\":false}",
+                "{\"value\":8,\"done\":false}",
+                "arr:undefined",
+                "{\"value\":9,\"done\":false}",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_generator_expressions_and_object_methods() {
+        // PAH57: generator function expressions (named recursion through
+        // the self binding), object-literal generator methods, the
+        // non-constructible TypeError, and the generator object surface
+        // (hidden frame id not enumerable, shared prototype,
+        // @@iterator). Expected output verified with Node.
+        let (_v, out) = run(r#"const o = { *gen() { yield 1; yield 2; } };
+const ov = [];
+for (const v of o.gen()) ov.push(v);
+console.log("obj:" + ov.join(","));
+const fe = function* named(n) { if (n > 0) { yield n; yield* named(n - 1); } };
+const fv = [];
+for (const v of fe(3)) fv.push(v);
+console.log("rec:" + fv.join(","));
+function* g() { yield 1; }
+try { new g(); } catch (e) { console.log("new:" + e.name); }
+console.log("keys:" + JSON.stringify(Object.keys(g())));
+console.log("sameproto:" + (Object.getPrototypeOf(g()) === Object.getPrototypeOf(g())));
+console.log("iter:" + (g()[Symbol.iterator]() !== null));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "obj:1,2",
+                "rec:3,2,1",
+                "new:TypeError",
+                "keys:[]",
+                "sameproto:true",
+                "iter:true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_generator_return_throw_and_finally() {
+        // PAH57: return() runs finally blocks and completes with its
+        // argument, throw() raises at the yield point (caught by the
+        // generator's own catch, or propagated after the frame dies),
+        // for-of break triggers IteratorClose (finally), and
+        // return()/next() on a finished or not-started generator match
+        // Node. Expected output verified with Node.
+        let (_v, out) = run(
+            r#"function* fin() { try { yield 1; yield 2; } finally { console.log("cleanup"); } }
+const fi = fin();
+console.log(JSON.stringify(fi.next()));
+console.log(JSON.stringify(fi.return(9)));
+console.log(JSON.stringify(fi.next()));
+function* catcher() { try { yield 1; } catch (err) { console.log("caught:" + err); yield 2; } }
+const c = catcher();
+console.log(JSON.stringify(c.next()));
+console.log(JSON.stringify(c.throw("boom")));
+console.log(JSON.stringify(c.next()));
+function* thrower() { yield 1; throw new Error("bang"); }
+const th = thrower();
+th.next();
+try { th.next(); } catch (e) { console.log("err:" + e.message); }
+console.log(JSON.stringify(th.next()));
+function* closeme() { try { yield 1; yield 2; } finally { console.log("closed"); } }
+for (const v of closeme()) { console.log("v:" + v); if (v === 1) break; }
+function* never() { yield 1; }
+const nv = never();
+console.log(JSON.stringify(nv.return(5)));
+console.log(JSON.stringify(nv.next()));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "{\"value\":1,\"done\":false}",
+                "cleanup",
+                "{\"value\":9,\"done\":true}",
+                "{\"done\":true}",
+                "{\"value\":1,\"done\":false}",
+                "caught:boom",
+                "{\"value\":2,\"done\":false}",
+                "{\"done\":true}",
+                "err:bang",
+                "{\"done\":true}",
+                "v:1",
+                "closed",
+                "{\"value\":5,\"done\":true}",
+                "{\"done\":true}",
+            ]
+        );
+    }
+
+    #[test]
     fn d0_iterator_length_index_read_undefined() {
         // PAH51: for-of no longer needs the length/numeric-index shim,
         // so an iterator object (and a Map) reads undefined for
@@ -33082,6 +33833,7 @@ console.log(r.w);
                 strict: false,
                 home_exports: None,
                 source: None,
+                generator: false,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -33108,6 +33860,7 @@ console.log(r.w);
                 strict: false,
                 home_exports: None,
                 source: None,
+                generator: false,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -33139,6 +33892,7 @@ console.log(r.w);
                 strict: false,
                 home_exports: None,
                 source: None,
+                generator: false,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

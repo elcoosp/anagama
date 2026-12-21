@@ -141,6 +141,13 @@ pub enum Expr {
     /// `await expr` (Batch GS): only inside async functions,
     /// desugared at conversion; dyn lowering Errs leftovers.
     Await(Box<Expr>),
+    /// `yield expr` / `yield* expr` (PAH57 generator functions):
+    /// suspends the frame, evaluating to the value sent by the next
+    /// `next(v)`; `delegate` forwards to a nested iterator.
+    Yield {
+        argument: Option<Box<Expr>>,
+        delegate: bool,
+    },
     /// RegExp literal (Batch FT): pattern + flags source text.
     RegExp {
         pattern: String,
@@ -193,6 +200,10 @@ pub enum Expr {
         /// for synthetic functions produced by desugaring.
         source: Option<String>,
     },
+    /// Generator function expression (`function* () {}`, `method*`
+    /// shorthand): wraps the ordinary [`Expr::FnExpr`] the converter
+    /// built; D0 lowers it to a resumable frame.
+    GeneratorFnExpr(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,6 +271,9 @@ pub enum StmtKind {
         defaults: Vec<Option<Expr>>,
         /// Strict-mode code (see [`Expr::FnExpr`]).
         strict: bool,
+        /// Generator declaration (`function* name(...)`).
+        #[serde(default)]
+        generator: bool,
         /// Original source slice (`function name(...) {...}`).
         source: Option<String>,
     },
@@ -300,6 +314,10 @@ pub struct FunctionDecl {
     /// Strict-mode function code (`'use strict'` prologue or an
     /// enclosing strict context).
     pub strict: bool,
+    /// Generator function (`function*`): D0 runs it as a resumable
+    /// frame; other tiers reject it.
+    #[serde(default)]
+    pub generator: bool,
     /// Original source slice (Function.prototype.toString).
     pub source: Option<String>,
 }
@@ -2770,8 +2788,8 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
 
 fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let name = f.id.as_ref().map(|i| i.name.to_string())?;
-    if f.generator {
-        ctx.err("generator functions unsupported in subset");
+    if f.generator && f.r#async {
+        ctx.err("async generator functions unsupported in subset");
         return None;
     }
     let node_id = ctx.id();
@@ -2860,6 +2878,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         body,
         exported: false,
         strict,
+        generator: f.generator,
         source,
     })
 }
@@ -4601,6 +4620,7 @@ fn build_class_constructor(
             rest,
             defaults,
             strict: true,
+            generator: false,
             source: None,
         },
     ))
@@ -6040,8 +6060,8 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     return None;
                 }
             };
-            if f.generator {
-                ctx.err("generator function declarations unsupported in subset");
+            if f.generator && f.r#async {
+                ctx.err("async generator function declarations unsupported in subset");
                 return None;
             }
             let name = ctx.declare(&name);
@@ -6075,6 +6095,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 rest,
                 defaults,
                 strict,
+                generator: f.generator,
                 source,
             }
         }
@@ -6560,8 +6581,8 @@ fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
 /// Convert an object-literal method/get/set function to a function
 /// expression (Batch HT/PAH53). Non-arrow so `this` binds at call sites.
 fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> Option<Expr> {
-    if f.generator {
-        ctx.err("generator method in object literal unsupported");
+    if f.generator && f.r#async {
+        ctx.err("async generator method in object literal unsupported");
         return None;
     }
     let outer_strict = ctx.strict;
@@ -6588,7 +6609,7 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
     }
     ctx.pop_scope();
     ctx.strict = outer_strict;
-    Some(Expr::FnExpr {
+    let fe = Expr::FnExpr {
         params,
         body,
         rest,
@@ -6597,6 +6618,11 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
         name: None,
         strict,
         source: ctx.span_text(span),
+    };
+    Some(if f.generator {
+        Expr::GeneratorFnExpr(Box::new(fe))
+    } else {
+        fe
     })
 }
 
@@ -6726,6 +6752,7 @@ fn hoist_object_method(
         body,
         exported: false,
         strict,
+        generator: false,
         source,
     });
     Some(Expr::Ident(name))
@@ -7151,6 +7178,16 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         },
         Expression::AwaitExpression(a) => {
             Some(Expr::Await(Box::new(convert_expr(ctx, &a.argument)?)))
+        }
+        Expression::YieldExpression(y) => {
+            let argument = match &y.argument {
+                Some(e) => Some(Box::new(convert_expr(ctx, e)?)),
+                None => None,
+            };
+            Some(Expr::Yield {
+                argument,
+                delegate: y.delegate,
+            })
         }
         Expression::UnaryExpression(u) => match u.operator {
             UnaryOperator::Delete => Some(Expr::Delete(Box::new(convert_expr(ctx, &u.argument)?))),
@@ -7820,8 +7857,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Box::new(convert_expr(ctx, &c.alternate)?),
         )),
         Expression::FunctionExpression(f) => {
-            if f.generator {
-                ctx.err("generator function expressions unsupported in subset");
+            if f.generator && f.r#async {
+                ctx.err("async generator function expressions unsupported in subset");
                 return None;
             }
             let outer_strict = ctx.strict;
@@ -7864,6 +7901,11 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 name: None,
                 strict,
                 source,
+            };
+            let fn_expr = if f.generator {
+                Expr::GeneratorFnExpr(Box::new(fn_expr))
+            } else {
+                fn_expr
             };
             // Bind the self name: (() => { let n = <fn>; return n; })()
             // The arrow's local is cell-captured by the function, so
@@ -8313,12 +8355,13 @@ mod tests {
 
     #[test]
     fn generator_async_are_explicit_errors() {
-        // Generator flags must never be silently ignored.
-        // Async declarations/arrows/expressions now convert
-        // (Batch GS/GW straight-line desugar).
+        // Generator flags must never be silently ignored. Plain
+        // generators now convert (PAH57); async generators stay an
+        // explicit error because async desugaring and suspension
+        // would have to compose.
         for src in [
-            "export function f(): number { function* g() { yield 1; } return 0; }\n",
-            "export function* f(): number { yield 1; }\n",
+            "export async function* f(): number { yield 1; }\n",
+            "export function f(): number { const g = async function* () { yield 1; }; return 0; }\n",
         ] {
             let out = parse_source(src);
             assert!(
@@ -8329,6 +8372,15 @@ mod tests {
                 out.errors
             );
         }
+        // Plain generator declarations and expressions convert and
+        // carry the generator marker.
+        let out = parse_source("export function* f(): number { yield 1; }\n");
+        assert!(
+            !out.errors.iter().any(|e| e.contains("generator")),
+            "{:?}",
+            out.errors
+        );
+        assert!(out.module.function("f").unwrap().generator);
         // Nested declarations parse cleanly (FnDecl conversion).
         let out = parse_source(
             "export function f(): number { function g(): number { return 1; } return g(); }\n",

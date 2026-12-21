@@ -2385,6 +2385,9 @@ impl FinallyElim {
                 let at = self.push(inst.clone());
                 self.remap.push((at, *target, RemapKind::JumpIfFalse));
             }
+            ByteInst::Yield | ByteInst::YieldDelegate => {
+                return Err("D1 v0: generator yield unsupported (D0 only)".into());
+            }
             other => {
                 self.push(other.clone());
             }
@@ -15288,6 +15291,7 @@ console.log(typeof g);
             strict: false,
             home_exports: None,
             source: None,
+            generator: false,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),

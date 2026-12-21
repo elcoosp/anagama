@@ -151,6 +151,30 @@ pub fn emit_expr(e: &Expr) -> String {
                 param_list(params, *rest, defaults)
             )
         }
+        Expr::GeneratorFnExpr(inner) => match &**inner {
+            Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+                ..
+            } => {
+                let mut inner = String::new();
+                emit_stmts(body, 1, &mut inner);
+                format!(
+                    "(function* ({}) {{\n{inner}  }})",
+                    param_list(params, *rest, defaults)
+                )
+            }
+            other => emit_expr(other),
+        },
+        Expr::Yield { argument, delegate } => match argument {
+            Some(a) => {
+                let star = if *delegate { "* " } else { " " };
+                format!("yield{star}{}", emit_expr(a))
+            }
+            None => "yield".to_string(),
+        },
     }
 }
 
@@ -256,10 +280,12 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 body,
                 rest,
                 defaults,
+                generator,
                 ..
             } => {
+                let star = if *generator { "*" } else { "" };
                 out.push_str(&format!(
-                    "{pad}function {name}({}) {{\n",
+                    "{pad}function{star} {name}({}) {{\n",
                     param_list(params, *rest, defaults)
                 ));
                 emit_stmts(body, indent + 1, out);
@@ -357,8 +383,9 @@ pub fn emit_module(m: &SyntaxModule) -> String {
             out.push_str("export ");
         }
         let params: Vec<String> = f.params.iter().map(|(n, _)| n.clone()).collect();
+        let star = if f.generator { "*" } else { "" };
         out.push_str(&format!(
-            "function {}({}) {{\n",
+            "function{star} {}({}) {{\n",
             f.name,
             param_list(&params, f.rest, &f.defaults)
         ));
