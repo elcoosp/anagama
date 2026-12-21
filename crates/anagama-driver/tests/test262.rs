@@ -1939,6 +1939,77 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-buffer-concat",
         "console.log(Buffer.concat([Buffer.from([1, 2]), Buffer.from([3])]).toString(\"hex\"));\nconsole.log(Buffer.concat([Buffer.from([1, 2]), Buffer.from([3])], 5).toString(\"hex\"));\nconsole.log(Buffer.concat([Buffer.from([1, 2]), Buffer.from([3])], 2).toString(\"hex\"));\nconsole.log(Buffer.concat([new Uint8Array([1, 2]), Buffer.from([3])]).toString(\"hex\"));\nconsole.log(Buffer.concat([], 3).length);\ntry { Buffer.concat([Buffer.from([1])], -1); } catch (e) { console.log(e.name); }\nconst parts = [Buffer.from(\"ab\"), Buffer.from(\"cd\")];\nconst joined = Buffer.concat(parts);\nparts[0][0] = 122;\nconsole.log(joined.toString(), parts[0].toString());\n",
     ),
+    // Batch PAH55: D0-supported PAH55 surface pinned against Node.
+    // Proxy get/set/has/apply, async function declarations and class
+    // methods, Error cause/stack shape (first line only, no frames),
+    // BigInt toString radix, array HOFs on array-like receivers, and
+    // strict primitive this in accessors/setters. Not pinned, recorded:
+    // sloppy this boxing is unobservable here (the Node oracle runs ESM,
+    // always strict, and D0 lacks the Function constructor); Error
+    // subclass super(message) loses message/stack on D0; async
+    // immediate-rejection interleaving differs from Node; codePointAt
+    // locals are rejected by the sealed tier (not D0); ESM strictness
+    // is a module-loading concern; D1 shapes and VoidNum are not D0.
+    (
+        "d0-async-fn-decl-order",
+        "async function f(x) {\n  const a = await Promise.resolve(x + 1);\n  const b = await (x + 2);\n  return a * 10 + b;\n}\nf(1).then((v) => console.log(\"got:\" + v));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-async-fn-try-catch-chain",
+        "async function safe(x) {\n  let r;\n  try { if (x < 0) { throw new Error(\"neg\"); } r = \"ok:\" + (await x); }\n  catch (e) { r = \"err:\" + e.message; }\n  return r;\n}\nsafe(5).then((v) => { console.log(v); return safe(-1); }).then((v) => console.log(v));\n",
+    ),
+    (
+        "d0-async-class-methods",
+        "class C {\n  constructor(n) { this.n = n; }\n  async inc() { const v = await this.n; return v + 1; }\n  static async twice(x) { return (await x) * 2; }\n}\nnew C(41).inc().then((v) => console.log(\"inc:\" + v));\nC.twice(21).then((v) => console.log(\"twice:\" + v));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-proxy-get-set",
+        "const target = { x: 1 };\nconst log = [];\nconst p = new Proxy(target, {\n  get(t, k) { log.push(\"get:\" + String(k)); return t[k]; },\n  set(t, k, v) { log.push(\"set:\" + String(k) + \"=\" + v); t[k] = v; return true; }\n});\nconsole.log(p.x);\np.y = 5;\nconsole.log(target.y);\nconsole.log(p.y);\nconsole.log(log.join(\",\"));\n",
+    ),
+    (
+        "d0-proxy-has-symbol",
+        "const s = Symbol(\"s\");\nconst target = { [s]: 1, a: 2 };\nconst p = new Proxy(target, {\n  has(t, k) { return typeof k === \"symbol\" ? s in t : k in t && t[k] > 1; }\n});\nconsole.log(s in p);\nconsole.log(\"a\" in p);\nconsole.log(\"b\" in p);\n",
+    ),
+    (
+        "d0-proxy-apply",
+        "function add(a, b) { return a + b; }\nconst p = new Proxy(add, {\n  apply(t, thisArg, args) { console.log(\"apply:\" + args.length + \":\" + (thisArg ? thisArg.tag : \"-\")); return t.apply(thisArg, args) * 2; }\n});\nconsole.log(p(2, 3));\nconsole.log(p(4, 5));\n",
+    ),
+    (
+        "d0-proxy-array-traps",
+        "const arr = [1, 2, 3];\nconst p = new Proxy(arr, {\n  get(t, k) { if (k === \"sum\") { return t.reduce((a, b) => a + b, 0); } return t[k]; },\n  set(t, k, v) { t[k] = v * 10; return true; }\n});\np[0] = 4;\nconsole.log(p[0], p.sum, p.length);\nconsole.log(arr.join(\",\"));\n",
+    ),
+    (
+        "d0-error-cause-stack",
+        "const e = new Error(\"outer\", { cause: new Error(\"inner\") });\nconsole.log(e.message);\nconsole.log(e.cause.message);\nconsole.log(e.cause instanceof Error);\nconsole.log(typeof e.stack);\nconsole.log(e.stack.split(\"\\n\")[0]);\nfunction boom() { throw new Error(\"deep\"); }\ntry { boom(); } catch (err) {\n  console.log(err.stack.split(\"\\n\")[0]);\n  console.log(err.stack.length > err.stack.split(\"\\n\")[0].length);\n}\nconsole.log(\"cause\" in new Error(\"plain\"));\nconsole.log(new Error(\"plain\").cause);\n",
+    ),
+    (
+        "d0-error-cause-chain",
+        "const root = new Error(\"root\");\nconst mid = new Error(\"mid\", { cause: root });\nconst top = new Error(\"top\", { cause: mid });\nconsole.log(top.cause.cause.message);\nconsole.log(top.cause.cause === root);\nconst t = new TypeError(\"bad\", { cause: \"why\" });\nconsole.log(t.name, t.message, t.cause);\nconsole.log(typeof t.stack, t.stack.split(\"\\n\")[0]);\n",
+    ),
+    (
+        "d0-bigint-tostring-radix",
+        "console.log((255n).toString(16));\nconsole.log((255n).toString(2));\nconsole.log((-255n).toString(16));\nconsole.log((35n).toString(36));\nconsole.log((0n).toString(7));\nconsole.log((10n).toString());\nconsole.log((10n).toString(10));\nconsole.log((123456789012345678901234567890n).toString(36));\n",
+    ),
+    (
+        "d0-arraylike-hofs",
+        "const al = { 0: 1, 1: 2, 2: 3, length: 3 };\nconsole.log(Array.prototype.map.call(al, (x) => x * 2).join(\",\"));\nconsole.log(Array.prototype.filter.call(al, (x) => x > 1).join(\",\"));\nconsole.log(Array.prototype.reduce.call(al, (a, b) => a + b));\nconsole.log(Array.prototype.reduceRight.call(al, (a, b) => a - b));\nlet acc = [];\nArray.prototype.forEach.call(al, (x, i) => acc.push(i + \"=\" + x));\nconsole.log(acc.join(\";\"));\nconsole.log(Array.prototype.some.call(al, (x) => x === 3));\nconsole.log(Array.prototype.every.call(al, (x) => x < 3));\nconsole.log(Array.prototype.map.call(al, (x) => x + 10).join(\"+\"));\n",
+    ),
+    (
+        "d0-arraylike-hofs-thisarg-holes",
+        "const al = { 0: \"a\", 1: \"b\", length: 2 };\nconst ctx = { k: \"!\" };\nconsole.log(Array.prototype.map.call(al, function (v) { return v + this.k; }, ctx).join(\"\"));\nconsole.log(Array.prototype.map.call(al, (v, i) => v + i).join(\"\"));\nconst sparse = { length: 3, 1: 9 };\nconst seen = [];\nArray.prototype.forEach.call(sparse, (v, i) => seen.push(i + \":\" + v));\nconsole.log(seen.join(\",\"));\nconsole.log(Array.prototype.reduce.call(sparse, (a, b) => a + b, 100));\n",
+    ),
+    (
+        "d0-primitive-this-descriptor-call",
+        "const o = {};\nObject.defineProperty(o, \"v\", { get: function () { \"use strict\"; return typeof this + \":\" + this; } });\nconst g = Object.getOwnPropertyDescriptor(o, \"v\").get;\nconsole.log(g.call(3));\nconsole.log(g.call(\"x\"));\nconsole.log(g.call(true));\nconsole.log(g.call(null));\nconsole.log(g.call(undefined));\n",
+    ),
+    (
+        "d0-primitive-this-accessor",
+        "const g = Object.getOwnPropertyDescriptor({ get v() { \"use strict\"; return typeof this + \":\" + this.length; } }, \"v\").get;\nconsole.log(g.call(\"abc\"));\nconsole.log(g.call([1, 2]));\nconst s = Object.getOwnPropertyDescriptor({ get v() { \"use strict\"; return typeof this; } }, \"v\").get;\nconsole.log(s.call(1));\nconsole.log(s.call(false));\n",
+    ),
+    (
+        "d0-primitive-this-setter",
+        "const o = {};\nObject.defineProperty(o, \"v\", {\n  get: function () { \"use strict\"; return typeof this; },\n  set: function (x) { \"use strict\"; console.log(\"set:\" + typeof this + \":\" + x); }\n});\nconst d = Object.getOwnPropertyDescriptor(o, \"v\");\nconsole.log(d.get.call(5));\nd.set.call(7, \"x\");\nd.set.call(\"s\", 1);\nconst p = {};\nObject.defineProperty(p, \"w\", { set: function (x) { \"use strict\"; console.log(\"strict:\" + typeof this + \":\" + this + \":\" + x); } });\nObject.getOwnPropertyDescriptor(p, \"w\").set.call(9, \"y\");\n",
+    ),
 ];
 
 #[test]
