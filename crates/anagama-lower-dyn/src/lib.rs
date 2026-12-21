@@ -9229,6 +9229,38 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Primitive behind a Number/String/Boolean wrapper object, or the
+    /// primitive receiver itself: the hidden tag field, or a string
+    /// wrapper's index units. None for unrelated values.
+    fn wrapper_primitive(&self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Num(_) | Value::Str(_) | Value::Bool(_) => Some(v.clone()),
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                if let Some(i) = names.iter().position(|n| n == "__anagama_number") {
+                    return fields.borrow().get(i).cloned();
+                }
+                if let Some(i) = names.iter().position(|n| n == "__anagama_bool") {
+                    return fields.borrow().get(i).cloned();
+                }
+                let cn = names.len();
+                if cn >= 1
+                    && names[cn - 1] == "length"
+                    && (0..cn - 1).all(|j| names[j] == j.to_string())
+                {
+                    let f = fields.borrow();
+                    let mut s = String::new();
+                    for j in 0..cn - 1 {
+                        s.push_str(&f.get(j).map(|v| v.to_display()).unwrap_or_default());
+                    }
+                    return Some(Value::Str(s));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Batch PAH46: apply an integrity level to every own property.
     /// Freeze also clears [[Writable]] on data properties; accessor
     /// properties keep the internal writable marker so their setter
@@ -10208,6 +10240,16 @@ impl<'m> DynVm<'m> {
         // Error.prototype.toString (inherited by every error class).
         if cl.func == 0xFFFF_FF90 {
             let ts = self.sentinel_cached(0xFFFF_FE55);
+            let _ = self.dyn_field_set(&v, "toString", ts);
+        }
+        // Wrapper prototypes (Number/String/Boolean): the boxed
+        // primitive's methods. valueOf unboxes the hidden slot; toString
+        // shares the FFC5 primitive formatter. Accessors users install
+        // here are reached from primitive receivers by FieldGet.
+        if matches!(cl.func, 0xFFFF_FF00 | 0xFFFF_FF48 | 0xFFFF_FFC6) {
+            let vo = self.sentinel_cached(0xFFFF_FE75);
+            let _ = self.dyn_field_set(&v, "valueOf", vo);
+            let ts = self.sentinel_cached(0xFFFF_FFC5);
             let _ = self.dyn_field_set(&v, "toString", ts);
         }
         v
@@ -14060,7 +14102,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
@@ -14109,7 +14151,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
@@ -14495,12 +14537,26 @@ impl<'m> DynVm<'m> {
                     &argv.first().cloned().unwrap_or(Value::Void),
                 )));
             }
+            0xFFFF_FE75 => {
+                // Number/String/Boolean.prototype.valueOf: unbox a
+                // wrapper object, or return the primitive receiver.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return match self.wrapper_primitive(&recv) {
+                    Some(p) => Ok(p),
+                    None => {
+                        Err(self
+                            .throw_class_str("TypeError: valueOf called on incompatible receiver"))
+                    }
+                };
+            }
             0xFFFF_FFC5 => {
                 // Number/String/Boolean.prototype.toString (Batch GJ).
                 // Batch NH: numeric radix validated like JS
                 // (undefined -> 10; NaN truncates to 0, which is
                 // out of range unless no radix was given).
-                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let recv0 = argv.first().cloned().unwrap_or(Value::Void);
+                // Number/String/Boolean wrappers format their primitive.
+                let recv = self.wrapper_primitive(&recv0).unwrap_or(recv0);
                 // BigInt.prototype.toString/toLocaleString: radix
                 // defaults to 10 (explicit undefined included) and must
                 // be 2..36 after ToIntegerOrInfinity.
@@ -18281,16 +18337,24 @@ impl<'m> DynVm<'m> {
                     "length",
                     Value::Num(anagama_interp::utf16_len(s) as f64),
                 );
+                // Boxed strings are String wrapper objects: link the
+                // wrapper prototype so instanceof/proto reads work.
+                let proto = self.wrapper_proto(0xFFFF_FF48);
+                self.set_proto_link(&obj, proto);
                 obj
             }
             Some(Value::Num(n)) => {
                 let obj = self.empty_obj();
                 let _ = self.dyn_field_set(&obj, "__anagama_number", Value::Num(*n));
+                let proto = self.wrapper_proto(0xFFFF_FF00);
+                self.set_proto_link(&obj, proto);
                 obj
             }
             Some(Value::Bool(b)) => {
                 let obj = self.empty_obj();
                 let _ = self.dyn_field_set(&obj, "__anagama_bool", Value::Bool(*b));
+                let proto = self.wrapper_proto(0xFFFF_FFC6);
+                self.set_proto_link(&obj, proto);
                 obj
             }
             // BigInt wrapper: primitive under a hidden slot, chained
@@ -18309,6 +18373,33 @@ impl<'m> DynVm<'m> {
             }
             Some(Value::ObjRt { .. }) => self.empty_obj(),
         }
+    }
+
+    /// Wrapper prototype (Number/String/Boolean.prototype) for a ctor
+    /// sentinel code. ensure_proto installs the wrapper methods and the
+    /// Object.prototype chain link.
+    fn wrapper_proto(&mut self, ctor_code: u32) -> Value {
+        let ctor = match ctor_code {
+            0xFFFF_FF00 => self.builtin_number(),
+            0xFFFF_FF48 => self.string_ctor(),
+            0xFFFF_FFC6 => self.boolean_ctor(),
+            _ => return Value::Void,
+        };
+        let Value::Fn(cl) = ctor else {
+            return Value::Void;
+        };
+        self.ensure_proto(&cl)
+    }
+
+    /// Wrapper prototype for a primitive receiver, if it boxes.
+    fn wrapper_proto_for(&mut self, v: &Value) -> Option<Value> {
+        let code = match v {
+            Value::Num(_) => 0xFFFF_FF00,
+            Value::Str(_) => 0xFFFF_FF48,
+            Value::Bool(_) => 0xFFFF_FFC6,
+            _ => return None,
+        };
+        Some(self.wrapper_proto(code))
     }
 
     /// The builtin Object constructor singleton (func sentinel
@@ -19579,7 +19670,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55)
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
@@ -25731,6 +25822,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || cl.func == 0xFFFF_FE55
+                            || cl.func == 0xFFFF_FE75
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -25869,6 +25961,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || cl.func == 0xFFFF_FE55
+                            || cl.func == 0xFFFF_FE75
                             || (0xFFFF_FF69..=0xFFFF_FF6F).contains(&cl.func)
                             || (0xFFFF_FF73..=0xFFFF_FF7B).contains(&cl.func)
                             || cl.func == 0xFFFF_FF9E
@@ -27637,6 +27730,35 @@ impl<'m> DynVm<'m> {
                         } else {
                             v
                         };
+                        // String primitives box to String.prototype, then
+                        // Object.prototype; user accessors there run with
+                        // the boxed receiver (OrdinaryCallBindThis).
+                        let mut v = v;
+                        if matches!(obj, Value::Str(_)) && matches!(v, Value::Void) {
+                            if let Some(wp) = self.wrapper_proto_for(&obj) {
+                                v = self.field_get_value(&wp, &name);
+                            }
+                            if matches!(v, Value::Void) {
+                                let op = self.object_ctor_proto();
+                                if !matches!(op, Value::Void) {
+                                    v = self.field_get_value(&op, &name);
+                                }
+                            }
+                            match accessor_parts(&v) {
+                                Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                                    let recv = obj.clone();
+                                    match self.call_accessor(&getter, &recv, &[]) {
+                                        Ok(out) => v = out,
+                                        Err(DynFlow::Throw(tv)) => {
+                                            unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Some(_) => v = Value::Void,
+                                _ => {}
+                            }
+                        }
                         stack.push(v);
                         continue;
                     }
@@ -27890,17 +28012,22 @@ impl<'m> DynVm<'m> {
                         }
                         // JS boxes primitives on property reads:
                         // unknown names read undefined (methods are
-                        // intercepted earlier by name). The wrapper
-                        // chain ends at Object.prototype; wrapper
-                        // prototypes are a recorded subset, so only
-                        // Object.prototype is consulted here.
+                        // intercepted earlier by name). Look up the
+                        // wrapper prototype first (Number/String/
+                        // Boolean.prototype), then Object.prototype.
                         if matches!(obj, Value::Num(_) | Value::Bool(_) | Value::Str(_)) {
-                            let op = self.object_ctor_proto();
-                            let fv = if matches!(op, Value::Void) {
-                                Value::Void
-                            } else {
-                                self.field_get_value(&op, &name)
+                            let mut fv = match self.wrapper_proto_for(&obj) {
+                                Some(wp) => self.field_get_value(&wp, &name),
+                                None => Value::Void,
                             };
+                            if matches!(fv, Value::Void) {
+                                let op = self.object_ctor_proto();
+                                fv = if matches!(op, Value::Void) {
+                                    Value::Void
+                                } else {
+                                    self.field_get_value(&op, &name)
+                                };
+                            }
                             match accessor_parts(&fv) {
                                 Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
                                     let recv = obj.clone();
@@ -29542,6 +29669,57 @@ console.log([1].map(function(){ "use strict"; return tag(this) }, 5).join());
                 "object",
                 "TypeError",
                 "number",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_wrapper_prototypes() {
+        // PAH56: Number/String/Boolean.prototype are real wrapper
+        // prototypes: primitive receivers reach their accessors, boxed
+        // this is a genuine wrapper (instanceof/prototype chain), and
+        // valueOf unboxes both primitives and wrapper objects.
+        // Expected output verified against Node (CJS).
+        let (_v, out) = run(r#"console.log(new Number(5) instanceof Number);
+console.log(typeof new Number(5));
+console.log(Object.prototype.toString.call(new Number(5)));
+console.log(Number.prototype.valueOf.call(new Number(5)));
+console.log((5).valueOf());
+Object.defineProperty(Number.prototype, "g", {get(){return typeof this}, configurable:true});
+console.log((5).g);
+const sw = new String("ab");
+console.log(sw[0], sw[1], sw.length);
+console.log(sw instanceof String);
+console.log(new Boolean(true) instanceof Boolean);
+console.log(new Boolean(true).valueOf());
+console.log((true).valueOf());
+console.log(Object(5) === Object(5));
+console.log(Object(5).valueOf());
+console.log(Object("ab").valueOf());
+console.log(Object(true).valueOf());
+console.log(Object.prototype.toString.call(new String("ab")));
+console.log(Object.prototype.toString.call(new Boolean(false)));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "true",
+                "object",
+                "[object Number]",
+                "5",
+                "5",
+                "object",
+                "a b 2",
+                "true",
+                "true",
+                "true",
+                "true",
+                "false",
+                "5",
+                "ab",
+                "true",
+                "[object String]",
+                "[object Boolean]",
             ]
         );
     }
