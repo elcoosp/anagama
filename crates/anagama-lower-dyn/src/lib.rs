@@ -13798,7 +13798,10 @@ impl<'m> DynVm<'m> {
                 // Promise.all(iterable)
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems = self.promise_elems(argv.first(), "Promise.all")?;
+                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.all", dk)?
+                else {
+                    return Ok(derived);
+                };
                 if elems.is_empty() {
                     self.settle_promise(
                         dk,
@@ -13859,7 +13862,10 @@ impl<'m> DynVm<'m> {
                 // Promise.race(iterable)
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems = self.promise_elems(argv.first(), "Promise.race")?;
+                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.race", dk)?
+                else {
+                    return Ok(derived);
+                };
                 for el in elems.iter() {
                     match self.promise_key(el) {
                         Some(pk) if self.promises.contains_key(&pk) => {
@@ -13903,7 +13909,11 @@ impl<'m> DynVm<'m> {
                 // Promise.allSettled(iterable)
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems = self.promise_elems(argv.first(), "Promise.allSettled")?;
+                let Some(elems) =
+                    self.promise_elems_or_reject(argv.first(), "Promise.allSettled", dk)?
+                else {
+                    return Ok(derived);
+                };
                 if elems.is_empty() {
                     self.settle_promise(dk, true, Self::arr_value(Vec::new()));
                     return Ok(derived);
@@ -13960,7 +13970,10 @@ impl<'m> DynVm<'m> {
                 // (Node message "All promises were rejected").
                 let derived = self.new_promise();
                 let dk = self.promise_key(&derived).unwrap();
-                let elems = self.promise_elems(argv.first(), "Promise.any")?;
+                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.any", dk)?
+                else {
+                    return Ok(derived);
+                };
                 if elems.is_empty() {
                     let err = self.make_aggregate_error(Vec::new());
                     self.settle_promise(dk, false, err);
@@ -17291,6 +17304,24 @@ impl<'m> DynVm<'m> {
                 el
             })
             .collect())
+    }
+
+    /// Drain a combinator input; a non-iterable rejects the derived
+    /// promise (Node) instead of throwing synchronously.
+    fn promise_elems_or_reject(
+        &mut self,
+        v: Option<&Value>,
+        name: &str,
+        derived_key: usize,
+    ) -> Result<Option<Vec<Value>>, DynFlow> {
+        match self.promise_elems(v, name) {
+            Ok(elems) => Ok(Some(elems)),
+            Err(DynFlow::Throw(err)) => {
+                self.reject_promise(derived_key, err);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// AggregateError constructor singleton (memoized sentinel).
@@ -24847,7 +24878,39 @@ impl<'m> DynVm<'m> {
                         let fin = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
                         if matches!(fin, Value::Fn(_)) {
                             match self.call_fn_value(&fin, &[]) {
-                                Ok(_) => {}
+                                Ok(v) => {
+                                    // A returned thenable is awaited: its
+                                    // rejection overrides, its fulfillment
+                                    // passes the original settlement on.
+                                    let is_thenable = self.promise_key(&v).is_some()
+                                        || (matches!(
+                                            v,
+                                            Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)
+                                        ) && matches!(
+                                            self.field_get_value(&v, "then"),
+                                            Value::Fn(_)
+                                        ));
+                                    if is_thenable {
+                                        let w = self.new_promise();
+                                        if let Some(wk) = self.promise_key(&w) {
+                                            self.resolve_promise(wk, v);
+                                        }
+                                        let on_f = Self::fn_with_captures(
+                                            0xFFFF_FE38,
+                                            vec![
+                                                Value::Num(derived_key as f64),
+                                                Value::Bool(fulfilled),
+                                                arg.clone(),
+                                            ],
+                                        );
+                                        let on_r = Self::fn_with_captures(
+                                            0xFFFF_FFCA,
+                                            vec![Value::Num(derived_key as f64)],
+                                        );
+                                        let _ = self.then_impl(&w, on_f, on_r);
+                                        return Ok(());
+                                    }
+                                }
                                 Err(DynFlow::Throw(v)) => {
                                     self.reject_promise(derived_key, v);
                                     return Ok(());
@@ -24856,6 +24919,19 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         self.settle_promise(derived_key, fulfilled, arg);
+                        return Ok(());
+                    }
+                    if cl.func == 0xFFFF_FE38 {
+                        // finally(): the callback's thenable fulfilled;
+                        // deliver the settlement captured before it.
+                        let caps = cl.captures.borrow().clone();
+                        let dk = caps
+                            .first()
+                            .map(|v| to_number_js(v) as usize)
+                            .unwrap_or(derived_key);
+                        let orig_fulfilled = matches!(caps.get(1), Some(Value::Bool(true)));
+                        let orig = caps.get(2).cloned().unwrap_or(Value::Void);
+                        self.settle_promise(dk, orig_fulfilled, orig);
                         return Ok(());
                     }
                 }
@@ -33095,6 +33171,69 @@ show('mapped-length', () => { function f(a, b) { return arguments.length + ':' +
                 "any-rej!AggregateError:All promises were rejected(13,14)",
                 "all-thenable:[15]",
                 "race-empty-pending",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_promise_with_resolvers_try_and_finally() {
+        // Promise.withResolvers / Promise.try (Batch NJ) plus the
+        // finally-thenable and combinator non-iterable edges:
+        // withResolvers returns a plain {promise, resolve, reject}
+        // whose resolve/reject need no this; try forwards extra args,
+        // assimilates a returned promise and turns a throw into a
+        // rejection; a thenable returned from finally is awaited and
+        // its rejection overrides; a non-iterable combinator input
+        // yields a rejected promise instead of a synchronous throw.
+        // Expected output verified against Node 26.15.0.
+        let (_v, out) = run(r#"(async () => {
+  var d = Promise.withResolvers();
+  console.log(Object.keys(d).join(","), d.promise instanceof Promise);
+  console.log(typeof d.promise, typeof d.resolve, typeof d.reject);
+  var r = d.resolve;
+  r(1);
+  console.log("wr", await d.promise);
+  console.log("try", await Promise.try(() => 1));
+  try { await Promise.try(() => { throw 2 }); } catch (e) { console.log("try-throw", e); }
+  console.log("try-promise", await Promise.try(() => Promise.resolve(3)));
+  console.log("try-args", await Promise.try((a, b) => a + b, 4, 5));
+  try { await Promise.try(5); } catch (e) { console.log("try-nonfn", e.name); }
+  console.log("fin-val", await Promise.resolve(1).finally(() => 2));
+  try { await Promise.reject(1).finally(() => 2); } catch (e) { console.log("fin-rej", e); }
+  try { await Promise.resolve(1).finally(() => Promise.reject(3)); } catch (e) { console.log("fin-throw", e); }
+  console.log("fin-chain", await Promise.resolve(3).finally(() => Promise.resolve(6)));
+  try { await Promise.any([]); } catch (e) { console.log("any-empty", e.name, e.message, e.errors.length); }
+  try { await Promise.any([Promise.reject(1), Promise.reject(2)]); } catch (e) { console.log("any-rej", e.errors.join(",")); }
+  console.log("any-mixed", await Promise.any([Promise.reject(1), 12]));
+  var p;
+  try { p = Promise.any(5); console.log("any-noniter-returned", p instanceof Promise); } catch (e) { console.log("any-noniter-threw", e.name); }
+  await p.catch((e) => console.log("any-noniter", e.name));
+  try { p = Promise.all(5); console.log("all-noniter-returned", p instanceof Promise); } catch (e) { console.log("all-noniter-threw", e.name); }
+  await p.catch((e) => console.log("all-noniter", e.name));
+})();
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "promise,resolve,reject true",
+                "object function function",
+                "wr 1",
+                "try 1",
+                "try-throw 2",
+                "try-promise 3",
+                "try-args 9",
+                "try-nonfn TypeError",
+                "fin-val 1",
+                "fin-rej 1",
+                "fin-throw 3",
+                "fin-chain 3",
+                "any-empty AggregateError All promises were rejected 0",
+                "any-rej 1,2",
+                "any-mixed 12",
+                "any-noniter-returned true",
+                "any-noniter TypeError",
+                "all-noniter-returned true",
+                "all-noniter TypeError",
             ]
         );
     }
