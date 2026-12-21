@@ -2109,6 +2109,81 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-try-finally-completion",
         "function f() {\n  const log = [];\n  try {\n    try { return \"ret\"; } finally { log.push(\"fin1\"); }\n  } finally { log.push(\"fin2\"); console.log(log.join(\",\")); }\n}\nconsole.log(f());\nfunction g() {\n  for (let i = 0; i < 3; i++) {\n    try { if (i === 1) { continue; } if (i === 2) { break; } console.log(\"body:\" + i); } finally { console.log(\"f:\" + i); }\n  }\n  return \"done\";\n}\nconsole.log(g());\nfunction h() {\n  try { throw new Error(\"e1\"); } catch (e) { return \"caught:\" + e.message; } finally { console.log(\"f3\"); }\n}\nconsole.log(h());\n",
     ),
+    // Batch PAH57: D0-supported PAH57 surface pinned against Node.
+    // Generator next/yield/yield*/return/throw/finally/for-of, console
+    // inspect of arrays/objects, non-unicode regex code units, class
+    // super logical/update and computed names, Buffer numeric
+    // accessors, Proxy @@hasInstance/Array.isArray, and async return
+    // through an awaited finally. Typed coverage is skipped in this
+    // worktree (tsgo absent). Dropped, recorded: circular and
+    // null-prototype inspect notation, the generator toString tag,
+    // spreading a non-array iterable, combined async interleaving
+    // across several pending chains, and a Proxy get trap over a
+    // non-configurable own @@hasInstance.
+    (
+        "d0-console-inspect-array",
+        "console.log([1, \"a\", [2, { b: 3 }]]);\nconsole.log([, 1, undefined, null]);\nconsole.log([\"x\\ny\", \"z\"]);\nconsole.log([]);\nconsole.log([true, false, 0, -0, NaN]);\n",
+    ),
+    (
+        "d0-console-inspect-object",
+        "console.log({ a: 1, b: { c: [1, 2] }, d: \"s\" });\nconsole.log({});\nconsole.log({ x: undefined, y: null, z: [ ] });\n",
+    ),
+    (
+        "d0-gen-next-yield",
+        "function* g() {\n  console.log(\"start\");\n  const a = yield 1;\n  console.log(\"got:\" + a);\n  const b = yield a + 1;\n  return b * 2;\n}\nconst it = g();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next(10)));\nconsole.log(JSON.stringify(it.next(4)));\nconsole.log(JSON.stringify(it.next(99)));\n",
+    ),
+    (
+        "d0-gen-yield-delegate",
+        "function* inner() { yield \"i1\"; yield \"i2\"; return \"iret\"; }\nfunction* outer() {\n  const r = yield* inner();\n  console.log(\"r:\" + r);\n  yield* [10, 20];\n  yield* \"ab\";\n}\nconst vals = [];\nfor (const v of outer()) { vals.push(v); }\nconsole.log(vals.join(\",\"));\nconst it = outer();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\n",
+    ),
+    (
+        "d0-gen-return-finally",
+        "function* g() {\n  try {\n    try { yield 1; yield 2; }\n    finally { console.log(\"inner-fin\"); }\n  } finally { console.log(\"outer-fin\"); }\n  yield 3;\n}\nconst it = g();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.return(9)));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nfunction* e() { try { yield 1; } finally { console.log(\"closed\"); } }\nconst it2 = e();\nit2.next();\nit2.return(7);\nconsole.log(\"done\");\n",
+    ),
+    (
+        "d0-gen-throw-catch-finally",
+        "function* h() {\n  try {\n    yield 1;\n  } catch (e) {\n    console.log(\"caught:\" + e.message);\n    yield 2;\n  } finally {\n    console.log(\"fin\");\n  }\n  yield 3;\n}\nconst it = h();\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.throw(new Error(\"boom\"))));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\n",
+    ),
+    (
+        "d0-gen-iterator-protocol",
+        "function* g() { yield 1; }\nconst it = g();\nconsole.log(typeof it.next, typeof it.return, typeof it.throw);\nconsole.log(it[Symbol.iterator]() === it);\nconsole.log(JSON.stringify(it.next()));\nconsole.log(JSON.stringify(it.next()));\n",
+    ),
+    (
+        "d0-gen-forof",
+        "function* g() {\n  try {\n    for (let i = 0; i < 3; i++) { yield i; }\n  } finally { console.log(\"closed\"); }\n}\nfor (const v of g()) { console.log(\"v\" + v); if (v === 1) { break; } }\nfunction* h() { for (const x of [1, 2, 3]) { yield x * 10; } }\nfor (const v of h()) { console.log(v); }\n",
+    ),
+    (
+        "d0-regex-codeunit-match-index",
+        "const s = \"\\ud83d\\ude00x\\ud83d\\ude00\";\nconst re = /./g;\nlet m;\nconst out = [];\nwhile ((m = re.exec(s)) !== null) { out.push(m.index + \":\" + m[0].length); }\nconsole.log(out.join(\",\"), s.length);\nconsole.log(s.match(/\\ud83d\\ude00/g).length);\nconsole.log(s.match(/[\\uD800-\\uDBFF]/g).length, s.match(/[\\uDE00]/).index);\nconsole.log(s.replace(/x/, \"y\"), s.indexOf(\"x\"));\nconsole.log(/\\ud83d/.test(s), /^..$/.test(\"\\ud83d\\ude00\"));\n",
+    ),
+    (
+        "d0-class-super-logical-update",
+        "class A { get v() { return 5; } }\nA.prototype.c = 0;\nA.prototype.n = 10;\nclass B extends A {\n  m() { return super.v && super.v + 1; }\n  z() { return super.c || \"fallback\"; }\n  inc() { return super.n++; }\n  pre() { return --super.n; }\n}\nconst b = new B();\nconsole.log(b.m());\nconsole.log(b.z());\nconsole.log(b.inc(), b.n, A.prototype.n);\nconsole.log(b.pre(), b.n, A.prototype.n);\n",
+    ),
+    (
+        "d0-class-computed-names",
+        "const k = \"he\" + \"llo\";\nconst sym = Symbol(\"s\");\nclass C {\n  [k]() { return 1; }\n  static [k + \"S\"] = 2;\n  get [k + \"G\"]() { return 3; }\n  [sym]() { return 4; }\n  [Symbol.iterator]() { return [7].values(); }\n}\nconst c = new C();\nconsole.log(c.hello(), C.helloS, c.helloG, c[sym]());\nconsole.log(Object.getOwnPropertyNames(C.prototype).join(\",\"));\nconsole.log(Object.getOwnPropertySymbols(C.prototype).length);\nconsole.log(JSON.stringify(c[Symbol.iterator]().next()));\nfor (const v of c) { console.log(v); }\n",
+    ),
+    (
+        "d0-buffer-numeric-accessors",
+        "const b = Buffer.from([1, 2, 3, 4]);\nb[0] = 255;\nconsole.log(b[0], b.readUInt8(0));\nb.writeUInt16LE(513, 1);\nconsole.log(b[1], b[2], b.readUInt16LE(1), b.readUInt16BE(1));\nb.writeInt8(-1, 0);\nconsole.log(b[0], b.readInt8(0));\nb[3] = 256;\nconsole.log(b[3]);\nconsole.log(b[9], b[\"1\"], b.length);\nconst u = new Uint8Array(2);\nu[0] = 7;\nconsole.log(u[0], u[1]);\n",
+    ),
+    (
+        "d0-proxy-hasinstance",
+        "function F() {}\nObject.defineProperty(F, Symbol.hasInstance, { value: (x) => typeof x === \"number\", configurable: true });\nconsole.log(1 instanceof F, \"x\" instanceof F);\nconst P = new Proxy(F, { get(t, k, r) { if (k === Symbol.hasInstance) { return (x) => x === \"special\"; } return Reflect.get(t, k, r); } });\nconsole.log(\"special\" instanceof P, 1 instanceof P);\nclass K {}\nconsole.log({} instanceof K, new K() instanceof K);\n",
+    ),
+    (
+        "d0-proxy-isarray",
+        "const arr = [1, 2];\nconsole.log(Array.isArray(arr));\nconsole.log(Array.isArray(new Proxy(arr, {})));\nconsole.log(Array.isArray(new Proxy({ length: 0 }, {})));\nconst revoked = Proxy.revocable([], {});\nconsole.log(Array.isArray(revoked.proxy));\nrevoked.revoke();\ntry { Array.isArray(revoked.proxy); } catch (e) { console.log(e.name); }\nconsole.log(Array.isArray({ [Symbol.toStringTag]: \"Array\" }));\nconsole.log(Array.isArray(new Proxy(function () {}, {})));\n",
+    ),
+    (
+        "d0-async-return-finally",
+        "async function f() {\n  try { return 1; } finally { await Promise.resolve(); console.log(\"fin1\"); }\n}\nf().then((v) => console.log(\"v:\" + v));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-async-throw-awaited-finally",
+        "async function h() {\n  try { throw new Error(\"x\"); } finally { await 0; console.log(\"fin2\"); }\n}\nh().catch((e) => console.log(\"err:\" + e.message));\nconsole.log(\"sync\");\n",
+    ),
 ];
 
 #[test]
