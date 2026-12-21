@@ -4794,19 +4794,50 @@ fn class_element_name(key: &PropertyKey<'_>, accessor: Option<bool>) -> Option<S
 /// installed, so the name only exists at run time. `accessor` adds the
 /// `get `/`set ` prefix. The key is already a side-effect-free local.
 fn define_fn_name(ctx: &mut Ctx, f: Expr, key: Expr, accessor: Option<bool>) -> Stmt {
-    let key = Expr::Call(Box::new(Expr::Ident("String".to_string())), vec![key]);
+    // SetFunctionName special-cases a Symbol key: the name is
+    // `[description]` (or "" when the symbol has no description), not
+    // String(key) ("Symbol(description)") - Batch PAH59.
+    let desc = Expr::Member(Box::new(key.clone()), "description".to_string());
+    let symbol_name = Expr::Ternary(
+        Box::new(Expr::BinOp(
+            BinOpKind::Eq,
+            Box::new(Expr::Typeof(Box::new(key.clone()))),
+            Box::new(Expr::Str("symbol".to_string())),
+        )),
+        Box::new(Expr::Ternary(
+            Box::new(Expr::BinOp(
+                BinOpKind::Eq,
+                Box::new(desc.clone()),
+                Box::new(Expr::Ident("undefined".to_string())),
+            )),
+            Box::new(Expr::Str(String::new())),
+            Box::new(Expr::BinOp(
+                BinOpKind::Add,
+                Box::new(Expr::Str("[".to_string())),
+                Box::new(Expr::BinOp(
+                    BinOpKind::Add,
+                    Box::new(desc),
+                    Box::new(Expr::Str("]".to_string())),
+                )),
+            )),
+        )),
+        Box::new(Expr::Call(
+            Box::new(Expr::Ident("String".to_string())),
+            vec![key],
+        )),
+    );
     let name = match accessor {
         Some(true) => Expr::BinOp(
             BinOpKind::Add,
             Box::new(Expr::Str("get ".to_string())),
-            Box::new(key),
+            Box::new(symbol_name),
         ),
         Some(false) => Expr::BinOp(
             BinOpKind::Add,
             Box::new(Expr::Str("set ".to_string())),
-            Box::new(key),
+            Box::new(symbol_name),
         ),
-        None => key,
+        None => symbol_name,
     };
     synth_stmt(
         ctx,
@@ -6204,12 +6235,55 @@ fn convert_class_decl(ctx: &mut Ctx, class: &Class<'_>) -> Option<Stmt> {
     ))
 }
 
+fn assignment_inferred_name(left: &AssignmentTarget<'_>) -> Option<String> {
+    match left {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
+        AssignmentTarget::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+        AssignmentTarget::ComputedMemberExpression(m) => match &m.expression {
+            Expression::StringLiteral(s) => Some(s.value.as_str().unwrap_or("").to_string()),
+            Expression::NumericLiteral(n) => Some(format!("{}", n.value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn convert_class_expr(ctx: &mut Ctx, class: &Class<'_>) -> Option<Expr> {
+    convert_class_expr_inferred(ctx, class, None)
+}
+
+/// Class expression conversion with Node's inferred name (Batch PAH59):
+/// an anonymous class takes the enclosing binding or property key when
+/// there is one (`var C = class {}` -> "C") and "" otherwise
+/// (`(class {}).name` -> ""). The `__class_N` name stays internal to the
+/// class body for self-reference; the public `name` is set explicitly.
+fn convert_class_expr_inferred(
+    ctx: &mut Ctx,
+    class: &Class<'_>,
+    inferred: Option<&str>,
+) -> Option<Expr> {
     let name = match &class.id {
-        Some(id) => id.name.to_string(),
+        Some(id) => return convert_class(ctx, class, id.name.as_str(), true),
         None => format!("__class_{}", ctx.id()),
     };
-    convert_class(ctx, class, &name, true)
+    let expr = convert_class(ctx, class, &name, true)?;
+    Some(Expr::Call(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("Object".to_string())),
+            "defineProperty".to_string(),
+        )),
+        vec![
+            expr,
+            Expr::Str("name".to_string()),
+            Expr::ObjectLit(vec![
+                (
+                    "value".to_string(),
+                    Expr::Str(inferred.unwrap_or("").to_string()),
+                ),
+                ("configurable".to_string(), Expr::Bool(true)),
+            ]),
+        ],
+    ))
 }
 
 /// Max converter nesting depth (expressions and statements).
@@ -6245,6 +6319,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         kind: StmtKind::ExprStmt(v),
                     });
                 }
+                // Anonymous class RHS with `=` takes the target name
+                // (Batch PAH59), same as the expression path.
+                let inferred: Option<String> = if a.operator == AssignmentOperator::Assign {
+                    assignment_inferred_name(&a.left)
+                } else {
+                    None
+                };
                 let target = match &a.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => {
                         Expr::Ident(ctx.resolve(&id.name))
@@ -6348,7 +6429,12 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     }
                     _ => (Vec::new(), target.clone()),
                 };
-                let value = convert_expr(ctx, &a.right)?;
+                let value = match (&a.right, &inferred) {
+                    (Expression::ClassExpression(c), Some(n)) if c.id.is_none() => {
+                        convert_class_expr_inferred(ctx, c, Some(n))?
+                    }
+                    _ => convert_expr(ctx, &a.right)?,
+                };
                 // Logical assignments desugar to a conditional assign.
                 let logical_cond = match a.operator {
                     AssignmentOperator::LogicalAnd => Some(target.clone()),
@@ -6488,6 +6574,8 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         return None;
                     }
                 };
+                // Source spelling, before shadow renaming, for inference.
+                let orig_name = name.clone();
                 let ty = d
                     .type_annotation
                     .as_ref()
@@ -6496,7 +6584,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 // shadowed name in the init resolves to the new
                 // binding (TDZ slot, as before).
                 let name = ctx.declare(&name);
+                // An anonymous class initializer takes the binding's
+                // source name as its inferred `name` (Node: `var C =
+                // class {}` gives C.name === "C") - Batch PAH59.
                 let init = match &d.init {
+                    Some(Expression::ClassExpression(c)) if c.id.is_none() => {
+                        convert_class_expr_inferred(ctx, c, Some(&orig_name))?
+                    }
                     Some(e) => convert_expr(ctx, e)?,
                     None => Expr::Ident("undefined".to_string()),
                 };
@@ -8435,6 +8529,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             if is_super_target(&a.left) {
                 return convert_super_assignment(ctx, a);
             }
+            // An anonymous class assigned with `=` takes the target's
+            // name (Node: `C = class {}` -> C.name === "C") - Batch
+            // PAH59. Only statically known target names are inferred.
+            let inferred: Option<String> = if a.operator == AssignmentOperator::Assign {
+                assignment_inferred_name(&a.left)
+            } else {
+                None
+            };
             let target = match &a.left {
                 AssignmentTarget::AssignmentTargetIdentifier(id) => {
                     Expr::Ident(ctx.resolve(&id.name))
@@ -8465,7 +8567,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     return None;
                 }
             };
-            let value = convert_expr(ctx, &a.right)?;
+            let value = match (&a.right, &inferred) {
+                (Expression::ClassExpression(c), Some(n)) if c.id.is_none() => {
+                    convert_class_expr_inferred(ctx, c, Some(n))?
+                }
+                _ => convert_expr(ctx, &a.right)?,
+            };
             let assign = |ctx: &mut Ctx, target: Expr, value: Expr| {
                 let _ = ctx;
                 Expr::AssignVal(Box::new(target), Box::new(value))

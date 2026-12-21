@@ -40165,6 +40165,59 @@ console.log(T.who, T.val);
     }
 
     #[test]
+    fn d0_class_symbol_and_anonymous_expr_names() {
+        // Batch PAH59: computed symbol keys follow SetFunctionName
+        // (`[description]`, "" without a description, accessor prefix
+        // kept) and anonymous class expressions get Node's inferred
+        // name (binding/target key) or "". Expected output verified
+        // against Node 26 on the same source.
+        // Recorded subsets (not asserted here): object-literal property
+        // values (`({ p: class {} }).p.name`), `export default class {}`
+        // ("default") and runtime computed targets (`o[k] = class {}`)
+        // still use the anonymous internal name; a named class
+        // expression heritage self-reference reports a TDZ
+        // ReferenceError with a different message than Node's
+        // "Cannot access 'E2' before initialization".
+        let (_v, out) = run(r#"const s = Symbol("foo");
+const e = Symbol();
+class A { [Symbol.iterator](){} m(){} }
+console.log(A.prototype[Symbol.iterator].name, Object.getOwnPropertyDescriptor(A.prototype, Symbol.iterator).value.name);
+class B { [s](){} }
+class G { get [s](){} set [s](v){} }
+console.log(B.prototype[s].name, Object.getOwnPropertyDescriptor(G.prototype, s).get.name, Object.getOwnPropertyDescriptor(G.prototype, s).set.name);
+class Z0 { [e](){} }
+class Z1 { get [e](){} }
+console.log(JSON.stringify(Z0.prototype[e].name), JSON.stringify(Object.getOwnPropertyDescriptor(Z1.prototype, e).get.name));
+var C = class {};
+console.log(JSON.stringify(C.name), JSON.stringify((class {}).name));
+let L = class {};
+console.log(L.name);
+var Q; Q = class {};
+console.log(Q.name);
+var o = {}; o.p = class {};
+o["q"] = class {};
+console.log(o.p.name, o.q.name);
+var N = class Inner {};
+console.log(N.name);
+console.log(class {}.name);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "[Symbol.iterator] [Symbol.iterator]",
+                "[foo] get [foo] set [foo]",
+                "\"\" \"get \"",
+                "\"C\" \"\"",
+                "L",
+                "Q",
+                "p q",
+                "Inner",
+                "",
+            ]
+        );
+    }
+
+    #[test]
     fn d0_proxy_trap_matrix() {
         // Batch PAH55. Every expected line is Node-verified (Node 26):
         //   $ node -e '...the same source...'
