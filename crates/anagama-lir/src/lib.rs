@@ -3159,6 +3159,10 @@ impl<'m> RefVm<'m> {
                                         "false".to_string()
                                     }
                                 }
+                                // PAH59: the undefined sentinel (a
+                                // non-participating capture) is JS undefined,
+                                // which array toString renders as empty text.
+                                2 if *v == UNDEF_STR => String::new(),
                                 2 => vm.str_of(*v),
                                 3 => "[object Object]".to_string(),
                                 // PAH54: RegExp element -> /pattern/flags

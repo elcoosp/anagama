@@ -73,16 +73,27 @@
 //! multi-line stack trace.
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
-//! are elements 1/2, not properties) and a no-match exec still supports
-//! `.length`/element/`.index`/`.input` reads where JS throws TypeError
-//! (the index/input reads are bounds-guarded, so they yield NaN /
-//! "undefined", never a bad pointer). A function replacement can never
-//! reach the regex host: D1 has no callable value kind - an arrow or a
-//! function reference is MakeClosure/MakeClosureMemo bytecode (an
-//! explicit Err) and a builtin such as String is an unsupported
-//! LoadBuiltin - and the replace lowering requires the replacement to
-//! be Str/IdxStr. A method call on an out-of-range checked-get
-//! regex element traps (guarded pointer) rather than throwing TypeError,
+//! are elements 1/2, not properties). A no-match exec is JS null; D1's
+//! carrier is an empty array, and `.length`, element reads and
+//! `.index`/`.input` on it now throw a real TypeError through the normal
+//! exception path (PAH59) instead of yielding 0/undefined/NaN (uncaught
+//! in main this is D1's usual fatal guard trap) - but
+//! truthiness and other array methods still see the empty array (a
+//! `if (m)` / `m.join()` on no match does not behave like null), and
+//! String.match with a global regex still returns an empty array where
+//! JS returns null. A function replacement can never reach the regex
+//! host: D1 has no callable value kind - an arrow or a function
+//! reference is MakeClosure/MakeClosureMemo bytecode (an explicit Err),
+//! a builtin such as String is an unsupported LoadBuiltin (only the
+//! RegExp and Error constructors are recognized, as Num markers), and
+//! the replace lowering requires the replacement to be Str/IdxStr.
+//! Non-participating captures use the undefined Ptr sentinel: a Str
+//! checked get now records flag 0 for it (so typeof is "undefined")
+//! and whole-array prints render it as empty text, but a D1 array cannot
+//! hold a real Void element - the only element union is VoidNum
+//! (Leaf::VoidNum), there is no Leaf::Void - so the sentinel stays the
+//! representation. A method call on an out-of-range checked-get regex
+//! element traps (guarded pointer) rather than throwing TypeError,
 //! matching the existing checked-get field-access behavior.
 
 use crate::{ByteInst, DynFn, DynModule};
@@ -1229,6 +1240,74 @@ impl FnLower {
         };
         self.cur_block = join_b;
         Ok(self.load_local_typed(tmp, ty))
+    }
+    /// PAH59: a no-match exec result is JS null, so `.length`, an element
+    /// read and `.index`/`.input` on it throw TypeError. The D1 carrier
+    /// stays an empty array (a match always has at least the full-match
+    /// element), so every exec-shaped consumer is guarded: an empty array
+    /// throws through the normal exception path, a match continues. This
+    /// replaces the previous silent 0/undefined/NaN answers with Node's
+    /// behavior instead of inventing a null value kind.
+    fn guard_exec_match(&mut self, arr: u32, what: &str, fname: &str) -> Result<(), String> {
+        // A match always has >= 1 element, so the length itself is the
+        // branch condition (no zero constant / compare needed).
+        let len = self.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+        let base = self.blocks.len();
+        for _ in 0..2 {
+            self.blocks.push(LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts: Vec::new(),
+                term: LTerm::Return(None),
+            });
+        }
+        let (throw_b, join_b) = (base, base + 1);
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: len,
+            then_block: join_b,
+            then_args: vec![],
+            else_block: throw_b,
+            else_args: vec![],
+        };
+        // The throw arm leaves the expression's stack behind (it dispatches
+        // to the catch handler or escapes the frame); the join continuation
+        // is the non-throwing path, so restore the simulated state for it.
+        let saved_stack = self.stack.clone();
+        let saved_kinds = self.kinds.clone();
+        let saved_handlers = self.handlers.clone();
+        self.cur_block = throw_b;
+        // Uncaught in main/toplevel: the TypeError is fatal, so a guard trap
+        // is the whole behavior - skip building the Error payload (keeps the
+        // patch backend's stencil frame small).
+        if self.handlers.is_empty() && (fname == "main" || fname == "__anagama_toplevel__") {
+            let z = self.const_i(0);
+            let _g = self.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
+            let dummy = self.ret_dummy();
+            self.blocks[throw_b].term = LTerm::Return(Some(dummy));
+            self.stack = saved_stack;
+            self.kinds = saved_kinds;
+            self.handlers = saved_handlers;
+            self.cur_block = join_b;
+            return Ok(());
+        }
+        let ename = self.const_str("TypeError");
+        let msg = self.const_str(&format!(
+            "Cannot read properties of null (reading '{what}')"
+        ));
+        let ev = self.new_error_value(ename, msg, "TypeError");
+        self.emit_throw(ev, Kind::Error, fname)?;
+        // emit_throw leaves a dead continuation block; keep it well-formed.
+        let dead = self.cur_block;
+        self.blocks[dead].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.stack = saved_stack;
+        self.kinds = saved_kinds;
+        self.handlers = saved_handlers;
+        self.cur_block = join_b;
+        Ok(())
     }
     /// Batch PV: NumStr flag/parts for guarded consumers. The
     /// guarded ptr selects the empty string on the Num path so
@@ -6595,6 +6674,11 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
+                    // PAH59: `.length` on a no-match exec result is a
+                    // TypeError in JS (the result is null, not []).
+                    if matches!(k, Kind::Arr { .. }) && lo.exec_sites.contains(&v) {
+                        lo.guard_exec_match(v, "length", &f.name)?;
+                    }
                     // D9: strings report UTF-16 code units on every tier;
                     // arrays report their element count from the header.
                     let opcode = if matches!(k, Kind::Str) {
@@ -6678,9 +6762,11 @@ fn lower_fn_full(
                         // remains a recorded subset gap).
                         match name.as_str() {
                             "index" => {
-                                // PAH56: element 1 exists only on a match
-                                // (no-match exec is an empty array); the
-                                // guarded read yields undefined -> NaN.
+                                // PAH59: `.index` on a no-match exec result
+                                // throws TypeError (null has no properties).
+                                lo.guard_exec_match(obj, "index", &f.name)?;
+                                // PAH56: the guarded read stays as a safety
+                                // net; on a match element 1 is the index.
                                 let dflt = lo.const_str("undefined");
                                 let p = lo.guarded_arr_elem(obj, 1, LTy::Ptr, dflt)?;
                                 let rd = lo.const_i(0);
@@ -6690,8 +6776,8 @@ fn lower_fn_full(
                                 continue;
                             }
                             "input" => {
-                                // PAH56: same guard; element 2 is the
-                                // subject string on a match.
+                                // PAH59: same TypeError for `.input`.
+                                lo.guard_exec_match(obj, "input", &f.name)?;
                                 let dflt = lo.const_str("undefined");
                                 let p = lo.guarded_arr_elem(obj, 2, LTy::Ptr, dflt)?;
                                 lo.push_k(p, Kind::Str);
@@ -7925,6 +8011,11 @@ fn lower_fn_full(
                         lo.charat_sites.insert(v, (base, ii));
                         lo.push_k(v, Kind::IdxStr);
                     } else if matches!(kbase, Kind::Arr { .. }) {
+                        // PAH59: element read on a no-match exec result is a
+                        // TypeError in JS (null has no indexed properties).
+                        if lo.exec_sites.contains(&base) {
+                            lo.guard_exec_match(base, "element", &f.name)?;
+                        }
                         // B3 print-only checked get (docs/checked-array-get.md):
                         // bounds-compare splits the block; in-range loads
                         // the element into a temp slot with flag=1, OOB
@@ -7977,8 +8068,18 @@ fn lower_fn_full(
                                 0,
                             );
                             lo.store_local(elem_slot, elem);
-                            let one = lo.const_i(1);
-                            lo.store_local(flag_slot, one);
+                            // PAH59: a Str slot holding the undefined
+                            // sentinel (a non-participating regex capture)
+                            // is undefined, not the string of that name -
+                            // flag 0 makes typeof/print/eq agree with the
+                            // sentinel identity the join/eq paths already use.
+                            let flag = if matches!(elem_kind, Kind::Str | Kind::IdxStr) {
+                                let m1 = lo.const_i(-1);
+                                lo.fresh(op::CMP_I, LTy::I64, elem, m1, 0, 0, 1)
+                            } else {
+                                lo.const_i(1)
+                            };
+                            lo.store_local(flag_slot, flag);
                         }
                         lo.blocks[in_b].term = LTerm::Branch {
                             block: join_b,
@@ -11088,10 +11189,10 @@ console.log(/b/i);
     fn d1_regexp_recorded_gaps_err() {
         // PAH54 recorded gaps: each unsupported RegExp surface is an
         // explicit Err, never a silent reinterpretation. (Behavioral
-        // gaps that do not Err - exec no-match length/index reads,
-        // index/input as elements, heterogeneous regex arrays - are
-        // recorded in the module header and exercised by
-        // d1_regexp_subset_behavior.)
+        // gaps that do not Err - exec index/input as elements,
+        // heterogeneous regex arrays - are recorded in the module header
+        // and exercised by d1_regexp_subset_behavior; no-match exec
+        // access now throws like Node, see d1_regexp_nomatch_access_throws.)
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
@@ -11252,14 +11353,15 @@ f();
         // (the Ptr sentinel), and a no-match exec prints/compares as
         // null. Node-verified output; the remaining approximations are
         // recorded in the module header:
-        // - exec on no match is still an empty D1 array for .length/.index
-        //   reads and element gets (Node throws a TypeError on null)
         // - exec exposes index/input as elements, not properties
+        // - no-match truthiness/array methods still see the empty carrier
+        // (property/element/.index access throws, PAH59)
         let src = r#"function f() {
   const a = "ab".split(/(x)?/);
   console.log(a.join("|"));
   console.log(a[1] === undefined);
   console.log(a[1] === "x");
+  console.log(typeof a[1]);
   console.log(a[0] === undefined);
   console.log(a[0] === "a");
   console.log(a[9] === undefined);
@@ -11279,7 +11381,7 @@ console.log("ab".match(/z/) === null);
 "#;
         d1_string_backends(
             src,
-            "a||b\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\nnull\ntrue\nfalse\nfalse\nb\nnull\ntrue\n",
+            "a||b\ntrue\nfalse\nundefined\nfalse\ntrue\ntrue\ntrue\ntrue\nnull\ntrue\nfalse\nfalse\nb\nnull\ntrue\n",
         );
     }
 
@@ -11327,22 +11429,25 @@ console.log(a[0].exec("ab")[0]);
     }
 
     #[test]
-    fn d1_regexp_nomatch_access_recorded() {
-        // PAH56: a no-match exec is an empty D1 array. `.length` and
-        // element reads are already checked, and `.index`/`.input` are
-        // now bounds-guarded too (they used to LOAD_ARR past the end and
-        // deref the resulting null Ptr): the guard yields undefined ->
-        // NaN for `.index` and "undefined" for `.input`.
-        // Node throws TypeError ("Cannot read properties of null
-        // (reading 'length')" / "'0'" / "'index'"), which D1 does not
-        // model here - recorded gap, not a crash.
-        let src = r#"const m = /z/.exec("ab");
-console.log(m.length);
-console.log(m[0]);
-console.log(m.index);
-console.log(m.input);
+    fn d1_regexp_nomatch_access_throws() {
+        // PAH59: a no-match exec is JS null, so `.length`, an element
+        // read and `.index`/`.input` throw TypeError (Node-verified
+        // behavior). One try per function: D1's within-fn handler phi
+        // does not support two catch blocks in one function (recorded).
+        // A match still reads normally.
+        let src = r#"function len() { const m = /z/.exec("ab"); try { console.log(m.length); } catch (e) { console.log(e.name); } }
+function elem() { const m = /z/.exec("ab"); try { console.log(m[0]); } catch (e) { console.log(e.name); } }
+function idx() { const m = /z/.exec("ab"); try { console.log(m.index); } catch (e) { console.log(e.name); } }
+function inp() { const m = /z/.exec("ab"); try { console.log(m.input); } catch (e) { console.log(e.name); } }
+function hit() { const m = /b/.exec("ab"); console.log(m[0]); console.log(m.index); console.log(m.input); }
+function inner() { const m = /z/.exec("ab"); return m.length; }
+function outer() { try { inner(); } catch (e) { console.log(e.name); } }
+len(); elem(); idx(); inp(); hit(); outer();
 "#;
-        d1_string_backends(src, "0\nundefined\nNaN\nundefined\n");
+        d1_string_backends(
+            src,
+            "TypeError\nTypeError\nTypeError\nTypeError\nb\n1\nab\nTypeError\n",
+        );
     }
 
     #[test]

@@ -594,6 +594,9 @@ pub extern "C" fn anagama_print_arr(ptr: i64, kind: i64) {
                         "false".to_string()
                     }
                 }
+                // PAH59: the undefined sentinel (a non-participating
+                // capture) renders as empty text in array toString.
+                2 if *v == anagama_lir::UNDEF_STR => String::new(),
                 2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
                 3 => "[object Object]".to_string(),
                 // PAH54: RegExp element -> /pattern/flags from its
