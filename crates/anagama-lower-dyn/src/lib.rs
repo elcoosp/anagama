@@ -3301,11 +3301,9 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 }
             }
             Expr::GeneratorFnExpr(inner) => walk_expr(inner, bound, free, fn_index),
-            Expr::Yield { argument, .. } => {
-                if let Some(a) = argument {
-                    walk_expr(a, bound, free, fn_index);
-                }
-            }
+            Expr::Yield {
+                argument: Some(a), ..
+            } => walk_expr(a, bound, free, fn_index),
             _ => {}
         }
     }
@@ -3491,11 +3489,9 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 add(acc, &f);
             }
             Expr::GeneratorFnExpr(inner) => walk_expr(inner, acc, fn_index),
-            Expr::Yield { argument, .. } => {
-                if let Some(a) = argument {
-                    walk_expr(a, acc, fn_index);
-                }
-            }
+            Expr::Yield {
+                argument: Some(a), ..
+            } => walk_expr(a, acc, fn_index),
             Expr::BinOp(_, a, b) => {
                 walk_expr(a, acc, fn_index);
                 walk_expr(b, acc, fn_index);
@@ -4935,10 +4931,9 @@ fn inspect_source_fn_name(src: &str) -> Option<String> {
     let s = s.strip_prefix("async ").unwrap_or(s);
     let rest = if let Some(r) = s.strip_prefix("function") {
         r.trim_start().strip_prefix('*').unwrap_or(r).trim_start()
-    } else if let Some(r) = s.strip_prefix("class") {
-        r.trim_start()
     } else {
-        return None;
+        let r = s.strip_prefix("class")?;
+        r.trim_start()
     };
     let name: String = rest
         .chars()
@@ -12845,7 +12840,7 @@ impl<'m> DynVm<'m> {
                 let _ = self.dyn_field_set(&out, "done", Value::Bool(done));
                 return Ok(out);
             }
-            c @ (0xFFFF_FE79 | 0xFFFF_FE7A | 0xFFFF_FE7B) => {
+            c @ 0xFFFF_FE79..=0xFFFF_FE7B => {
                 // Generator.prototype.next/return/throw (PAH57):
                 // recv-prefixed; the resume value drives the saved
                 // frame.
@@ -16087,7 +16082,7 @@ impl<'m> DynVm<'m> {
             let mut raw = Vec::with_capacity(size);
             if let Some(is_double) = float {
                 if is_double {
-                    raw.extend_from_slice(&(value as f64).to_bits().to_le_bytes());
+                    raw.extend_from_slice(&value.to_bits().to_le_bytes());
                 } else {
                     raw.extend_from_slice(&(value as f32).to_bits().to_le_bytes());
                 }
@@ -19367,6 +19362,7 @@ impl<'m> DynVm<'m> {
             Value::Arr(a) => self.inspect_array(a, depth),
             Value::Obj { shape, fields } => self.inspect_object(v, shape.get(), fields, depth),
             Value::ObjRt { .. } => v.to_display(),
+            Value::Map(_) | Value::Set(_) => v.to_display(),
         }
     }
 
@@ -21628,7 +21624,7 @@ impl<'m> DynVm<'m> {
             // point with `u`/`v`, one UTF-16 code unit otherwise).
             r.last_index = if empty {
                 let unicode = flags.contains('u') || flags.contains('v');
-                anagama_interp::regex::advance_string_index(&subject, next, unicode)
+                anagama_interp::regex::advance_unit(&subject, next, unicode)
             } else {
                 next
             };
@@ -26192,68 +26188,35 @@ impl<'m> DynVm<'m> {
         // locals/handler stack and delivers the value next/throw/return
         // passed in. The prologue above ran only to reconstruct the
         // frame shell; the saved state wins.
-        if let Some(inc) = self.gen_resume.take() {
-            if inc.resume {
-                let (saved_locals, saved_stack, saved_handlers, saved_pc, saved_mapped, delegate) = {
-                    let st = self.gen_states.get_mut(&inc.id).expect("active generator");
-                    (
-                        std::mem::take(&mut st.locals),
-                        std::mem::take(&mut st.stack),
-                        std::mem::take(&mut st.handlers),
-                        st.pc,
-                        st.mapped_args.take(),
-                        st.delegate.clone(),
-                    )
-                };
-                locals = saved_locals;
-                stack = saved_stack;
-                handlers = saved_handlers;
-                pc = saved_pc;
-                mapped_args = saved_mapped;
-                if let Some(it) = delegate {
-                    match inc.kind {
-                        GenIncoming::Next(v) => match self.gen_delegate_step(&it, "next", v) {
-                            Ok((val, done)) => {
-                                if done {
-                                    if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                        st.delegate = None;
-                                    }
-                                    stack.push(val);
-                                } else {
-                                    let st =
-                                        self.gen_states.get_mut(&inc.id).expect("active generator");
-                                    st.locals = std::mem::take(&mut locals);
-                                    st.stack = std::mem::take(&mut stack);
-                                    st.handlers = std::mem::take(&mut handlers);
-                                    st.pc = pc;
-                                    st.mapped_args = mapped_args.take();
-                                    return Err(DynFlow::Yield(val));
+        if let Some(inc) = self.gen_resume.take()
+            && inc.resume
+        {
+            let (saved_locals, saved_stack, saved_handlers, saved_pc, saved_mapped, delegate) = {
+                let st = self.gen_states.get_mut(&inc.id).expect("active generator");
+                (
+                    std::mem::take(&mut st.locals),
+                    std::mem::take(&mut st.stack),
+                    std::mem::take(&mut st.handlers),
+                    st.pc,
+                    st.mapped_args.take(),
+                    st.delegate.clone(),
+                )
+            };
+            locals = saved_locals;
+            stack = saved_stack;
+            handlers = saved_handlers;
+            pc = saved_pc;
+            mapped_args = saved_mapped;
+            if let Some(it) = delegate {
+                match inc.kind {
+                    GenIncoming::Next(v) => match self.gen_delegate_step(&it, "next", v) {
+                        Ok((val, done)) => {
+                            if done {
+                                if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                    st.delegate = None;
                                 }
-                            }
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
-                            }
-                            Err(e) => return Err(e),
-                        },
-                        GenIncoming::Return(v) => {
-                            let m = self.field_get_value(&it, "return");
-                            if matches!(m, Value::Fn(_)) {
-                                let res = match self.call_fn_value_this(&m, &it, &[v]) {
-                                    Ok(r) => r,
-                                    Err(DynFlow::Throw(tv)) => {
-                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                        Value::Void
-                                    }
-                                    Err(e) => return Err(e),
-                                };
-                                let done = truthy(&self.field_get_value(&res, "done"));
-                                let val = self.field_get_value(&res, "value");
-                                if done {
-                                    if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                        st.delegate = None;
-                                    }
-                                    return Ok(val);
-                                }
+                                stack.push(val);
+                            } else {
                                 let st =
                                     self.gen_states.get_mut(&inc.id).expect("active generator");
                                 st.locals = std::mem::take(&mut locals);
@@ -26263,71 +26226,100 @@ impl<'m> DynVm<'m> {
                                 st.mapped_args = mapped_args.take();
                                 return Err(DynFlow::Yield(val));
                             }
-                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                st.delegate = None;
-                            }
-                            return Ok(v);
                         }
-                        GenIncoming::Throw(v) => {
-                            let has_throw =
-                                matches!(self.field_get_value(&it, "throw"), Value::Fn(_));
-                            if has_throw {
-                                match self.gen_delegate_step(&it, "throw", v) {
-                                    Ok((val, done)) => {
-                                        if done {
-                                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                                st.delegate = None;
-                                            }
-                                            stack.push(val);
-                                        } else {
-                                            let st = self
-                                                .gen_states
-                                                .get_mut(&inc.id)
-                                                .expect("active generator");
-                                            st.locals = std::mem::take(&mut locals);
-                                            st.stack = std::mem::take(&mut stack);
-                                            st.handlers = std::mem::take(&mut handlers);
-                                            st.pc = pc;
-                                            st.mapped_args = mapped_args.take();
-                                            return Err(DynFlow::Yield(val));
-                                        }
-                                    }
-                                    Err(DynFlow::Throw(tv)) => {
-                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?
-                                    }
-                                    Err(e) => return Err(e),
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    },
+                    GenIncoming::Return(v) => {
+                        let m = self.field_get_value(&it, "return");
+                        if matches!(m, Value::Fn(_)) {
+                            let res = match self.call_fn_value_this(&m, &it, &[v]) {
+                                Ok(r) => r,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    Value::Void
                                 }
-                            } else {
-                                let m = self.field_get_value(&it, "return");
-                                if matches!(m, Value::Fn(_)) {
-                                    let _ = self.call_fn_value_this(&m, &it, &[]);
-                                }
+                                Err(e) => return Err(e),
+                            };
+                            let done = truthy(&self.field_get_value(&res, "done"));
+                            let val = self.field_get_value(&res, "value");
+                            if done {
                                 if let Some(st) = self.gen_states.get_mut(&inc.id) {
                                     st.delegate = None;
-                                    st.done = true;
                                 }
-                                return Err(DynFlow::Throw(self.make_error(
-                                    0xFFFF_FF91,
-                                    &[Value::Str(
-                                        "iterator does not have a throw method".to_string(),
-                                    )],
-                                )));
+                                return Ok(val);
                             }
+                            let st = self.gen_states.get_mut(&inc.id).expect("active generator");
+                            st.locals = std::mem::take(&mut locals);
+                            st.stack = std::mem::take(&mut stack);
+                            st.handlers = std::mem::take(&mut handlers);
+                            st.pc = pc;
+                            st.mapped_args = mapped_args.take();
+                            return Err(DynFlow::Yield(val));
+                        }
+                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                            st.delegate = None;
+                        }
+                        return Ok(v);
+                    }
+                    GenIncoming::Throw(v) => {
+                        let has_throw = matches!(self.field_get_value(&it, "throw"), Value::Fn(_));
+                        if has_throw {
+                            match self.gen_delegate_step(&it, "throw", v) {
+                                Ok((val, done)) => {
+                                    if done {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        stack.push(val);
+                                    } else {
+                                        let st = self
+                                            .gen_states
+                                            .get_mut(&inc.id)
+                                            .expect("active generator");
+                                        st.locals = std::mem::take(&mut locals);
+                                        st.stack = std::mem::take(&mut stack);
+                                        st.handlers = std::mem::take(&mut handlers);
+                                        st.pc = pc;
+                                        st.mapped_args = mapped_args.take();
+                                        return Err(DynFlow::Yield(val));
+                                    }
+                                }
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            let m = self.field_get_value(&it, "return");
+                            if matches!(m, Value::Fn(_)) {
+                                let _ = self.call_fn_value_this(&m, &it, &[]);
+                            }
+                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                st.delegate = None;
+                                st.done = true;
+                            }
+                            return Err(DynFlow::Throw(self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "iterator does not have a throw method".to_string(),
+                                )],
+                            )));
                         }
                     }
-                } else {
-                    match inc.kind {
-                        GenIncoming::Next(v) => stack.push(v),
-                        GenIncoming::Throw(v) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
-                        GenIncoming::Return(v) => {
-                            if let Some(v) = dispatch_completion(
-                                &mut handlers,
-                                &mut stack,
-                                &mut pc,
-                                Completion::Return(v),
-                            )? {
-                                return Ok(v);
-                            }
+                }
+            } else {
+                match inc.kind {
+                    GenIncoming::Next(v) => stack.push(v),
+                    GenIncoming::Throw(v) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
+                    GenIncoming::Return(v) => {
+                        if let Some(v) = dispatch_completion(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            Completion::Return(v),
+                        )? {
+                            return Ok(v);
                         }
                     }
                 }

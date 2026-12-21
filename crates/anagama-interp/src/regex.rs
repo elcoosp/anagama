@@ -86,10 +86,12 @@ fn byte_to_unit(s: &str, byte: usize) -> usize {
 
 /// Next JS index after a zero-length match: one code unit in non-`u`
 /// mode, one whole code point in `u`/`v` mode.
-fn advance_unit(s: &str, unit: usize, unicode: bool) -> usize {
+pub fn advance_unit(s: &str, unit: usize, unicode: bool) -> usize {
     let total = utf16_len(s);
     if unit >= total {
-        return total;
+        // Past the end: callers treat a position > total as exhausted
+        // (the next exec attempt must not match the empty tail again).
+        return total + 1;
     }
     if !unicode {
         return unit + 1;
@@ -680,6 +682,9 @@ impl JsRegex {
 
     /// Sticky match at (or after) `start_unit`.
     pub fn captures_at(&self, subject: &str, start_unit: usize) -> Option<JsCaptures> {
+        if start_unit > utf16_len(subject) {
+            return None;
+        }
         if self.code_units {
             let view = SubjectView::new(subject);
             let start = start_unit.min(view.units());
@@ -860,23 +865,6 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
         code_units: !unicode,
         names,
     })
-}
-
-/// ECMA-262 `AdvanceStringIndex`: one code point when the regex is
-/// unicode (`u`/`v`), otherwise one UTF-16 code unit. The value type is
-/// UTF-8-backed, so the non-unicode advance over an astral code point
-/// lands inside a surrogate pair, which cannot be represented: it is
-/// rounded up to the next scalar (recorded subset; Node continues from
-/// the low surrogate and can match lone halves there). Past the end it
-/// returns `len + 1` so the next exec attempt reports done.
-pub fn advance_string_index(s: &str, i: usize, unicode: bool) -> usize {
-    let Some(c) = s.get(i..).and_then(|rest| rest.chars().next()) else {
-        return s.len() + 1;
-    };
-    if unicode || c.len_utf16() == 1 {
-        return i + c.len_utf8();
-    }
-    crate::utf16_boundary(s, crate::utf16_len(&s[..i]) + 1)
 }
 
 /// JS replacement $-expansion for one regex match
@@ -1092,7 +1080,11 @@ pub fn exec_value_with_groups(
         }
         return Ok((Value::Arr(Rc::new(RefCell::new(ArrVal::new(all)))), 0, None));
     }
-    let start_at = start_at.min(total);
+    // A lastIndex past the end means no match (RegExpBuiltinExec resets
+    // lastIndex and returns null); clamping would re-match the empty tail.
+    if start_at > total {
+        return Ok((Value::Null, 0, None));
+    }
     match re.captures_at(subject, start_at) {
         None => Ok((Value::Null, 0, None)),
         Some(caps) => {
@@ -1110,12 +1102,9 @@ pub fn exec_value_with_groups(
                 }
             }
             let mut av = ArrVal::new(elems);
-            // `match.index` is a UTF-16 code-unit offset (Node), not the
-            // engine's internal UTF-8 byte offset.
-            av.set_prop(
-                "index",
-                Value::Num(crate::utf16_len(&subject[..start]) as f64),
-            );
+            // `match.index` is a UTF-16 code-unit offset (Node); the
+            // shared engine already reports unit spans.
+            av.set_prop("index", Value::Num(start as f64));
             av.set_prop("input", Value::Str(subject.to_string()));
             let groups = named_groups(&re, &caps);
             let next = if anchored { end } else { start_at };
@@ -1424,7 +1413,7 @@ mod tests {
         let (m1, next1) = exec_at(".", "g", "a😀b", 0).unwrap();
         let m1 = m1.unwrap();
         assert_eq!((m1.index, m1.end, next1), (0, 1, 1));
-        let (m2, next2) = exec_at(".", "g", "a😀b", next1 as i64).unwrap();
+        let (m2, next2) = exec_at(".", "g", "a😀b", next1).unwrap();
         let m2 = m2.unwrap();
         assert_eq!((m2.index, m2.end, next2), (1, 2, 2));
 

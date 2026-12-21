@@ -8323,9 +8323,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "generator function expressions unsupported in subset"
+        "D0 object has no method push"
       ],
-      "losses": "Entry requires ./iterator.js, whose generator function expression the converter rejects (subset). Published loss: expected_err_substrings."
+      "losses": "Generator functions now convert (PAH57), so the pin moved to the next unsupported feature: a missing push method on an internal object. Recorded Err, not run."
     },
     {
       "name": "char-regex",
