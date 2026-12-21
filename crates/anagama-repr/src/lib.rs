@@ -125,6 +125,7 @@ fn operands(op: &Op) -> Vec<u32> {
         Op::Neg(a) | Op::Not(a) | Op::ToInt(a) | Op::ArrayLen(a) | Op::Print { value: a, .. } => {
             out.push(*a)
         }
+        Op::UndefNumFlag(a) | Op::CanonNan(a) => out.push(*a),
         Op::Call { args, .. } => out.extend(args.iter().copied()),
         Op::FieldGet { obj, .. } => out.push(*obj),
         Op::FieldSet { obj, val, .. } => out.extend([*obj, *val]),

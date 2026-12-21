@@ -186,6 +186,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::NOT_I => 4,
         op::TO_INT_F | op::TO_NUM_I => 3,
         op::COPY => 2,
+        op::BITCAST => 2,
         op::ALLOC_ARR | op::ALLOC_OBJ => 6,
         op::STORE_ARR => 18,
         // Batch OF: LOAD_ARR guard is 13 words for F64
@@ -891,6 +892,11 @@ fn emit_inst(
                 LTy::F64 => push(words, cur, str_d(0, X19, slot(dst))),
                 _ => push(words, cur, str_x(0, X19, slot(dst))),
             }
+        }
+        // PAH56: slots hold raw 8-byte bits, so a reinterpret is a move.
+        op::BITCAST => {
+            load_val(words, cur, LTy::I64, 0, inst.a);
+            push(words, cur, str_x(0, X19, slot(dst)));
         }
         op::CONST_STR => {
             let addr = base + str_pool_off + str_offsets[&(f.name.clone(), inst.aux)];

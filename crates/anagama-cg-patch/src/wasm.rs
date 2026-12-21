@@ -991,6 +991,15 @@ impl<'m> Emitter<'m> {
                 insts.extend([get!(inst.a)]);
                 set_dst!();
             }
+            // PAH56: reinterpret 8-byte bits between F64 and I64.
+            op::BITCAST => {
+                insts.push(get!(inst.a));
+                insts.push(match inst.ty() {
+                    LTy::F64 => Instruction::F64ReinterpretI64,
+                    _ => Instruction::I64ReinterpretF64,
+                });
+                set_dst!();
+            }
             op::CONST_STR => {
                 let addr = self.str_offsets[&(f.name.clone(), inst.aux)];
                 insts.extend([

@@ -1823,6 +1823,63 @@ fn t0_clif_code_point_at_oob_through_locals_returns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn t0_clif_nan_join_marker_parity() {
+    // PAH56: the codePointAt OOB marker is a reserved quiet-NaN payload, so
+    // a join that mixes it with a genuine NaN must still report the NaN as a
+    // number (not undefined), and a genuine NaN must never be mistaken for
+    // the marker. Node-verified when node is available.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-nan-join-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    std::fs::write(
+        &file,
+        "const x = 0/0;\n\
+         const y = \"a\".codePointAt(9);\n\
+         let j = x;\n\
+         if (y === 0) { j = y; }\n\
+         console.log(j);\n\
+         console.log(typeof j);\n\
+         let k = x;\n\
+         if (y !== 0) { k = y; }\n\
+         console.log(k);\n\
+         console.log(typeof k);\n\
+         console.log(x === x);\n\
+         console.log(y === y);\n\
+         const z = Math.sqrt(-1);\n\
+         console.log(z);\n\
+         console.log(z === z);\n\
+         console.log(typeof z);\n",
+    )
+    .unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_build_concat_executes_under_wasmtime() {

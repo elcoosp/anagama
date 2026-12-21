@@ -205,10 +205,10 @@ const TEMP_RESERVE: u32 = 1024;
 /// NaN-normalized (`norm_nan_bits`), so this exact pattern can only
 /// come from an undefined marker: a real NaN is canonicalized to
 /// `CANON_NAN_BITS` and can never be mistaken for undefined.
-const VN_UNDEF_BITS: u64 = 0x7ff8_0000_0000_0001;
+const VN_UNDEF_BITS: u64 = anagama_interp::UNDEF_NUM_BITS;
 /// Canonical quiet NaN every numeric store into a VoidNum array is
 /// normalized to (distinct from `VN_UNDEF_BITS`).
-const CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+const CANON_NAN_BITS: u64 = anagama_interp::CANON_NAN_BITS;
 
 /// Phi materialization slot for one operand-stack position at a leader
 /// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx

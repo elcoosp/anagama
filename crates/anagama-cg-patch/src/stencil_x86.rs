@@ -129,6 +129,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
             LTy::F64 => 16,
             _ => 14,
         },
+        op::BITCAST => 14,
         op::CALL | op::CALL_INDIRECT => {
             let callee = &module.functions[inst.aux as usize];
             let start = inst.imm as usize;
@@ -1072,6 +1073,11 @@ fn emit_inst(
                 put!(&store_reg(0, dst));
             }
         },
+        // PAH56: slots hold raw 8-byte bits, so a reinterpret is a move.
+        op::BITCAST => {
+            put!(&load_reg(0, inst.a));
+            put!(&store_reg(0, dst));
+        }
         op::CALL | op::CALL_INDIRECT => {
             let callee = &module.functions[inst.aux as usize];
             let start = inst.imm as usize;

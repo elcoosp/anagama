@@ -782,7 +782,8 @@ impl<'a> FnLower<'a> {
             }
             Expr::UnaryNeg(x) => {
                 let v = self.lower_expr(env, x, Some(&Ty::Num))?;
-                Ok(self.emit(Op::Neg(v), true))
+                let r = self.emit(Op::Neg(v), true);
+                Ok(self.canon_nan(r))
             }
             Expr::UnaryPlus(x) => {
                 // Sealed subset: identity on numbers only; string
@@ -1329,6 +1330,35 @@ impl<'a> FnLower<'a> {
             }
             let x = self.lower_expr(env, a, None)?;
             let y = self.lower_expr(env, b, None)?;
+            // PAH56: `===` on possibly-undefined numbers must respect the
+            // marker (undefined === undefined is true, NaN === NaN false).
+            // eq = (fx && fy) || (!fx && !fy && num_eq), built from phis.
+            if matches!(op, BinOpKind::Eq | BinOpKind::Ne)
+                && (self.undef_vals.contains(&x) || self.undef_vals.contains(&y))
+            {
+                let flag = |this: &mut Self, id: u32| match this.undef_flag(id) {
+                    Some(f) => f,
+                    None => this.emit(Op::ConstBool(false), true),
+                };
+                let fx = flag(self, x);
+                let fy = flag(self, y);
+                let num_eq = self.emit(Op::Cmp(CmpOp::Eq, x, y), true);
+                let yes = self.emit(Op::ConstBool(true), true);
+                let no = self.emit(Op::ConstBool(false), true);
+                // both: fx ? fy : false
+                let both = self.select_val(fx, fy, no, Ty::Bool);
+                // any: fx ? true : fy
+                let any = self.select_val(fx, yes, fy, Ty::Bool);
+                let not_any = self.emit(Op::Not(any), true);
+                // only_numbers: !any && num_eq
+                let only_numbers = self.select_val(not_any, num_eq, no, Ty::Bool);
+                let eq = self.select_val(both, yes, only_numbers, Ty::Bool);
+                return Ok(if op == BinOpKind::Eq {
+                    eq
+                } else {
+                    self.emit(Op::Not(eq), true)
+                });
+            }
             return Ok(self.emit(Op::Cmp(c, x, y), true));
         }
         if op == BinOpKind::Add && (ta == Ty::Str || tb == Ty::Str) {
@@ -1385,7 +1415,44 @@ impl<'a> FnLower<'a> {
             BinOpKind::UShr => BinOp::UShr,
             _ => unreachable!(),
         };
-        Ok(self.emit(Op::BinOp(bop, x, y), true))
+        let r = self.emit(Op::BinOp(bop, x, y), true);
+        // PAH56: arithmetic can propagate a NaN payload; normalize it so
+        // the reserved undefined marker stays unreachable as a number.
+        Ok(match bop {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => {
+                self.canon_nan(r)
+            }
+            _ => r,
+        })
+    }
+
+    /// PAH56: materialize a Bool phi choosing `tv` when `cond` is true and
+    /// `fv` otherwise (used by `===` on possibly-undefined numbers).
+    fn select_val(&mut self, cond: u32, tv: u32, fv: u32, ty: Ty) -> u32 {
+        let (then_b, _) = self.new_block(vec![]);
+        let (else_b, _) = self.new_block(vec![]);
+        self.set_term(Terminator::CondBranch {
+            cond,
+            then: BranchTarget {
+                block: then_b,
+                args: vec![],
+            },
+            els: BranchTarget {
+                block: else_b,
+                args: vec![],
+            },
+        });
+        self.cur = then_b;
+        let then_end = self.cur;
+        self.cur = else_b;
+        let else_end = self.cur;
+        let (join_b, ids) = self.new_block(vec![ty]);
+        self.cur = then_end;
+        self.branch_cur(join_b, vec![tv]);
+        self.cur = else_end;
+        self.branch_cur(join_b, vec![fv]);
+        self.cur = join_b;
+        ids[0]
     }
 
     fn joined_vars(&self, pre: &Env, a: &Env, b: &Env) -> Vec<String> {
@@ -1559,42 +1626,18 @@ impl<'a> FnLower<'a> {
         ids[0]
     }
 
-    /// PAH54: runtime flag for the codePointAt undefined result. T0's OOB
-    /// value is Void (its NumToStr is "undefined"), while the compiled
-    /// tiers keep the F64 op and yield NaN (a code point is never NaN).
-    /// Both tags are checked so the flag is tier-honest; in-range numbers
-    /// are neither NaN nor "undefined" and keep the fast path.
+    /// PAH56: runtime flag for the codePointAt undefined result. T0 keeps
+    /// the real Void sentinel, the compiled tiers carry the reserved
+    /// quiet-NaN payload; `UndefNumFlag` accepts both and rejects every
+    /// other NaN (real NaNs are canonicalized by `CanonNan`).
     fn is_undef_num_flag(&mut self, v: u32) -> u32 {
-        let eq = self.emit(Op::Cmp(CmpOp::Eq, v, v), true);
-        let nan = self.emit(Op::Not(eq), true);
-        let (nan_b, _) = self.new_block(vec![]);
-        let (other_b, _) = self.new_block(vec![]);
-        self.set_term(Terminator::CondBranch {
-            cond: nan,
-            then: BranchTarget {
-                block: nan_b,
-                args: vec![],
-            },
-            els: BranchTarget {
-                block: other_b,
-                args: vec![],
-            },
-        });
-        self.cur = nan_b;
-        let yes = self.emit(Op::ConstBool(true), true);
-        let nan_end = self.cur;
-        self.cur = other_b;
-        let s = self.emit(Op::NumToStr(v), true);
-        let und = self.emit(Op::ConstStr("undefined".into()), true);
-        let no = self.emit(Op::StrEq(s, und), true);
-        let other_end = self.cur;
-        let (join_b, ids) = self.new_block(vec![Ty::Bool]);
-        self.cur = nan_end;
-        self.branch_cur(join_b, vec![yes]);
-        self.cur = other_end;
-        self.branch_cur(join_b, vec![no]);
-        self.cur = join_b;
-        ids[0]
+        self.emit(Op::UndefNumFlag(v), true)
+    }
+
+    /// PAH56: NaN-normalize a numeric result so the reserved undefined
+    /// payload cannot survive arithmetic or conversions.
+    fn canon_nan(&mut self, v: u32) -> u32 {
+        self.emit(Op::CanonNan(v), true)
     }
 
     /// PAH54/55: `typeof` on a Num that may be the codePointAt undefined
@@ -1886,7 +1929,7 @@ impl<'a> FnLower<'a> {
                         }
                         vals.push(self.lower_expr(env, a, Some(&Ty::Num))?);
                     }
-                    return Ok(match vals.len() {
+                    let r = match vals.len() {
                         0 => self.emit(
                             Op::ConstNum(match kind {
                                 anagama_std::IntrinsicKind::Min => f64::INFINITY,
@@ -1915,7 +1958,8 @@ impl<'a> FnLower<'a> {
                             }
                             acc
                         }
-                    });
+                    };
+                    return Ok(self.canon_nan(r));
                 }
                 if args.len() != kind.arity() {
                     return Err(format!("Math.{} expects {} args", m, kind.arity()));
@@ -1931,13 +1975,14 @@ impl<'a> FnLower<'a> {
                     }
                     vals.push(self.lower_expr(env, a, Some(&Ty::Num))?);
                 }
-                return Ok(self.emit(
+                let r = self.emit(
                     Op::Intrinsic {
                         kind: kind.code(),
                         args: vals,
                     },
                     true,
-                ));
+                );
+                return Ok(self.canon_nan(r));
             }
             if m == "is" && matches!(&**obj, Expr::Ident(n) if n == "Object") {
                 if args.len() != 2 {
@@ -2142,7 +2187,8 @@ impl<'a> FnLower<'a> {
                 } else {
                     None
                 };
-                return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
+                let r = self.emit(Op::ParseNum { mode, src, radix }, true);
+                return Ok(self.canon_nan(r));
             }
             // Batch PQ: legacy sealed string transforms + slice.
             if matches!(m.as_str(), "trim" | "toUpperCase" | "toLowerCase")
@@ -2372,7 +2418,7 @@ impl<'a> FnLower<'a> {
                 }
                 let rv = self.lower_expr(env, obj, Some(&Ty::Str))?;
                 let nv = self.lower_expr(env, &args[0], Some(&Ty::Num))?;
-                return Ok(self.emit(
+                let r = self.emit(
                     match m.as_str() {
                         "charCodeAt" => Op::StrCharCode {
                             src: rv,
@@ -2383,7 +2429,12 @@ impl<'a> FnLower<'a> {
                         _ => Op::StrChar { src: rv, idx: nv },
                     },
                     true,
-                ));
+                );
+                return Ok(if m == "charCodeAt" {
+                    self.canon_nan(r)
+                } else {
+                    r
+                });
             }
             // Batch OT: string search methods on Str receivers.
             if matches!(
@@ -2638,14 +2689,15 @@ impl<'a> FnLower<'a> {
                         Ty::Num => self.lower_expr(env, arg, Some(&Ty::Num)),
                         Ty::Str => {
                             let src = self.lower_expr(env, arg, Some(&Ty::Str))?;
-                            Ok(self.emit(
+                            let r = self.emit(
                                 Op::ParseNum {
                                     mode: 0,
                                     src,
                                     radix: None,
                                 },
                                 true,
-                            ))
+                            );
+                            Ok(self.canon_nan(r))
                         }
                         _ => Err(format!(
                             "Number({at:?}) unsupported in sealed tier (D0/D1 only)"
@@ -2671,7 +2723,8 @@ impl<'a> FnLower<'a> {
                 } else {
                     None
                 };
-                return Ok(self.emit(Op::ParseNum { mode, src, radix }, true));
+                let r = self.emit(Op::ParseNum { mode, src, radix }, true);
+                return Ok(self.canon_nan(r));
             }
             if matches!(name.as_str(), "isNaN" | "isFinite") && !self.sigs.contains_key(name) {
                 if args.len() != 1 {

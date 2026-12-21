@@ -177,6 +177,10 @@ pub mod op {
     /// 2 match, 3 search, 4 split, 5 replace, 6 replaceAll).
     /// Pool args are [pattern, flags, subject(, replacement|limit)].
     pub const REGEX_OP: u8 = 129;
+    /// PAH56: reinterpret an 8-byte value between F64 and I64 without
+    /// numeric conversion. The destination type (`inst.ty()`) selects the
+    /// direction; the raw bits are unchanged.
+    pub const BITCAST: u8 = 130;
 }
 
 /// The shared JS-regex engine (canonical in `anagama-interp`) so the
@@ -1810,6 +1814,66 @@ fn lower_inst(
                 tymap.insert(d, LTy::I64);
             }
         }
+        // PAH56: exact bit test for the reserved undefined NaN payload
+        // (the T0 Void sentinel is not an f64 and never reaches LIR).
+        T::UndefNumFlag(x) => {
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            let bits = em.alloc_id();
+            em.emit(Inst::new(op::BITCAST, LTy::I64, bits, lx, 0, 0, 0, 0));
+            let mark_f = em
+                .const_num(f64::from_bits(anagama_interp::UNDEF_NUM_BITS))
+                .plain()
+                .0;
+            let mark = em.alloc_id();
+            em.emit(Inst::new(op::BITCAST, LTy::I64, mark, mark_f, 0, 0, 0, 0));
+            em.emit(Inst::new(op::CMP_I, LTy::I64, d, bits, mark, 0, 0, 0));
+            if inst.dst.is_some() {
+                tymap.insert(d, LTy::I64);
+            }
+        }
+        // PAH56: replace any NaN by the canonical quiet NaN. Bits are
+        // normalized with integer ops on a reinterpreted view (the D1
+        // VoidNum array approach), so the reserved marker is unreachable
+        // as a real number.
+        T::CanonNan(x) => {
+            let lx = a(idmap, *x);
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            let bits = em.alloc_id();
+            em.emit(Inst::new(op::BITCAST, LTy::I64, bits, lx, 0, 0, 0, 0));
+            let isnan = em.alloc_id();
+            em.emit(Inst::new(op::CMP_F, LTy::I64, isnan, lx, lx, 0, 0, 1)); // Ne self
+            let zero_f = em.const_num(0.0).plain().0;
+            let zero_i = em.alloc_id();
+            em.emit(Inst::new(op::BITCAST, LTy::I64, zero_i, zero_f, 0, 0, 0, 0));
+            let mask = em.alloc_id();
+            em.emit(Inst::new(op::SUB_I, LTy::I64, mask, zero_i, isnan, 0, 0, 0));
+            let canon_f = em
+                .const_num(f64::from_bits(anagama_interp::CANON_NAN_BITS))
+                .plain()
+                .0;
+            let canon_i = em.alloc_id();
+            em.emit(Inst::new(
+                op::BITCAST,
+                LTy::I64,
+                canon_i,
+                canon_f,
+                0,
+                0,
+                0,
+                0,
+            ));
+            let diff = em.alloc_id();
+            em.emit(Inst::new(op::XOR_I, LTy::I64, diff, bits, canon_i, 0, 0, 0));
+            let sel = em.alloc_id();
+            em.emit(Inst::new(op::AND_I, LTy::I64, sel, diff, mask, 0, 0, 0));
+            let out = em.alloc_id();
+            em.emit(Inst::new(op::XOR_I, LTy::I64, out, bits, sel, 0, 0, 0));
+            em.emit(Inst::new(op::BITCAST, LTy::F64, d, out, 0, 0, 0, 0));
+            if inst.dst.is_some() {
+                tymap.insert(d, LTy::F64);
+            }
+        }
         T::PtrEq(x, y) => {
             let (lx, ly) = (a(idmap, *x), a(idmap, *y));
             let d = dst_lid(em, idmap, tymap, LTy::I64);
@@ -2377,6 +2441,9 @@ impl<'m> RefVm<'m> {
             op::TO_INT_F => set(vals, inst, frombits(get(vals, inst.a)).trunc() as i64),
             op::TO_NUM_I => set(vals, inst, fbits(get(vals, inst.a) as f64)),
             op::COPY => set(vals, inst, get(vals, inst.a)),
+            // PAH56: the raw 8-byte slot representation is already the
+            // bit pattern for both F64 and I64, so a reinterpret is a move.
+            op::BITCAST => set(vals, inst, get(vals, inst.a)),
             op::GUARD => {
                 let v = get(vals, inst.a);
                 let kind_ok = match inst.aux {
@@ -3245,7 +3312,16 @@ pub fn str_char_code_at(s: &str, idx: i64) -> f64 {
 pub fn str_char_code_at_mode(s: &str, idx: i64, mode: u32) -> f64 {
     match mode {
         1 => anagama_interp::utf16_char_code_at(s, idx),
-        2 => anagama_interp::utf16_code_point_at(s, idx),
+        // PAH56: codePointAt OOB is JS undefined, carried as the reserved
+        // quiet-NaN payload so it stays distinguishable from a real NaN.
+        2 => {
+            let v = anagama_interp::utf16_code_point_at(s, idx);
+            if v.is_nan() {
+                f64::from_bits(anagama_interp::UNDEF_NUM_BITS)
+            } else {
+                v
+            }
+        }
         _ => anagama_interp::str_char_code_at(s, idx),
     }
 }
@@ -3455,8 +3531,9 @@ mod tests {
             ("HOST_CALL", op::HOST_CALL),
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
+            ("BITCAST", op::BITCAST),
         ];
-        assert_eq!(all.len(), 82, "op const added/removed: update this list");
+        assert_eq!(all.len(), 83, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");
@@ -3680,6 +3757,40 @@ mod tests {
                 "tundefined",
                 "97",
                 "number",
+            ]
+        );
+    }
+
+    #[test]
+    fn nan_join_not_mistaken_for_undefined_refvm() {
+        // PAH56: a join mixing an OOB codePointAt (undefined marker) with a
+        // genuine NaN must not mislabel the NaN. Node-verified output.
+        let src = "const x = 0/0;\nconst y = \"a\".codePointAt(9);\nlet j = x;\nif (y === 0) { j = y; }\nconsole.log(j);\nconsole.log(typeof j);\nlet k = x;\nif (y !== 0) { k = y; }\nconsole.log(k);\nconsole.log(typeof k);\nconsole.log(x === x);\nconsole.log(y === y);\nconst z = Math.sqrt(-1);\nconsole.log(z);\nconsole.log(z === z);\nconsole.log(typeof z);\nconsole.log(Object.is(z, z));\n";
+        let out = anagama_syntax::parse_source(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let lines1: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines0, lines1, "\n{}", lir.to_text());
+        assert_eq!(
+            lines1,
+            vec![
+                "NaN",
+                "number",
+                "undefined",
+                "undefined",
+                "false",
+                "true",
+                "NaN",
+                "false",
+                "number",
+                "true",
             ]
         );
     }

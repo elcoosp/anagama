@@ -667,6 +667,17 @@ fn emit_inst<M: ClifModule>(
             let v = va.unwrap();
             def!(v, cty(inst.ty()));
         }
+        // PAH56: reinterpret 8-byte bits between F64 and I64.
+        op::BITCAST => {
+            let dst_ty = cty(inst.ty());
+            let v = builder.ins().bitcast(
+                dst_ty,
+                cranelift_codegen::ir::MemFlagsData::new()
+                    .with_endianness(cranelift_codegen::ir::Endianness::Little),
+                va.unwrap(),
+            );
+            def!(v, dst_ty);
+        }
         op::GUARD => {
             if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
                 let kind = builder.ins().iconst(i64t, inst.aux as i64);

@@ -272,6 +272,14 @@ pub enum Op {
     BoolToStr(u32),
     /// Object.is SameValue on f64 operands -> Bool.
     ObjectIsNum(u32, u32),
+    /// PAH56: true when the operand is the reserved quiet-NaN payload that
+    /// marks the codePointAt out-of-range result (or the T0 Void sentinel
+    /// for it). Every real NaN is normalized by `CanonNan`, so this exact
+    /// payload is unreachable as an ordinary number.
+    UndefNumFlag(u32),
+    /// PAH56: NaN-normalize an f64 to the canonical quiet NaN, leaving
+    /// every non-NaN value (including -0) unchanged.
+    CanonNan(u32),
     /// Batch PW: Object.keys(0)/values(1)/entries(2) on a static
     /// shape -> Arr; decomposed at LIR conversion (no new opcode).
     ObjectKeys {
@@ -583,6 +591,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         }
         Op::ObjectKeys { obj, .. } => out.push(*obj),
         Op::ObjectIntegrity { obj, .. } => out.push(*obj),
+        Op::UndefNumFlag(a) | Op::CanonNan(a) => out.push(*a),
         Op::ObjectDefineProperties { target, props, .. } => {
             out.push(*target);
             out.push(*props);

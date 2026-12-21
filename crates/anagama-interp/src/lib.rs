@@ -169,6 +169,14 @@ pub enum Value {
     BigInt(Rc<BigIntVal>),
 }
 
+/// PAH56: reserved quiet-NaN payload marking the codePointAt out-of-range
+/// result (JS `undefined`) in an f64 slot. Distinct from the canonical
+/// quiet NaN below, so an ordinary NaN can never be mistaken for it once
+/// arithmetic/conversion results are NaN-normalized.
+pub const UNDEF_NUM_BITS: u64 = 0x7ff8_0000_0000_0001;
+/// PAH56: canonical quiet NaN every numeric NaN is normalized to.
+pub const CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
 /// JS Number::toString (radix 10) subset (Batch NF):
 /// shortest round-trip decimal, exponential form for
 /// |n| >= 1e21 or 0 < |n| < 1e-6, "Infinity"/"NaN", -0 -> "0".
@@ -2781,6 +2789,27 @@ impl<'m> Vm<'m> {
                 let r = (x.is_nan() && y.is_nan())
                     || (x == y && (x != 0.0 || x.is_sign_positive() == y.is_sign_positive()));
                 set(Value::Bool(r), vals);
+            }
+            // PAH56: the codePointAt undefined marker. T0 keeps the real
+            // Void sentinel for OOB, so both encodings are accepted here;
+            // every other NaN is canonical and is a plain number.
+            Op::UndefNumFlag(a) => {
+                let r = match &vals[*a as usize] {
+                    Value::Void => true,
+                    Value::Num(n) => n.to_bits() == UNDEF_NUM_BITS,
+                    _ => false,
+                };
+                set(Value::Bool(r), vals);
+            }
+            // PAH56: canonicalize a NaN, leave non-NaN values (and the T0
+            // Void sentinel) untouched.
+            Op::CanonNan(a) => {
+                let r = match &vals[*a as usize] {
+                    Value::Void => Value::Void,
+                    Value::Num(n) if n.is_nan() => Value::Num(f64::from_bits(CANON_NAN_BITS)),
+                    other => Value::Num(other.as_num()?),
+                };
+                set(r, vals);
             }
             // Batch OQ: numeric predicates on the f64 operand
             // (strict forms; TIR NumPred only carries codes 0-3).
