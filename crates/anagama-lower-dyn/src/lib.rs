@@ -30111,6 +30111,33 @@ mod tests {
     }
 
     #[test]
+    fn d0_async_return_through_segments() {
+        // PAH57: a return inside an awaited try/finally, try/catch or
+        // for-of body crosses the segment chain through completion
+        // cells instead of being rejected. Node-verified on the same
+        // source (types stripped): prints fin, 1, 2, r, c:x - the
+        // finally runs before the returned value settles, a return in
+        // the finally overrides, and a for-of return still closes the
+        // iterator (the array iterator's spread then continues from
+        // its current index).
+        let (_v, out) = run(
+            "async function g(){ try { await 0; return 1; } finally { console.log(\"fin\"); } }\nasync function h(){ try { await 0; return 1; } finally { return 2; } }\nasync function k(){ var it=[1,2,3].values(); for (var x of it) { await 0; return \"r\"; } }\nasync function c(){ try { await 0; throw new Error(\"x\"); } catch (err) { await 0; return \"c:\"+err.message; } }\nasync function seq(){ console.log(await g()); console.log(await h()); console.log(await k()); console.log(await c()); }\nseq();\n",
+        );
+        assert_eq!(out, vec!["fin", "1", "2", "r", "c:x"]);
+    }
+
+    #[test]
+    fn d0_async_return_closes_iterator_and_stops_loop() {
+        // PAH57: a return from an awaited for-of body runs IteratorClose
+        // (the iterator's return() logs), and a return from an awaited
+        // while body stops recursing. Node prints "r closed1" then "w3".
+        let (_v, out) = run(
+            "var log=\"\";\nvar it={ i:0, next(){this.i++; return {value:this.i,done:this.i>3};}, return(){log+=\"closed\"+this.i; return {done:true};}, [Symbol.iterator](){return this;} };\nasync function f(){ for (var x of it) { await 0; return \"r\"; } }\nasync function l(){ var i=0; while (i<5) { await 0; i++; if (i===3) return \"w\"+i; } return \"end\"; }\nasync function seq(){ console.log(await f(), log); console.log(await l()); }\nseq();\n",
+        );
+        assert_eq!(out, vec!["r closed1", "w3"]);
+    }
+
+    #[test]
     fn d0_symbol_gaps_computed_keys_and_native_to_string() {
         // Batch PAH53: computed object-literal keys (and numeric keys)
         // preserve key/value evaluation order and insertion order, and

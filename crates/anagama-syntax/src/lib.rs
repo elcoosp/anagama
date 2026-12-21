@@ -1562,37 +1562,6 @@ fn stmt_contains_await(s: &Stmt) -> bool {
     }
 }
 
-/// Async desugar (Batch GS): straight-line segments chained via
-/// Promise.resolve().then(fn) segments. Await in control flow or
-/// multiple awaits per statement are explicit Errs.
-/// Does this statement contain a Return outside nested fns?
-fn stmt_contains_return(s: &Stmt) -> bool {
-    match &s.kind {
-        StmtKind::Return(_) => true,
-        StmtKind::If { then, els, .. } => {
-            then.iter().any(stmt_contains_return) || els.iter().any(stmt_contains_return)
-        }
-        StmtKind::While { body, .. } => body.iter().any(stmt_contains_return),
-        StmtKind::For {
-            init, update, body, ..
-        } => {
-            stmt_contains_return(init)
-                || stmt_contains_return(update)
-                || body.iter().any(stmt_contains_return)
-        }
-        StmtKind::ForIn { body, .. } => body.iter().any(stmt_contains_return),
-        StmtKind::Block(ss) => ss.iter().any(stmt_contains_return),
-        StmtKind::TryCatch {
-            body, catch_body, ..
-        } => body.iter().any(stmt_contains_return) || catch_body.iter().any(stmt_contains_return),
-        StmtKind::TryFinally { body, finalizer } => {
-            body.iter().any(stmt_contains_return) || finalizer.iter().any(stmt_contains_return)
-        }
-        StmtKind::FnDecl { .. } => false,
-        _ => false,
-    }
-}
-
 /// Switch-case suffix truncation (Batch HS): scans a case body,
 /// stopping at a top-level break/return/throw (recursing into
 /// braced Block bodies so `{ ...; break; }` cases truncate).
@@ -1807,15 +1776,22 @@ fn resolved_return_stmt(ctx: &mut Ctx) -> Stmt {
 /// Build Promise.resolve().then(...) chain from segments.
 /// runs synchronously inside a Promise executor (try/catch ->
 /// resolve/reject), later segments chain via .then.
-fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<String>) -> Expr {
+fn chain_from_segments(
+    ctx: &mut Ctx,
+    segments: Vec<Vec<Stmt>>,
+    temps: Vec<String>,
+    ret: &AsyncReturn,
+) -> Expr {
     let mut iter = segments.into_iter();
     let seg0 = iter.next().unwrap_or_default();
     let res_name = format!("__await_res_{}", ctx.id());
     let rej_name = format!("__await_rej_{}", ctx.id());
     let err_name = format!("__await_err_{}", ctx.id());
+    let mut seg0_body = vec![ret.guard(ctx)];
+    seg0_body.extend(seg0);
     let seg0_arrow = Expr::FnExpr {
         params: Vec::new(),
-        body: seg0,
+        body: seg0_body,
         rest: None,
         defaults: Vec::new(),
         arrow: true,
@@ -1854,9 +1830,11 @@ fn chain_from_segments(ctx: &mut Ctx, segments: Vec<Vec<Stmt>>, temps: Vec<Strin
     };
     let mut acc = Expr::New(Box::new(Expr::Ident("Promise".to_string())), vec![executor]);
     for (i, seg) in iter.enumerate() {
+        let mut body = vec![ret.guard(ctx)];
+        body.extend(seg);
         let arrow = Expr::FnExpr {
             params: vec![temps[i].clone()],
-            body: seg,
+            body,
             rest: None,
             defaults: vec![None],
             arrow: true,
@@ -1878,9 +1856,10 @@ fn chain_from_stmts(
     name: &str,
     stmts: Vec<Stmt>,
     top_decls: Option<&Vec<String>>,
+    ret: &AsyncReturn,
 ) -> Option<Expr> {
-    let (segments, temps) = build_segments(ctx, name, stmts, top_decls)?;
-    Some(chain_from_segments(ctx, segments, temps))
+    let (segments, temps) = build_segments(ctx, name, stmts, top_decls, ret)?;
+    Some(chain_from_segments(ctx, segments, temps, ret))
 }
 
 /// Top-level VarDecl names of a statement list (Batch HJ segment
@@ -1912,6 +1891,190 @@ fn predeclare_stmts(ctx: &mut Ctx, names: &[String]) -> Vec<Stmt> {
         .collect()
 }
 
+/// Return-completion plumbing for async segment chains (PAH57).
+///
+/// A `return` inside any segment records its value in two shared
+/// cells and exits that segment arrow. Every segment arrow starts
+/// with `if (done) return;`, so the remaining links of the chain
+/// become no-ops, and the chain's tail resolves the recorded value.
+/// try/finally handlers save/clear the pending completion around
+/// the finalizer and restore it only when the finalizer completes
+/// normally (a finalizer `return` overrides); loops stop recursing
+/// once `done` is set, so a for-of's close finalizer still runs.
+struct AsyncReturn {
+    done: String,
+    value: String,
+}
+
+impl AsyncReturn {
+    fn new(ctx: &mut Ctx) -> Self {
+        let id = ctx.id();
+        Self {
+            done: format!("__await_ret_{id}"),
+            value: format!("__await_val_{id}"),
+        }
+    }
+
+    /// `if (done) return;` at the top of a segment arrow.
+    fn guard(&self, ctx: &mut Ctx) -> Stmt {
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: Expr::Ident(self.done.clone()),
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(None),
+                }],
+                els: Vec::new(),
+            },
+        }
+    }
+
+    fn clear(&self, ctx: &mut Ctx) -> Vec<Stmt> {
+        vec![
+            Stmt {
+                id: ctx.id(),
+                kind: StmtKind::Assign {
+                    target: Expr::Ident(self.done.clone()),
+                    value: Expr::Bool(false),
+                },
+            },
+            Stmt {
+                id: ctx.id(),
+                kind: StmtKind::Assign {
+                    target: Expr::Ident(self.value.clone()),
+                    value: Expr::Ident("undefined".to_string()),
+                },
+            },
+        ]
+    }
+}
+
+/// Rewrite every `return e;` (outside nested functions) into
+/// `done/value` assignments plus a bare `return;`, so the completion
+/// crosses segment arrows through the shared cells. Runs before
+/// segment splitting, so `return await x` still splits at the await.
+fn rewrite_returns(ctx: &mut Ctx, stmts: &mut [Stmt], ret: &AsyncReturn) {
+    for s in stmts.iter_mut() {
+        let awaited = stmt_contains_await(s);
+        match &mut s.kind {
+            StmtKind::Return(e) => {
+                let value = match e.take() {
+                    Some(e) => e,
+                    None => Expr::Ident("undefined".to_string()),
+                };
+                let id = s.id;
+                s.kind = StmtKind::Block(vec![
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Assign {
+                            target: Expr::Ident(ret.value.clone()),
+                            value,
+                        },
+                    },
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Assign {
+                            target: Expr::Ident(ret.done.clone()),
+                            value: Expr::Bool(true),
+                        },
+                    },
+                    Stmt {
+                        id,
+                        kind: StmtKind::Return(None),
+                    },
+                ]);
+            }
+            StmtKind::If { then, els, .. } => {
+                rewrite_returns(ctx, then, ret);
+                rewrite_returns(ctx, els, ret);
+            }
+            StmtKind::While { body, .. } => rewrite_returns(ctx, body, ret),
+            StmtKind::For {
+                init, update, body, ..
+            } => {
+                rewrite_returns(ctx, std::slice::from_mut(init), ret);
+                rewrite_returns(ctx, std::slice::from_mut(update), ret);
+                rewrite_returns(ctx, body, ret);
+            }
+            StmtKind::ForIn { body, .. } => rewrite_returns(ctx, body, ret),
+            StmtKind::Block(inner) => rewrite_returns(ctx, inner, ret),
+            StmtKind::Labeled { body, .. } => rewrite_returns(ctx, std::slice::from_mut(body), ret),
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                rewrite_returns(ctx, body, ret);
+                rewrite_returns(ctx, catch_body, ret);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                rewrite_returns(ctx, body, ret);
+                rewrite_returns(ctx, finalizer, ret);
+                // A synchronous try/finally keeps native completion
+                // semantics, so a throw from the finalizer must discard
+                // a pending return (and a finalizer that catches its own
+                // throw must let it resume). Save/clear around the
+                // finalizer and restore only on normal completion; a
+                // finalizer return or throw exits before the restore.
+                // Awaited try/finally gets the same shape from its
+                // promise handlers, so only the native form is wrapped.
+                if !awaited {
+                    let saved_done = format!("__await_sd_{}", ctx.id());
+                    let saved_val = format!("__await_sv_{}", ctx.id());
+                    let mut wrapped = vec![
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: saved_done.clone(),
+                                ty: None,
+                                init: Expr::Ident(ret.done.clone()),
+                                is_var: false,
+                            },
+                        },
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::VarDecl {
+                                name: saved_val.clone(),
+                                ty: None,
+                                init: Expr::Ident(ret.value.clone()),
+                                is_var: false,
+                            },
+                        },
+                    ];
+                    wrapped.extend(ret.clear(ctx));
+                    wrapped.append(finalizer);
+                    wrapped.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond: Expr::UnaryNot(Box::new(Expr::Ident(ret.done.clone()))),
+                            then: vec![
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Assign {
+                                        target: Expr::Ident(ret.done.clone()),
+                                        value: Expr::Ident(saved_done),
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Assign {
+                                        target: Expr::Ident(ret.value.clone()),
+                                        value: Expr::Ident(saved_val),
+                                    },
+                                },
+                            ],
+                            els: Vec::new(),
+                        },
+                    });
+                    *finalizer = wrapped;
+                }
+            }
+            // FnDecl / other statements: nested function returns
+            // belong to that function, and expressions are opaque.
+            _ => {}
+        }
+    }
+}
+
 /// Split a statement list into async segments at await points.
 /// If/Block statements containing await become nested chains
 /// (Batch HA); loops/try with await remain explicit Errs.
@@ -1920,6 +2083,7 @@ fn build_segments(
     name: &str,
     body: Vec<Stmt>,
     top_decls: Option<&Vec<String>>,
+    ret: &AsyncReturn,
 ) -> Option<(Vec<Vec<Stmt>>, Vec<String>)> {
     let mut segments: Vec<Vec<Stmt>> = vec![Vec::new()];
     let mut temps: Vec<String> = Vec::new();
@@ -1956,12 +2120,6 @@ fn build_segments(
                     ));
                     return None;
                 }
-                if wbody.iter().any(stmt_contains_return) {
-                    ctx.err(format!(
-                        "return in awaited loop unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 if stmts_contain_labeled_break_continue(wbody) {
                     ctx.err(format!(
                         "labeled break/continue in awaited loop unsupported in subset in {name}"
@@ -1974,10 +2132,11 @@ fn build_segments(
                 let cont_name = format!("__cont_{}", ctx.id());
                 let wbody_x = xform_flag_list(ctx, wbody.clone(), &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&wbody_x);
-                let body_chain = chain_from_stmts(ctx, name, wbody_x, Some(&body_decls))?;
+                let body_chain = chain_from_stmts(ctx, name, wbody_x, Some(&body_decls), ret)?;
                 let recurse = Expr::FnExpr {
                     params: Vec::new(),
                     body: vec![
+                        ret.guard(ctx),
                         Stmt {
                             id: ctx.id(),
                             kind: StmtKind::If {
@@ -2069,12 +2228,6 @@ fn build_segments(
                     ctx.err(format!("await in for init unsupported in subset in {name}"));
                     return None;
                 }
-                if fbody.iter().any(stmt_contains_return) {
-                    ctx.err(format!(
-                        "return in awaited loop unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 if stmts_contain_labeled_break_continue(fbody) {
                     ctx.err(format!(
                         "labeled break/continue in awaited loop unsupported in subset in {name}"
@@ -2087,17 +2240,20 @@ fn build_segments(
                 let cont_name = format!("__cont_{}", ctx.id());
                 let fbody_x = xform_flag_list(ctx, fbody.clone(), &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&fbody_x);
-                let body_chain = chain_from_stmts(ctx, name, fbody_x, Some(&body_decls))?;
-                // for-update runs unless broken; break exits
-                // without recursing (continue still updates).
-                let mut after_body: Vec<Stmt> = vec![Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::If {
-                        cond: Expr::UnaryNot(Box::new(Expr::Ident(brk_name.clone()))),
-                        then: vec![(**update).clone()],
-                        els: Vec::new(),
+                let body_chain = chain_from_stmts(ctx, name, fbody_x, Some(&body_decls), ret)?;
+                // for-update runs unless broken or returned; break
+                // exits without recursing (continue still updates).
+                let mut after_body: Vec<Stmt> = vec![
+                    ret.guard(ctx),
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond: Expr::UnaryNot(Box::new(Expr::Ident(brk_name.clone()))),
+                            then: vec![(**update).clone()],
+                            els: Vec::new(),
+                        },
                     },
-                }];
+                ];
                 after_body.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::If {
@@ -2188,15 +2344,9 @@ fn build_segments(
                     ));
                     return None;
                 }
-                if then.iter().any(stmt_contains_return) || els.iter().any(stmt_contains_return) {
-                    ctx.err(format!(
-                        "return in awaited branch unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 let mut decls = stmts_toplevel_decls(then);
                 decls.extend(stmts_toplevel_decls(els));
-                let then_chain = chain_from_stmts(ctx, name, then.clone(), Some(&decls))?;
+                let then_chain = chain_from_stmts(ctx, name, then.clone(), Some(&decls), ret)?;
                 let else_decls = stmts_toplevel_decls(els);
                 let else_chain = if els.is_empty() {
                     Expr::Call(
@@ -2207,7 +2357,7 @@ fn build_segments(
                         vec![],
                     )
                 } else {
-                    chain_from_stmts(ctx, name, els.clone(), Some(&else_decls))?
+                    chain_from_stmts(ctx, name, els.clone(), Some(&else_decls), ret)?
                 };
                 Some((
                     Expr::Ternary(
@@ -2219,15 +2369,9 @@ fn build_segments(
                 ))
             }
             StmtKind::Block(inner) if stmt_contains_await(&stmt) => {
-                if inner.iter().any(stmt_contains_return) {
-                    ctx.err(format!(
-                        "return in awaited branch unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 let decls = stmts_toplevel_decls(inner);
                 Some((
-                    chain_from_stmts(ctx, name, inner.clone(), Some(&decls))?,
+                    chain_from_stmts(ctx, name, inner.clone(), Some(&decls), ret)?,
                     decls,
                 ))
             }
@@ -2240,14 +2384,6 @@ fn build_segments(
                 param,
                 catch_body,
             } if stmt_contains_await(&stmt) => {
-                if tbody.iter().any(stmt_contains_return)
-                    || catch_body.iter().any(stmt_contains_return)
-                {
-                    ctx.err(format!(
-                        "return in awaited branch unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 let mut decls = stmts_toplevel_decls(tbody);
                 decls.extend(stmts_toplevel_decls(catch_body));
                 if let Some(p) = param
@@ -2256,7 +2392,7 @@ fn build_segments(
                     decls.push(p.clone());
                 }
                 let try_decls = stmts_toplevel_decls(tbody);
-                let try_chain = chain_from_stmts(ctx, name, tbody.clone(), Some(&try_decls))?;
+                let try_chain = chain_from_stmts(ctx, name, tbody.clone(), Some(&try_decls), ret)?;
                 let err_temp = format!("__await_err_{}", ctx.id());
                 let mut catch_stmts: Vec<Stmt> = Vec::new();
                 if let Some(p) = param {
@@ -2272,7 +2408,8 @@ fn build_segments(
                 }
                 catch_stmts.extend(catch_body.clone());
                 let catch_decls = stmts_toplevel_decls(&catch_stmts);
-                let catch_chain = chain_from_stmts(ctx, name, catch_stmts, Some(&catch_decls))?;
+                let catch_chain =
+                    chain_from_stmts(ctx, name, catch_stmts, Some(&catch_decls), ret)?;
                 let on_rejected = Expr::FnExpr {
                     params: vec![err_temp],
                     body: vec![Stmt {
@@ -2302,22 +2439,18 @@ fn build_segments(
             // segments) stay nested inside the same frame and share the
             // enclosing bindings - e.g. a for-of iterator and its done
             // flag, which is what keeps IteratorClose on `break`.
+            // PAH57: a pending `return` from the body is saved and cleared
+            // before the finalizer runs, then restored if the finalizer
+            // completes normally; a finalizer return (or throw) overrides.
             StmtKind::TryFinally {
                 body: tbody,
                 finalizer,
             } if stmt_contains_await(&stmt) => {
-                if tbody.iter().any(stmt_contains_return)
-                    || finalizer.iter().any(stmt_contains_return)
-                {
-                    ctx.err(format!(
-                        "return in awaited branch unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 let try_decls = stmts_toplevel_decls(tbody);
-                let try_chain = chain_from_stmts(ctx, name, tbody.clone(), Some(&try_decls))?;
+                let try_chain = chain_from_stmts(ctx, name, tbody.clone(), Some(&try_decls), ret)?;
                 let fin_decls = stmts_toplevel_decls(finalizer);
-                let fin_chain = chain_from_stmts(ctx, name, finalizer.clone(), Some(&fin_decls))?;
+                let fin_chain =
+                    chain_from_stmts(ctx, name, finalizer.clone(), Some(&fin_decls), ret)?;
                 let fin_name = format!("__await_fin_{}", ctx.id());
                 segments.last_mut().unwrap().push(Stmt {
                     id: ctx.id(),
@@ -2340,15 +2473,74 @@ fn build_segments(
                         is_var: false,
                     },
                 });
+                let saved_done = format!("__await_sd_{}", ctx.id());
+                let saved_val = format!("__await_sv_{}", ctx.id());
+                let restore = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::If {
+                        cond: Expr::UnaryNot(Box::new(Expr::Ident(ret.done.clone()))),
+                        then: vec![
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Assign {
+                                    target: Expr::Ident(ret.done.clone()),
+                                    value: Expr::Ident(saved_done.clone()),
+                                },
+                            },
+                            Stmt {
+                                id: ctx.id(),
+                                kind: StmtKind::Assign {
+                                    target: Expr::Ident(ret.value.clone()),
+                                    value: Expr::Ident(saved_val.clone()),
+                                },
+                            },
+                        ],
+                        els: Vec::new(),
+                    },
+                };
+                let mut fulfilled_body = vec![
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            name: saved_done,
+                            ty: None,
+                            init: Expr::Ident(ret.done.clone()),
+                            is_var: false,
+                        },
+                    },
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            name: saved_val,
+                            ty: None,
+                            init: Expr::Ident(ret.value.clone()),
+                            is_var: false,
+                        },
+                    },
+                ];
+                fulfilled_body.extend(ret.clear(ctx));
+                fulfilled_body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Call(Box::new(Expr::Ident(fin_name.clone())), vec![])),
+                            "then".to_string(),
+                        )),
+                        vec![Expr::FnExpr {
+                            params: Vec::new(),
+                            body: vec![restore],
+                            rest: None,
+                            defaults: Vec::new(),
+                            arrow: true,
+                            name: None,
+                            strict: ctx.strict,
+                            source: None,
+                        }],
+                    ))),
+                });
                 let on_fulfilled = Expr::FnExpr {
                     params: Vec::new(),
-                    body: vec![Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Return(Some(Expr::Call(
-                            Box::new(Expr::Ident(fin_name.clone())),
-                            vec![],
-                        ))),
-                    }],
+                    body: fulfilled_body,
                     rest: None,
                     defaults: Vec::new(),
                     arrow: true,
@@ -2357,31 +2549,40 @@ fn build_segments(
                     source: None,
                 };
                 let err_name = format!("__await_e_{}", ctx.id());
-                let rethrow = Expr::FnExpr {
-                    params: Vec::new(),
-                    body: vec![Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Throw(Expr::Ident(err_name.clone())),
-                    }],
-                    rest: None,
-                    defaults: Vec::new(),
-                    arrow: true,
-                    name: None,
-                    strict: ctx.strict,
-                    source: None,
+                let rethrow = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::If {
+                        cond: Expr::UnaryNot(Box::new(Expr::Ident(ret.done.clone()))),
+                        then: vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Throw(Expr::Ident(err_name.clone())),
+                        }],
+                        els: Vec::new(),
+                    },
                 };
+                let mut rejected_body = ret.clear(ctx);
+                rejected_body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Call(Box::new(Expr::Ident(fin_name)), vec![])),
+                            "then".to_string(),
+                        )),
+                        vec![Expr::FnExpr {
+                            params: Vec::new(),
+                            body: vec![rethrow],
+                            rest: None,
+                            defaults: Vec::new(),
+                            arrow: true,
+                            name: None,
+                            strict: ctx.strict,
+                            source: None,
+                        }],
+                    ))),
+                });
                 let on_rejected = Expr::FnExpr {
                     params: vec![err_name],
-                    body: vec![Stmt {
-                        id: ctx.id(),
-                        kind: StmtKind::Return(Some(Expr::Call(
-                            Box::new(Expr::Member(
-                                Box::new(Expr::Call(Box::new(Expr::Ident(fin_name)), vec![])),
-                                "then".to_string(),
-                            )),
-                            vec![rethrow],
-                        ))),
-                    }],
+                    body: rejected_body,
                     rest: None,
                     defaults: vec![None],
                     arrow: true,
@@ -2490,22 +2691,18 @@ fn build_segments(
 }
 
 /// Async desugar (Batch GS/HA): segment chains via
-/// Promise.resolve().then(fn); straight-line, If, and Block
-/// awaits supported; loops/try/conditions/returns-in-branches
-/// remain explicit Errs.
+/// Promise.resolve().then(fn); straight-line, If/Block, loops and
+/// try statements with await are segmented. PAH57: returns cross
+/// segments through completion cells, so a return from an awaited
+/// branch/loop runs its finally and resolves the chain with its
+/// value. Conditions with await remain explicit Errs.
 fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>> {
-    // Batch NX (agent5 S1): a return in a non-final segment
-    // would be overridden by later segments (dead code runs,
-    // wrong values). Until return-sentinel plumbing lands,
-    // reject loudly instead of diverging silently.
-    if let Some(last_await) = body.iter().rposition(stmt_contains_await)
-        && body[..last_await].iter().any(stmt_contains_return)
-    {
-        ctx.err(format!(
-            "return before await in async fn unsupported in subset in {name}"
-        ));
-        return None;
-    }
+    // PAH57: returns cross segment arrows through shared completion
+    // cells. Rewrite them before splitting so `return await x` still
+    // splits at its await, and guard every segment afterwards.
+    let ret = AsyncReturn::new(ctx);
+    let mut body = body;
+    rewrite_returns(ctx, &mut body, &ret);
     // Batch HA fix: top-level VarDecl names are predeclared in
     // the function frame (shared cells across segments); segment
     // VarDecls for those names become assignments.
@@ -2516,8 +2713,8 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
             _ => None,
         })
         .collect();
-    let (segments, temps) = build_segments(ctx, name, body, Some(&top_decls))?;
-    let acc = chain_from_segments(ctx, segments, temps);
+    let (segments, temps) = build_segments(ctx, name, body, Some(&top_decls), &ret)?;
+    let acc = chain_from_segments(ctx, segments, temps, &ret);
     let mut out: Vec<Stmt> = top_decls
         .iter()
         .map(|n| Stmt {
@@ -2532,7 +2729,41 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
         .collect();
     out.push(Stmt {
         id: ctx.id(),
-        kind: StmtKind::Return(Some(acc)),
+        kind: StmtKind::VarDecl {
+            name: ret.done.clone(),
+            ty: None,
+            init: Expr::Bool(false),
+            is_var: false,
+        },
+    });
+    out.push(Stmt {
+        id: ctx.id(),
+        kind: StmtKind::VarDecl {
+            name: ret.value.clone(),
+            ty: None,
+            init: Expr::Ident("undefined".to_string()),
+            is_var: false,
+        },
+    });
+    let resolve_value = Expr::Call(
+        Box::new(Expr::Member(Box::new(acc), "then".to_string())),
+        vec![Expr::FnExpr {
+            params: Vec::new(),
+            body: vec![Stmt {
+                id: ctx.id(),
+                kind: StmtKind::Return(Some(Expr::Ident(ret.value))),
+            }],
+            rest: None,
+            defaults: Vec::new(),
+            arrow: true,
+            name: None,
+            strict: ctx.strict,
+            source: None,
+        }],
+    );
+    out.push(Stmt {
+        id: ctx.id(),
+        kind: StmtKind::Return(Some(resolve_value)),
     });
     Some(out)
 }

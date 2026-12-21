@@ -1565,6 +1565,21 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function t(){ let log=\"\"; try { log+=\"a\"; await 0; log+=\"b\"; } finally { log+=\"f\"; await 0; log+=\"g\"; } return log; }\nasync function t2(){ let log=\"\"; try { log+=\"a\"; await 0; throw new Error(\"x\"); } finally { log+=\"f\"; await 0; log+=\"g\"; } }\nasync function t3(){ let log=\"\"; try { log+=\"a\"; await 0; } finally { log+=\"f\"; } return log; }\nasync function t4(){ let log=\"\"; try { log+=\"a\"; } finally { log+=\"f\"; await 0; log+=\"g\"; } return log; }\nasync function t5(){ let log=\"\"; try { log+=\"a\"; await 0; } finally { log+=\"f\"; await 0; throw new Error(\"fin\"); } }\nasync function g4(){ var log=\"\"; var it={ i:0, next(){this.i++; return {value:this.i,done:false};}, return(){log+=\"closed\"; return {done:true};}, [Symbol.iterator](){return this;} }; try { for (var x of it) { await 0; throw new Error(\"boom\"); } } catch(e) { log += \":\"+e.message; } return log; }\nasync function seq(){ const results = []; results.push(await t()); try { await t2(); } catch(e) { results.push(\"t2:\"+e.message); } results.push(await t3()); results.push(await t4()); try { await t5(); } catch(e) { results.push(\"t5:\"+e.message); } results.push(await g4()); console.log(results.join(\"|\")); }\nseq();\n",
     ),
     (
+        // PAH57: return plumbing through awaited segments. Node:
+        // t1fin, 1, 2, t3:x, t4fin, 1 - finally runs on return, a
+        // finally return overrides, a catch return works, and a
+        // try/catch/finally return keeps the finally.
+        "d0-async-return-try-finally",
+        "async function t1(){ try { await 0; return 1; } finally { console.log(\"t1fin\"); } }\nasync function t2(){ try { await 0; return 1; } finally { return 2; } }\nasync function t3(){ try { await 0; throw new Error(\"x\"); } catch(err) { await 0; return \"t3:\"+err.message; } }\nasync function t4(){ try { await 0; return 1; } catch(err) { return 9; } finally { await 0; console.log(\"t4fin\"); } }\nasync function seq(){ console.log(await t1()); console.log(await t2()); console.log(await t3()); console.log(await t4()); }\nseq();\n",
+    ),
+    (
+        // PAH57: return from an awaited for-of body closes the
+        // iterator; return from awaited while/for bodies stops the
+        // recursive loop arrow. Node: r closed1 / w3 / f2.
+        "d0-async-return-loops",
+        "var log=\"\";\nvar it={ i:0, next(){this.i++; return {value:this.i,done:this.i>3};}, return(){log+=\"closed\"+this.i; return {done:true};}, [Symbol.iterator](){return this;} };\nasync function f(){ for (var x of it) { await 0; return \"r\"; } }\nasync function w(){ var i=0; while (i<5) { await 0; i++; if (i===3) return \"w\"+i; } return \"end\"; }\nasync function fo(){ for (var j=0; j<5; j++) { await 0; if (j===2) return \"f\"+j; } return \"end\"; }\nasync function seq(){ console.log(await f(), log); console.log(await w()); console.log(await fo()); }\nseq();\n",
+    ),
+    (
         "d0-map-set",
         "const m = new Map([[\"a\", 1], [\"b\", 2]]);\nconsole.log(m.get(\"b\"));\nconsole.log(m.size);\nm.set(\"a\", 9);\nconsole.log(m.get(\"a\"));\nconsole.log(m.delete(\"b\"));\nconsole.log(m.has(\"b\"));\nconst s = new Set([1, 1, 2, 3]);\nconsole.log(s.size);\nconsole.log(s.has(2));\ns.add(4);\nconsole.log(s.size);\nfor (const v of s) { console.log(v); }\nm.forEach((v, k) => { console.log(k + \"=\" + v); });\nconsole.log(m instanceof Map);\nconsole.log(s instanceof Set);\n",
     ),
