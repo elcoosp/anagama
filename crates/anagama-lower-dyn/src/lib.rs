@@ -247,6 +247,11 @@ pub enum ByteInst {
     /// count (distinct from ArrayLen so `obj.length` stays a field
     /// read, not a field count).
     CollLen,
+    /// Pops a collection; a Proxy is snapshotted into a key array once
+    /// (ownKeys/getPrototypeOf/getOwnPropertyDescriptor run at snapshot
+    /// time) so per-iteration CollLen/ForInKey do not re-run the traps.
+    /// Non-proxy collections pass through unchanged.
+    ForInKeys,
     /// Direct string-method call on a receiver (toUpperCase, toLowerCase,
     /// trim, includes, slice). Receiver is below the args on the stack.
     /// Object receivers fall back to calling the same-named field.
@@ -2712,6 +2717,11 @@ impl Lower {
                 let coll_name = format!("__forin_coll_{uid}");
                 let idx_name = format!("__forin_idx_{uid}");
                 self.expr(coll);
+                // Snapshot a proxy's key list once: Node runs ownKeys,
+                // getPrototypeOf and getOwnPropertyDescriptor at loop entry,
+                // not on every iteration (the traps are re-run below
+                // otherwise, because CollLen/ForInKey both enumerate).
+                self.emit(ByteInst::ForInKeys);
                 let ci = self.local(&coll_name);
                 self.emit(ByteInst::StoreLocalDecl(ci));
                 self.emit(ByteInst::ConstNum(0.0));
@@ -9048,6 +9058,15 @@ impl<'m> DynVm<'m> {
                 if name == "prototype" {
                     *cl.proto.borrow_mut() = Some(val);
                 } else {
+                    // Inherited non-writable data property / getter-only
+                    // accessor on Function.prototype blocks the write
+                    // (Function.prototype[@@hasInstance] is the visible
+                    // case: Node ignores `G[Symbol.hasInstance] = fn`).
+                    let own = cl.props.borrow().iter().any(|(n, _)| n == &name);
+                    if !own && let Some(msg) = self.inherited_set_reject(arr, &name) {
+                        self.reject_mutation(msg)?;
+                        return Ok(());
+                    }
                     // Accessor descriptors on function objects (static
                     // symbol-keyed get/set) run their setter instead of
                     // being overwritten by the raw value.
@@ -9595,7 +9614,12 @@ impl<'m> DynVm<'m> {
     /// property) returns None, so the caller invokes the setter or
     /// creates an own property as usual.
     fn inherited_set_reject(&mut self, obj: &Value, name: &str) -> Option<String> {
-        let mut cur = self.proto_link_of(obj)?;
+        // Exotic holders (functions/arrays) may carry no explicit link;
+        // their intrinsic prototype still participates in [[Set]].
+        let mut cur = match self.proto_link_of(obj) {
+            Some(p) => p,
+            None => self.implicit_proto(obj)?,
+        };
         for _ in 0..16 {
             if let Some(v) = self.own_prop_value(&cur, name) {
                 if let Some((_, setter)) = accessor_parts(&v) {
@@ -9613,7 +9637,10 @@ impl<'m> DynVm<'m> {
                     Some(format!("Cannot assign to read only property '{name}'"))
                 };
             }
-            cur = self.proto_link_of(&cur)?;
+            cur = match self.proto_link_of(&cur) {
+                Some(p) => p,
+                None => self.implicit_proto(&cur)?,
+            };
         }
         None
     }
@@ -10323,6 +10350,20 @@ impl<'m> DynVm<'m> {
                 new_target.to_display()
             )));
         }
+        // GetPrototypeFromConstructor: a proxy newTarget's `prototype` is read
+        // through the get trap once, even for builtin target constructors.
+        let nt_proto = if self.proxy_state_of(new_target).is_some() {
+            let pv = self.proxy_get(new_target, &Value::Str("prototype".to_string()))?;
+            if !matches!(
+                pv,
+                Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+            ) {
+                return Err(self.throw_class_str("TypeError: newTarget.prototype is not an object"));
+            }
+            Some(pv)
+        } else {
+            None
+        };
         match cl.func {
             0xFFFF_FF11 => return self.builtin_dispatch(0xFFFF_FF11, args),
             u32::MAX => return Ok(self.object_call(args)),
@@ -10344,21 +10385,12 @@ impl<'m> DynVm<'m> {
         if tmpl.non_constructible {
             return Err(self.throw_class_str("TypeError: arrow function is not a constructor"));
         }
-        let proto = if self.proxy_state_of(new_target).is_some() {
-            // newTarget.prototype through the proxy get trap.
-            let pv = self.proxy_get(new_target, &Value::Str("prototype".to_string()))?;
-            if !matches!(
-                pv,
-                Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
-            ) {
-                return Err(self.throw_class_str("TypeError: newTarget.prototype is not an object"));
-            }
-            pv
-        } else {
-            match new_target {
+        let proto = match nt_proto {
+            Some(pv) => pv,
+            None => match new_target {
                 Value::Fn(nt) => self.ensure_proto(nt),
                 _ => self.object_proto_value(),
-            }
+            },
         };
         let obj = self.empty_obj();
         self.set_proto_link(&obj, proto);
@@ -11881,6 +11913,13 @@ impl<'m> DynVm<'m> {
                 }
                 #[allow(unreachable_code)]
                 return Ok(Value::Num(0.0));
+            }
+            0xFFFF_FE37 => {
+                // Function.prototype[@@hasInstance](O): argv is
+                // [this = C, O].
+                let c = argv.first().cloned().unwrap_or(Value::Void);
+                let o = argv.get(1).cloned().unwrap_or(Value::Void);
+                return self.ordinary_has_instance(&o, &c).map(Value::Bool);
             }
             0xFFFF_FE0C => {
                 // Function.prototype.toString (Batch PAH51/PAH53):
@@ -14932,7 +14971,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
@@ -14982,7 +15021,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
+                        || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
@@ -17522,6 +17561,15 @@ impl<'m> DynVm<'m> {
             Value::Fn(cl) => self.ensure_proto(cl),
             _ => self.empty_obj(),
         };
+        // WeakMap.prototype[@@toStringTag] = "WeakMap" (inherited by
+        // instances and read through a proxy over one; the direct-holder
+        // Object.prototype.toString path suppresses it in favour of the
+        // internal-slot tag).
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(sk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&proto, &sk, Value::Str("WeakMap".to_string()));
+        }
         for (name, code) in [
             ("get", 0xFFFF_FF2Au32),
             ("set", 0xFFFF_FF2B),
@@ -17544,6 +17592,12 @@ impl<'m> DynVm<'m> {
             Value::Fn(cl) => self.ensure_proto(cl),
             _ => self.empty_obj(),
         };
+        // WeakSet.prototype[@@toStringTag] = "WeakSet" (see weakmap_proto).
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(sk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&proto, &sk, Value::Str("WeakSet".to_string()));
+        }
         for (name, code) in [
             ("add", 0xFFFF_FF2Eu32),
             ("has", 0xFFFF_FF2C),
@@ -21183,6 +21237,9 @@ impl<'m> DynVm<'m> {
                 break;
             };
             let raw = self.proxy_own_keys_raw(&st)?;
+            // Node's for-in reads the prototype before the per-key
+            // descriptors (ownKeys|getPrototypeOf|getOwnPropertyDescriptor*).
+            let next = self.proxy_get_prototype_of(&cur)?;
             for k in raw {
                 if symbol_desc(&k).is_some() {
                     continue;
@@ -21199,10 +21256,10 @@ impl<'m> DynVm<'m> {
                     out.push(name);
                 }
             }
-            cur = self.proxy_get_prototype_of(&cur)?;
-            if matches!(cur, Value::Null) {
+            if matches!(next, Value::Null) {
                 break;
             }
+            cur = next;
         }
         Ok(out)
     }
@@ -21342,9 +21399,21 @@ impl<'m> DynVm<'m> {
             if !self.is_callable_value(&hi) {
                 return Err(self.throw_class_str("TypeError: @@hasInstance is not a function"));
             }
+            // The intrinsic Function.prototype[@@hasInstance] is the
+            // ordinary algorithm; run it directly instead of through a
+            // sentinel call frame.
+            if matches!(&hi, Value::Fn(cl) if cl.func == 0xFFFF_FE37) {
+                return self.ordinary_has_instance(lhs, rhs);
+            }
             let r = self.call_fn_value_this(&hi, rhs, std::slice::from_ref(lhs))?;
             return Ok(truthy(&r));
         }
+        self.ordinary_has_instance(lhs, rhs)
+    }
+
+    /// OrdinaryHasInstance(O, C): the algorithm behind
+    /// Function.prototype[@@hasInstance] and the `instanceof` fallback.
+    fn ordinary_has_instance(&mut self, lhs: &Value, rhs: &Value) -> Result<bool, DynFlow> {
         // Batch PAH55: a proxy RHS reads `prototype` through [[Get]].
         // A proxy LHS goes through [[GetPrototypeOf]] in the loop below.
         let target = if self.proxy_state_of(rhs).is_some() {
@@ -21519,7 +21588,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE79..=0xFFFF_FE7B)
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func);
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
@@ -23586,6 +23655,24 @@ impl<'m> DynVm<'m> {
             ("toString", 0xFFFF_FE0C),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        // Function.prototype[@@hasInstance] is the ordinary hasInstance
+        // algorithm, non-writable/non-configurable: assigning
+        // `G[Symbol.hasInstance] = fn` is rejected by [[Set]] instead of
+        // creating an own override (Node ignores the assignment).
+        let sc = self.symbol_ctor();
+        let hi = self.field_get_value(&sc, "hasInstance");
+        if let Some(sk) = symbol_key(&hi) {
+            let _ = self.dyn_field_set(&proto, &sk, Self::sentinel_fn(0xFFFF_FE37));
+            self.set_prop_attrs(
+                &proto,
+                &sk,
+                PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
         }
         v
     }
@@ -27791,6 +27878,39 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     }
+                    // GetPrototypeFromConstructor: newTarget.prototype is read
+                    // once for every [[Construct]], including builtin targets
+                    // (Node calls the get trap even though a builtin's
+                    // prototype property is non-writable, so the trap result
+                    // is constrained to the same object).
+                    let nt_proto = if self.proxy_state_of(&new_target).is_some() {
+                        let pv = match self
+                            .proxy_get(&new_target, &Value::Str("prototype".to_string()))
+                        {
+                            Ok(v) => v,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if !matches!(
+                            pv,
+                            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                        ) {
+                            let tv = self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "newTarget.prototype is not an object".to_string(),
+                                )],
+                            );
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                            continue;
+                        }
+                        Some(pv)
+                    } else {
+                        None
+                    };
                     // Batch GB: `new Array(n)` on the Array builtin.
                     if let Some(arr_obj) = self.closure_cache0.get(&0xFFFF_FF11).cloned()
                         && dyn_eq(&fv, &arr_obj)
@@ -28246,33 +28366,9 @@ impl<'m> DynVm<'m> {
                     // constructor's prototype object. A proxy newTarget
                     // reads `prototype` through its get trap (spec
                     // GetPrototypeFromConstructor).
-                    let proto = if self.proxy_state_of(&new_target).is_some() {
-                        let pv = match self
-                            .proxy_get(&new_target, &Value::Str("prototype".to_string()))
-                        {
-                            Ok(v) => v,
-                            Err(DynFlow::Throw(tv)) => {
-                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        if !matches!(
-                            pv,
-                            Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
-                        ) {
-                            let tv = self.make_error(
-                                0xFFFF_FF91,
-                                &[Value::Str(
-                                    "newTarget.prototype is not an object".to_string(),
-                                )],
-                            );
-                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                            continue;
-                        }
-                        pv
-                    } else {
-                        self.ensure_proto(cl)
+                    let proto = match nt_proto {
+                        Some(pv) => pv,
+                        None => self.ensure_proto(cl),
                     };
                     self.set_proto_link(&obj, proto);
                     // Batch PAH53: construction marker for the class
@@ -29526,6 +29622,28 @@ impl<'m> DynVm<'m> {
                         Err(e) => return Err(e),
                     }
                 }
+                ByteInst::ForInKeys => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.proxy_state_of(&v).is_some() {
+                        let names = match self.proxy_forin_names(&v) {
+                            Ok(names) => names,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let mut av = anagama_interp::ArrVal::new(
+                            names.into_iter().map(Value::Str).collect(),
+                        );
+                        // Marks the synthetic array so ForInKey yields its
+                        // elements verbatim instead of nth-present indices.
+                        av.set_prop("__anagama_forin_keys", Value::Bool(true));
+                        stack.push(Value::Arr(Rc::new(RefCell::new(av))));
+                    } else {
+                        stack.push(v);
+                    }
+                }
                 ByteInst::CollLen => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
                     // Proxy collections enumerate through the traps.
@@ -29599,6 +29717,15 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     let key = match &coll {
+                        // Proxy key snapshot (ForInKeys): elements are the
+                        // key names themselves, not array indices.
+                        Value::Arr(a) if a.borrow().prop("__anagama_forin_keys").is_some() => {
+                            let b = a.borrow();
+                            match b.elems.get(idx as usize) {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => return Err("D0 for-in key index out of range".into()),
+                            }
+                        }
                         // Batch PAF: nth PRESENT index for arrays.
                         Value::Arr(a) => {
                             let id = a.borrow().id as usize;
@@ -37290,19 +37417,15 @@ console.log('ownKeys', Reflect.ownKeys(po).join(','), Object.getOwnPropertyNames
         //   Symbols and Object.assign route through proxy traps; and
         //   Array.isArray is proxy-aware for extra-arg and extracted
         //   call forms.
-        // Recorded subsets (not asserted):
-        // - for-in trap counts: Node calls ownKeys and getPrototypeOf
-        //   once and getOwnPropertyDescriptor once per key, in the order
-        //   ownKeys|gpo|gopd:a|gopd:b. D0 re-runs the whole enumeration
-        //   on every loop iteration and orders gopd before gpo:
-        //   ownKeys|gopd:a|gopd:b|gpo repeated per key. Repro: the
-        //   `log3` block of the round-2 probe.
-        // - WeakMap/WeakSet prototypes still lack @@toStringTag, so a
-        //   proxy over one prints [object Object].
-        // - `G[Symbol.hasInstance] = fn` creates an own property in D0
-        //   (Function.prototype has no non-writable @@hasInstance), so
-        //   `42 instanceof G` is true here while Node ignores the
-        //   assignment and answers false.
+        // Round-4 closed the three subsets this test used to record
+        // (now asserted in d0_proxy_forin_snapshot,
+        // d0_weakmap_weakset_tostringtag and
+        // d0_function_hasinstance_inherited_nonwritable).
+        // Remaining subset (not asserted): for-in over a proxy snapshots
+        // the key list, so a key deleted from the target mid-loop is
+        // still visited (Node skips it), and keys inherited from the
+        // target's chain do not re-enter the proxy's getOwnPropertyDescriptor
+        // trap (Node calls it for them too).
         let (_v, out) = run(r#"function F() {}
 console.log("1a", ({}) instanceof new Proxy(F, { get(t, k) { if (k === Symbol.hasInstance) return function(x) { return true; }; return t[k]; } }));
 function G() {}
@@ -37393,6 +37516,147 @@ try { isA(rev.proxy, 1); } catch (e) { console.log("8d", e.name); }
                 "8b true false",
                 "8c TypeError",
                 "8d TypeError",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_proxy_forin_snapshot() {
+        // Round-4 proxy gap: for-in over a proxy enumerates once at loop
+        // entry (ownKeys, then getPrototypeOf, then getOwnPropertyDescriptor
+        // per own key) instead of re-running the traps on every iteration;
+        // each loop entry re-enumerates. Node 26-verified on the same
+        // source:
+        //   ownKeys|gpo|gopd:a|gopd:b|gopd:c ["a","b","c"]
+        //   ownKeys|gpo|gopd:a|gopd:b|gopd:c|ownKeys|gpo|gopd:a|gopd:b|gopd:c
+        let (_v, out) = run(r#"var log = [];
+var target = {a: 1, b: 2, c: 3};
+var p = new Proxy(target, {
+  ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor(t, k) { log.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+  getPrototypeOf(t) { log.push("gpo"); return Reflect.getPrototypeOf(t); },
+});
+var keys = [];
+for (var k in p) keys.push(k);
+console.log(log.join("|"), JSON.stringify(keys));
+var log2 = [];
+var p2 = new Proxy({x: 1, y: 2}, {
+  ownKeys(t) { log2.push("ownKeys"); return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor(t, k) { log2.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+  getPrototypeOf(t) { log2.push("gpo"); return Reflect.getPrototypeOf(t); },
+});
+for (var i = 0; i < 2; i++) { for (var k2 in p2) {} }
+console.log(log2.join("|"));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "ownKeys|gpo|gopd:a|gopd:b|gopd:c [\"a\",\"b\",\"c\"]",
+                "ownKeys|gpo|gopd:x|gopd:y|ownKeys|gpo|gopd:x|gopd:y",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_weakmap_weakset_tostringtag() {
+        // Round-4 proxy gap: WeakMap/WeakSet prototypes carry
+        // @@toStringTag, so a proxy over one no longer prints
+        // [object Object]. Node 26-verified:
+        //   [object WeakMap] [object WeakSet]
+        //   [object WeakMap] [object WeakSet]
+        //   WeakMap WeakSet
+        let (_v, out) = run(r#"var wm = new WeakMap(), ws = new WeakSet();
+console.log(Object.prototype.toString.call(wm), Object.prototype.toString.call(ws));
+console.log(Object.prototype.toString.call(new Proxy(wm, {})), Object.prototype.toString.call(new Proxy(ws, {})));
+console.log(wm[Symbol.toStringTag], ws[Symbol.toStringTag]);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "[object WeakMap] [object WeakSet]",
+                "[object WeakMap] [object WeakSet]",
+                "WeakMap WeakSet",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_function_hasinstance_inherited_nonwritable() {
+        // Round-4 proxy gap: Function.prototype[@@hasInstance] is a
+        // non-writable, non-configurable data property, so
+        // `G[Symbol.hasInstance] = fn` is ignored (no own override) and
+        // instanceof keeps the ordinary answer. Node 26-verified:
+        //   undefined
+        //   false
+        //   false
+        //   function
+        //   true false
+        //   true false
+        //   true false
+        let (_v, out) = run(r#"class G {}
+G[Symbol.hasInstance] = function(x) { return true; };
+console.log(Object.getOwnPropertyDescriptor(G, Symbol.hasInstance));
+console.log(1 instanceof G);
+function H() {}
+H[Symbol.hasInstance] = function() { return true; };
+console.log(2 instanceof H);
+console.log(typeof Function.prototype[Symbol.hasInstance]);
+class A {}
+var a = new A();
+console.log(a instanceof A, ({}) instanceof A);
+console.log(Function.prototype[Symbol.hasInstance].call(A, a), Function.prototype[Symbol.hasInstance].call(A, {}));
+function B() {}
+Object.defineProperty(B, Symbol.hasInstance, {value: function(x) { return x === 42; }});
+console.log(42 instanceof B, 43 instanceof B);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "undefined",
+                "false",
+                "false",
+                "function",
+                "true false",
+                "true false",
+                "true false",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_proxy_newtarget_builtin_prototype() {
+        // Round-4 proxy gap: newTarget.prototype is read through the get
+        // trap once even when the constructed target is a builtin
+        // constructor (Date/Array/Map), and Reflect.construct does the
+        // same. Node 26-verified:
+        //   ["prototype"] true true
+        //   ["prototype"] true true
+        //   ["prototype"] true
+        //   ["prototype"]
+        let (_v, out) = run(r#"var gets = [];
+var P = new Proxy(Date, { get(t, k, r) { gets.push(String(k)); return Reflect.get(t, k, r); } });
+var d = new P();
+console.log(JSON.stringify(gets), Object.getPrototypeOf(d) === Date.prototype, d instanceof Date);
+var g2 = [];
+var P2 = new Proxy(Array, { get(t, k, r) { g2.push(String(k)); return Reflect.get(t, k, r); } });
+var a = new P2(1, 2);
+console.log(JSON.stringify(g2), Array.isArray(a), Object.getPrototypeOf(a) === Array.prototype);
+var g3 = [];
+var P3 = new Proxy(Map, { get(t, k, r) { g3.push(String(k)); return Reflect.get(t, k, r); } });
+var m = new P3();
+console.log(JSON.stringify(g3), Object.getPrototypeOf(m) === Map.prototype);
+var g4 = [];
+var P4 = new Proxy(Date, { get(t, k, r) { g4.push(String(k)); return Reflect.get(t, k, r); } });
+Reflect.construct(Date, [], P4);
+console.log(JSON.stringify(g4));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "[\"prototype\"] true true",
+                "[\"prototype\"] true true",
+                "[\"prototype\"] true",
+                "[\"prototype\"]",
             ]
         );
     }

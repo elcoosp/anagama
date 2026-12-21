@@ -6480,6 +6480,11 @@ fn lower_fn_full(
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
                 }
+                ByteInst::ForInKeys => {
+                    // D1 has no Proxy values (no object kind), so the key
+                    // snapshot is the identity: the collection on the
+                    // stack is unchanged.
+                }
                 ByteInst::ArrayLen | ByteInst::MemberLength => {
                     let (v, k) = lo.pop_k()?;
                     if k == Kind::Num && lo.probe_obj {
