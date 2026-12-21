@@ -940,6 +940,8 @@ impl Lower {
                     || n == "AbortSignal"
                     || n == "EventTarget"
                     || n == "Event"
+                    || n == "URL"
+                    || n == "URLSearchParams"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -1003,6 +1005,8 @@ impl Lower {
                             "AbortSignal" => 57,
                             "EventTarget" => 58,
                             "Event" => 59,
+                            "URL" => 60,
+                            "URLSearchParams" => 61,
                             _ => 4,
                         },
                     });
@@ -1984,6 +1988,8 @@ impl Lower {
                             | "AbortSignal"
                             | "EventTarget"
                             | "Event"
+                            | "URL"
+                            | "URLSearchParams"
                     ) || name.starts_with("__anagama_accessor")
                         || self.global_slot(name).is_some()
                     {
@@ -8245,6 +8251,406 @@ macro_rules! invoke_obj_method {
     }};
 }
 
+// ---------------- URL / URLSearchParams (D0 subset) ----------------
+//
+// Hand-rolled WHATWG-URL subset: RULES forbid a new dependency and Rust
+// std has no URL parser, so this is hand-written. Covered: special
+// schemes with an authority, opaque paths (mailto:), relative
+// resolution against a base, default-port removal and dot-segment
+// normalization. Recorded omissions: IDNA/punycode, the full WHATWG
+// percent-encode sets, file-host peculiarities, backslash handling,
+// non-ASCII normalization, and blob/data origins.
+
+/// Sentinel code for URL methods (capture[0] = method name).
+const URL_METHOD_CODE: u32 = 0xFFFF_FEB0;
+/// Sentinel code for URLSearchParams methods (capture[0] = name).
+const URLSP_METHOD_CODE: u32 = 0xFFFF_FEB1;
+/// Sentinel codes for URL/URLSearchParams accessor get/set
+/// (capture[0] = property name).
+const URL_GET_CODE: u32 = 0xFFFF_FEB2;
+const URL_SET_CODE: u32 = 0xFFFF_FEB3;
+/// Constructor sentinel codes.
+const URL_CTOR_CODE: u32 = 0xFFFF_FEB4;
+const URLSP_CTOR_CODE: u32 = 0xFFFF_FEB5;
+
+/// Parsed URL components of the D0 URL subset.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct UrlParts {
+    /// Lowercase scheme without the trailing ':'.
+    scheme: String,
+    username: String,
+    password: String,
+    hostname: String,
+    /// Decimal port without ':'; empty when absent or the scheme default.
+    port: String,
+    pathname: String,
+    /// Includes the leading '?' when present.
+    search: String,
+    /// Includes the leading '#' when present.
+    hash: String,
+}
+
+fn url_is_special(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+fn url_default_port(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "http" | "ws" => Some("80"),
+        "https" | "wss" => Some("443"),
+        "ftp" => Some("21"),
+        _ => None,
+    }
+}
+
+/// Split `path?search#hash` into its three pieces (search/hash keep
+/// their leading delimiter).
+fn url_split_path_query_hash(s: &str) -> (String, String, String) {
+    let mut rest = s;
+    let hash = match rest.find('#') {
+        Some(i) => {
+            let h = rest[i..].to_string();
+            rest = &rest[..i];
+            h
+        }
+        None => String::new(),
+    };
+    let search = match rest.find('?') {
+        Some(i) => {
+            let q = rest[i..].to_string();
+            rest = &rest[..i];
+            q
+        }
+        None => String::new(),
+    };
+    (rest.to_string(), search, hash)
+}
+
+/// RFC 3986 remove_dot_segments.
+fn url_remove_dot_segments(path: &str) -> String {
+    fn pop_segment(out: &mut String) {
+        match out.rfind('/') {
+            Some(i) => out.truncate(i),
+            None => out.clear(),
+        }
+    }
+    let mut input = path.to_string();
+    let mut output = String::new();
+    while !input.is_empty() {
+        if input.starts_with("../") {
+            input.drain(..3);
+        } else if input.starts_with("./") {
+            input.drain(..2);
+        } else if input.starts_with("/./") {
+            input.replace_range(..3, "/");
+        } else if input == "/." {
+            input = "/".to_string();
+        } else if input.starts_with("/../") {
+            input.replace_range(..4, "/");
+            pop_segment(&mut output);
+        } else if input == "/.." {
+            input = "/".to_string();
+            pop_segment(&mut output);
+        } else if input == "." || input == ".." {
+            input.clear();
+        } else {
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..]
+                .find('/')
+                .map(|i| i + start)
+                .unwrap_or(input.len());
+            output.push_str(&input[..end]);
+            input.drain(..end);
+        }
+    }
+    output
+}
+
+/// Normalize a path for a scheme: special schemes always have a leading
+/// '/' and resolve dot segments; opaque schemes keep the path verbatim.
+fn url_normalize_path(scheme: &str, path: &str) -> String {
+    if !url_is_special(scheme) {
+        return path.to_string();
+    }
+    let mut p = path.replace('\\', "/");
+    if p.is_empty() {
+        return "/".to_string();
+    }
+    if !p.starts_with('/') {
+        p.insert(0, '/');
+    }
+    url_remove_dot_segments(&p)
+}
+
+/// Parse `s` as `authority[/path][?query][#hash]` into `parts`.
+fn url_parse_authority(scheme: &str, s: &str, parts: &mut UrlParts) -> Option<()> {
+    let end = s.find(['/', '?', '#']).unwrap_or(s.len());
+    let authority = &s[..end];
+    let rest = &s[end..];
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(i) => (Some(&authority[..i]), &authority[i + 1..]),
+        None => (None, authority),
+    };
+    if let Some(ui) = userinfo {
+        let (u, p) = ui.split_once(':').unwrap_or((ui, ""));
+        parts.username = u.to_string();
+        parts.password = p.to_string();
+    }
+    let (host, port) = if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        let h = &hostport[..=close];
+        match hostport[close + 1..].strip_prefix(':') {
+            Some(p) => (h, p),
+            None => (h, ""),
+        }
+    } else {
+        match hostport.rfind(':') {
+            Some(i)
+                if !hostport[i + 1..].is_empty()
+                    && hostport[i + 1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                (&hostport[..i], &hostport[i + 1..])
+            }
+            _ => (hostport, ""),
+        }
+    };
+    parts.hostname = host.to_ascii_lowercase();
+    let mut port = port.to_string();
+    if !port.is_empty() {
+        let n: u32 = port.parse().ok()?;
+        if n > 65535 {
+            return None;
+        }
+        port = n.to_string();
+        if url_default_port(scheme) == Some(port.as_str()) {
+            port.clear();
+        }
+    }
+    parts.port = port;
+    if url_is_special(scheme) && parts.hostname.is_empty() && scheme != "file" {
+        return None;
+    }
+    let (p, search, hash) = url_split_path_query_hash(rest);
+    parts.pathname = url_normalize_path(scheme, &p);
+    parts.search = search;
+    parts.hash = hash;
+    Some(())
+}
+
+/// Parse an absolute reference, or a relative one against `base`.
+fn url_parse_parts(input: &str, base: Option<&UrlParts>) -> Option<UrlParts> {
+    // WHATWG strips leading/trailing C0 controls and spaces.
+    let trimmed = input.trim_matches(|c: char| (c as u32) <= 0x20);
+    let mut scheme: Option<String> = None;
+    let mut rest = trimmed;
+    if let Some(colon) = trimmed.find(':') {
+        let cand = &trimmed[..colon];
+        let first_ok = cand
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false);
+        let all_ok = cand
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        let before_delim = trimmed
+            .find(['/', '?', '#'])
+            .map(|i| colon < i)
+            .unwrap_or(true);
+        if first_ok && all_ok && before_delim {
+            scheme = Some(cand.to_ascii_lowercase());
+            rest = &trimmed[colon + 1..];
+        }
+    }
+
+    let mut parts = UrlParts::default();
+    match scheme {
+        Some(sch) => {
+            parts.scheme = sch.clone();
+            let special = url_is_special(&sch);
+            if let Some(after) = rest.strip_prefix("//") {
+                url_parse_authority(&sch, after, &mut parts)?;
+            } else if special && sch != "file" {
+                // "https:example.com/x" -> authority (WHATWG skips slashes).
+                let r = rest.trim_start_matches(['/', '\\']);
+                url_parse_authority(&sch, r, &mut parts)?;
+            } else if sch == "file" {
+                let (p, search, hash) = url_split_path_query_hash(rest);
+                let p = if p.is_empty() { "/".to_string() } else { p };
+                parts.pathname = url_normalize_path("file", &p);
+                parts.search = search;
+                parts.hash = hash;
+            } else {
+                // Opaque path (mailto:, data:, custom schemes).
+                let (p, search, hash) = url_split_path_query_hash(rest);
+                parts.pathname = p;
+                parts.search = search;
+                parts.hash = hash;
+            }
+            Some(parts)
+        }
+        None => {
+            let b = base?;
+            if let Some(after) = rest.strip_prefix("//") {
+                parts.scheme = b.scheme.clone();
+                url_parse_authority(&b.scheme, after, &mut parts)?;
+            } else if rest.is_empty() {
+                parts = b.clone();
+                parts.hash.clear();
+            } else if rest.starts_with('#') {
+                parts = b.clone();
+                parts.hash = rest.to_string();
+            } else {
+                let (p, search, hash) = url_split_path_query_hash(rest);
+                parts = b.clone();
+                parts.hash = hash;
+                if rest.starts_with('?') {
+                    parts.search = search;
+                } else {
+                    let merged = if p.starts_with('/') {
+                        p.clone()
+                    } else if b.hostname.is_empty() && b.pathname.is_empty() {
+                        format!("/{p}")
+                    } else {
+                        match b.pathname.rfind('/') {
+                            Some(i) => format!("{}{}", &b.pathname[..=i], p),
+                            None => p.clone(),
+                        }
+                    };
+                    parts.pathname = url_normalize_path(&b.scheme, &merged);
+                    parts.search = search;
+                }
+            }
+            Some(parts)
+        }
+    }
+}
+
+fn url_host(p: &UrlParts) -> String {
+    if p.port.is_empty() {
+        p.hostname.clone()
+    } else {
+        format!("{}:{}", p.hostname, p.port)
+    }
+}
+
+fn url_href(p: &UrlParts) -> String {
+    let mut out = String::new();
+    out.push_str(&p.scheme);
+    out.push(':');
+    let special = url_is_special(&p.scheme);
+    let has_authority =
+        special || !p.hostname.is_empty() || !p.username.is_empty() || !p.password.is_empty();
+    if has_authority {
+        out.push_str("//");
+        if !p.username.is_empty() || !p.password.is_empty() {
+            out.push_str(&p.username);
+            if !p.password.is_empty() {
+                out.push(':');
+                out.push_str(&p.password);
+            }
+            out.push('@');
+        }
+        out.push_str(&p.hostname);
+        if !p.port.is_empty() {
+            out.push(':');
+            out.push_str(&p.port);
+        }
+        if !p.pathname.is_empty() && !p.pathname.starts_with('/') {
+            out.push('/');
+        }
+        out.push_str(&p.pathname);
+    } else {
+        out.push_str(&p.pathname);
+    }
+    out.push_str(&p.search);
+    out.push_str(&p.hash);
+    out
+}
+
+fn url_origin(p: &UrlParts) -> String {
+    match p.scheme.as_str() {
+        "http" | "https" | "ws" | "wss" | "ftp" => format!("{}://{}", p.scheme, url_host(p)),
+        _ => "null".to_string(),
+    }
+}
+
+fn url_hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// application/x-www-form-urlencoded decode ('+' = space, %XX bytes).
+fn url_form_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                match (url_hex_val(bytes[i + 1]), url_hex_val(bytes[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push(h * 16 + l);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// application/x-www-form-urlencoded encode.
+fn url_form_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn urlsp_parse(input: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for seg in input.split('&') {
+        if seg.is_empty() {
+            continue;
+        }
+        let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+        pairs.push((url_form_decode(k), url_form_decode(v)));
+    }
+    pairs
+}
+
+fn urlsp_encode(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_form_encode(k), url_form_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 impl<'m> DynVm<'m> {
     pub fn new(module: &'m DynModule) -> Self {
         let mut vm = Self {
@@ -8572,6 +8978,12 @@ impl<'m> DynVm<'m> {
             return Ok(this_arg.clone());
         };
         let Some(tmpl) = self.tmpl_by_idx(cl.func) else {
+            // URL methods dispatch on captures + receiver, so route them
+            // through the method-call path instead of prefixing this as
+            // a plain argument.
+            if matches!(cl.func, URL_METHOD_CODE | URLSP_METHOD_CODE) {
+                return self.call_fn_value_this(f, this_arg, &argv);
+            }
             let mut a2 = vec![this_arg.clone()];
             a2.extend(argv);
             return self.call_fn_value(f, &a2);
@@ -10891,6 +11303,12 @@ impl<'m> DynVm<'m> {
             cl.func,
             u32::MAX | 0xFFFF_FF11 | 0xFFFF_FF90
                 ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F | 0xFFFF_FEA4
+                ..=0xFFFF_FF95
+                    | 0xFFFF_FFEB
+                    | 0xFFFF_FFEC
+                    | 0xFFFF_FF4F
+                    | URL_CTOR_CODE
+                    | URLSP_CTOR_CODE
         )
     }
 
@@ -11896,6 +12314,27 @@ impl<'m> DynVm<'m> {
                 self.abort_signal_value(&sink, reason)?;
             }
             return Ok(Value::Void);
+        }
+        if matches!(
+            cl.func,
+            URL_GET_CODE | URL_SET_CODE | URL_METHOD_CODE | URLSP_METHOD_CODE
+        ) {
+            let name = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .unwrap_or_default();
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            let rest: &[Value] = argv.get(1..).unwrap_or(&[]);
+            return match cl.func {
+                URL_GET_CODE => self.url_accessor_get(&name, &recv),
+                URL_SET_CODE => {
+                    self.url_accessor_set(&name, &recv, rest.first().unwrap_or(&Value::Void))
+                }
+                URL_METHOD_CODE => self.url_method(&name, &recv, rest),
+                _ => self.urlsp_method(&name, &recv, rest),
+            };
         }
         if cl.func == 0xFFFF_FE78 {
             // Proxy.revocable(target, handler).
@@ -13413,6 +13852,21 @@ impl<'m> DynVm<'m> {
                     "TypeError: {name} constructor cannot be invoked without 'new'"
                 )
                 .into());
+            }
+            URL_CTOR_CODE => {
+                return Err(self.throw_class_str(
+                    "TypeError: URL constructor cannot be invoked without 'new'",
+                ));
+            }
+            URLSP_CTOR_CODE => {
+                return Err(self.throw_class_str(
+                    "TypeError: URLSearchParams constructor cannot be invoked without 'new'",
+                ));
+            }
+            URL_GET_CODE | URL_SET_CODE | URL_METHOD_CODE | URLSP_METHOD_CODE => {
+                return Err(
+                    self.throw_class_str("TypeError: URL method called on incompatible receiver")
+                );
             }
             // Batch OS: WeakRef.deref / FinalizationRegistry
             // register+unregister (recv-prefixed).
@@ -16001,8 +16455,12 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
+                        || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
+                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func))
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![fv.clone(), argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -16011,7 +16469,8 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2[1..]);
@@ -16055,8 +16514,12 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77)
+                        || matches!(cl.func, 0xFFFF_FE7F | 0xFFFF_FEA4 | 0xFFFF_FEA5 | 0xFFFF_FEA6 | 0xFFFF_FEA7 | 0xFFFF_FEA8)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
+                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func))
                 };
                 if recv_prefixed(&fv) {
                     let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
@@ -16065,7 +16528,8 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                        || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2);
@@ -19353,6 +19817,551 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&obj, k, v);
         }
         obj
+    }
+
+    // ---------------- URL / URLSearchParams (D0 subset) ----------------
+
+    /// URL constructor sentinel (memoized).
+    fn url_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&URL_CTOR_CODE) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(URL_CTOR_CODE);
+        self.closure_cache0.insert(URL_CTOR_CODE, v.clone());
+        v
+    }
+
+    /// URLSearchParams constructor sentinel (memoized).
+    fn urlsp_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&URLSP_CTOR_CODE) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(URLSP_CTOR_CODE);
+        self.closure_cache0.insert(URLSP_CTOR_CODE, v.clone());
+        v
+    }
+
+    /// `[get, set]` descriptor tagged as an accessor pair.
+    fn url_accessor(get: &str, set: Option<&str>) -> Value {
+        let g = Self::fn_with_captures(URL_GET_CODE, vec![Value::Str(get.to_string())]);
+        let s = match set {
+            Some(n) => Self::fn_with_captures(URL_SET_CODE, vec![Value::Str(n.to_string())]),
+            None => Value::Void,
+        };
+        let mut av = anagama_interp::ArrVal::new(vec![g, s]);
+        av.set_prop("__anagama_accessor", Value::Bool(true));
+        Value::Arr(Rc::new(RefCell::new(av)))
+    }
+
+    /// Coerce an argument the way URL/URLSearchParams do (a missing
+    /// argument is `undefined`, like a JS call with no argument).
+    fn url_arg_string(&mut self, v: Option<&Value>) -> Result<String, DynFlow> {
+        match v {
+            None => Ok("undefined".to_string()),
+            Some(Value::Str(s)) => Ok(s.clone()),
+            Some(v) => self.to_string_vm(v),
+        }
+    }
+
+    /// Read the URL components stored on an object, if it is a URL.
+    fn url_parts_of(&self, obj: &Value) -> Option<UrlParts> {
+        let field = |n: &str| match self.field_get_value(obj, n) {
+            Value::Str(s) => Some(s),
+            _ => None,
+        };
+        Some(UrlParts {
+            scheme: field("__anagama_url_scheme")?,
+            username: field("__anagama_url_username").unwrap_or_default(),
+            password: field("__anagama_url_password").unwrap_or_default(),
+            hostname: field("__anagama_url_hostname").unwrap_or_default(),
+            port: field("__anagama_url_port").unwrap_or_default(),
+            pathname: field("__anagama_url_pathname").unwrap_or_default(),
+            search: field("__anagama_url_search").unwrap_or_default(),
+            hash: field("__anagama_url_hash").unwrap_or_default(),
+        })
+    }
+
+    fn url_store_parts(&mut self, obj: &Value, p: &UrlParts) {
+        for (name, val) in [
+            ("__anagama_url_scheme", p.scheme.clone()),
+            ("__anagama_url_username", p.username.clone()),
+            ("__anagama_url_password", p.password.clone()),
+            ("__anagama_url_hostname", p.hostname.clone()),
+            ("__anagama_url_port", p.port.clone()),
+            ("__anagama_url_pathname", p.pathname.clone()),
+            ("__anagama_url_search", p.search.clone()),
+            ("__anagama_url_hash", p.hash.clone()),
+        ] {
+            let _ = self.dyn_field_set(obj, name, Value::Str(val));
+        }
+    }
+
+    /// Install the URL accessor/method surface on a fresh instance.
+    fn url_install_props(&mut self, obj: &Value) {
+        let accessors: &[(&str, Option<&str>)] = &[
+            ("href", Some("href")),
+            ("origin", None),
+            ("protocol", Some("protocol")),
+            ("username", Some("username")),
+            ("password", Some("password")),
+            ("host", Some("host")),
+            ("hostname", Some("hostname")),
+            ("port", Some("port")),
+            ("pathname", Some("pathname")),
+            ("search", Some("search")),
+            ("searchParams", None),
+            ("hash", Some("hash")),
+        ];
+        for (get, set) in accessors {
+            let acc = Self::url_accessor(get, *set);
+            self.set_hidden_field(obj, get, acc);
+        }
+        for name in ["toString", "toJSON"] {
+            let f = Self::fn_with_captures(URL_METHOD_CODE, vec![Value::Str(name.to_string())]);
+            self.set_hidden_field(obj, name, f);
+        }
+    }
+
+    /// Install the URLSearchParams surface on a fresh instance.
+    fn urlsp_install_props(&mut self, obj: &Value) {
+        let acc = Self::url_accessor("size", None);
+        self.set_hidden_field(obj, "size", acc);
+        for name in [
+            "append", "delete", "get", "getAll", "has", "set", "sort", "toString", "forEach",
+            "entries", "keys", "values",
+        ] {
+            let f = Self::fn_with_captures(URLSP_METHOD_CODE, vec![Value::Str(name.to_string())]);
+            self.set_hidden_field(obj, name, f);
+        }
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let entries = self.field_get_value(obj, "entries");
+            let _ = self.dyn_field_set(obj, &sk, entries);
+        }
+    }
+
+    /// Read the (decoded) name/value list of a URLSearchParams object.
+    fn urlsp_pairs_of(&self, obj: &Value) -> Option<Vec<(String, String)>> {
+        let Value::Arr(a) = self.field_get_value(obj, "__anagama_usp_list") else {
+            return None;
+        };
+        let elems = a.borrow().elems.clone();
+        let mut out = Vec::with_capacity(elems.len());
+        for e in elems {
+            let Value::Arr(pa) = e else { continue };
+            let pe = pa.borrow().elems.clone();
+            let k = match pe.first() {
+                Some(Value::Str(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let v = match pe.get(1) {
+                Some(Value::Str(s)) => s.clone(),
+                _ => String::new(),
+            };
+            out.push((k, v));
+        }
+        Some(out)
+    }
+
+    /// Store a URLSearchParams list without touching its owner URL.
+    fn urlsp_set_pairs_only(&mut self, obj: &Value, pairs: &[(String, String)]) {
+        let arr = Self::arr_value(
+            pairs
+                .iter()
+                .map(|(k, v)| Self::arr_value(vec![Value::Str(k.clone()), Value::Str(v.clone())]))
+                .collect(),
+        );
+        let _ = self.dyn_field_set(obj, "__anagama_usp_list", arr);
+    }
+
+    /// Propagate the list into the owning URL's search component.
+    fn urlsp_sync_owner(&mut self, obj: &Value) {
+        let owner = self.field_get_value(obj, "__anagama_usp_url");
+        if !matches!(owner, Value::Obj { .. }) {
+            return;
+        }
+        let Some(pairs) = self.urlsp_pairs_of(obj) else {
+            return;
+        };
+        let q = urlsp_encode(&pairs);
+        let search = if q.is_empty() {
+            String::new()
+        } else {
+            format!("?{q}")
+        };
+        let _ = self.dyn_field_set(&owner, "__anagama_url_search", Value::Str(search));
+    }
+
+    /// Store a URLSearchParams list and sync the owner URL.
+    fn urlsp_store_pairs(&mut self, obj: &Value, pairs: &[(String, String)]) {
+        self.urlsp_set_pairs_only(obj, pairs);
+        self.urlsp_sync_owner(obj);
+    }
+
+    /// Build a URL instance from parsed parts.
+    fn url_make(&mut self, parts: UrlParts) -> Value {
+        let obj = self.empty_obj();
+        self.url_store_parts(&obj, &parts);
+        self.url_install_props(&obj);
+        let pairs = urlsp_parse(parts.search.strip_prefix('?').unwrap_or(&parts.search));
+        let sp = self.urlsp_make(pairs, Some(obj.clone()));
+        let _ = self.dyn_field_set(&obj, "__anagama_url_sp", sp);
+        let ctor = self.url_ctor();
+        if let Value::Fn(cl) = &ctor {
+            let proto = self.ensure_proto(cl);
+            self.set_proto_link(&obj, proto);
+        }
+        obj
+    }
+
+    /// Build a URLSearchParams instance from decoded pairs.
+    fn urlsp_make(&mut self, pairs: Vec<(String, String)>, owner: Option<Value>) -> Value {
+        let obj = self.empty_obj();
+        if let Some(o) = owner {
+            let _ = self.dyn_field_set(&obj, "__anagama_usp_url", o);
+        }
+        self.urlsp_install_props(&obj);
+        self.urlsp_store_pairs(&obj, &pairs);
+        let ctor = self.urlsp_ctor();
+        if let Value::Fn(cl) = &ctor {
+            let proto = self.ensure_proto(cl);
+            self.set_proto_link(&obj, proto);
+        }
+        obj
+    }
+
+    /// Parse a base argument for `new URL(input, base)`.
+    fn url_base_parts(&mut self, v: &Value) -> Result<UrlParts, DynFlow> {
+        if let Some(p) = self.url_parts_of(v) {
+            return Ok(p);
+        }
+        let s = self.to_string_vm(v)?;
+        url_parse_parts(&s, None).ok_or_else(|| self.throw_class_str("TypeError: Invalid URL"))
+    }
+
+    /// `new URL(input[, base])`.
+    fn url_construct(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let input = self.url_arg_string(argv.first())?;
+        let base = match argv.get(1) {
+            Some(v) if !matches!(v, Value::Void) => Some(self.url_base_parts(v)?),
+            _ => None,
+        };
+        let parts = url_parse_parts(&input, base.as_ref())
+            .ok_or_else(|| self.throw_class_str("TypeError: Invalid URL"))?;
+        Ok(self.url_make(parts))
+    }
+
+    /// Sequence/record initializer for URLSearchParams.
+    fn urlsp_init_pairs(&mut self, v: &Value) -> Result<Vec<(String, String)>, DynFlow> {
+        let mut out = Vec::new();
+        match v {
+            Value::Arr(a) => {
+                let elems = a.borrow().elems.clone();
+                for e in elems {
+                    let pe = match &e {
+                        Value::Arr(pa) => pa.borrow().elems.clone(),
+                        other => self.iterable_elems(other)?,
+                    };
+                    let k = self.url_arg_string(pe.first())?;
+                    let val = self.url_arg_string(pe.get(1))?;
+                    out.push((k, val));
+                }
+            }
+            Value::Obj { shape, .. } => {
+                let names = self.shape_names(shape.get());
+                for name in names {
+                    if name.starts_with("__anagama_")
+                        || name.starts_with("__sym_")
+                        || !self.prop_attrs_of(v, &name).enumerable
+                    {
+                        continue;
+                    }
+                    let val = self.field_get_value(v, &name);
+                    let val = self.to_string_vm(&val)?;
+                    out.push((name, val));
+                }
+            }
+            other => {
+                for e in self.iterable_elems(other)? {
+                    let pe = match &e {
+                        Value::Arr(pa) => pa.borrow().elems.clone(),
+                        other => self.iterable_elems(other)?,
+                    };
+                    let k = self.url_arg_string(pe.first())?;
+                    let val = self.url_arg_string(pe.get(1))?;
+                    out.push((k, val));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `new URLSearchParams([init])`.
+    fn urlsp_construct(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let pairs = match argv.first() {
+            None | Some(Value::Void) => Vec::new(),
+            Some(Value::Str(s)) => urlsp_parse(s.strip_prefix('?').unwrap_or(s)),
+            Some(v) => {
+                if let Some(ps) = self.urlsp_pairs_of(v) {
+                    ps
+                } else if let Some(p) = self.url_parts_of(v) {
+                    urlsp_parse(p.search.strip_prefix('?').unwrap_or(&p.search))
+                } else {
+                    self.urlsp_init_pairs(v)?
+                }
+            }
+        };
+        Ok(self.urlsp_make(pairs, None))
+    }
+
+    /// URL accessor getter (capture[0] = property name).
+    fn url_accessor_get(&mut self, name: &str, recv: &Value) -> Result<Value, DynFlow> {
+        if let Some(p) = self.url_parts_of(recv) {
+            return Ok(match name {
+                "href" => Value::Str(url_href(&p)),
+                "origin" => Value::Str(url_origin(&p)),
+                "protocol" => Value::Str(format!("{}:", p.scheme)),
+                "username" => Value::Str(p.username),
+                "password" => Value::Str(p.password),
+                "host" => Value::Str(url_host(&p)),
+                "hostname" => Value::Str(p.hostname),
+                "port" => Value::Str(p.port),
+                "pathname" => Value::Str(p.pathname),
+                "search" => Value::Str(p.search),
+                "hash" => Value::Str(p.hash),
+                "searchParams" => self.field_get_value(recv, "__anagama_url_sp"),
+                _ => Value::Void,
+            });
+        }
+        if let Some(pairs) = self.urlsp_pairs_of(recv) {
+            return Ok(match name {
+                "size" => Value::Num(pairs.len() as f64),
+                _ => Value::Void,
+            });
+        }
+        Err(self.throw_class_str(&format!(
+            "TypeError: URL property '{name}' called on incompatible receiver"
+        )))
+    }
+
+    /// URL accessor setter (capture[0] = property name).
+    fn url_accessor_set(
+        &mut self,
+        name: &str,
+        recv: &Value,
+        val: &Value,
+    ) -> Result<Value, DynFlow> {
+        let Some(mut p) = self.url_parts_of(recv) else {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: URL property '{name}' setter called on incompatible receiver"
+            )));
+        };
+        let s = self.to_string_vm(val)?;
+        match name {
+            "href" => {
+                p = url_parse_parts(&s, None)
+                    .ok_or_else(|| self.throw_class_str("TypeError: Invalid URL"))?;
+            }
+            "protocol" => {
+                let sch = s.trim_end_matches(':').to_ascii_lowercase();
+                let ok = sch
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic())
+                    .unwrap_or(false)
+                    && sch
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+                if ok {
+                    p.scheme = sch;
+                }
+            }
+            "username" => p.username = s,
+            "password" => p.password = s,
+            "host" => {
+                let mut np = UrlParts {
+                    scheme: p.scheme.clone(),
+                    ..Default::default()
+                };
+                if url_parse_authority(&p.scheme, &format!("{s}/"), &mut np).is_some() {
+                    p.hostname = np.hostname;
+                    p.port = np.port;
+                }
+            }
+            "hostname" => {
+                if !(s.is_empty() && url_is_special(&p.scheme) && p.scheme != "file") {
+                    p.hostname = s.to_ascii_lowercase();
+                }
+            }
+            "port" => {
+                if s.is_empty() {
+                    p.port.clear();
+                } else if s.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = s.parse::<u32>()
+                    && n <= 65535
+                {
+                    let ps = n.to_string();
+                    p.port = if url_default_port(&p.scheme) == Some(ps.as_str()) {
+                        String::new()
+                    } else {
+                        ps
+                    };
+                }
+            }
+            "pathname" => p.pathname = url_normalize_path(&p.scheme, &s),
+            "search" => {
+                let t = s.trim_start_matches('?');
+                p.search = if t.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{t}")
+                };
+            }
+            "hash" => {
+                let t = s.trim_start_matches('#');
+                p.hash = if t.is_empty() {
+                    String::new()
+                } else {
+                    format!("#{t}")
+                };
+            }
+            _ => {}
+        }
+        self.url_store_parts(recv, &p);
+        if matches!(name, "href" | "search") {
+            let sp = self.field_get_value(recv, "__anagama_url_sp");
+            if !matches!(sp, Value::Void) {
+                let pairs = urlsp_parse(p.search.strip_prefix('?').unwrap_or(&p.search));
+                self.urlsp_set_pairs_only(&sp, &pairs);
+            }
+        }
+        Ok(Value::Void)
+    }
+
+    /// URL.prototype methods (capture[0] = name).
+    fn url_method(&mut self, name: &str, recv: &Value, _args: &[Value]) -> Result<Value, DynFlow> {
+        let Some(p) = self.url_parts_of(recv) else {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: URL.prototype.{name} called on incompatible receiver"
+            )));
+        };
+        Ok(match name {
+            "toString" | "toJSON" => Value::Str(url_href(&p)),
+            _ => Value::Void,
+        })
+    }
+
+    /// URLSearchParams.prototype methods (capture[0] = name).
+    fn urlsp_method(&mut self, name: &str, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
+        let Some(mut pairs) = self.urlsp_pairs_of(recv) else {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: URLSearchParams.prototype.{name} called on incompatible receiver"
+            )));
+        };
+        // Node enforces Web IDL required arguments (TypeError when absent).
+        let required = match name {
+            "append" | "set" => 2,
+            "delete" | "get" | "getAll" | "has" | "forEach" => 1,
+            _ => 0,
+        };
+        if args.len() < required {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: The arguments of URLSearchParams.prototype.{name} must be specified"
+            )));
+        }
+        match name {
+            "append" => {
+                let k = self.url_arg_string(args.first())?;
+                let v = self.url_arg_string(args.get(1))?;
+                pairs.push((k, v));
+                self.urlsp_store_pairs(recv, &pairs);
+                Ok(Value::Void)
+            }
+            "delete" => {
+                let k = self.url_arg_string(args.first())?;
+                pairs.retain(|(n, _)| n != &k);
+                self.urlsp_store_pairs(recv, &pairs);
+                Ok(Value::Void)
+            }
+            "get" => {
+                let k = self.url_arg_string(args.first())?;
+                Ok(pairs
+                    .iter()
+                    .find(|(n, _)| n == &k)
+                    .map(|(_, v)| Value::Str(v.clone()))
+                    .unwrap_or(Value::Null))
+            }
+            "getAll" => {
+                let k = self.url_arg_string(args.first())?;
+                Ok(Self::arr_value(
+                    pairs
+                        .iter()
+                        .filter(|(n, _)| n == &k)
+                        .map(|(_, v)| Value::Str(v.clone()))
+                        .collect(),
+                ))
+            }
+            "has" => {
+                let k = self.url_arg_string(args.first())?;
+                Ok(Value::Bool(pairs.iter().any(|(n, _)| n == &k)))
+            }
+            "set" => {
+                let k = self.url_arg_string(args.first())?;
+                let v = self.url_arg_string(args.get(1))?;
+                let mut found = false;
+                pairs.retain_mut(|(n, val)| {
+                    if n == &k {
+                        if found {
+                            return false;
+                        }
+                        found = true;
+                        *val = v.clone();
+                    }
+                    true
+                });
+                if !found {
+                    pairs.push((k, v));
+                }
+                self.urlsp_store_pairs(recv, &pairs);
+                Ok(Value::Void)
+            }
+            "sort" => {
+                // Stable by name (Rust byte order, not UTF-16 code units:
+                // differs only for non-ASCII names, recorded).
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                self.urlsp_store_pairs(recv, &pairs);
+                Ok(Value::Void)
+            }
+            "toString" => Ok(Value::Str(urlsp_encode(&pairs))),
+            "forEach" => {
+                let cb = args.first().cloned().unwrap_or(Value::Void);
+                let this_arg = args.get(1).cloned().unwrap_or(Value::Void);
+                // Snapshot iteration (Node iterates live; recorded).
+                for (k, v) in pairs {
+                    self.call_fn_value_this(
+                        &cb,
+                        &this_arg,
+                        &[Value::Str(v), Value::Str(k), recv.clone()],
+                    )?;
+                }
+                Ok(Value::Void)
+            }
+            "entries" => Ok(self.new_iter(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| Self::arr_value(vec![Value::Str(k), Value::Str(v)]))
+                    .collect(),
+                IterProtoKind::Map,
+            )),
+            "keys" => Ok(self.new_iter(
+                pairs.into_iter().map(|(k, _)| Value::Str(k)).collect(),
+                IterProtoKind::Map,
+            )),
+            "values" => Ok(self.new_iter(
+                pairs.into_iter().map(|(_, v)| Value::Str(v)).collect(),
+                IterProtoKind::Map,
+            )),
+            _ => Ok(Value::Void),
+        }
     }
 
     /// Sentinel fn carrying captures (Batch GQ promise steps).
@@ -23838,11 +24847,17 @@ impl<'m> DynVm<'m> {
                         | 0xFFFF_FEA8
                 )
                 || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func);
+            || {
+                (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
+                    || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+            };
             if recv_prefixed {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
                 a2.extend(args);
-                return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F) {
+                return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                {
                     self.dispatch_sentinel(cl, &a2)
                 } else {
                     self.builtin_dispatch(cl.func, &a2)
@@ -27774,6 +28789,10 @@ impl<'m> DynVm<'m> {
             return Err("D0 accessor is not a function".into());
         };
         if cl.func >= 0xFFFF_FE00 {
+            // URL accessors need the receiver prefix and their captures.
+            if matches!(cl.func, URL_GET_CODE | URL_SET_CODE) {
+                return self.call_fn_value_this(f, recv, args);
+            }
             return self.call_fn_value(f, args);
         }
         let tmpl = self
@@ -29697,6 +30716,21 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
+                // URLSearchParams.forEach is not Array.prototype.forEach:
+                // the name-based ArrCall intercept must defer to the
+                // object's own method (same for sort below).
+                if self.urlsp_pairs_of(&recv).is_some() {
+                    let r = match self.urlsp_method("forEach", &recv, &argv0) {
+                        Ok(r) => r,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(handlers, stack, pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    stack.push(r);
+                    continue;
+                }
                 let cb = argv0.first().cloned().unwrap_or(Value::Void);
                 self.require_callable(&cb)?;
                 // Batch HE: Map/Set forEach arrive via the
@@ -29843,6 +30877,20 @@ impl<'m> DynVm<'m> {
                 }
                 argv0.reverse();
                 let recv = stack.pop().ok_or("D0 stack underflow")?;
+                // URLSearchParams.sort: defer to the object's own
+                // method instead of the array-like sort path.
+                if self.urlsp_pairs_of(&recv).is_some() {
+                    let r = match self.urlsp_method("sort", &recv, &argv0) {
+                        Ok(r) => r,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(handlers, stack, pc, tv)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    stack.push(r);
+                    continue;
+                }
                 let cmp = self.sort_comparator(argv0.first())?;
                 if let Value::Arr(a) = &recv {
                     // Batch PAF2: partition defined/undefined/
@@ -31628,6 +32676,8 @@ impl<'m> DynVm<'m> {
                         57 => self.abort_signal_ctor(),
                         58 => self.event_target_ctor(),
                         59 => self.event_ctor(),
+                        60 => self.url_ctor(),
+                        61 => self.urlsp_ctor(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -32035,6 +33085,22 @@ impl<'m> DynVm<'m> {
                     if cl.func == 0xFFFF_FFEC {
                         // Batch PAH3: catchable Throws unwind locally.
                         let inst = match self.new_set(argv.first()) {
+                            Ok(v) => v,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        stack.push(inst);
+                        continue;
+                    }
+                    if cl.func == URL_CTOR_CODE || cl.func == URLSP_CTOR_CODE {
+                        let inst = match if cl.func == URL_CTOR_CODE {
+                            self.url_construct(&argv)
+                        } else {
+                            self.urlsp_construct(&argv)
+                        } {
                             Ok(v) => v,
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -32594,10 +33660,13 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
                             || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
+                            || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F) {
+                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                                || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                            {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
                                 self.builtin_dispatch(cl.func, &a2)
@@ -32749,10 +33818,13 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
                             || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
+                            || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F) {
+                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                                || (0xFFFF_FEB0..=0xFFFF_FEB3).contains(&cl.func)
+                            {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
                                 self.builtin_dispatch(cl.func, &a2)
@@ -43034,6 +44106,52 @@ console.log("redispatch", (re.target === ta) + "," + (re.target === tb));
                 "stopImm m1",
                 "handleEvent h",
                 "redispatch false,true",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_url_and_urlsearchparams_subset() {
+        // URL/URLSearchParams D0 subset. Expected output is Node-verified
+        // on the same source (types stripped): URL components, relative
+        // resolution, live searchParams mutation, entry iteration, form
+        // encoding, stable sort, and the invalid-URL TypeError.
+        let (_v, out) = run(
+            r#"const u = new URL("https://user:pw@example.com:8080/a/b?x=1&y=2#frag");
+console.log(u.protocol, u.host, u.hostname, u.port, u.pathname, u.search, u.hash, u.origin, u.username, u.password);
+console.log(u.href, u.toString());
+const r = new URL("/c", "https://example.com/a/b");
+console.log(r.href, r.origin);
+const sp = u.searchParams;
+sp.set("x", "9"); sp.append("z", "3"); sp.delete("y");
+console.log(sp.get("x"), sp.has("y"), sp.toString(), u.search);
+let acc = "";
+for (const [k, v] of sp) acc += k + "=" + v + ";";
+console.log(acc);
+const p = new URLSearchParams("a=1&b=2");
+p.append("a", "3"); p.sort();
+console.log(p.toString(), JSON.stringify(p.getAll("a")), p.size);
+const enc = new URLSearchParams("a=hello world&b=a%2Bb");
+console.log(enc.get("a"), enc.get("b"), enc.toString());
+try { new URL("not a url"); } catch (e) { console.log(e.name, e.message); }
+const d = new URL("https://example.com:443/x/../y");
+console.log(d.href, d.port);
+console.log(new URL("mailto:a@b.c").protocol, new URL("mailto:a@b.c").pathname);
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "https: example.com:8080 example.com 8080 /a/b ?x=1&y=2 #frag https://example.com:8080 user pw",
+                "https://user:pw@example.com:8080/a/b?x=1&y=2#frag https://user:pw@example.com:8080/a/b?x=1&y=2#frag",
+                "https://example.com/c https://example.com",
+                "9 false x=9&z=3 ?x=9&z=3",
+                "x=9;z=3;",
+                "a=1&a=3&b=2 [\"1\",\"3\"] 3",
+                "hello world a+b a=hello+world&b=a%2Bb",
+                "TypeError Invalid URL",
+                "https://example.com/y ",
+                "mailto: a@b.c",
             ]
         );
     }
